@@ -30,6 +30,9 @@ inline std::ostream& operator<<(
   case gw_exported_states_per_group_t::GW_EXPORTED_INACCESSIBLE_STATE:
     os << "INACCESSIBLE ";
     break;
+  case gw_exported_states_per_group_t::GW_EXPORTED_ACCESSIBLE_STATE:
+    os << "ACCESSIBLE ";
+    break;
   default:
     os << "Invalid " << (int)value << " ";
   }
@@ -47,6 +50,9 @@ inline std::ostream& operator<<(
     break;
   case gw_states_per_group_t::GW_ACTIVE_STATE:
     os << "ACTIVE ";
+    break;
+  case gw_states_per_group_t::GW_ACCESSIBLE_STATE:
+    os << "ACCESSIBLE ";
     break;
   case gw_states_per_group_t::GW_OWNER_WAIT_FAILBACK_PREPARED:
     os << "OWNER_FAILBACK_PREPARED ";
@@ -101,6 +107,33 @@ inline std::ostream& operator<<(
   return os;
 }
 
+inline std::ostream& operator << (std::ostream& os, const std::map<NvmeGroupKey, uint8_t>& val) {
+    os << "{";
+    bool first = true;
+    for (const auto& [key, value] : val) {
+        if (!first) {
+            os << ", ";
+        }
+        // Cast uint8_t to int so it prints as a number, not an ASCII character
+        os << key << ": " << static_cast<int>(value);
+        first = false;
+    }
+    os << "}";
+    return os;
+}
+
+inline std::ostream& operator<<(std::ostream& os, HaMode mode) {
+  switch (mode) {
+
+    case HaMode::ACTIVE_PASSIVE:
+      return os << "ACTIVE_PASSIVE";
+    case HaMode::ACTIVE_ACTIVE:
+      return os << "ACTIVE_ACTIVE";
+    default:
+      return os << "UNKNOWN(" << static_cast<unsigned>(static_cast<uint8_t>(mode)) << ")";
+  }
+}
+
 inline std::ostream& operator<<(std::ostream& os, const SmState value) {
   os << "SM_STATE [ ";
   for (auto& state_itr: value ) {
@@ -146,6 +179,7 @@ inline std::ostream& operator<<(
      << " sequence " << value.last_beacon_seq_number
      << " sequence-ooo " << value.last_beacon_seq_ooo
      << " map_features " << value.map_features
+     << " hold_ios " << value.hold_ios
      << " GwSubsystems: [ ";
   for (const auto& sub: value.subsystems) {
     os << sub.second << " ";
@@ -198,6 +232,11 @@ inline std::ostream& print_gw_created_t(
     os << " " << blklst_itr.first <<": " << blklst_itr.second.osd_epoch
        << ":" <<blklst_itr.second.is_failover ;
   }
+  if (value.blocklist_data.size())
+  {
+    os << " in-failover: "
+       << static_cast<int>(value.blocklist_data.begin()->second.is_failover);
+  }
   os << "\n" << MODULE_PREFFIX << "nonces: " << value.nonce_map << " }";
 
   for (auto& state_itr: value.sm_state )
@@ -218,6 +257,12 @@ inline std::ostream& operator<<(std::ostream& os, const NvmeGwMonState value) {
   for (auto &blklst_itr: value.blocklist_data) {
     os << " " << blklst_itr.second.osd_epoch;
   }
+  //if (value.blocklist_data.size())
+  {
+    os << "in-failover: "
+       << static_cast<int>(value.blocklist_data.begin()->second.is_failover);
+  }
+
   os << "\n" << MODULE_PREFFIX << "nonces: " << value.nonce_map << " }";
 
   for (auto& state_itr: value.sm_state ) {
@@ -257,6 +302,17 @@ inline std::ostream& operator<<(std::ostream& os, const LocationStates value) {
   return os;
 }
 
+inline std::ostream& operator<<(std::ostream& os, const LocationAnaGroups value) {
+  if(value.size()) os << "\n" << MODULE_PREFFIX;;
+
+  for (auto &locations : value) {
+    os  <<  "location " << locations.first  << " ana grp_id "
+        << locations.second;
+    os  << "\n"<< MODULE_PREFFIX;
+  }
+  return os;
+}
+
 inline std::ostream& operator<<(std::ostream& os, const NVMeofGwMap value) {
   os <<  "\n" <<  MODULE_PREFFIX << "== NVMeofGwMap [ Created_gws: epoch "
      << value.epoch  << " features " << value.published_features;
@@ -264,9 +320,21 @@ inline std::ostream& operator<<(std::ostream& os, const NVMeofGwMap value) {
     os <<  "\n" <<  MODULE_PREFFIX  << "{ " << group_gws.first
        << " } -> GW epoch: " << group_gws.second << " }";
   }
+  for (auto& group_gws: value._ha_mode) {
+        os <<  "\n" <<  MODULE_PREFFIX  << "{ " << group_gws.first
+           << " } -> ha_mode: " << group_gws.second << " }";
+  }
+  for (auto& group_gws: value.location_groups) {
+        os <<  "\n" <<  MODULE_PREFFIX  << "{ " << group_gws.first
+           << " } -> location_groups: " <<  group_gws.second << " }";
+  }
   for (auto& group_gws: value.disaster_locations) {
     os <<  "\n" <<  MODULE_PREFFIX  << "{ " << group_gws.first
        << " } -> disaster-locations: " << group_gws.second << " }";
+  }
+  for (auto& group_gws: value.fully_inaccessible) {
+      os <<  "\n" <<  MODULE_PREFFIX  << "{ " << group_gws.first
+         << " } -> fully_inaccessible: " << (uint32_t) group_gws.second << " }";
   }
   for (auto& group_gws: value.created_gws) {
    os <<  "\n" <<  MODULE_PREFFIX  << "{ " << group_gws.first
@@ -359,6 +427,7 @@ inline void encode(const NvmeGwClientState& state,  ceph::bufferlist &bl, uint64
   encode((uint64_t)state.last_beacon_seq_number, bl);
   encode((uint8_t)state.last_beacon_seq_ooo, bl);
   encode((uint64_t)state.map_features, bl);
+  encode((uint8_t)state.hold_ios, bl);
   ENCODE_FINISH(bl);
 }
 
@@ -379,6 +448,9 @@ inline  void decode(
     decode(last_beacon_seq_ooo, bl);
     state.last_beacon_seq_ooo = (bool)last_beacon_seq_ooo;
     decode(state.map_features, bl);
+    uint8_t hold_ios;
+    decode(hold_ios, bl);
+    state.hold_ios = (bool)hold_ios;
   }
   DECODE_FINISH(bl);
 }
@@ -732,7 +804,7 @@ inline void encode_gws_beacon_diff_additions(
     auto& gws = group_gws.second;
     for (auto& gw : gws) {
       encode((uint8_t)gw.second.gw_admin_state, bl);
-      dout(10) << "encode location " << gw.second.location << " admin state " << (int)gw.second.gw_admin_state << dendl;
+      dout(20) << "encode location " << gw.second.location << " admin state " << (int)gw.second.gw_admin_state << dendl;
       encode(gw.second.location, bl);
       encode_beacon_change_descriptors(gw.second.subsystems, bl);
     }
@@ -987,6 +1059,40 @@ inline void decode(BeaconSubsystem& sub, ceph::buffer::list::const_iterator &bl)
     decode(ns, bl);
     sub.namespaces.push_back(ns);
   }
+  DECODE_FINISH(bl);
+}
+
+inline void encode(const WaitingList &waitlist, ceph::bufferlist &bl) {
+  ENCODE_START(1, 1, bl);
+  encode(waitlist.gw_id, bl);
+  encode(waitlist.group_key,bl);
+  //encode(waitlist.grpid, bl);
+  encode((uint16_t)waitlist.hold_io_map_accepted, bl);
+
+  auto endtime  = waitlist.end_time;
+  // Convert the time point to milliseconds since the epoch
+  uint64_t  millisecondsSinceEpoch =
+  std::chrono::duration_cast<std::chrono::milliseconds>(
+    endtime.time_since_epoch()).count();
+  encode(millisecondsSinceEpoch , bl);
+
+  ENCODE_FINISH(bl);
+}
+
+inline void decode(WaitingList &waitlist, ceph::buffer::list::const_iterator &bl) {
+  DECODE_START(1, bl);
+  waitlist = WaitingList();
+  decode(waitlist.gw_id, bl);
+  decode(waitlist.group_key,bl);
+  //decode(waitlist.grpid, bl);
+  uint16_t hold_io_map_accepted;
+  decode(hold_io_map_accepted, bl);
+  waitlist.hold_io_map_accepted = (bool)hold_io_map_accepted;
+  uint64_t milliseconds;
+  decode(milliseconds, bl);
+  auto duration = std::chrono::milliseconds(milliseconds);
+  waitlist.end_time = std::chrono::time_point<std::chrono::system_clock>(duration);
+
   DECODE_FINISH(bl);
 }
 
