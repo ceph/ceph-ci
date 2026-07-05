@@ -27,6 +27,7 @@
 #include "msg/Message.h"
 #include "common/ceph_time.h"
 #include "NVMeofGwTypes.h"
+//#include "NVMeofGwHaStrategy.h"
 
 using ceph::coarse_mono_clock;
 #define dout_context g_ceph_context
@@ -44,11 +45,36 @@ inline void decode_gws_beacon_diff_additions(
   std::map<NvmeGroupKey, NvmeGwMonStates>& created_gws,
   ceph::buffer::list::const_iterator &bl);
 
+
+class NVMeofHaStrategy;
+
 class Monitor;
 /*-------------------*/
 class NVMeofGwMap
 {
+private:
+  // Mutable allows strategy() to lazily instantiate even if map context is const
+  mutable std::shared_ptr<NVMeofHaStrategy> ha_strategy;
+  // Helper method that returns the strategy instance
+  //HaMode ha_mode{HaMode::ACTIVE_ACTIVE};//TODO make it configurable per GW group
+  NVMeofHaStrategy* strategy(const NvmeGroupKey& group_key) const;
+
 public:
+  // HA event virtual methods invoked mostly by NVMeofGwMon
+   void handle_gw_down(const NvmeGwId& gw_id, const NvmeGroupKey& group_key, bool &propose_pending);
+   void handle_gw_alive(const NvmeGwId& gw_id, const NvmeGroupKey& group_key,
+           epoch_t& last_osd_epoch, bool &propose_pending);
+   void handle_gw_pass_to_created(const NvmeGwId& gw_id, const NvmeGroupKey& group_key,
+           bool &propose_pending);
+   //void update_ana_states();
+   int handle_gw_creation(const NvmeGwId& gw_id, const NvmeGroupKey& group_key, uint64_t features);
+   int handle_gw_deletion(const NvmeGwId& gw_id, const NvmeGroupKey& group_key);
+   int handle_location_update(const NvmeGwId& gw_id,  const NvmeGroupKey& group_key,
+                                std::string& location, bool& propose_pending);
+   int handle_disaster_clear(const NvmeGroupKey& group_key, std::string& location,
+                              bool& propose_pending);
+   void handle_periodic_ha(const NvmeGroupKey& group_key,bool &propose_pending);
+
   Monitor *mon = NULL;
 
   // epoch is for Paxos synchronization  mechanizm
@@ -87,6 +113,20 @@ public:
    * disaster_locations map should be updated when last location is removed
    * */
   std::map<NvmeGroupKey, LocationStates> disaster_locations;
+  std::map<NvmeGroupKey, LocationAnaGroups> location_groups;
+
+  /* in active-active configuration  failovers per pool-group begin from publishing the fencing map - black map
+     this map is removed only when all blacklists of overlapping failovers are set in osd.
+     failover_wait_list need to control the time when failover per ANA group is prepared in the monitor
+     its delay is set to 2 seconds - to gurrantee that fence map is applied before the blocklist is done
+     the fencing map in the pool-group is removed when failover_waiting_list [pool-group] is empty
+
+     in active-active configuration failovers are done just from the  failover_waiting_list
+     - in process_failover_list one brain
+  */
+  std::map<NvmeGroupKey, FailoverList> failover_wait_list; //todo explain
+  std::map<NvmeGroupKey, uint8_t> fully_inaccessible; // indication per group to send fully inaccessible fencing map to subscribers
+  std::map<NvmeGroupKey, HaMode> _ha_mode;// HA mode per gateway group
 
   void to_gmap(std::map<NvmeGroupKey, NvmeGwMonClientStates>& Gmap) const;
   void track_deleting_gws(const NvmeGroupKey& group_key,
@@ -96,9 +136,13 @@ public:
   int cfg_add_gw(const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     uint64_t features);
   int cfg_delete_gw(const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
+  int cfg_delete_gw_active_active(
+    const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
   int cfg_admin_state_change(const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
 		  gw_admin_state_t state, bool &propose_pending);
   int cfg_set_location(const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
+		  std::string &location, bool &propose_pending);
+  int cfg_set_location_active_active(const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
 		  std::string &location, bool &propose_pending);
   bool is_last_gw_in_location(const NvmeGwId &gw_id,
               const NvmeGroupKey& group_key, NvmeLocation& location);
@@ -106,21 +150,40 @@ public:
           std::string &location, bool &propose_pending);
   int cfg_location_disaster_clear(const NvmeGroupKey& group_key,
           std::string &location, bool &propose_pending);
+  int cfg_location_disaster_clear_active_active(const NvmeGroupKey& group_key,
+          std::string &location, bool &propose_pending);
   int cfg_enable_disable_beacon_diff(bool enable, bool &propose_pending);
+  int cfg_set_ha_mode(const NvmeGroupKey& group_key, const HaMode ha_mode);
   void process_gw_map_ka(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     epoch_t& last_osd_epoch,  bool &propose_pending);
+  void process_gw_map_ka_active_active(
+    const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
+    epoch_t& last_osd_epoch, bool &propose_pending);
+  bool check_gw_failover_completed_active_active(const NvmeGwId &gw_id,
+      const NvmeGroupKey& group_key, epoch_t& last_osd_epoch);
   int process_gw_map_gw_down(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     bool &propose_pending);
+  int process_gw_map_gw_down_active_active(
+    const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
+    bool &propose_pending);
+  void handle_failover_to_expired_active_active(
+    const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
+    bool &map_modified);
   int process_gw_map_gw_pass_to_created(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     bool &propose_pending);
+  int process_gw_map_gw_pass_to_created_active_active(
+      const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
+      bool &propose_pending);
   void update_active_timers(bool &propose_pending);
-  void handle_abandoned_ana_groups(bool &propose_pending);
+
   // true (once) if "allow_failovers_ts" of some GW has expired; expired
   // timestamps are cleared so the same expiration is reported only once
   bool consume_expired_skip_failovers();
+  void handle_abandoned_ana_groups(const NvmeGroupKey& group_key, bool &propose_pending);
+  void periodic_ha_handle_active_active(const NvmeGroupKey& group_key, bool& propose);
   void handle_removed_subsystems(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     const std::vector<NvmeNqnId> &current_subsystems, bool &propose_pending);
@@ -145,8 +208,10 @@ public:
              NvmeLocation& location, bool &cleanup_in_process);
   int is_ok_to_stop(const NvmeGroupKey& group_key, const NvmeGwId &gw_id,
              bool gw_present, bool disable_if_ok, bool &propose_pending);
+  bool is_gw_in_failover_active_active(const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
 private:
   int  do_delete_gw(const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
+  int  do_delete_gw_active_active(const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
   int  do_erase_gw_id(const NvmeGwId &gw_id,
       const NvmeGroupKey& group_key);
   void add_grp_id(
@@ -174,13 +239,13 @@ private:
   void fsm_handle_failback_and_relocation(const NvmeGwId &owner_gw_id,
      const NvmeGwId &failover_gw_id, const NvmeGroupKey& group_key,
      NvmeAnaGrpId grpid, bool &map_modified);
-  void find_failover_candidate(
+  bool find_failover_candidate(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     NvmeAnaGrpId grpid, bool &propose_pending);
   void find_failback_gw(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     bool &propose_pending);
-  void set_failover_gw_for_ANA_group(
+  void set_failover_gw_for_ana_group(
     const NvmeGwId &failed_gw_id, const NvmeGroupKey& group_key,
     const NvmeGwId &gw_id, NvmeAnaGrpId groupid);
   int get_num_namespaces(const NvmeGwId &gw_id,
@@ -189,6 +254,9 @@ private:
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     NvmeAnaGrpId anagrpid);
   void cancel_timer(
+    const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
+    NvmeAnaGrpId anagrpid);
+  bool is_timer_started(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     NvmeAnaGrpId anagrpid);
   void validate_gw_map(
@@ -208,7 +276,20 @@ private:
    const NvmeGroupKey& group_key, NvmeAnaGrpId grpid,
    NvmeLocation& location, bool &propose);
 
+  // Functions that handle failover waiting list
+  void add_to_failover_list( const NvmeGwId& gw_id,
+              const NvmeGroupKey& group_key,
+              std::chrono::system_clock::time_point end_time);
+  /*bool remove_from_failover_list(const NvmeGwId& gw_id,
+                                 const NvmeGroupKey& group_key,
+                                 NvmeAnaGrpId grpid);*/
+  bool is_failover_outgoing_active_active(const NvmeGroupKey& group_key);
+  void update_ana_states_location_modified(const NvmeGroupKey& group_key);
+  void update_gw_ana_states(const NvmeGwId &gw_id, const NvmeGroupKey& group_key);
+  int modify_location_ana_group(const NvmeGroupKey& group_key,
+            const NvmeLocation& location, bool add_ana_grp);
 public:
+  void process_failover_list(bool &propose);
   int blocklist_gw(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     NvmeAnaGrpId ANA_groupid, epoch_t &epoch, bool failover);
@@ -227,6 +308,10 @@ public:
     encode(disaster_locations, bl);
     encode(ever_enabled_features, bl);
     encode(published_features, bl);
+    encode(fully_inaccessible, bl);
+    encode(failover_wait_list, bl);
+    encode(_ha_mode, bl);
+    encode(location_groups, bl);
     ENCODE_FINISH(bl);
   }
 
@@ -249,6 +334,12 @@ public:
       decode(disaster_locations, bl);
       decode(ever_enabled_features, bl);
       decode(published_features, bl);
+
+
+      decode(fully_inaccessible, bl);
+      decode(failover_wait_list, bl);
+      decode(_ha_mode, bl);
+      decode(location_groups, bl);
       dout(20) << " decoded features " << published_features << dendl;
     }
     DECODE_FINISH(bl);

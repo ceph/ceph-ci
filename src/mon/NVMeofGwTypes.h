@@ -32,11 +32,31 @@ using NvmeGroupKey = std::pair<std::string, std::string>;
 using NvmeNqnId = std::string;
 using NvmeAnaGrpId = uint32_t;
 
+struct WaitingList {
+  NvmeGwId gw_id = "";
+  NvmeGroupKey group_key;
+  //NvmeAnaGrpId grpid = 0;
+  std::chrono::system_clock::time_point end_time;
+  bool hold_io_map_accepted = false;
+  bool to_remove = false;
+};
+using FailoverList  = std::list<WaitingList>;
+
+enum class HaMode : uint8_t {
+    ACTIVE_PASSIVE = 0,
+    ACTIVE_ACTIVE  = 1
+};
+
+typedef enum {
+ ACTIVE_PASSIVE = 0,
+ ACTIVE_ACTIVE
+}Active_mode_t;
 
 enum class gw_states_per_group_t {
   GW_IDLE_STATE = 0, //invalid state
-  GW_STANDBY_STATE,
-  GW_ACTIVE_STATE,
+  GW_STANDBY_STATE, // exported as INACCESSIBLE_STATE
+  GW_ACTIVE_STATE, // exported as OPTIMISED_STATE
+  GW_ACCESSIBLE_STATE, // exported as ACCESSIBLE_STATE
   GW_OWNER_WAIT_FAILBACK_PREPARED,
   GW_WAIT_FAILBACK_PREPARED,
   GW_WAIT_BLOCKLIST_CMPL
@@ -44,7 +64,8 @@ enum class gw_states_per_group_t {
 
 enum class gw_exported_states_per_group_t {
   GW_EXPORTED_OPTIMIZED_STATE = 0,
-  GW_EXPORTED_INACCESSIBLE_STATE
+  GW_EXPORTED_INACCESSIBLE_STATE,
+  GW_EXPORTED_ACCESSIBLE_STATE,
 };
 
 enum class gw_availability_t {
@@ -67,6 +88,7 @@ enum class subsystem_change_t {
 };
 
 #define REDUNDANT_GW_ANA_GROUP_ID 0xFF
+#define ACTIVE_ACTIVE_FAILOVER_TIMER 255
 using SmState = std::map < NvmeAnaGrpId, gw_states_per_group_t>;
 
 using ana_state_t =
@@ -125,7 +147,7 @@ struct Blocklist_data{
   bool is_failover;
   Blocklist_data() {
     osd_epoch = 0;
-    is_failover = true;
+    is_failover = false;
   };
   Blocklist_data(epoch_t epoch, bool failover)
     : osd_epoch(epoch), is_failover(failover) {};
@@ -206,6 +228,10 @@ struct NvmeGwMonState {
   void standby_state(NvmeAnaGrpId grpid) {
     sm_state[grpid]       = gw_states_per_group_t::GW_STANDBY_STATE;
   }
+  void accessible_state(NvmeAnaGrpId grpid) {
+    sm_state[grpid] = gw_states_per_group_t::GW_ACCESSIBLE_STATE;
+    blocklist_data[grpid].osd_epoch = 0;
+  }
   void active_state(NvmeAnaGrpId grpid) {
     sm_state[grpid]       = gw_states_per_group_t::GW_ACTIVE_STATE;
     blocklist_data[grpid].osd_epoch = 0;
@@ -242,13 +268,21 @@ struct NqnState {
 	i += num_to_add;
       }
       std::pair<gw_exported_states_per_group_t, epoch_t> state_pair;
-      state_pair.first = (
-	(sm_state.at(state_itr.first) ==
-	 gw_states_per_group_t::GW_ACTIVE_STATE) ||
-	(sm_state.at(state_itr.first) ==
-	 gw_states_per_group_t::GW_WAIT_BLOCKLIST_CMPL))
-	? gw_exported_states_per_group_t::GW_EXPORTED_OPTIMIZED_STATE
-	: gw_exported_states_per_group_t::GW_EXPORTED_INACCESSIBLE_STATE;
+      switch (sm_state.at(state_itr.first)) {
+        case gw_states_per_group_t::GW_WAIT_BLOCKLIST_CMPL:
+        case gw_states_per_group_t::GW_ACTIVE_STATE:
+          state_pair.first =  gw_exported_states_per_group_t::GW_EXPORTED_OPTIMIZED_STATE;
+        break;
+
+        case  gw_states_per_group_t::GW_ACCESSIBLE_STATE:
+          state_pair.first =  gw_exported_states_per_group_t::GW_EXPORTED_ACCESSIBLE_STATE;
+        break;
+
+        default:
+          state_pair.first =  gw_exported_states_per_group_t::GW_EXPORTED_INACCESSIBLE_STATE;
+        break;
+      }
+
       state_pair.second =
 	gw_created.blocklist_data.at(state_itr.first).osd_epoch;
       ana_state.push_back(state_pair);
@@ -267,6 +301,7 @@ struct NvmeGwClientState {
   uint64_t last_beacon_seq_number;
   bool last_beacon_seq_ooo; //out of order sequence
   uint64_t map_features; // last map features
+  bool hold_ios = false;
   NvmeGwClientState(NvmeAnaGrpId id, epoch_t epoch, gw_availability_t available,
      uint64_t sequence, bool sequence_ooo, uint64_t last_published_features)
     : group_id(id), gw_map_epoch(epoch), availability(available),
@@ -306,5 +341,6 @@ using NvmeGwMonClientStates = std::map<NvmeGwId, NvmeGwClientState>;
 using NvmeGwTimers = std::map<NvmeGwId, NvmeGwTimerState>;
 using NvmeGwMonStates = std::map<NvmeGwId, NvmeGwMonState>;
 using LocationStates = std::map<NvmeLocation, LocationState>;
+using LocationAnaGroups = std::map<NvmeLocation, NvmeAnaGrpId>;
 
 #endif /* SRC_MON_NVMEOFGWTYPES_H_ */

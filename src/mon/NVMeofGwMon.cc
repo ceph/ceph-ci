@@ -97,7 +97,8 @@ void NVMeofGwMon::check_beacon_timeout(ceph::coarse_mono_clock::time_point now,
       int seconds = std::chrono::duration_cast<std::chrono::seconds>(diff).count();
           dout(1) << "beacon timeout for GW " << lb.gw_id << " for "
                   << seconds <<" sec" << dendl;
-      pending_map.process_gw_map_gw_down(lb.gw_id, lb.group_key, propose_pending);
+      //pending_map.process_gw_map_gw_down(lb.gw_id, lb.group_key, propose_pending);
+      pending_map.handle_gw_down(lb.gw_id, lb.group_key, propose_pending);
       last_beacon.erase(lb);
     } else {
       dout(20) << "beacon live for GW " << lb.group_key <<" "<< lb.gw_id << dendl;
@@ -113,8 +114,10 @@ void NVMeofGwMon::check_beacon_timeout(ceph::coarse_mono_clock::time_point now,
     dout(10) << "skip-failovers just expired, handle abandoned ANA groups"
              << dendl;
     bool abandoned_propose = false;
-    pending_map.handle_abandoned_ana_groups(abandoned_propose);
-    propose_pending |= abandoned_propose;
+    for (auto& [group_key, gws_states]: pending_map.created_gws) {
+      pending_map.handle_periodic_ha(group_key, abandoned_propose);
+      propose_pending |= abandoned_propose;
+    }
   }
 }
 
@@ -159,8 +162,10 @@ void NVMeofGwMon::tick()
   check_beacon_timeout(now, propose);
   _propose_pending |= propose;
 
+
   BeaconSubsystems empty_subsystems;
   for (auto &[group_key, gws_states]: pending_map.created_gws) {
+   if ( map._ha_mode[group_key] == HaMode::ACTIVE_PASSIVE) {
     BeaconSubsystems *subsystems = &empty_subsystems;
     for (auto& gw_state : gws_states) { // loop for GWs inside nqn group
       if (gw_state.second.availability == gw_availability_t::GW_AVAILABLE) {
@@ -172,8 +177,8 @@ void NVMeofGwMon::tick()
     }
     pending_map.track_deleting_gws(group_key, *subsystems, propose);
     _propose_pending |= propose;
+   }
   }
-
   if (mon.get_quorum_mon_features().contains_all(ceph::features::mon::FEATURE_NVMEOF_BEACON_DIFF)) {
     /* only automatically upgrade once: */
     if ((pending_map.ever_enabled_features & NVMeofGwMap::FLAG_BEACONDIFF) == 0) {
@@ -186,8 +191,10 @@ void NVMeofGwMon::tick()
   }
 
   // Periodically: take care of not handled ANA groups
-  pending_map.handle_abandoned_ana_groups(propose);
-  _propose_pending |= propose;
+  for (auto& [group_key, gws_states]: pending_map.created_gws) {
+   pending_map.handle_periodic_ha(group_key, propose);
+   _propose_pending |= propose;
+  }
 
   if (_propose_pending) {
     dout(10) << "propose pending " <<dendl;
@@ -363,13 +370,18 @@ void NVMeofGwMon::check_sub(Subscription *sub)
     dout(10) << "sub->next(epoch) " << sub->next << " map.gw_epoch "
        << map.gw_epoch[group_key] << dendl;
     if (sub->next <= map.gw_epoch[group_key]) {
-      dout(4) << "Send unicast map to GW "<< gw_id << dendl;
+      //dout(4) << "Send unicast map to GW "<< gw_id << dendl;
       NVMeofGwMap unicast_map;
       unicast_map.created_gws[group_key][gw_id]
           = map.created_gws[group_key][gw_id];
       // respond with a map slice correspondent to the same GW
       unicast_map.epoch =  map.gw_epoch[group_key];//map.epoch;
       unicast_map.published_features =  map.published_features;
+      unicast_map.fully_inaccessible = map.fully_inaccessible;
+      unicast_map._ha_mode = map._ha_mode;
+      dout(4) << "Send unicast map to GW "<< gw_id
+              << " fully_inaccessible " << unicast_map.fully_inaccessible
+              << " ha-mode " << unicast_map._ha_mode << dendl;
       sub->session->con->send_message2(make_message<MNVMeofGwMap>(unicast_map));
       if (sub->onetime) {
         mon.session_map.remove_sub(sub);
@@ -458,6 +470,7 @@ bool NVMeofGwMon::nvme_gw_show_command(ceph::Formatter* f, bufferlist &rdata, co
   f->dump_string("group", group);
   f->dump_bool("beacon_diff_enabled",
                map.published_features & NVMeofGwMap::FLAG_BEACONDIFF);
+
   {
     f->dump_string("features", "LB");
     if (map.created_gws[group_key].size()) {
@@ -468,6 +481,13 @@ bool NVMeofGwMon::nvme_gw_show_command(ceph::Formatter* f, bufferlist &rdata, co
       std::advance(it, index);
       f->dump_unsigned("rebalance_ana_group", it->second.ana_grp_id + 1);
     }
+    sstrm << map._ha_mode[group_key];
+    f->dump_string("HA mode", sstrm.str());
+    sstrm.str("");
+  }
+  auto hold_ios_it = map.fully_inaccessible.find(group_key);
+  if ( (hold_ios_it != map.fully_inaccessible.end())  && hold_ios_it->second == 1) {
+   f->dump_bool("transient hold all IOs", true);
   }
   f->dump_unsigned("num gws", map.created_gws[group_key].size());
   if (map.gw_epoch.find(group_key) != map.gw_epoch.end())
@@ -511,6 +531,9 @@ bool NVMeofGwMon::nvme_gw_show_command(ceph::Formatter* f, bufferlist &rdata, co
       f->open_object_section("stat");
       f->dump_string("gw-id", gw_id);
       f->dump_unsigned("anagrp-id",state.ana_grp_id+1);
+      if (map.is_gw_in_failover_active_active(gw_id, group_key)) {
+         f->dump_bool("in-Failover", true);
+      }
       f->dump_string("location", state.location);
       bool cleanup_in_process;
       bool is_disaster = map.is_location_in_disaster
@@ -698,7 +721,7 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
     auto group_key = std::make_pair(pool, group);
     dout(10) << " id "<< id <<" pool "<< pool << " group "<< group << dendl;
     if (prefix == "nvme-gw create") {
-      rc = pending_map.cfg_add_gw(id, group_key,
+      rc = pending_map.handle_gw_creation(id, group_key,
 		   mon.get_quorum_con_features());
       if (rc == -EINVAL) {
 	err = rc;
@@ -707,7 +730,7 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
 	sstrm.str("");
       }
     } else {
-      rc = pending_map.cfg_delete_gw(id, group_key);
+      rc = pending_map.handle_gw_deletion(id, group_key);
       if (rc == 0) {
         bool propose = false;
         // Simulate  immediate Failover of this GW
@@ -721,7 +744,7 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
       }
     }
     // propose pending would be generated by the PaxosService
-    if ((rc != -EEXIST) && (rc != -EINVAL)) {
+    if ((rc != -EEXIST) && (rc != -EINVAL) && (rc != -EBUSY)) {
       response = true;
     }
   }
@@ -739,7 +762,7 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
              gw_admin_state_t::GW_ADMIN_DISABLED;
     bool propose = false;
     rc = pending_map.cfg_admin_state_change(id, group_key, set, propose);
-    if (rc == -EINVAL) {
+    if (rc == -EINVAL || rc == -EBUSY) {
       err = rc;
       dout (4) << "Error: GW cannot be set to admin state " << id
           << " " << pool << " " << group << "  rc " << rc << dendl;
@@ -793,7 +816,37 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
       dout(4) << "response = true" << dendl;
       response = true;
     }
-  } else if (prefix == "nvme-gw set-location") {
+  } else if (prefix == "nvme-gw set-ha-mode") {
+    std::string pool, group, ha_mode_str;
+    cmd_getval(cmdmap, "pool", pool);
+    cmd_getval(cmdmap, "group", group);
+    auto group_key = std::make_pair(pool, group);
+    dout(10) <<" pool "<< pool << " group "<< group
+             << " " << prefix << dendl;
+    cmd_getval(cmdmap, "ha_mode", ha_mode_str);
+    if (ha_mode_str == "active-passive" || ha_mode_str == "active-active") {
+      HaMode ha_mode = (ha_mode_str == "active-passive") ? HaMode::ACTIVE_PASSIVE :
+                       HaMode::ACTIVE_ACTIVE;
+      rc = pending_map.cfg_set_ha_mode(group_key, ha_mode);
+      if (rc != 0) {
+        if (rc == -EPERM) {
+          sstrm.str("comand cannot be executed - all gateways must be in admin disabled state");
+        } else if (rc == -EINVAL) {
+          sstrm.str("command cannot be executed - illegal value");
+        } else if (rc == -EALREADY) {
+          sstrm.str("command already set");
+        }
+        err = rc;
+      }
+    } else {
+      rc = -EPERM;
+      err = rc;
+      sstrm.str("command not permitted - illegal choice");
+    }
+    if (rc == 0) {
+      response = true;
+    }
+  }else if (prefix == "nvme-gw set-location") {
 
     std::string id, pool, group, location;
     cmd_getval(cmdmap, "id", id);
@@ -804,8 +857,8 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
     dout(10) << " id "<< id <<" pool "<< pool << " group "<< group
              <<" location "<< location << dendl;
     bool propose = false;
-    rc = pending_map.cfg_set_location(id, group_key, location, propose);
-    if (rc == -EINVAL || rc == -EEXIST) {
+    rc = pending_map.handle_location_update(id, group_key, location, propose);
+    if (rc == -EINVAL || rc == -EEXIST || rc == -EBUSY) {
       err = rc;
       dout (4) << "Error: GW cannot  set location " << id
            << " " << pool << " " << group << "  rc " << rc << dendl;
@@ -852,7 +905,7 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
       auto group_key = std::make_pair(pool, group);
       dout(10) << " pool "<< pool << " group "<< group
                <<" location "<< location << dendl;
-      rc = pending_map.cfg_location_disaster_clear(group_key,
+      rc = pending_map.handle_disaster_clear(group_key,
                        location, propose);
       if (rc == -EINVAL || rc == -EEXIST || rc == -EOPNOTSUPP) {
         err = rc;
@@ -921,7 +974,8 @@ void NVMeofGwMon::process_gw_down(const NvmeGwId &gw_id,
   if (it != last_beacon.end()) {
     last_beacon.erase(it);
   }
-  pending_map.process_gw_map_gw_down(gw_id, group_key, propose_pending);
+  //pending_map.process_gw_map_gw_down(gw_id, group_key, propose_pending);
+  pending_map.handle_gw_down(gw_id, group_key, propose_pending);
 }
 
 bool NVMeofGwMon::preprocess_beacon(MonOpRequestRef op)
@@ -967,6 +1021,7 @@ void NVMeofGwMon::do_send_map_ack(MonOpRequestRef op,
     ack_map.created_gws[group_key][gw_id].beacon_sequence =
       pending_gw_map.beacon_sequence;
     ack_map.published_features = pending_map.published_features;
+    ack_map.fully_inaccessible = pending_map.fully_inaccessible;
     if (!is_correct_sequence) {
       dout(4) << " GW " << gw_id <<
       " sending ACK due to receiving beacon_sequence out of order" << dendl;
@@ -1149,6 +1204,7 @@ bool NVMeofGwMon::prepare_beacon(MonOpRequestRef op)
   bool send_ack =  false;
 
   check_beacon_timeout(now, gw_propose);
+  pending_map.process_failover_list(gw_propose);
   if (avail == gw_availability_t::GW_CREATED) {
     if (!gw_exists) {
       gw_created = false;
@@ -1182,8 +1238,7 @@ bool NVMeofGwMon::prepare_beacon(MonOpRequestRef op)
 	dout(1) << " Warning :GW marked as Available in the NVmeofGwMon "
 		<< "database, performed full startup - Apply it but don't allow failover!"
 		<< gw_id << dendl;
-	 pending_map.process_gw_map_gw_pass_to_created
-                               (gw_id, group_key, gw_propose);
+	 pending_map.handle_gw_pass_to_created(gw_id, group_key, gw_propose);
 	 pending_map.skip_failovers_for_group(group_key);
 	 dout(4) << "fast_reboot:set skip-failovers for group " << gw_id << " group "
 	 << group_key << dendl;
@@ -1280,15 +1335,14 @@ check_availability:
     LastBeacon lb = {gw_id, group_key};
     last_beacon[lb] = now;
     epoch_t last_osd_epoch = m->get_last_osd_epoch();
-    pending_map.process_gw_map_ka(gw_id, group_key, last_osd_epoch, gw_propose);
+    pending_map.handle_gw_alive(gw_id, group_key, last_osd_epoch, gw_propose);
   // state set by GW client application
   } else if (avail == gw_availability_t::GW_UNAVAILABLE) {
     process_gw_down(gw_id, group_key, gw_propose);
   } else if (avail == gw_availability_t::GW_CREATED) {
     LastBeacon lb = {gw_id, group_key};
     last_beacon[lb] = now;
-    pending_map.process_gw_map_gw_pass_to_created
-      (gw_id, group_key, gw_propose);
+    pending_map.handle_gw_pass_to_created(gw_id, group_key, gw_propose);
   }
   // Periodic: check active FSM timers
   pending_map.update_active_timers(timer_propose);
