@@ -7,6 +7,7 @@ from ceph_volume.objectstore.lvm import Lvm as LVMActivate
 from ceph_volume.objectstore.raw import Raw as RAWActivate
 from ceph_volume.devices.simple.activate import Activate as SimpleActivate
 from ceph_volume.util.lvm_osd_mappers import OsdLvmMappers
+from ceph_volume.util import encryption as encryption_utils
 
 class Activate(object):
 
@@ -42,6 +43,16 @@ class Activate(object):
             help='Do not use a tmpfs mount for OSD data dir'
         )
         self.args = parser.parse_args(self.argv)
+
+        # Unlock OPAL disks before the LV lookup. The LUKS mapping sits
+        # under the VG, so block LV tags stay invisible until it is open.
+        # That lookup decides whether to skip the raw scan.
+        try:
+            encryption_utils.ensure_hw_opal_opened(
+                self.args.osd_id, self.args.osd_fsid
+            )
+        except Exception as e:
+            terminal.info(f'OPAL pre-open skipped or failed: {e}')
 
         # Close the LVM mappers to force a 'refresh'
         # Avoid that raw activates a LVM osd that is already activated

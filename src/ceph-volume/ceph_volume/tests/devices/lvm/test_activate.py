@@ -5,7 +5,7 @@ from ceph_volume.api import lvm as api
 from ceph_volume.tests.conftest import Capture
 from ceph_volume.objectstore import lvm
 #from ceph_volume.util.prepare import create_key
-from unittest.mock import patch, call
+from unittest.mock import MagicMock, patch, call
 from argparse import Namespace
 
 class Args(object):
@@ -37,6 +37,9 @@ class TestActivate(object):
         volumes = []
         volumes.append(FooVolume)
         monkeypatch.setattr(api, 'get_lvs', lambda **kwargs: volumes)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.encryption_utils.ensure_hw_opal_opened',
+            lambda *a, **kw: None)
         monkeypatch.setattr(lvm.Lvm,
                             '_activate',
                             capture)
@@ -70,6 +73,12 @@ class TestActivate(object):
         monkeypatch.setattr('ceph_volume.util.system.path_is_mounted', lambda *a, **kw: True)
         monkeypatch.setattr('ceph_volume.util.system.chown', lambda *a, **kw: True)
         monkeypatch.setattr('ceph_volume.process.run', lambda *a, **kw: True)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.encryption_utils.ensure_hw_opal_opened',
+            lambda *a, **kw: None)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.OsdLvmMappers',
+            MagicMock())
         monkeypatch.setattr(lvm.systemctl, 'enable_volume', fake_enable)
         monkeypatch.setattr(lvm.systemctl, 'start_osd', fake_start_osd)
         DataVolume = api.Volume(
@@ -95,6 +104,12 @@ class TestActivate(object):
         monkeypatch.setattr('ceph_volume.util.system.path_is_mounted', lambda *a, **kw: True)
         monkeypatch.setattr('ceph_volume.util.system.chown', lambda *a, **kw: True)
         monkeypatch.setattr('ceph_volume.process.run', lambda *a, **kw: True)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.encryption_utils.ensure_hw_opal_opened',
+            lambda *a, **kw: None)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.OsdLvmMappers',
+            MagicMock())
         monkeypatch.setattr(lvm.systemctl, 'enable_volume', fake_enable)
         monkeypatch.setattr(lvm.systemctl, 'start_osd', fake_start_osd)
         DataVolume = api.Volume(
@@ -121,6 +136,12 @@ class TestActivate(object):
         monkeypatch.setattr('ceph_volume.util.system.path_is_mounted', lambda *a, **kw: True)
         monkeypatch.setattr('ceph_volume.util.system.chown', lambda *a, **kw: True)
         monkeypatch.setattr('ceph_volume.process.run', lambda *a, **kw: True)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.encryption_utils.ensure_hw_opal_opened',
+            lambda *a, **kw: None)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.OsdLvmMappers',
+            MagicMock())
         monkeypatch.setattr(lvm.systemctl, 'enable_volume', fake_enable)
         monkeypatch.setattr(lvm.systemctl, 'start_osd', fake_start_osd)
         DataVolume = api.Volume(
@@ -149,6 +170,12 @@ class TestActivate(object):
         monkeypatch.setattr('ceph_volume.util.system.chown', lambda *a, **kw:
                             True)
         monkeypatch.setattr('ceph_volume.process.run', lambda *a, **kw: True)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.encryption_utils.ensure_hw_opal_opened',
+            lambda *a, **kw: None)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.lvm.OsdLvmMappers',
+            MagicMock())
         monkeypatch.setattr(lvm.systemctl, 'enable_volume', fake_enable)
         monkeypatch.setattr(lvm.systemctl, 'start_osd', fake_start_osd)
         DataVolume = api.Volume(
