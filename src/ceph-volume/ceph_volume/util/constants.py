@@ -1,6 +1,10 @@
 
+
 # LVM tag that stores the cephx secret for an encrypted OSD lockbox
 cephx_lockbox_secret_tag = 'ceph.cephx_lockbox_secret'
+
+# LUKS2 token type for OPAL (readable without unlock; coexists with systemd-tpm2)
+CEPH_LUKS_LOCKBOX_TOKEN_TYPE = 'ceph-osd-lockbox'
 
 # mount flags
 mount = dict(

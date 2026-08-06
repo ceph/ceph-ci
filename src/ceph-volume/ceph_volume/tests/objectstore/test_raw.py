@@ -240,6 +240,7 @@ class TestRaw:
                                                    'type': 'bluestore'},
                                                    tmpfs=True)]
 
+    @patch('ceph_volume.objectstore.raw.encryption_utils.ensure_hw_opal_opened', Mock())
     @patch('ceph_volume.objectstore.raw.encryption_utils.rename_mapper', Mock(return_value=MagicMock()))
     @patch('ceph_volume.util.disk.get_bluestore_header')
     @patch('ceph_volume.objectstore.raw.encryption_utils.luks_close', Mock(return_value=MagicMock()))

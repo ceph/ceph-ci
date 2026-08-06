@@ -4,22 +4,379 @@ import logging
 import re
 import json
 import shlex
+import tempfile
 from ceph_volume import process, conf, terminal
 from ceph_volume.util import constants, system
 from ceph_volume.util.device import Device
 from .prepare import write_keyring
 from .disk import (
     lsblk,
+    lsblk_all,
     device_family,
     get_part_entry_type,
+    get_parent_device_from_mapper,
     _dd_read,
     BackingDeviceRotation,
 )
 from packaging import version
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 mlogger = terminal.MultiLogger(__name__)
+
+HW_OPAL_KEY_SIZE = '256'
+
+
+def validate_hw_opal_cli_args(args: Any) -> None:
+    if getattr(args, 'hw_opal_only', False) and getattr(args, 'dmcrypt', False):
+        raise RuntimeError(
+            '--dmcrypt and --hw-opal-only are mutually exclusive'
+        )
+    # TPM seals the LUKS key and does not retain the OPAL admin PIN. Require a
+    # stable admin PIN from the environment so zap/erase remains possible.
+    if (
+        getattr(args, 'hw_opal_only', False)
+        and getattr(args, 'with_tpm', False)
+        and not os.environ.get('CEPH_VOLUME_OPAL_ADMIN_KEY')
+    ):
+        raise RuntimeError(
+            'CEPH_VOLUME_OPAL_ADMIN_KEY is required with '
+            '--hw-opal-only --with-tpm'
+        )
+
+
+def get_opal_admin_key(luks_key: str, with_tpm: bool = False) -> str:
+    env_key = os.environ.get('CEPH_VOLUME_OPAL_ADMIN_KEY')
+    if env_key:
+        return env_key
+    if with_tpm:
+        raise RuntimeError(
+            'CEPH_VOLUME_OPAL_ADMIN_KEY is required with '
+            '--hw-opal-only --with-tpm'
+        )
+    # Reuse the LUKS key (also stored in the OSD lockbox) so zap can recover it.
+    return luks_key
+
+
+def hw_opal_mapping_name(device: str) -> str:
+    kname = lsblk(device).get('KNAME') or os.path.basename(device)
+    return 'ceph-hw-opal-%s' % kname
+
+
+def device_has_luks2(device: str) -> bool:
+    try:
+        return CephLuks2(device).has_luks2_signature
+    except RuntimeError:
+        return False
+
+
+def device_is_hw_opal(device: str, activate_path: str = '') -> bool:
+    if activate_path.startswith('/dev/mapper/ceph-hw-opal-'):
+        return True
+    try:
+        area = CephLuks2(device).get_json_area()
+        if not isinstance(area, dict):
+            return False
+        segments = area.get('segments', {})
+        if not isinstance(segments, dict):
+            return False
+        for seg in segments.values():
+            if isinstance(seg, dict) and seg.get('type') in (
+                'hw-opal', 'hw-opal-crypt'
+            ):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def resolve_hw_opal_parent(path: str) -> Optional[str]:
+    if not path:
+        return None
+    if path.startswith('/dev/mapper/ceph-hw-opal-'):
+        return get_parent_device_from_mapper(path) or None
+    return path
+
+
+def osd_id_from_luks_label(label: str) -> str:
+    label = (label or '').strip()
+    if label.startswith('ceph.osd_id='):
+        return label.split('=', 1)[1].strip()
+    return ''
+
+
+def list_ceph_hw_opal_devices(
+    osd_id: Optional[str] = None,
+    osd_fsid: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    # LUKS2 header/label/subsystem are readable without unlocking.
+    found: List[Dict[str, str]] = []
+    for info in lsblk_all(abspath=True):
+        path = info.get('NAME', '')
+        if not path or path.startswith('/dev/mapper/'):
+            continue
+        try:
+            luks2 = CephLuks2(path)
+        except Exception:
+            continue
+        if not luks2.is_ceph_encrypted or not device_is_hw_opal(path):
+            continue
+        device_fsid = luks2.osd_fsid or ''
+        if osd_fsid and device_fsid and device_fsid != str(osd_fsid):
+            continue
+        try:
+            device_osd_id = osd_id_from_luks_label(luks2.get_label())
+        except RuntimeError:
+            device_osd_id = ''
+        if osd_id and device_osd_id and device_osd_id != str(osd_id):
+            continue
+        found.append({
+            'device': path,
+            'osd_fsid': device_fsid,
+            'osd_id': device_osd_id,
+            'with_tpm': '1' if luks2.is_tpm2_enrolled else '0',
+            'mapping': hw_opal_mapping_name(path),
+        })
+    return found
+
+
+def resolve_opal_admin_key_for_erase(
+    osd_id: Optional[str] = None,
+    osd_fsid: Optional[str] = None,
+    lockbox_secret: Optional[str] = None,
+) -> str:
+    admin_key = os.environ.get('CEPH_VOLUME_OPAL_ADMIN_KEY', '')
+    if admin_key:
+        return admin_key
+    env_luks = os.environ.get('CEPH_VOLUME_DMCRYPT_SECRET', '')
+    if env_luks:
+        return env_luks
+    if lockbox_secret and osd_id and osd_fsid:
+        write_lockbox_keyring(osd_id, osd_fsid, lockbox_secret)
+        return get_dmcrypt_key(osd_id, osd_fsid)
+    raise RuntimeError(
+        'Unable to resolve OPAL admin key for erase. Set '
+        'CEPH_VOLUME_OPAL_ADMIN_KEY or ensure the OSD lockbox key is available'
+    )
+
+
+def write_ceph_lockbox_token(device: str, lockbox_secret: str) -> None:
+    """Store cephx lockbox secret in a LUKS2 token (readable without unlock)."""
+    token = {
+        'type': constants.CEPH_LUKS_LOCKBOX_TOKEN_TYPE,
+        'keyslots': [],
+        'cephx_lockbox_secret': lockbox_secret,
+    }
+    _, err, returncode = process.call(
+        ['cryptsetup', 'token', 'import', device],
+        stdin=json.dumps(token),
+        verbose_on_failure=False,
+        logfile_verbose=False,
+    )
+    if returncode != 0:
+        raise RuntimeError(
+            'Unable to import ceph lockbox LUKS token on %s: %s'
+            % (device, ' '.join(err))
+        )
+
+
+def read_ceph_lockbox_token(device: str) -> Optional[str]:
+    """Read cephx lockbox secret from LUKS2 JSON tokens."""
+    try:
+        area = CephLuks2(device).get_json_area()
+    except RuntimeError:
+        return None
+    tokens = area.get('tokens')
+    if not isinstance(tokens, dict):
+        return None
+    for token in tokens.values():
+        if not isinstance(token, dict):
+            continue
+        if token.get('type') != constants.CEPH_LUKS_LOCKBOX_TOKEN_TYPE:
+            continue
+        secret = token.get('cephx_lockbox_secret')
+        if isinstance(secret, str) and secret:
+            return secret
+    return None
+
+
+def get_dmcrypt_key_with_lockbox_secret(
+    osd_fsid: str,
+    lockbox_secret: str,
+) -> str:
+    """Fetch LUKS key from mon using a temporary lockbox keyring."""
+    with tempfile.TemporaryDirectory() as tmp:
+        keyring = os.path.join(tmp, 'lockbox.keyring')
+        _, err, returncode = process.call(
+            [
+                'ceph-authtool',
+                keyring,
+                '--create-keyring',
+                '--name', 'client.osd-lockbox.%s' % osd_fsid,
+                '--add-key', lockbox_secret,
+            ],
+            logfile_verbose=False,
+        )
+        if returncode != 0:
+            raise RuntimeError(
+                'Unable to create temporary lockbox keyring: %s'
+                % ' '.join(err)
+            )
+        return get_dmcrypt_key(
+            osd_id='',
+            osd_fsid=osd_fsid,
+            lockbox_keyring=keyring,
+        )
+
+
+def resolve_opal_luks_secret(
+    osd_id: Optional[str] = None,
+    osd_fsid: Optional[str] = None,
+    with_tpm: bool = False,
+    device: Optional[str] = None,
+) -> str:
+    # Before LV tags are visible: TPM, existing lockbox, or LUKS lockbox token.
+    if with_tpm:
+        return ''
+    if osd_id and osd_fsid:
+        lockbox_path = '/var/lib/ceph/osd/%s-%s/lockbox.keyring' % (
+            conf.cluster, osd_id
+        )
+        if os.path.exists(lockbox_path):
+            return get_dmcrypt_key(osd_id, osd_fsid)
+    if device and osd_fsid:
+        lockbox_secret = read_ceph_lockbox_token(device)
+        if lockbox_secret:
+            return get_dmcrypt_key_with_lockbox_secret(
+                osd_fsid, lockbox_secret
+            )
+    raise RuntimeError(
+        'Unable to unlock OPAL device without TPM enrollment, '
+        'a lockbox keyring, or a ceph-osd-lockbox LUKS token'
+    )
+
+
+def open_hw_opal_device(device: str, mapping: str, with_tpm: bool = False,
+                        secret: str = '') -> None:
+    mapper_path = '/dev/mapper/%s' % mapping
+    if os.path.exists(mapper_path):
+        return
+    if with_tpm:
+        luks_open(secret, device, mapping, with_tpm=1)
+    else:
+        luks_open(secret, device, mapping, key_size=HW_OPAL_KEY_SIZE)
+    if not os.path.exists(mapper_path):
+        raise RuntimeError(
+            'Unable to open OPAL LUKS mapping %s for %s' % (mapping, device)
+        )
+
+
+def ensure_hw_opal_opened(
+    osd_id: Optional[str] = None,
+    osd_fsid: Optional[str] = None,
+) -> None:
+    devices = list_ceph_hw_opal_devices(osd_id=osd_id, osd_fsid=osd_fsid)
+    if not devices:
+        return
+    opened = False
+    for entry in devices:
+        mapping = entry['mapping']
+        mapper_path = '/dev/mapper/%s' % mapping
+        if os.path.exists(mapper_path):
+            continue
+        with_tpm = entry.get('with_tpm') == '1'
+        secret = resolve_opal_luks_secret(
+            osd_id=entry.get('osd_id') or osd_id,
+            osd_fsid=entry.get('osd_fsid') or osd_fsid,
+            with_tpm=with_tpm,
+            device=entry['device'],
+        )
+        open_hw_opal_device(
+            entry['device'],
+            mapping,
+            with_tpm=with_tpm,
+            secret=secret,
+        )
+        opened = True
+    if opened:
+        process.call(['pvscan', '--cache'], run_on_host=True)
+
+
+def luks_format_hw_opal(key: str, admin_key: str, device: str) -> None:
+    with tempfile.NamedTemporaryFile(mode='w', delete=True) as keyfile:
+        keyfile.write(key)
+        keyfile.flush()
+        command: List[str] = [
+            'cryptsetup',
+            '--batch-mode',
+            '--type', 'luks2',
+            '--hw-opal-only',
+            # cryptsetup ignores --key-size/--cipher for --hw-opal-only
+            '--force-password',  # machine-generated / lockbox keys skip pwquality
+            '--key-file', keyfile.name,
+            'luksFormat',
+            device,
+        ]
+        # OPAL admin password is read from stdin (EOL-terminated); LUKS key from --key-file.
+        _, stderr, returncode = process.call(
+            command,
+            stdin=admin_key + '\n',
+            terminal_verbose=True,
+            show_command=True,
+        )
+        if returncode != 0:
+            raise RuntimeError(
+                'Unable to format %s with cryptsetup --hw-opal-only: %s'
+                % (device, ' '.join(stderr))
+            )
+
+
+def luks_erase_hw_opal(device: str,
+                       admin_key: str,
+                       factory_reset: bool = False) -> None:
+    command: List[str] = ['cryptsetup', '--batch-mode']
+    if factory_reset:
+        command.append('--hw-opal-factory-reset')
+    command.extend(['erase', '--key-file', '-', device])
+    _, stderr, returncode = process.call(
+        command,
+        stdin=admin_key,
+        terminal_verbose=True,
+        show_command=True,
+    )
+    if returncode != 0:
+        raise RuntimeError(
+            'Unable to erase OPAL LUKS on %s: %s' % (device, ' '.join(stderr))
+        )
+
+
+def prepare_hw_opal_device(
+    key: str,
+    device: str,
+    mapping: str,
+    with_tpm: int = 0,
+    enroll_tpm2: Optional[Callable[[str], None]] = None,
+) -> str:
+    mapper_path = '/dev/mapper/%s' % mapping
+    if os.path.exists(mapper_path):
+        return mapper_path
+
+    if not device_has_luks2(device):
+        luks_format_hw_opal(
+            key,
+            get_opal_admin_key(key, with_tpm=bool(with_tpm)),
+            device,
+        )
+        if with_tpm and enroll_tpm2 is not None:
+            enroll_tpm2(device)
+
+    if with_tpm:
+        luks_open(key, device, mapping, with_tpm=1)
+    else:
+        luks_open(key, device, mapping, key_size=HW_OPAL_KEY_SIZE)
+    if not os.path.exists(mapper_path):
+        raise RuntimeError('Unable to open OPAL LUKS mapping %s' % mapper_path)
+    return mapper_path
 
 def set_dmcrypt_no_workqueue(target_version: str = '2.3.4') -> None:
     """Set `conf.dmcrypt_no_workqueue` to `True` if the installed version
@@ -212,7 +569,9 @@ def luks_open(key: str,
               device: str,
               mapping: str,
               with_tpm: int = 0,
-              options: Optional[str] = None) -> None:
+              options: Optional[str] = None,
+              key_size: Optional[str] = None,
+              run_on_host: Optional[bool] = None) -> None:
     """
     Decrypt (open) an encrypted device, previously prepared with cryptsetup
 
@@ -226,6 +585,8 @@ def luks_open(key: str,
     """
     command: List[str] = []
     extra_args: List[str] = []
+    if run_on_host is None:
+        run_on_host = bool(with_tpm)
     if with_tpm:
         command = ['/usr/lib/systemd/systemd-cryptsetup',
                    'attach',
@@ -236,9 +597,11 @@ def luks_open(key: str,
         if bypass_workqueue(device):
             command[-1] += ',no-read-workqueue,no-write-workqueue'
     else:
+        if key_size is None:
+            key_size = get_key_size_from_conf()
         base_cmd: List[str] = [
             "cryptsetup",
-            "--key-size", str(get_key_size_from_conf()),
+            "--key-size", str(key_size),
             "--key-file", "-",
             "--allow-discards",
         ]
@@ -256,7 +619,7 @@ def luks_open(key: str,
                             '--perf-no_write_workqueue'])
 
     process.call(command,
-                 run_on_host=with_tpm,
+                 run_on_host=run_on_host,
                  stdin=key,
                  terminal_verbose=True,
                  show_command=True)

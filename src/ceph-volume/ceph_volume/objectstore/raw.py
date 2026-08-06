@@ -43,22 +43,33 @@ class Raw(BaseObjectStore):
 
             if device:
                 kname = disk.lsblk(device)['KNAME']
-                mapping = 'ceph-{}-{}-{}-dmcrypt'.format(self.osd_fsid,
-                                                         kname,
-                                                         device_type)
-                # format data device
-                encryption_utils.luks_format(
-                    self.dmcrypt_key,
-                    device
-                )
-                if self.with_tpm:
-                    self.enroll_tpm2(device)
-                encryption_utils.luks_open(
-                    self.dmcrypt_key,
-                    device,
-                    mapping,
-                    self.with_tpm
-                )
+                if self.hw_opal_only:
+                    mapping = encryption_utils.hw_opal_mapping_name(device)
+                    encryption_utils.prepare_hw_opal_device(
+                        self.dmcrypt_key,
+                        device,
+                        mapping,
+                        with_tpm=self.with_tpm,
+                        enroll_tpm2=self.enroll_tpm2 if self.with_tpm else None,
+                    )
+                    self.__dict__[f'{device_type}_luks_device'] = device
+                    self.__dict__[f'{device_type}_luks_uuid'] = mapping
+                else:
+                    mapping = 'ceph-{}-{}-{}-dmcrypt'.format(self.osd_fsid,
+                                                             kname,
+                                                             device_type)
+                    encryption_utils.luks_format(
+                        self.dmcrypt_key,
+                        device
+                    )
+                    if self.with_tpm:
+                        self.enroll_tpm2(device)
+                    encryption_utils.luks_open(
+                        self.dmcrypt_key,
+                        device,
+                        mapping,
+                        self.with_tpm
+                    )
                 self.__dict__[f'{device_type}_device_path'] = \
                     '/dev/mapper/{}'.format(mapping)  # TODO(guits): need to preserve path or find a way to get the parent device from the mapper ?
 
@@ -118,6 +129,9 @@ class Raw(BaseObjectStore):
         Returns True if the block device was formatted, False otherwise.
         """
         if not self.block_device_path:
+            return False
+        # nvme format can reset OPAL ownership/state; skip for hw-opal-only.
+        if self.hw_opal_only:
             return False
         return nvme_utils.preformat(self.block_device_path)
 
@@ -209,6 +223,9 @@ class Raw(BaseObjectStore):
         activated_any: bool = False
         lvm_prepare_lv_paths = lvm_api.ceph_volume_lvm_prepare_lv_paths()
 
+        # Unlock OPAL before listing BlueStore headers on the mapper.
+        encryption_utils.ensure_hw_opal_opened(self.osd_id, self.osd_fsid)
+
         for d in disk.lsblk_all(abspath=True):
             device: str = d.get('NAME', '')
             if lvm_api.is_ceph_volume_lvm_prepared(device, lvm_prepare_lv_paths):
@@ -276,7 +293,10 @@ class Raw(BaseObjectStore):
 
             kname: str = disk.get_parent_device_from_mapper(self.temp_mapper_path, abspath=False)
             device_type = bs_mapping_type[bluestore_header[self.temp_mapper_path]['description']]
-            new_mapper: str = f'ceph-{self.osd_fsid}-{kname}-{device_type}-dmcrypt'
+            if encryption_utils.device_is_hw_opal(device):
+                new_mapper: str = encryption_utils.hw_opal_mapping_name(device)
+            else:
+                new_mapper = f'ceph-{self.osd_fsid}-{kname}-{device_type}-dmcrypt'
             self.block_device_path = f'/dev/mapper/{new_mapper}'
             self.devices.append(self.block_device_path)
             # An option could be to simply rename the mapper but the uuid remains unchanged in sysfs
