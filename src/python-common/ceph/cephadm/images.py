@@ -48,7 +48,7 @@ class DefaultImages(Enum):
     )
     JAEGER = _create_image('quay.io/jaegertracing/jaeger:2.17.0', 'jaeger')
     SAMBA = _create_image(
-        'quay.io/samba.org/samba-server:devbuilds-centos-any', 'samba'
+        'quay.io/athakkar/samba-server:devbuilds-centos-any-pnnfix', 'samba'
     )
     SAMBA_METRICS = _create_image(
         'quay.io/samba.org/samba-metrics:devbuilds-centos-any',
