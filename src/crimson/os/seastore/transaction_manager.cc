@@ -739,6 +739,7 @@ TransactionManager::update_lba_mappings(
 	if (get_checksum_needed(extent->get_paddr())) {
 	  if (extent->get_last_committed_crc() != extent->calc_crc32c()) {
             ERRORT("inconsistent last_committed_crc: {}", t, *extent);
+            ceph_abort();
           }
 	} else {
 	  assert(extent->get_last_committed_crc() == CRC_NULL);
