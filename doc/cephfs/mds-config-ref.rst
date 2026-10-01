@@ -25,6 +25,8 @@
 .. confval:: mds_bal_sample_interval
 .. confval:: mds_bal_replicate_threshold
 .. confval:: mds_bal_unreplicate_threshold
+.. confval:: mds_bal_replica_discover_reads
+.. confval:: mds_bal_skip_replicate_ephemeral_random
 .. confval:: mds_bal_split_size
 .. confval:: mds_bal_split_rd
 .. confval:: mds_bal_split_wr
@@ -45,6 +47,8 @@
 .. confval:: mds_bal_need_max
 .. confval:: mds_bal_midchunk
 .. confval:: mds_bal_minchunk
+.. confval:: mds_export_ephemeral_fragtree_min_entries
+.. confval:: mds_export_ephemeral_fragtree_gather_ratio
 .. confval:: mds_replay_interval
 .. confval:: mds_shutdown_check
 .. confval:: mds_thrash_exports
