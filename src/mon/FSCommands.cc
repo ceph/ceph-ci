@@ -280,12 +280,28 @@ class FsNewHandler : public FileSystemCommandHandler
     if (r < 0) {
       return r;
     }
+    
+    if (metadata_pool->is_erasure() && !data_pool->is_erasure()) {
+      ss << "metadata pool '" << metadata_name << "' is an erasure-coded pool"
+         << " but default data pool '" << data_name << "' is not."
+         << " An erasure-coded metadata pool requires an erasure-coded"
+         << " default data pool; use a replicated metadata pool, or"
+         << " use erasure-coded pools for both.";
+      return -EINVAL;
+    }
 
-    r = _check_pool(mon->osdmon()->osdmap, metadata, POOL_METADATA, force, &ss, allow_overlay);
+    // An EC metadata pool is confirmed with --yes-i-really-really-mean-it
+    // rather than --force, so that the empty-pool and application checks
+    // above (which --force skips) stay active for the metadata pool.
+    bool confirm_ec_metadata = false;
+    cmd_getval(cmdmap, "yes_i_really_really_mean_it", confirm_ec_metadata);
+
+    r = _check_pool(mon->osdmon()->osdmap, metadata, POOL_METADATA, force, &ss,
+                    allow_overlay, confirm_ec_metadata);
     if (r < 0) {
       return r;
     }
-    
+
     if (!mon->osdmon()->is_writeable()) {
       // not allowed to write yet, so retry when we can
       mon->osdmon()->wait_for_writeable(op, new PaxosService::C_RetryMessage(mon->mdsmon(), op));
@@ -1924,7 +1940,8 @@ int FileSystemCommandHandler::_check_pool(
     int type,
     bool force,
     ostream *ss,
-    bool allow_overlay) const
+    bool allow_overlay,
+    bool confirm_ec_metadata) const
 {
   ceph_assert(ss != NULL);
 
@@ -1966,10 +1983,18 @@ int FileSystemCommandHandler::_check_pool(
   }
 
   if (pool->is_erasure()) {
-    if (type == POOL_METADATA) {
+    if (type == POOL_METADATA && !pool->supports_omap()) {
       *ss << "pool '" << pool_name << "' (id '" << pool_id << "')"
-         << " is an erasure-coded pool.  Use of erasure-coded pools"
-         << " for CephFS metadata is not permitted";
+         << " is an erasure-coded pool that doesn't support omap."
+         << " Erasure-coded pools require EC optimizations to be enabled to support omap,"
+         << " which is necessary for use as a CephFS metadata pool."
+         << " Enable EC optimizations on this pool to make it available as a metadata pool.";
+      return -EINVAL;
+    } else if (type == POOL_METADATA && !confirm_ec_metadata) {
+      *ss << "pool '" << pool_name << "' (id '" << pool_id << "')"
+             " is an erasure-coded pool."
+             " Use of an EC pool as a CephFS metadata pool is a tech preview"
+             " feature; pass --yes-i-really-really-mean-it to confirm.";
       return -EINVAL;
     } else if (type == POOL_DATA_DEFAULT && !force) {
       *ss << "pool '" << pool_name << "' (id '" << pool_id << "')"
