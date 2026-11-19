@@ -2308,7 +2308,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   ++(shard_stats.processing_inlock_io_num);
 
   // Reserve before taking the writer gate, see writer_gate_t.
-  const auto usage = estimate_writer_usage(ctx.ext_transaction);
+  const auto usage = estimate_writer_usage(total_bytes, total_ops);
   auto t_pre_reserve = seastar::lowres_clock::now();
   co_await transaction_manager->reserve_writer_usage(usage);
   auto reserve_wait = seastar::lowres_clock::now() - t_pre_reserve;
@@ -2322,11 +2322,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   auto gate_wait = seastar::lowres_clock::now() - t_pre_gate;
   transaction_manager->get_writer_gate().set_holder(*ctx.transaction);
 
-  co_await with_repeat_trans_intr(
-    [&, this] {
-      // Preserve handle before each retry attempt.
-      ctx.reset_preserve_handle(*transaction_manager);
-    },
+  co_await with_trans_intr(
     *ctx.transaction,
     seastar::coroutine::lambda([&ctx, total_ops, total_bytes, &usage, this, FNAME](auto &t)
 			       -> tm_ret {
