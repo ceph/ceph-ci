@@ -1,0 +1,3 @@
+add_executable(unittest_qos_controller test_Controller.cc)
+add_ceph_unittest(unittest_qos_controller)
+target_link_libraries(unittest_qos_controller ceph_qos_internal ceph-common)
