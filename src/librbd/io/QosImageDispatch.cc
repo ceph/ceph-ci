@@ -86,6 +86,13 @@ void QosImageDispatch<I>::apply_qos_schedule_tick_min(uint64_t tick) {
 template <typename I>
 void QosImageDispatch<I>::apply_qos_limit(uint64_t flag, uint64_t limit,
                                           uint64_t burst, uint64_t burst_seconds) {
+  set_throttle_limit(flag, limit, burst, burst_seconds);
+}
+
+template <typename I>
+void QosImageDispatch<I>::set_throttle_limit(uint64_t flag, uint64_t limit,
+                                             uint64_t burst,
+                                             uint64_t burst_seconds) {
   auto cct = m_image_ctx->cct;
   TokenBucketThrottle *throttle = nullptr;
   for (auto pair : m_throttles) {
@@ -294,7 +301,7 @@ bool QosImageDispatch<I>::needs_throttle(
   }
   *dispatch_result = DISPATCH_RESULT_CONTINUE;
 
-  auto qos_enabled_flag = m_qos_enabled_flag;
+  uint64_t qos_enabled_flag = m_qos_enabled_flag;
   for (auto [flag, throttle] : m_throttles) {
     if ((qos_enabled_flag & flag) == 0) {
       flags_to_set |= flag;

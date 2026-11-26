@@ -14,6 +14,7 @@
 #include "common/Throttle.h"
 #include "librbd/io/ReadResult.h"
 #include "librbd/io/Types.h"
+#include <atomic>
 
 struct Context;
 
@@ -110,10 +111,13 @@ private:
   ImageCtxT* m_image_ctx;
 
   std::list<std::pair<uint64_t, TokenBucketThrottle*> > m_throttles;
-  uint64_t m_qos_enabled_flag = 0;
+  std::atomic<uint64_t> m_qos_enabled_flag = 0;
   uint64_t m_qos_exclude_ops = 0;
 
   std::unique_ptr<FlushTracker<ImageCtxT>> m_flush_tracker;
+
+  void set_throttle_limit(uint64_t flag, uint64_t limit, uint64_t burst,
+                          uint64_t burst_seconds);
 
   void handle_finished(int r, uint64_t tid);
 
