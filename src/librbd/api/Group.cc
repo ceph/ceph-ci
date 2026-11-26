@@ -6,6 +6,7 @@
 
 #include "librbd/ExclusiveLock.h"
 #include "librbd/api/Group.h"
+#include "librbd/api/GroupQos.h"
 #include "librbd/ImageCtx.h"
 #include "librbd/ImageState.h"
 #include "librbd/ImageWatcher.h"
@@ -80,29 +81,20 @@ std::string calc_ind_image_snap_name(uint64_t pool_id,
   return ind_snap_name_stream.str();
 }
 
-int group_image_list(librados::IoCtx& group_ioctx, const char *group_name,
-		     std::vector<cls::rbd::GroupImageStatus> *image_ids)
+int group_image_list_by_id(librados::IoCtx& group_ioctx,
+                           const std::string& group_id,
+                           std::vector<cls::rbd::GroupImageStatus> *image_ids)
 {
   CephContext *cct = (CephContext *)group_ioctx.cct();
-
-  string group_id;
-
-  int r = cls_client::dir_get_id(&group_ioctx, RBD_GROUP_DIRECTORY,
-				 group_name, &group_id);
-  if (r < 0) {
-    lderr(cct) << "error reading group id object: "
-	       << cpp_strerror(r)
-	       << dendl;
-    return r;
-  }
   string group_header_oid = util::group_header_name(group_id);
 
-  ldout(cct, 20) << "listing images in group name "
-		 << group_name << " group id " << group_header_oid << dendl;
+  ldout(cct, 20) << "listing images in group id " << group_header_oid
+                 << dendl;
   image_ids->clear();
 
   const int max_read = 1024;
   cls::rbd::GroupImageSpec start_last;
+  int r;
   do {
     std::vector<cls::rbd::GroupImageStatus> image_ids_page;
 
@@ -124,6 +116,24 @@ int group_image_list(librados::IoCtx& group_ioctx, const char *group_name,
   } while (r == max_read);
 
   return 0;
+}
+
+int group_image_list(librados::IoCtx& group_ioctx, const char *group_name,
+		     std::vector<cls::rbd::GroupImageStatus> *image_ids)
+{
+  CephContext *cct = (CephContext *)group_ioctx.cct();
+
+  string group_id;
+
+  int r = cls_client::dir_get_id(&group_ioctx, RBD_GROUP_DIRECTORY,
+				 group_name, &group_id);
+  if (r < 0) {
+    lderr(cct) << "error reading group id object: "
+	       << cpp_strerror(r)
+	       << dendl;
+    return r;
+  }
+  return group_image_list_by_id(group_ioctx, group_id, image_ids);
 }
 
 int group_image_remove(librados::IoCtx& group_ioctx, string group_id,
@@ -620,6 +630,15 @@ int Group<I>::remove(librados::IoCtx& io_ctx, const char *group_name)
     }
   }
 
+  // only now: a removal that fails earlier keeps the group's QoS
+  if (!group_id.empty()) {
+    r = GroupQos::remove_by_id(io_ctx, group_id);
+    if (r < 0 && r != -ENOENT) {
+      lderr(cct) << "error removing group QoS: " << cpp_strerror(r) << dendl;
+      return r;
+    }
+  }
+
   string header_oid = util::group_header_name(group_id);
 
   r = io_ctx.remove(header_oid);
@@ -635,6 +654,15 @@ int Group<I>::remove(librados::IoCtx& io_ctx, const char *group_name)
     return r;
   }
 
+  // a QoS set that looked up the group before it was removed may have
+  // enabled QoS again
+  if (!group_id.empty()) {
+    r = GroupQos::remove_by_id(io_ctx, group_id);
+    if (r < 0 && r != -ENOENT) {
+      lderr(cct) << "failed to remove group QoS: " << cpp_strerror(r)
+                 << dendl;
+    }
+  }
   return 0;
 }
 
@@ -879,6 +907,13 @@ int Group<I>::rename(librados::IoCtx& io_ctx, const char *src_name,
   return 0;
 }
 
+
+template <typename I>
+int Group<I>::image_list_by_id(
+    librados::IoCtx& group_ioctx, const std::string& group_id,
+    std::vector<cls::rbd::GroupImageStatus> *images) {
+  return group_image_list_by_id(group_ioctx, group_id, images);
+}
 
 template <typename I>
 int Group<I>::image_get_group(I *ictx, group_info_t *group_info)

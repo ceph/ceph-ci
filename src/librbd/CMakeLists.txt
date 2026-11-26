@@ -36,6 +36,7 @@ set(librbd_internal_srcs
   api/Config.cc
   api/DiffIterate.cc
   api/Group.cc
+  api/GroupQos.cc
   api/Image.cc
   api/Io.cc
   api/Migration.cc

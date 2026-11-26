@@ -3,9 +3,11 @@
 
 #include "common/errno.h"
 #include "cls/rbd/cls_rbd_client.h"
+#include "librbd/api/GroupQos.h"
 #include "librbd/api/Mirror.h"
 #include "librbd/api/Namespace.h"
 #include "librbd/ImageCtx.h"
+#include "qos/Types.h"
 
 #define dout_subsys ceph_subsys_rbd
 #undef dout_prefix
@@ -23,7 +25,8 @@ const std::list<std::string> POOL_OBJECTS {
   RBD_MIRRORING,
   RBD_TASK,
   RBD_TRASH,
-  RBD_DIRECTORY
+  RBD_DIRECTORY,
+  ceph::qos::DIRECTORY_OID
 };
 
 } // anonymous namespace
@@ -130,6 +133,8 @@ int Namespace<I>::remove(librados::IoCtx& io_ctx, const std::string& name)
 
   std::map<std::string, cls::rbd::TrashImageSpec> trash_entries;
 
+  int rollback_r = -EBUSY;
+
   librados::ObjectWriteOperation dir_op;
   librbd::cls_client::dir_state_set(
     &dir_op, cls::rbd::DIRECTORY_STATE_ADD_DISABLED);
@@ -152,6 +157,19 @@ int Namespace<I>::remove(librados::IoCtx& io_ctx, const std::string& name)
     return r;
   } else if (!trash_entries.empty()) {
     ldout(cct, 5) << "image trash not empty" << dendl;
+    goto rollback;
+  }
+
+  // group QoS objects are only found through the QoS registry. Checked
+  // after disabling the directory: a group QoS setter adds its registry
+  // entry, then checks the directory, so one of the two sees the other.
+  r = GroupQos::prepare_namespace_remove(ns_ctx);
+  if (r == -EBUSY) {
+    lderr(cct) << "groups in the namespace have QoS enabled" << dendl;
+    goto rollback;
+  } else if (r < 0) {
+    lderr(cct) << "failed to remove group QoS: " << cpp_strerror(r) << dendl;
+    rollback_r = r;
     goto rollback;
   }
 
@@ -188,7 +206,7 @@ rollback:
                << dendl;
   }
 
-  return -EBUSY;
+  return rollback_r;
 }
 
 template <typename I>

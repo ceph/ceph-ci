@@ -40,6 +40,7 @@
 #include "librbd/api/Config.h"
 #include "librbd/api/DiffIterate.h"
 #include "librbd/api/Group.h"
+#include "librbd/api/GroupQos.h"
 #include "librbd/api/Image.h"
 #include "librbd/api/Io.h"
 #include "librbd/api/Migration.h"
@@ -1514,6 +1515,27 @@ namespace librbd {
                                               old_snap_name, new_snap_name);
     tracepoint(librbd, group_snap_list_exit, r);
     return r;
+  }
+
+  int RBD::group_qos_set(IoCtx& group_ioctx, const char *group_name,
+                         uint64_t iops_limit, uint64_t bps_limit,
+                         uint32_t shards) {
+    return librbd::api::GroupQos::set(group_ioctx, group_name, iops_limit,
+                                      bps_limit, shards);
+  }
+
+  int RBD::group_qos_get(IoCtx& group_ioctx, const char *group_name,
+                         group_qos_spec_t *spec) {
+    return librbd::api::GroupQos::get(group_ioctx, group_name, spec);
+  }
+
+  int RBD::group_qos_remove(IoCtx& group_ioctx, const char *group_name) {
+    return librbd::api::GroupQos::remove(group_ioctx, group_name);
+  }
+
+  int RBD::group_qos_status(IoCtx& group_ioctx, const char *group_name,
+                            group_qos_status_t *status) {
+    return librbd::api::GroupQos::status(group_ioctx, group_name, status);
   }
 
   int RBD::group_snap_rollback(IoCtx& group_ioctx, const char *group_name,
@@ -7506,6 +7528,72 @@ extern "C" void rbd_group_snap_list2_cleanup(rbd_group_snap_info2_t *snaps,
   for (size_t i = 0; i < len; ++i) {
     rbd_group_snap_get_info_cleanup(&snaps[i]);
   }
+}
+
+extern "C" int rbd_group_qos_set(rados_ioctx_t group_p,
+                                 const char *group_name,
+                                 uint64_t iops_limit, uint64_t bps_limit,
+                                 uint32_t shards)
+{
+  librados::IoCtx group_ioctx;
+  librados::IoCtx::from_rados_ioctx_t(group_p, group_ioctx);
+  return librbd::api::GroupQos::set(group_ioctx, group_name, iops_limit,
+                                    bps_limit, shards);
+}
+
+extern "C" int rbd_group_qos_get(rados_ioctx_t group_p,
+                                 const char *group_name,
+                                 rbd_group_qos_spec_t *spec)
+{
+  librados::IoCtx group_ioctx;
+  librados::IoCtx::from_rados_ioctx_t(group_p, group_ioctx);
+  return librbd::api::GroupQos::get(group_ioctx, group_name, spec);
+}
+
+extern "C" int rbd_group_qos_remove(rados_ioctx_t group_p,
+                                    const char *group_name)
+{
+  librados::IoCtx group_ioctx;
+  librados::IoCtx::from_rados_ioctx_t(group_p, group_ioctx);
+  return librbd::api::GroupQos::remove(group_ioctx, group_name);
+}
+
+extern "C" int rbd_group_qos_status(rados_ioctx_t group_p,
+                                    const char *group_name,
+                                    rbd_group_qos_status_t *status)
+{
+  librados::IoCtx group_ioctx;
+  librados::IoCtx::from_rados_ioctx_t(group_p, group_ioctx);
+
+  librbd::group_qos_status_t cpp_status;
+  int r = librbd::api::GroupQos::status(group_ioctx, group_name, &cpp_status);
+  if (r < 0) {
+    return r;
+  }
+
+  status->iops_limit = cpp_status.iops_limit;
+  status->bps_limit = cpp_status.bps_limit;
+  status->iops_level = cpp_status.iops_level;
+  status->bps_level = cpp_status.bps_level;
+  status->iops_used = cpp_status.iops_used;
+  status->bps_used = cpp_status.bps_used;
+  status->iops_limited = cpp_status.iops_limited;
+  status->bps_limited = cpp_status.bps_limited;
+  status->iops_oversubscribed = cpp_status.iops_oversubscribed;
+  status->bps_oversubscribed = cpp_status.bps_oversubscribed;
+  status->members = cpp_status.members;
+  status->timed_out = cpp_status.timed_out;
+  status->shards = cpp_status.shards;
+  status->max_shard_watchers = cpp_status.max_shard_watchers;
+  status->owner_epoch = cpp_status.owner_epoch;
+  status->owner = strdup(cpp_status.owner.c_str());
+  status->last_tick = cpp_status.last_tick;
+  return 0;
+}
+
+extern "C" void rbd_group_qos_status_cleanup(rbd_group_qos_status_t *status)
+{
+  free(status->owner);
 }
 
 extern "C" int rbd_group_snap_rollback(rados_ioctx_t group_p,

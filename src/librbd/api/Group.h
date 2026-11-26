@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+namespace cls { namespace rbd { struct GroupImageStatus; } }
+
 namespace librbd {
 
 struct ImageCtx;
@@ -37,6 +39,10 @@ struct Group {
   static int image_list(librados::IoCtx& group_ioctx, const char *group_name,
 		        std::vector<group_image_info_t> *images);
 
+  // includes images still being added, without resolving their names
+  static int image_list_by_id(librados::IoCtx& group_ioctx,
+                              const std::string& group_id,
+                              std::vector<cls::rbd::GroupImageStatus> *images);
   static int image_get_group(ImageCtxT *ictx, group_info_t *group_info);
 
   static int snap_create(librados::IoCtx& group_ioctx,

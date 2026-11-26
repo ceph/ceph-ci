@@ -54,6 +54,7 @@ extern "C" {
 #define LIBRBD_SUPPORTS_ENCRYPTION_LOAD2 1
 #define LIBRBD_SUPPORTS_GROUP_SNAP_GET_INFO 1
 #define LIBRBD_SUPPORTS_DIFF_ITERATE3 1
+#define LIBRBD_SUPPORTS_GROUP_QOS 1
 
 #if __GNUC__ >= 4
   #define CEPH_RBD_API          __attribute__ ((visibility ("default")))
@@ -279,6 +280,35 @@ typedef struct {
   size_t image_snaps_count;
   rbd_group_image_snap_info_t *image_snaps;
 } rbd_group_snap_info2_t;
+
+/* rbd_group_qos_set: keep the stored limit */
+#define RBD_GROUP_QOS_LIMIT_UNCHANGED UINT64_MAX
+
+typedef struct {
+  uint64_t iops_limit;    /* group IOPS budget, 0 = none */
+  uint64_t bps_limit;     /* group bytes/s budget, 0 = none */
+  uint32_t shards;
+} rbd_group_qos_spec_t;
+
+typedef struct {
+  uint64_t iops_limit;
+  uint64_t bps_limit;
+  uint64_t iops_level;    /* per-member cap in force, 0 = none */
+  uint64_t bps_level;
+  uint64_t iops_used;     /* summed member usage per second */
+  uint64_t bps_used;
+  uint32_t iops_limited;  /* members held by the group cap */
+  uint32_t bps_limited;
+  int iops_oversubscribed;
+  int bps_oversubscribed;
+  uint32_t members;
+  uint32_t timed_out;
+  uint32_t shards;
+  uint32_t max_shard_watchers;
+  uint64_t owner_epoch;
+  char *owner;            /* empty until the first tick */
+  time_t last_tick;
+} rbd_group_qos_status_t;
 
 typedef struct {
   int64_t group_pool;
@@ -1563,6 +1593,20 @@ CEPH_RBD_API int rbd_group_snap_get_info(rados_ioctx_t group_p,
                                          rbd_group_snap_info2_t *group_snap);
 CEPH_RBD_API void rbd_group_snap_get_info_cleanup(
     rbd_group_snap_info2_t *group_snap);
+CEPH_RBD_API int rbd_group_qos_set(rados_ioctx_t group_p,
+                                   const char *group_name,
+                                   uint64_t iops_limit, uint64_t bps_limit,
+                                   uint32_t shards);
+CEPH_RBD_API int rbd_group_qos_get(rados_ioctx_t group_p,
+                                   const char *group_name,
+                                   rbd_group_qos_spec_t *spec);
+CEPH_RBD_API int rbd_group_qos_remove(rados_ioctx_t group_p,
+                                      const char *group_name);
+CEPH_RBD_API int rbd_group_qos_status(rados_ioctx_t group_p,
+                                      const char *group_name,
+                                      rbd_group_qos_status_t *status);
+CEPH_RBD_API void rbd_group_qos_status_cleanup(
+    rbd_group_qos_status_t *status);
 CEPH_RBD_API int rbd_group_snap_rollback(rados_ioctx_t group_p,
                                          const char *group_name,
                                          const char *snap_name);

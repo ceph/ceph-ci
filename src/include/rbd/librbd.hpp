@@ -183,6 +183,28 @@ namespace librbd {
     std::vector<group_image_snap_info_t> image_snaps;
   } group_snap_info2_t;
 
+  typedef rbd_group_qos_spec_t group_qos_spec_t;
+
+  typedef struct {
+    uint64_t iops_limit;
+    uint64_t bps_limit;
+    uint64_t iops_level;    // per-member cap in force, 0 = none
+    uint64_t bps_level;
+    uint64_t iops_used;     // summed member usage per second
+    uint64_t bps_used;
+    uint32_t iops_limited;  // members held by the group cap
+    uint32_t bps_limited;
+    bool iops_oversubscribed;
+    bool bps_oversubscribed;
+    uint32_t members;
+    uint32_t timed_out;
+    uint32_t shards;
+    uint32_t max_shard_watchers;
+    uint64_t owner_epoch;
+    std::string owner;      // empty until the first tick
+    time_t last_tick;
+  } group_qos_status_t;
+
   typedef rbd_image_info_t image_info_t;
 
   class CEPH_RBD_API ProgressContext
@@ -477,6 +499,14 @@ public:
                           group_snap_info2_t *group_snap);
   int group_snap_rollback(IoCtx& io_ctx, const char *group_name,
                           const char *snap_name);
+  // shards == 0: automatic on enable, unchanged on update
+  int group_qos_set(IoCtx& io_ctx, const char *group_name,
+                    uint64_t iops_limit, uint64_t bps_limit, uint32_t shards);
+  int group_qos_get(IoCtx& io_ctx, const char *group_name,
+                    group_qos_spec_t *spec);
+  int group_qos_remove(IoCtx& io_ctx, const char *group_name);
+  int group_qos_status(IoCtx& io_ctx, const char *group_name,
+                       group_qos_status_t *status);
   int group_snap_rollback_with_progress(IoCtx& io_ctx, const char *group_name,
                                         const char *snap_name,
                                         ProgressContext& pctx);
