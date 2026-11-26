@@ -570,6 +570,16 @@ RADOS RADOS::make_with_librados(librados::Rados& rados) {
   return RADOS{std::make_unique<detail::Client>(test_rados_client)};
 }
 
+std::optional<uint64_t> RADOS::get_pool_alignment(int64_t pool_id) {
+  std::string name;
+  int r = impl->test_rados_client->pool_reverse_lookup(pool_id, &name);
+  if (r < 0) {
+    throw boost::system::system_error(-r, boost::system::system_category(),
+                                      "Cannot find pool in OSDMap.");
+  }
+  return std::nullopt;
+}
+
 CephContext* neorados::RADOS::cct() {
   return impl->test_rados_client->cct();
 }

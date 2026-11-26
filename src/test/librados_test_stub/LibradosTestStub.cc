@@ -24,6 +24,7 @@
 #include <boost/shared_ptr.hpp>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <list>
 #include <vector>
 #include "include/ceph_assert.h"
@@ -604,6 +605,26 @@ int IoCtx::omap_get_vals(const std::string& oid,
                      max_return, out_vals));
 }
 
+int IoCtx::omap_get_vals2(const std::string& oid,
+                          const std::string& start_after,
+                          const std::string& filter_prefix,
+                          uint64_t max_return,
+                          std::map<std::string, bufferlist> *out_vals,
+                          bool *pmore) {
+  TestIoCtxImpl *ctx = reinterpret_cast<TestIoCtxImpl*>(io_ctx_impl);
+  return ctx->execute_operation(
+    oid, std::bind(&TestIoCtxImpl::omap_get_vals2, _1, _2, start_after,
+                   filter_prefix, max_return, out_vals, pmore));
+}
+
+int IoCtx::omap_get_vals_by_keys(const std::string& oid,
+                                 const std::set<std::string>& keys,
+                                 std::map<std::string, bufferlist> *vals) {
+  ObjectReadOperation op;
+  op.omap_get_vals_by_keys(keys, vals, nullptr);
+  return operate(oid, &op, nullptr);
+}
+
 int IoCtx::omap_rm_keys(const std::string& oid,
                         const std::set<std::string>& keys) {
   TestIoCtxImpl *ctx = reinterpret_cast<TestIoCtxImpl*>(io_ctx_impl);
@@ -820,6 +841,86 @@ static int save_operation_result(int result, int *pval) {
   return result;
 }
 
+// omap and xattr assertions, only the comparisons librbd uses
+static int omap_cmp_impl(
+    TestIoCtxImpl *io_ctx, const std::string& oid,
+    const std::map<std::string, std::pair<bufferlist, int>>& assertions) {
+  std::map<std::string, bufferlist> vals;
+  bool more = false;
+  int r = io_ctx->omap_get_vals2(oid, "", "",
+                                 std::numeric_limits<uint64_t>::max(), &vals,
+                                 &more);
+  if (r < 0) {
+    return r;
+  }
+  bufferlist empty;
+  for (auto& [key, assertion] : assertions) {
+    auto it = vals.find(key);
+    const bufferlist& stored = (it != vals.end() ? it->second : empty);
+    if (assertion.second != LIBRADOS_CMPXATTR_OP_EQ) {
+      return -EINVAL;
+    } else if (!(stored == assertion.first)) {
+      return -ECANCELED;
+    }
+  }
+  return 0;
+}
+
+static int cmpxattr_u64_impl(TestIoCtxImpl *io_ctx, const std::string& oid,
+                             const std::string& name, uint8_t op,
+                             uint64_t value) {
+  uint64_t size;
+  time_t mtime;
+  int r = io_ctx->stat(oid, &size, &mtime);
+  if (r < 0) {
+    return r;
+  }
+  std::map<std::string, bufferlist> attrs;
+  r = io_ctx->xattr_get(oid, &attrs);
+  if (r < 0 && r != -ENODATA) {
+    return r;
+  }
+
+  // a missing xattr compares as 0
+  uint64_t stored = 0;
+  auto it = attrs.find(name);
+  if (it != attrs.end() && it->second.length() > 0) {
+    auto str = it->second.to_str();
+    char *end = nullptr;
+    stored = strtoull(str.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0') {
+      return -EINVAL;
+    }
+  }
+
+  if (op != LIBRADOS_CMPXATTR_OP_GT) {
+    return -EINVAL;
+  }
+  return value > stored ? 0 : -ECANCELED;
+}
+
+static int omap_get_vals_by_keys_impl(
+    TestIoCtxImpl *io_ctx, const std::string& oid,
+    const std::set<std::string>& keys,
+    std::map<std::string, bufferlist> *out_vals) {
+  std::map<std::string, bufferlist> vals;
+  bool more = false;
+  int r = io_ctx->omap_get_vals2(oid, "", "",
+                                 std::numeric_limits<uint64_t>::max(), &vals,
+                                 &more);
+  if (r < 0) {
+    return r;
+  }
+  out_vals->clear();
+  for (auto& key : keys) {
+    auto it = vals.find(key);
+    if (it != vals.end()) {
+      (*out_vals)[key] = it->second;
+    }
+  }
+  return 0;
+}
+
 ObjectOperation::ObjectOperation() {
   TestObjectOperationImpl *o = new TestObjectOperationImpl();
   o->get();
@@ -868,6 +969,37 @@ void ObjectOperation::cmpext(uint64_t off, const bufferlist& cmp_bl,
   if (prval != NULL) {
     op = std::bind(save_operation_result,
                      std::bind(op, _1, _2, _3, _4, _5, _6), prval);
+  }
+  o->ops.push_back(op);
+}
+
+void ObjectOperation::omap_cmp(
+    const std::map<std::string, std::pair<bufferlist, int>> &assertions,
+    int *prval) {
+  TestObjectOperationImpl *o = reinterpret_cast<TestObjectOperationImpl*>(impl);
+  ObjectOperationTestImpl op = std::bind(omap_cmp_impl, _1, _2, assertions);
+  if (prval != NULL) {
+    op = std::bind(save_operation_result,
+                   std::bind(op, _1, _2, _3, _4, _5, _6), prval);
+  }
+  o->ops.push_back(op);
+}
+
+void ObjectOperation::cmpxattr(const char *name, uint8_t op, uint64_t v) {
+  TestObjectOperationImpl *o = reinterpret_cast<TestObjectOperationImpl*>(impl);
+  o->ops.push_back(std::bind(cmpxattr_u64_impl, _1, _2, std::string(name),
+                             op, v));
+}
+
+void ObjectReadOperation::omap_get_vals_by_keys(
+    const std::set<std::string> &keys,
+    std::map<std::string, bufferlist> *map, int *prval) {
+  TestObjectOperationImpl *o = reinterpret_cast<TestObjectOperationImpl*>(impl);
+  ObjectOperationTestImpl op = std::bind(omap_get_vals_by_keys_impl, _1, _2,
+                                         keys, map);
+  if (prval != NULL) {
+    op = std::bind(save_operation_result,
+                   std::bind(op, _1, _2, _3, _4, _5, _6), prval);
   }
   o->ops.push_back(op);
 }
@@ -962,6 +1094,12 @@ void ObjectWriteOperation::create(bool exclusive) {
 void ObjectWriteOperation::omap_set(const std::map<std::string, bufferlist> &map) {
   TestObjectOperationImpl *o = reinterpret_cast<TestObjectOperationImpl*>(impl);
   o->ops.push_back(std::bind(&TestIoCtxImpl::omap_set, _1, _2, std::ref(map)));
+}
+
+void ObjectWriteOperation::setxattr(const char *name, const bufferlist& bl) {
+  TestObjectOperationImpl *o = reinterpret_cast<TestObjectOperationImpl*>(impl);
+  o->ops.push_back(std::bind(&TestIoCtxImpl::xattr_set, _1, _2,
+                             std::string(name), bl));
 }
 
 void ObjectWriteOperation::remove() {

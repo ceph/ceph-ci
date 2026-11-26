@@ -427,6 +427,8 @@ int TestMemIoCtxImpl::remove(const std::string& oid, const SnapContext &snapc) {
   if (it->second.size() == 1) {
     m_pool->files.erase(it);
     m_pool->file_omaps.erase(locator);
+    // as on an OSD, a recreated object starts without xattrs
+    m_pool->file_xattrs.erase(locator);
   }
   return 0;
 }
