@@ -1,0 +1,2 @@
+{usr/,}lib/systemd/system/ceph-qos*
+usr/bin/ceph-qos

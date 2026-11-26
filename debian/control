@@ -1059,6 +1059,32 @@ Description: debugging symbols for ceph-immutable-object-cache
  .
  This package contains the debugging symbols for ceph-immutable-object-cache.
 
+Package: ceph-qos
+Architecture: linux-any
+Depends: ceph-common (= ${binary:Version}),
+         librados2 (= ${binary:Version}),
+         ${misc:Depends},
+         ${shlibs:Depends},
+Description: Ceph daemon for RBD group QoS
+ Ceph is a massively scalable, open-source, distributed
+ storage system that runs on commodity hardware and delivers object,
+ block and file system storage.  This is a daemon for enforcing
+ QoS limits across RBD image groups.
+
+Package: ceph-qos-dbg
+Architecture: linux-any
+Section: debug
+Priority: extra
+Depends: ceph-qos (= ${binary:Version}),
+         ${misc:Depends},
+Description: debugging symbols for ceph-qos
+ Ceph is a massively scalable, open-source, distributed
+ storage system that runs on commodity hardware and delivers object,
+ block and file system storage.  This is a daemon for enforcing
+ QoS limits across RBD image groups.
+ .
+ This package contains the debugging symbols for ceph-qos.
+
 Package: rbd-mirror
 Architecture: linux-any
 Depends: ceph-common (= ${binary:Version}),

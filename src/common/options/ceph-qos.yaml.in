@@ -1,0 +1,30 @@
+# -*- mode: YAML -*-
+---
+
+options:
+- name: ceph_qos_discovery_interval
+  type: uint
+  level: advanced
+  desc: seconds between scans for QoS-enabled groups
+  long_desc: A group in a pool or namespace without other QoS groups is found
+    by the next scan; later groups are found at once.
+  default: 15
+  services:
+  - ceph-qos
+  min: 1
+- name: ceph_qos_iops_floor
+  type: uint
+  level: advanced
+  desc: lowest per-member IOPS cap, so no member stalls
+  default: 10
+  services:
+  - ceph-qos
+  min: 1
+- name: ceph_qos_bps_floor
+  type: size
+  level: advanced
+  desc: lowest per-member bytes per second cap, so no member stalls
+  default: 1_M
+  services:
+  - ceph-qos
+  min: 1
