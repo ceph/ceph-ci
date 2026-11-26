@@ -1496,6 +1496,15 @@ public:
     }
   }
 
+  // Once the watch is removed, let go of the operation: it owns this
+  // notifier through its user_data, so the two kept each other alive
+  // and a waiting handler was never completed. The caller holds its own
+  // reference, so neither is freed here.
+  boost::intrusive_ptr<Objecter::LingerOp> detach() {
+    std::unique_lock l(m);
+    return std::move(linger_op);
+  }
+
   void cancel(uint64_t id) {
     std::unique_lock l(m);
     for (auto i = handlers.begin(); i != handlers.end(); ++i) {
@@ -1529,7 +1538,7 @@ public:
         notifications.push({errc::notification_overflow, {}});
       }
     } else {
-      notifications.push({{},
+      notifications.push({std::move(ec),
 			  Notification{
 			      .notify_id = notify_id,
 			      .cookie = cookie,
@@ -1700,6 +1709,12 @@ void RADOS::unwatch_(uint64_t cookie, IOContext _ioc,
 			    linger_op, c = std::move(c)]
 			   (bs::error_code ec) mutable {
 			     objecter->linger_cancel(linger_op.get());
+			     // a callback watch has no notifier
+			     if (auto notifier =
+				   ceph::any_cast<std::shared_ptr<Notifier>>(
+				     &linger_op->user_data)) {
+			       (*notifier)->detach();
+			     }
 			     asio::dispatch(asio::append(std::move(c), ec));
 			   }));
 }
