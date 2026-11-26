@@ -11,6 +11,8 @@
 #include "common/errno.h"
 #include "common/Formatter.h"
 #include "common/TextTable.h"
+#include "include/stringify.h"
+#include <tuple>
 
 namespace rbd {
 namespace action {
@@ -1040,6 +1042,243 @@ void get_group_snap_rollback_arguments(po::options_description *positional,
   add_group_spec_options(positional, options, at::ARGUMENT_MODIFIER_NONE,
                          true);
 }
+
+static const std::string QOS_IOPS_LIMIT("iops-limit");
+static const std::string QOS_BPS_LIMIT("bps-limit");
+static const std::string QOS_SHARDS("shards");
+
+int open_group(const po::variables_map &vm, librados::Rados *rados,
+               librados::IoCtx *io_ctx, std::string *group_name) {
+  size_t arg_index = 0;
+  std::string pool_name;
+  std::string namespace_name;
+  int r = utils::get_pool_generic_snapshot_names(
+    vm, at::ARGUMENT_MODIFIER_NONE, &arg_index, at::POOL_NAME, &pool_name,
+    at::NAMESPACE_NAME, &namespace_name, GROUP_NAME, "group", group_name,
+    nullptr, true, utils::SNAPSHOT_PRESENCE_NONE, utils::SPEC_VALIDATION_FULL);
+  if (r < 0) {
+    return r;
+  }
+  return utils::init(pool_name, namespace_name, rados, io_ctx);
+}
+
+void get_qos_set_arguments(po::options_description *positional,
+                           po::options_description *options) {
+  add_group_spec_options(positional, options, at::ARGUMENT_MODIFIER_NONE,
+                         false);
+  options->add_options()
+    (QOS_IOPS_LIMIT.c_str(), po::value<uint64_t>(),
+     "group IOPS limit shared by all clients (0 = none)")
+    (QOS_BPS_LIMIT.c_str(), po::value<uint64_t>(),
+     "group bytes per second limit shared by all clients (0 = none)")
+    (QOS_SHARDS.c_str(), po::value<uint32_t>(),
+     "number of shard objects members watch (default: from the image "
+     "count when enabled)");
+}
+
+int execute_qos_set(const po::variables_map &vm,
+                    const std::vector<std::string> &ceph_global_init_args) {
+  librados::Rados rados;
+  librados::IoCtx io_ctx;
+  std::string group_name;
+  int r = open_group(vm, &rados, &io_ctx, &group_name);
+  if (r < 0) {
+    return r;
+  }
+
+  uint64_t iops_limit = vm.count(QOS_IOPS_LIMIT) ?
+    vm[QOS_IOPS_LIMIT].as<uint64_t>() : RBD_GROUP_QOS_LIMIT_UNCHANGED;
+  uint64_t bps_limit = vm.count(QOS_BPS_LIMIT) ?
+    vm[QOS_BPS_LIMIT].as<uint64_t>() : RBD_GROUP_QOS_LIMIT_UNCHANGED;
+  uint32_t shards = vm.count(QOS_SHARDS) ? vm[QOS_SHARDS].as<uint32_t>() : 0;
+  // the API reads the largest value as "keep the stored limit"
+  if ((vm.count(QOS_IOPS_LIMIT) &&
+       iops_limit == RBD_GROUP_QOS_LIMIT_UNCHANGED) ||
+      (vm.count(QOS_BPS_LIMIT) && bps_limit == RBD_GROUP_QOS_LIMIT_UNCHANGED)) {
+    std::cerr << "rbd: limits must be at most 2^53" << std::endl;
+    return -EINVAL;
+  }
+  if (vm.count(QOS_SHARDS) && shards == 0) {
+    std::cerr << "rbd: --" << QOS_SHARDS << " must be at least 1"
+              << std::endl;
+    return -EINVAL;
+  }
+  librbd::RBD rbd;
+  r = rbd.group_qos_set(io_ctx, group_name.c_str(), iops_limit, bps_limit,
+                        shards);
+  if (r == -EINVAL) {
+    std::cerr << "rbd: invalid group QoS: at least one limit is required "
+              << "('rbd group qos remove' disables group QoS), shards must "
+              << "be at most 4096 and limits at most 2^53" << std::endl;
+  } else if (r == -EBUSY) {
+    std::cerr << "rbd: an earlier 'rbd group qos remove' did not finish; "
+              << "run it again first" << std::endl;
+  } else if (r < 0) {
+    std::cerr << "rbd: failed to set group QoS: " << cpp_strerror(r)
+              << std::endl;
+  }
+  return r;
+}
+
+int qos_error(int r, const std::string& action) {
+  std::cerr << "rbd: " << (r == -ENOENT ?
+    "group does not exist or group QoS is not enabled" :
+    "failed to " + action + ": " + cpp_strerror(r)) << std::endl;
+  return r;
+}
+
+int execute_qos_get(const po::variables_map &vm,
+                    const std::vector<std::string> &ceph_global_init_args) {
+  at::Format::Formatter formatter;
+  int r = utils::get_formatter(vm, &formatter);
+  if (r < 0) {
+    return r;
+  }
+  Formatter *f = formatter.get();
+
+  librados::Rados rados;
+  librados::IoCtx io_ctx;
+  std::string group_name;
+  r = open_group(vm, &rados, &io_ctx, &group_name);
+  if (r < 0) {
+    return r;
+  }
+
+  librbd::RBD rbd;
+  librbd::group_qos_spec_t spec;
+  r = rbd.group_qos_get(io_ctx, group_name.c_str(), &spec);
+  if (r < 0) {
+    return qos_error(r, "get group QoS");
+  }
+
+  if (f) {
+    f->open_object_section("group_qos");
+    f->dump_unsigned("iops_limit", spec.iops_limit);
+    f->dump_unsigned("bps_limit", spec.bps_limit);
+    f->dump_unsigned("shards", spec.shards);
+    f->close_section();
+    f->flush(std::cout);
+  } else {
+    std::cout << "iops_limit: " << spec.iops_limit << std::endl
+              << "bps_limit: " << spec.bps_limit << std::endl
+              << "shards: " << spec.shards << std::endl;
+  }
+  return 0;
+}
+
+int execute_qos_remove(const po::variables_map &vm,
+                       const std::vector<std::string> &ceph_global_init_args) {
+  librados::Rados rados;
+  librados::IoCtx io_ctx;
+  std::string group_name;
+  int r = open_group(vm, &rados, &io_ctx, &group_name);
+  if (r < 0) {
+    return r;
+  }
+
+  librbd::RBD rbd;
+  r = rbd.group_qos_remove(io_ctx, group_name.c_str());
+  return r < 0 ? qos_error(r, "remove group QoS") : 0;
+}
+
+int execute_qos_status(const po::variables_map &vm,
+                       const std::vector<std::string> &ceph_global_init_args) {
+  at::Format::Formatter formatter;
+  int r = utils::get_formatter(vm, &formatter);
+  if (r < 0) {
+    return r;
+  }
+  Formatter *f = formatter.get();
+
+  librados::Rados rados;
+  librados::IoCtx io_ctx;
+  std::string group_name;
+  r = open_group(vm, &rados, &io_ctx, &group_name);
+  if (r < 0) {
+    return r;
+  }
+
+  librbd::RBD rbd;
+  librbd::group_qos_status_t status;
+  r = rbd.group_qos_status(io_ctx, group_name.c_str(), &status);
+  if (r < 0) {
+    return qos_error(r, "get group QoS status");
+  }
+
+  int64_t age = -1;
+  if (!status.owner.empty()) {
+    age = std::max<int64_t>(0, time(nullptr) - status.last_tick);
+  }
+
+  if (f) {
+    f->open_object_section("group_qos_status");
+    for (auto [name, limit, level, used, limited, oversubscribed] :
+         {std::make_tuple("iops", status.iops_limit, status.iops_level,
+                          status.iops_used, status.iops_limited,
+                          status.iops_oversubscribed),
+          std::make_tuple("bps", status.bps_limit, status.bps_level,
+                          status.bps_used, status.bps_limited,
+                          status.bps_oversubscribed)}) {
+      f->open_object_section(name);
+      f->dump_unsigned("limit", limit);
+      f->dump_unsigned("level", level);
+      f->dump_unsigned("used", used);
+      f->dump_unsigned("limited_members", limited);
+      f->dump_bool("oversubscribed", oversubscribed);
+      f->close_section();
+    }
+    f->dump_unsigned("members", status.members);
+    f->dump_unsigned("timed_out", status.timed_out);
+    f->dump_unsigned("shards", status.shards);
+    f->dump_unsigned("max_shard_watchers", status.max_shard_watchers);
+    f->dump_string("owner", status.owner);
+    f->dump_unsigned("owner_epoch", status.owner_epoch);
+    f->dump_int("last_tick_age", age);
+    f->close_section();
+    f->flush(std::cout);
+  } else {
+    auto level_str = [](uint64_t level) {
+      return level == 0 ? std::string("none") : stringify(level);
+    };
+    std::cout << "iops: limit " << status.iops_limit << ", cap "
+              << level_str(status.iops_level) << ", used " << status.iops_used
+              << ", limited members " << status.iops_limited
+              << (status.iops_oversubscribed ? " (oversubscribed)" : "")
+              << std::endl
+              << "bps: limit " << status.bps_limit << ", cap "
+              << level_str(status.bps_level) << ", used " << status.bps_used
+              << ", limited members " << status.bps_limited
+              << (status.bps_oversubscribed ? " (oversubscribed)" : "")
+              << std::endl
+              << "members: " << status.members << " (" << status.timed_out
+              << " timed out)" << std::endl
+              << "shards: " << status.shards << " (max "
+              << status.max_shard_watchers << " watchers)" << std::endl
+              << "owner: "
+              << (status.owner.empty() ? std::string("none") : status.owner);
+    if (age >= 0) {
+      std::cout << ", epoch " << status.owner_epoch << ", last tick " << age
+                << "s ago";
+    }
+    std::cout << std::endl;
+  }
+  return 0;
+}
+
+Shell::Action action_qos_set(
+  {"group", "qos", "set"}, {},
+  "Set a group-wide IOPS and/or bandwidth limit shared by all members.",
+  "", &get_qos_set_arguments, &execute_qos_set);
+Shell::Action action_qos_get(
+  {"group", "qos", "get"}, {}, "Show a group's QoS limits.",
+  "", &get_info_arguments, &execute_qos_get);
+Shell::Action action_qos_remove(
+  {"group", "qos", "remove"}, {"group", "qos", "rm"},
+  "Remove a group's QoS limits.",
+  "", &get_remove_arguments, &execute_qos_remove);
+Shell::Action action_qos_status(
+  {"group", "qos", "status"}, {}, "Show a group's QoS state.",
+  "", &get_info_arguments, &execute_qos_status);
 
 Shell::Action action_create(
   {"group", "create"}, {}, "Create a group.",

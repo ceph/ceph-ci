@@ -50,6 +50,11 @@
       group image remove (... rm)       Remove an image from a group.
       group info                        Show information about a group.
       group list (group ls)             List rbd groups.
+      group qos get                     Show a group's QoS limits.
+      group qos remove (... rm)         Remove a group's QoS limits.
+      group qos set                     Set a group-wide IOPS and/or bandwidth
+                                        limit shared by all members.
+      group qos status                  Show a group's QoS state.
       group remove (group rm)           Delete a group.
       group rename                      Rename a group within its pool or
                                         namespace.
@@ -1011,6 +1016,82 @@
   Optional arguments
     -p [ --pool ] arg    pool name
     --namespace arg      namespace name
+    --format arg         output format (plain, json, or xml) [default: plain]
+    --pretty-format      pretty formatting (json and xml)
+  
+  rbd help group qos get
+  usage: rbd group qos get [--pool <pool>] [--namespace <namespace>] 
+                           [--group <group>] [--format <format>] 
+                           [--pretty-format] 
+                           <group-spec> 
+  
+  Show a group's QoS limits.
+  
+  Positional arguments
+    <group-spec>         group specification
+                         (example: [<pool-name>/[<namespace>/]]<group-name>)
+  
+  Optional arguments
+    -p [ --pool ] arg    pool name
+    --namespace arg      namespace name
+    --group arg          group name
+    --format arg         output format (plain, json, or xml) [default: plain]
+    --pretty-format      pretty formatting (json and xml)
+  
+  rbd help group qos remove
+  usage: rbd group qos remove [--pool <pool>] [--namespace <namespace>] 
+                              [--group <group>] 
+                              <group-spec> 
+  
+  Remove a group's QoS limits.
+  
+  Positional arguments
+    <group-spec>         group specification
+                         (example: [<pool-name>/[<namespace>/]]<group-name>)
+  
+  Optional arguments
+    -p [ --pool ] arg    pool name
+    --namespace arg      namespace name
+    --group arg          group name
+  
+  rbd help group qos set
+  usage: rbd group qos set [--pool <pool>] [--namespace <namespace>] 
+                           [--group <group>] [--iops-limit <iops-limit>] 
+                           [--bps-limit <bps-limit>] [--shards <shards>] 
+                           <group-spec> 
+  
+  Set a group-wide IOPS and/or bandwidth limit shared by all members.
+  
+  Positional arguments
+    <group-spec>         group specification
+                         (example: [<pool-name>/[<namespace>/]]<group-name>)
+  
+  Optional arguments
+    -p [ --pool ] arg    pool name
+    --namespace arg      namespace name
+    --group arg          group name
+    --iops-limit arg     group IOPS limit shared by all clients (0 = none)
+    --bps-limit arg      group bytes per second limit shared by all clients (0 =
+                         none)
+    --shards arg         number of shard objects members watch (default: from the
+                         image count when enabled)
+  
+  rbd help group qos status
+  usage: rbd group qos status [--pool <pool>] [--namespace <namespace>] 
+                              [--group <group>] [--format <format>] 
+                              [--pretty-format] 
+                              <group-spec> 
+  
+  Show a group's QoS state.
+  
+  Positional arguments
+    <group-spec>         group specification
+                         (example: [<pool-name>/[<namespace>/]]<group-name>)
+  
+  Optional arguments
+    -p [ --pool ] arg    pool name
+    --namespace arg      namespace name
+    --group arg          group name
     --format arg         output format (plain, json, or xml) [default: plain]
     --pretty-format      pretty formatting (json and xml)
   

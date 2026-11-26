@@ -90,8 +90,8 @@ int execute_remove(const po::variables_map &vm,
   librbd::RBD rbd;
   r = rbd.namespace_remove(io_ctx, namespace_name.c_str());
   if (r == -EBUSY) {
-    std::cerr << "rbd: namespace contains images which must be deleted first."
-              << std::endl;
+    std::cerr << "rbd: namespace contains images, or groups with QoS enabled, "
+              << "which must be removed first." << std::endl;
     return r;
   } else if (r == -ENOENT) {
     std::cerr << "rbd: namespace does not exist." << std::endl;
