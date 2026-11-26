@@ -1180,6 +1180,7 @@ if(WITH_RBD)
     rbdmap
     DESTINATION ${CMAKE_INSTALL_BINDIR})
   add_subdirectory(rbd_replay)
+  add_subdirectory(qos)
 endif(WITH_RBD)
 
 # RadosGW
