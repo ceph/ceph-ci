@@ -242,6 +242,12 @@ void ImageDispatcher<I>::apply_qos_exclude_ops(uint64_t exclude_ops) {
 }
 
 template <typename I>
+void ImageDispatcher<I>::update_group_qos(
+    const cls::rbd::GroupSpec& group_spec) {
+  m_qos_image_dispatch->update_group_qos(group_spec);
+}
+
+template <typename I>
 bool ImageDispatcher<I>::writes_blocked() const {
   return m_write_block_dispatch->writes_blocked();
 }

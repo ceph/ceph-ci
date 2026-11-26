@@ -12,9 +12,9 @@
 #include "include/buffer.h"
 #include "common/zipkin_trace.h"
 #include "common/Throttle.h"
+#include "librbd/GroupQosWatcher.h"
 #include "librbd/io/ReadResult.h"
 #include "librbd/io/Types.h"
-#include <atomic>
 
 struct Context;
 
@@ -27,16 +27,46 @@ namespace io {
 struct AioCompletion;
 template <typename> class FlushTracker;
 
+struct EffectiveLimit {
+  uint64_t limit;
+  uint64_t burst;
+  uint64_t burst_seconds;
+  bool binding;   // the group cap, not the image's own limit, holds the image
+};
+
+// what a throttle applies: the image's own limit or the group cap,
+// whichever is lower, and no own burst while the image is in a QoS group,
+// capped or not, since bursting members add up to group overshoot
+inline EffectiveLimit effective_limit(uint64_t limit, uint64_t burst,
+                                      uint64_t burst_seconds,
+                                      uint64_t group_cap, bool group_member) {
+  EffectiveLimit effective{limit, burst, burst_seconds, false};
+  if (group_cap != 0) {
+    effective.binding = (limit == 0 || group_cap <= limit);
+    if (effective.binding) {
+      effective.limit = group_cap;
+    }
+  }
+  if (group_member || group_cap != 0) {
+    effective.burst = 0;
+    effective.burst_seconds = 1;
+  }
+  return effective;
+}
+
 template <typename ImageCtxT>
-class QosImageDispatch : public ImageDispatchInterface {
+class QosImageDispatch : public ImageDispatchInterface,
+                         private GroupQosWatcher::Listener {
 public:
   struct Tag {
     std::atomic<uint32_t>* image_dispatch_flags;
     Context* on_dispatched;
+    uint64_t length;   // for group QoS usage
 
-    Tag(std::atomic<uint32_t>* image_dispatch_flags, Context* on_dispatched)
+    Tag(std::atomic<uint32_t>* image_dispatch_flags, Context* on_dispatched,
+        uint64_t length)
       : image_dispatch_flags(image_dispatch_flags),
-        on_dispatched(on_dispatched) {
+        on_dispatched(on_dispatched), length(length) {
     }
   };
 
@@ -53,6 +83,7 @@ public:
   void apply_qos_limit(uint64_t flag, uint64_t limit, uint64_t burst,
                        uint64_t burst_seconds);
   void apply_qos_exclude_ops(uint64_t exclude_ops);
+  void update_group_qos(const cls::rbd::GroupSpec& group_spec);
 
   bool read(
       AioCompletion* aio_comp, Extents &&image_extents,
@@ -114,15 +145,46 @@ private:
   std::atomic<uint64_t> m_qos_enabled_flag = 0;
   uint64_t m_qos_exclude_ops = 0;
 
+  struct Limit {
+    uint64_t limit = 0;
+    uint64_t burst = 0;
+    uint64_t burst_seconds = 1;
+    uint64_t group_cap = 0;
+    EffectiveLimit applied{0, 0, 0, false};  // never applied: burst_seconds 0
+  };
+  ceph::mutex m_limit_lock;
+  Limit m_iops_limit;
+  Limit m_bps_limit;
+
+  // group QoS usage, written on the IO path
+  struct alignas(64) GroupUsage {
+    std::atomic<bool> accounting = false;
+    std::atomic<uint64_t> binding_flags = 0;  // throttles held by group cap
+    std::atomic<uint64_t> limited_flags = 0;
+    std::atomic<uint64_t> ops = 0;
+    std::atomic<uint64_t> bytes = 0;
+  };
+  GroupUsage m_group_usage;
+
+  std::unique_ptr<GroupQosWatcher> m_group_qos_watcher;
+
   std::unique_ptr<FlushTracker<ImageCtxT>> m_flush_tracker;
 
   void set_throttle_limit(uint64_t flag, uint64_t limit, uint64_t burst,
                           uint64_t burst_seconds);
+  void apply_limit_locked(uint64_t flag, Limit& limit, bool force);
+  void account_group_qos(uint64_t length);
+
+  void set_group_qos(bool member, uint64_t iops_cap,
+                     uint64_t bps_cap) override;
+  void get_group_qos_usage(GroupQosUsage* usage) override;
 
   void handle_finished(int r, uint64_t tid);
 
   bool set_throttle_flags(std::atomic<uint32_t>* image_dispatch_flags,
                           uint32_t flags);
+  // whether the IO waits for a throttle; IO that goes on at once is
+  // counted for group QoS here
   bool needs_throttle(bool read_op, const Extents& image_extents, uint64_t tid,
                       std::atomic<uint32_t>* image_dispatch_flags,
                       DispatchResult* dispatch_result, Context** on_finish,

@@ -779,6 +779,32 @@ options:
         }
         return 0;
     }
+- name: rbd_qos_group_participate
+  type: bool
+  level: advanced
+  desc: count and limit this client's IO against its image's group QoS budget
+  long_desc: Set to false for clients, such as backup or rbd-mirror, whose IO
+    should not consume a group's shared QoS budget. Participating requires
+    write access to the group's pool; clients without it, and non-primary
+    images, are neither counted nor capped. Group members do not burst
+    (rbd_qos_iops_burst, rbd_qos_bps_burst). Read-only opens check group
+    membership every rbd_qos_group_stale_grace seconds. Closing a member
+    waits for its pending group QoS requests, so needs the group's pool.
+  default: true
+  services:
+  - rbd
+  flags:
+  - runtime
+- name: rbd_qos_group_stale_grace
+  type: uint
+  level: advanced
+  desc: seconds without a group QoS notify before the group cap is dropped
+  long_desc: The client keeps the last group cap for this long when it stops
+    receiving updates from ceph-qos, then falls back to per-image limits.
+    The grace is never under twice the owner takeover time plus 2 ticks (70s).
+  default: 300
+  services:
+  - rbd
 - name: rbd_discard_on_zeroed_write_same
   type: bool
   level: advanced

@@ -1354,6 +1354,7 @@ void RefreshRequest<I>::apply() {
     m_image_ctx.operations_disabled = (
       (m_op_features & ~RBD_OPERATION_FEATURES_ALL) != 0ULL);
     m_image_ctx.group_spec = m_group_spec;
+    m_image_ctx.io_image_dispatcher->update_group_qos(m_group_spec);
 
     bool migration_info_valid;
     int r = get_migration_info(&m_image_ctx.parent_md,

@@ -38,6 +38,7 @@ public:
   void apply_qos_limit(uint64_t flag, uint64_t limit, uint64_t burst,
                        uint64_t burst_seconds) override;
   void apply_qos_exclude_ops(uint64_t exclude_ops) override;
+  void update_group_qos(const cls::rbd::GroupSpec& group_spec) override;
 
   bool writes_blocked() const override;
   int block_writes() override;

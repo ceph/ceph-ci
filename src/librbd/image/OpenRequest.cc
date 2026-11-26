@@ -14,6 +14,7 @@
 #include "librbd/image/CloseRequest.h"
 #include "librbd/image/RefreshRequest.h"
 #include "librbd/image/SetSnapRequest.h"
+#include "librbd/io/ImageDispatcherInterface.h"
 #include "librbd/io/SimpleSchedulerObjectDispatch.h"
 #include <boost/algorithm/string/predicate.hpp>
 #include "include/ceph_assert.h"
@@ -629,6 +630,10 @@ Context *OpenRequest<I>::handle_register_watch(int *result) {
     return nullptr;
   }
 
+  // group QoS enabled before the watch was registered went unnoticed
+  std::shared_lock image_locker{m_image_ctx->image_lock};
+  m_image_ctx->io_image_dispatcher->update_group_qos(m_image_ctx->group_spec);
+  image_locker.unlock();
   return send_set_snap(result);
 }
 

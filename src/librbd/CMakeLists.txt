@@ -19,6 +19,7 @@ set(librbd_internal_srcs
   ConfigWatcher.cc
   DeepCopyRequest.cc
   ExclusiveLock.cc
+  GroupQosWatcher.cc
   ImageCtx.cc
   ImageState.cc
   ImageWatcher.cc

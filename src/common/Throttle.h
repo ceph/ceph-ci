@@ -419,6 +419,11 @@ public:
     return m_name;
   }
 
+  bool has_blockers() {
+    std::lock_guard lock(m_lock);
+    return !m_blockers.empty();
+  }
+
   template <typename T, typename MF, typename I>
   void add_blocker(uint64_t c, T&& t, MF&& mf, I&& item, uint64_t flag) {
     auto ctx = new LambdaContext(

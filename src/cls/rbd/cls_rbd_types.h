@@ -420,6 +420,7 @@ struct GroupSpec {
   void decode(ceph::buffer::list::const_iterator &it);
   void dump(ceph::Formatter *f) const;
   bool is_valid() const;
+  bool operator==(const GroupSpec&) const = default;
 
   static std::list<GroupSpec> generate_test_instances();
 };

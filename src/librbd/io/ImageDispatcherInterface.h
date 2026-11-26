@@ -5,6 +5,7 @@
 #define CEPH_LIBRBD_IO_IMAGE_DISPATCHER_INTERFACE_H
 
 #include "include/int_types.h"
+#include "cls/rbd/cls_rbd_types.h"
 #include "librbd/io/DispatcherInterface.h"
 #include "librbd/io/ImageDispatchInterface.h"
 #include "librbd/io/Types.h"
@@ -21,6 +22,7 @@ public:
   virtual void apply_qos_limit(uint64_t flag, uint64_t limit,
                                uint64_t burst, uint64_t burst_seconds) = 0;
   virtual void apply_qos_exclude_ops(uint64_t exclude_ops) = 0;
+  virtual void update_group_qos(const cls::rbd::GroupSpec& group_spec) = 0;
 
   virtual bool writes_blocked() const = 0;
   virtual int block_writes() = 0;
