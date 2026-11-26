@@ -892,3 +892,36 @@ TEST_F(TestGroup, snap_list_internal)
 
   ASSERT_EQ(0, rbd.group_remove(ioctx, group_name));
 }
+
+TEST_F(TestGroup, qos)
+{
+  rados_ioctx_t ioctx;
+  rados_ioctx_create(_cluster, _pool_name.c_str(), &ioctx);
+  BOOST_SCOPE_EXIT(ioctx) {
+    rados_ioctx_destroy(ioctx);
+  } BOOST_SCOPE_EXIT_END;
+
+  ASSERT_EQ(0, rbd_group_create(ioctx, "qosgroup"));
+  rbd_group_qos_spec_t spec;
+  ASSERT_EQ(-ENOENT, rbd_group_qos_get(ioctx, "qosgroup", &spec));
+  ASSERT_EQ(-EINVAL, rbd_group_qos_set(ioctx, "qosgroup", 0, 0, 0));
+
+  ASSERT_EQ(0, rbd_group_qos_set(ioctx, "qosgroup", 1000, 0, 0));
+  ASSERT_EQ(0, rbd_group_qos_get(ioctx, "qosgroup", &spec));
+  ASSERT_EQ(1000U, spec.iops_limit);
+  ASSERT_EQ(4U, spec.shards);
+
+  // a limit that is not given keeps its stored value
+  ASSERT_EQ(0, rbd_group_qos_set(ioctx, "qosgroup",
+                                 RBD_GROUP_QOS_LIMIT_UNCHANGED, 1 << 20, 6));
+  rbd_group_qos_status_t status;
+  ASSERT_EQ(0, rbd_group_qos_status(ioctx, "qosgroup", &status));
+  ASSERT_EQ(1000U, status.iops_limit);
+  ASSERT_EQ(1U << 20, status.bps_limit);
+  ASSERT_EQ(6U, status.shards);
+  rbd_group_qos_status_cleanup(&status);
+
+  ASSERT_EQ(0, rbd_group_qos_remove(ioctx, "qosgroup"));
+  ASSERT_EQ(-ENOENT, rbd_group_qos_get(ioctx, "qosgroup", &spec));
+  ASSERT_EQ(0, rbd_group_remove(ioctx, "qosgroup"));
+}
