@@ -7,6 +7,7 @@ import logging
 import random
 import signal
 import time
+import uuid
 import functools
 
 from io import BytesIO, StringIO
@@ -585,8 +586,9 @@ class TestMirroring(CephFSTestCase):
                 except CommandFailedError:
                     pass
 
-    def get_mirror_daemon_log_path(self):
-        pid = self.get_mirror_daemon_pid()
+    def get_mirror_daemon_log_path(self, pid=None):
+        if pid is None:
+            pid = self.get_mirror_daemon_pid()
         cluster = self.mount_a.cluster_name
         candidates = [
             f'/var/log/ceph/{cluster}-client.mirror.{pid}.log',
@@ -598,6 +600,63 @@ class TestMirroring(CephFSTestCase):
                 return path
         self.fail(f'cephfs-mirror log for pid {pid} not found')
 
+    def mirror_log_contains(self, log_path, pattern):
+        p = self.mount_a.run_shell(
+            ['grep', '-qE', pattern, log_path], check_status=False)
+        if p.returncode == 0:
+            return True
+        # grep exits 1 when the pattern is not in the file.
+        self.assertEqual(
+            p.returncode, 1,
+            f'failed to search cephfs-mirror log {log_path}')
+        return False
+
+    def wait_until_mirror_status_unavailable(self, fs_name, fs_id):
+        """Wait until this filesystem is gone from the mirror admin socket."""
+        try:
+            with safe_while(sleep=2, tries=15,
+                            action='wait for mirror status to drop') as proceed:
+                while proceed():
+                    try:
+                        self.mirror_daemon_command(
+                            f'mirror status for fs: {fs_name}',
+                            'fs', 'mirror', 'status',
+                            f'{fs_name}@{fs_id}')
+                    except CommandFailedError:
+                        return
+        except MaxWhileTries:
+            raise RuntimeError(
+                'expected admin socket to be unavailable') from None
+
+    def wait_for_failed_init_peer_skip(self, pid):
+        """Wait until peer add on a failed FSMirror is skipped.
+
+        The action timer may still be holding that peer update when the
+        admin socket first reports failed. Fail immediately if this daemon
+        crashes or logs a segfault.
+        """
+        log_path = self.get_mirror_daemon_log_path(pid)
+        skip_re = r'skipping peer replayer init after FSMirror init failure'
+        try:
+            with safe_while(sleep=2, tries=15,
+                            action='wait for peer add on failed init') as proceed:
+                while proceed():
+                    if self.mirror_log_contains(log_path, r'Segmentation fault'):
+                        self.fail(
+                            'cephfs-mirror logged Segmentation fault '
+                            'after peer add on failed init')
+                    alive = self.mount_a.run_shell(
+                        ['kill', '-0', pid], check_status=False)
+                    if alive.returncode != 0:
+                        self.fail(
+                            'cephfs-mirror exited after peer add on failed init')
+                    if self.mirror_log_contains(log_path, skip_re):
+                        return
+        except MaxWhileTries:
+            self.fail(
+                'timed out waiting for peer replayer skip after '
+                'FSMirror init failure')
+
     def assert_mirror_log_lacks_pattern(self, pattern):
         log_path = self.get_mirror_daemon_log_path()
         p = self.mount_a.run_shell(
@@ -608,6 +667,14 @@ class TestMirroring(CephFSTestCase):
         self.assertEqual(
             p.returncode, 1,
             f'failed to search cephfs-mirror log {log_path}')
+
+    def assert_mirror_log_has_pattern(self, pattern):
+        log_path = self.get_mirror_daemon_log_path()
+        p = self.mount_a.run_shell(
+            ['grep', '-qE', pattern, log_path], check_status=False)
+        self.assertEqual(
+            p.returncode, 0,
+            f'pattern {pattern!r} not found in cephfs-mirror log {log_path}')
 
     def wait_for_mirror_daemon_recovery(self, fs_name, fs_id, dir_name, peer_uuid):
         # A new rados_inst alone does not mean mirroring is ready: wait until the
@@ -2337,6 +2404,79 @@ class TestMirroring(CephFSTestCase):
             pass
         else:
             raise RuntimeError('expected admin socket to be unavailable')
+
+    def test_mirroring_init_failure_with_peer(self):
+        """A peer added after FSMirror init failure must not SIGSEGV.
+
+        The mgr mirroring module is disabled and the cephfs_mirror index
+        object is removed, so init fails when mirroring is enabled via the
+        monitor. peer_add then runs on that failed instance.
+        """
+        # Default cephfs_mirror log level is 0/5. Raise it so the dout(5)
+        # "skipping peer replayer" line is written, then drop the override.
+        self.config_set('client.mirror', 'debug_cephfs_mirror', '5/5')
+        self.addCleanup(self.config_rm, 'client.mirror', 'debug_cephfs_mirror')
+        self.config_set('client.mirror', 'cephfs_mirror_action_update_interval', '2')
+        self.addCleanup(self.config_rm, 'client.mirror',
+                        'cephfs_mirror_action_update_interval')
+        # 0 disables restart on failure for this observation window.
+        self.config_set('client.mirror',
+                        'cephfs_mirror_restart_mirror_on_failure_interval', '0')
+        self.addCleanup(self.config_rm, 'client.mirror',
+                        'cephfs_mirror_restart_mirror_on_failure_interval')
+
+        self.run_ceph_cmd("fs", "mirror", "disable", self.primary_fs_name)
+        self.wait_until_mirror_status_unavailable(
+            self.primary_fs_name, self.primary_fs_id)
+        self.disable_mirroring_module()
+        self.wait_mirroring_module_disabled()
+
+        p = self.mount_a.client_remote.run(
+            args=['rados', '-p', self.fs.metadata_pool_name, 'rm', 'cephfs_mirror'],
+            stdout=StringIO(), stderr=StringIO(), timeout=30,
+            check_status=False, label='remove cephfs_mirror index object')
+        p.wait()
+
+        peer_spec = "client.mirror_remote@ceph"
+        peer_uuid = str(uuid.uuid4())
+        pid = self.get_mirror_daemon_pid()
+        try:
+            self.run_ceph_cmd("fs", "mirror", "enable", self.primary_fs_name)
+            self.run_ceph_cmd("fs", "mirror", "peer_add", self.primary_fs_name,
+                              peer_uuid, peer_spec, self.secondary_fs_name)
+            self.assertEqual(self.get_peer_uuid(peer_spec), peer_uuid)
+
+            status_cmd = (f'mirror status for fs: {self.primary_fs_name}',
+                          'fs', 'mirror', 'status',
+                          f'{self.primary_fs_name}@{self.primary_fs_id}')
+            with safe_while(sleep=2, tries=15,
+                            action='wait for failed state') as proceed:
+                while proceed():
+                    try:
+                        res = self.mirror_daemon_command(*status_cmd)
+                    except CommandFailedError:
+                        continue
+                    if res.get('state') == 'failed':
+                        break
+
+            # Peer add can still be queued on the action timer after the
+            # admin socket reports failed.
+            self.wait_for_failed_init_peer_skip(pid)
+
+            alive = self.mount_a.run_shell(['kill', '-0', pid], check_status=False)
+            self.assertEqual(alive.returncode, 0,
+                             'cephfs-mirror exited after peer add on failed init')
+            self.assertEqual(self.get_mirror_daemon_pid(), pid)
+            res = self.mirror_daemon_command(*status_cmd)
+            self.assertEqual(res.get('state'), 'failed')
+            self.assert_mirror_log_lacks_pattern(r'Segmentation fault')
+            self.assert_mirror_log_has_pattern(
+                r'skipping peer replayer init after FSMirror init failure')
+        finally:
+            self.run_ceph_cmd("fs", "mirror", "disable", self.primary_fs_name)
+
+        self.wait_until_mirror_status_unavailable(
+            self.primary_fs_name, self.primary_fs_id)
 
     def test_mirroring_init_failure_with_recovery(self):
         """Test if the mirror daemon can recover from a init failure"""
