@@ -4,13 +4,15 @@ import json
 import logging
 import unittest
 from typing import Annotated, List, NamedTuple, Optional
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from ceph_argparse import ArgumentError, parse_funcsig, validate  # pylint: disable=import-error
 from mgr_module import HandleCommandResult
 
 from ..cli import DBCLICommand
 from ..controllers import EndpointDoc
+from ..controllers import nvmeof as nvmeof_controller
 from ..exceptions import DashboardException
 from ..model.nvmeof import CliEmptyMessage, CliFieldTransformer, CliFlags, CliHeader
 from ..services.nvmeof_cli import AnnotatedDataTextOutputFormatter, \
@@ -2525,3 +2527,98 @@ class TestNamespaceListLocations:
             assert '1' in result.stdout
         finally:
             del NvmeofCLICommand.COMMANDS[test_cmd]
+
+
+def _client_validate(prefix, cmdline):
+    """Parse a command line with the real ``ceph`` client parser, using the
+    signature the mgr publishes for ``prefix``."""
+    words = prefix.split()
+    for word in NvmeofCLICommand.COMMANDS[prefix].args.split():
+        words.append(dict(kv.split('=', 1) for kv in word.split(',')))
+    parsed = validate(f'{prefix} {cmdline}'.split(), parse_funcsig(words))
+    parsed.pop('prefix')
+    return parsed
+
+
+class TestNvmeofCliBooleans:
+    """Every nvmeof CLI boolean is a real boolean: bare flag or ``--flag=<bool>``."""
+
+    @pytest.mark.parametrize('prefix,extra,flag,option', [
+        ('nvmeof subsystem del', '--nqn n', 'force', '--force'),
+        ('nvmeof ns del', '--nqn n --nsid 1', 'force', '--force'),
+        ('nvmeof namespace del', '--nqn n --nsid 1', 'force', '--force'),
+        ('nvmeof ns change_visibility', '--nqn n --nsid 1', 'auto_visible', '--auto-visible'),
+        ('nvmeof ns set_rbd_trash_image', '--nqn n --nsid 1', 'rbd_trash_image_on_delete',
+         '--rbd-trash-image-on-delete'),
+    ])
+    def test_published_as_bool(self, prefix, extra, flag, option):
+        assert f'name={flag},req=false,positional=false,type=CephBool' \
+            in NvmeofCLICommand.COMMANDS[prefix].args
+        assert _client_validate(prefix, f'{extra} {option}')[flag] is True
+        assert _client_validate(prefix, f'{extra} {option}=true')[flag] is True
+        assert _client_validate(prefix, f'{extra} {option}=false')[flag] is False
+
+    @pytest.mark.parametrize('cmdline,expected', [
+        ('--nqn n --force', {'nqn': 'n', 'force': True}),
+        ('--nqn n --force --gw-group g', {'nqn': 'n', 'force': True, 'gw_group': 'g'}),
+        ('--nqn n --gw-group g --force --server-address s',
+         {'nqn': 'n', 'gw_group': 'g', 'force': True, 'server_address': 's'}),
+        ('--nqn n --force --traddr t', {'nqn': 'n', 'force': True, 'traddr': 't'}),
+        ('--nqn n --force=false --gw-group g', {'nqn': 'n', 'force': False, 'gw_group': 'g'}),
+    ])
+    def test_subsystem_del_force_keeps_other_options(self, cmdline, expected):
+        assert _client_validate('nvmeof subsystem del', cmdline) == expected
+
+    def test_force_value_as_separate_word_is_rejected_by_client(self):
+        with pytest.raises(ArgumentError):
+            _client_validate('nvmeof subsystem del', '--nqn n --force true')
+
+    @pytest.mark.parametrize('force,expected', [(True, True), (False, False), (None, False)])
+    def test_subsystem_del_passes_boolean_to_gateway(self, force, expected):
+        cmd_dict = {'nqn': 'n', 'format': 'json'}
+        if force is not None:
+            cmd_dict['force'] = force
+        with patch.object(nvmeof_controller, 'NVMeoFClient') as client:
+            NvmeofCLICommand.COMMANDS['nvmeof subsystem del'].call(MagicMock(), cmd_dict)
+        client.pb2.delete_subsystem_req.assert_called_once_with(
+            subsystem_nqn='n', force=expected)
+
+    @pytest.mark.parametrize('force,expected', [(True, True), (False, False), (None, False)])
+    def test_ns_del_passes_boolean_to_gateway(self, force, expected):
+        cmd_dict = {'nqn': 'n', 'nsid': '1', 'format': 'json'}
+        if force is not None:
+            cmd_dict['force'] = force
+        with patch.object(nvmeof_controller, 'NVMeoFClient') as client:
+            NvmeofCLICommand.COMMANDS['nvmeof ns del'].call(MagicMock(), cmd_dict)
+        client.pb2.namespace_delete_req.assert_called_once_with(
+            subsystem_nqn='n', nsid=1, i_am_sure=expected)
+
+    @pytest.mark.parametrize('value', [True, False])
+    def test_set_rbd_trash_image_passes_boolean_to_gateway(self, value):
+        with patch.object(nvmeof_controller, 'NVMeoFClient') as client:
+            NvmeofCLICommand.COMMANDS['nvmeof ns set_rbd_trash_image'].call(
+                MagicMock(),
+                {'nqn': 'n', 'nsid': '1', 'rbd_trash_image_on_delete': value, 'format': 'json'})
+        client.pb2.namespace_set_rbd_trash_image_req.assert_called_once_with(
+            subsystem_nqn='n', nsid=1, trash_image=value)
+
+    @pytest.mark.parametrize('prefix,flag', [
+        ('nvmeof ns change_visibility', 'auto_visible'),
+        ('nvmeof ns set_rbd_trash_image', 'rbd_trash_image_on_delete'),
+    ])
+    def test_required_boolean_missing_is_reported(self, prefix, flag):
+        res = NvmeofCLICommand.COMMANDS[prefix].call(
+            MagicMock(), {'nqn': 'n', 'nsid': '1', 'format': 'json'})
+        assert res.retval == -errno.EINVAL
+        assert res.stderr == f'missing required parameter: --{flag}'
+
+    def test_no_string_typed_boolean_params_left(self):
+        # a boolean declared as str accepts "--flag value" but rejects a bare "--flag"
+        for prefix, cmd in NvmeofCLICommand.COMMANDS.items():
+            if not prefix.startswith('nvmeof '):
+                continue
+            for name in ('force', 'auto_visible', 'rbd_trash_image_on_delete',
+                         'auto_resize_enabled'):
+                assert f'name={name},' not in cmd.args or \
+                    f'name={name},req=false,positional=false,type=CephBool' in cmd.args, \
+                    f'{prefix}: {name} is not a CephBool'

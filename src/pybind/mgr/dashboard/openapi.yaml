@@ -17863,7 +17863,7 @@ paths:
         in: query
         name: force
         schema:
-          type: string
+          type: boolean
       - allowEmptyValue: true
         description: NVMeoF gateway group
         in: query
