@@ -91,6 +91,111 @@ TEST(formatter, utime)
   EXPECT_EQ(input.nsec(), output.nsec());
 }
 
+TEST(formatter, numeric_time)
+{
+  const struct {
+    string_view json;
+    uint32_t seconds;
+    uint32_t nanoseconds;
+  } cases[] = {
+    {"0", 0, 0},
+    {"0.000000000", 0, 0},
+    {"-0.000000000", 0, 0},
+    {"1", 1, 0},
+    {"1.000000000", 1, 0},
+    {"0.100000000", 0, 100'000'000},
+    {"0.000001000", 0, 1'000},
+    {"1e-9", 0, 1},
+    {"1E-6", 0, 1'000},
+    {"1.234567891", 1, 234'567'891},
+    {"1.000000001", 1, 1},
+    {"9.99999999e-1", 0, 999'999'999},
+    {"4e-10", 0, 0},
+    {"6e-10", 0, 1},
+    {"0.9999999996", 1, 0},
+    {"1e3", 1'000, 0},
+    {"4294967295", numeric_limits<uint32_t>::max(), 0},
+  };
+
+  for (const auto& [json, seconds, nanoseconds] : cases) {
+    SCOPED_TRACE(json);
+    JSONParser parser;
+    ASSERT_TRUE(parser.parse(string{"{\"time\":"} + string{json} + "}"));
+
+    utime_t time;
+    ceph::real_time real;
+    ceph::coarse_real_time coarse;
+    ASSERT_NO_THROW(JSONDecoder::decode_json("time", time, &parser, true));
+    ASSERT_NO_THROW(JSONDecoder::decode_json("time", real, &parser, true));
+    ASSERT_NO_THROW(JSONDecoder::decode_json("time", coarse, &parser, true));
+
+    EXPECT_EQ(seconds, time.sec());
+    EXPECT_EQ(nanoseconds, time.nsec());
+    const auto expected = std::chrono::seconds{seconds} + std::chrono::nanoseconds{nanoseconds};
+    EXPECT_EQ(expected, real.time_since_epoch());
+    EXPECT_EQ(expected, coarse.time_since_epoch());
+  }
+}
+
+TEST(formatter, invalid_numeric_time)
+{
+  for (const string_view json : {
+         "-1", "-4e-10", "-0.000000001", "1e30", "18446744074",
+         "true", "false", "null", "[]", "{}", R"("not-a-date")"}) {
+    SCOPED_TRACE(json);
+    JSONParser parser;
+    ASSERT_TRUE(parser.parse(string{"{\"time\":"} + string{json} + "}"));
+
+    utime_t time{1, 2};
+    ceph::real_time real{std::chrono::nanoseconds{3}};
+    ceph::coarse_real_time coarse{std::chrono::nanoseconds{4}};
+    EXPECT_THROW(JSONDecoder::decode_json("time", time, &parser, true), JSONDecoder::err);
+    EXPECT_THROW(JSONDecoder::decode_json("time", real, &parser, true), JSONDecoder::err);
+    EXPECT_THROW(JSONDecoder::decode_json("time", coarse, &parser, true), JSONDecoder::err);
+    EXPECT_EQ(utime_t(1, 2), time);
+    EXPECT_EQ(3u, real.time_since_epoch().count());
+    EXPECT_EQ(4u, coarse.time_since_epoch().count());
+  }
+
+  for (const uint64_t seconds : {4'294'967'296ULL, 18'446'744'073ULL}) {
+    SCOPED_TRACE(seconds);
+    JSONParser parser;
+    ASSERT_TRUE(parser.parse(string{"{\"time\":"} + to_string(seconds) + "}"));
+    utime_t time;
+    EXPECT_THROW(JSONDecoder::decode_json("time", time, &parser, true), JSONDecoder::err);
+
+    ceph::real_time real;
+    ceph::coarse_real_time coarse;
+    ASSERT_NO_THROW(JSONDecoder::decode_json("time", real, &parser, true));
+    ASSERT_NO_THROW(JSONDecoder::decode_json("time", coarse, &parser, true));
+    EXPECT_EQ(std::chrono::seconds{seconds}, real.time_since_epoch());
+    EXPECT_EQ(std::chrono::seconds{seconds}, coarse.time_since_epoch());
+  }
+}
+
+TEST(formatter, date_string_time)
+{
+  const utime_t input{1'700'000'000, 123'456'789};
+  JSONFormatter formatter;
+  formatter.open_object_section("root");
+  input.gmtime_nsec(formatter.dump_stream("time"));
+  formatter.close_section();
+  ostringstream out;
+  formatter.flush(out);
+
+  JSONParser parser;
+  ASSERT_TRUE(parser.parse(out.str()));
+  utime_t time;
+  ceph::real_time real;
+  ceph::coarse_real_time coarse;
+  ASSERT_NO_THROW(JSONDecoder::decode_json("time", time, &parser, true));
+  ASSERT_NO_THROW(JSONDecoder::decode_json("time", real, &parser, true));
+  ASSERT_NO_THROW(JSONDecoder::decode_json("time", coarse, &parser, true));
+  EXPECT_EQ(input, time);
+  EXPECT_EQ(input, utime_t{real});
+  EXPECT_EQ(input, utime_t{coarse});
+}
+
 TEST(formatter, dump_inf_or_nan)
 {
   JSONFormatter formatter;

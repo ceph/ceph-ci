@@ -22,6 +22,7 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string.hpp>
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include <fstream>
@@ -41,6 +42,48 @@ using std::string_view;
 
 using ceph::bufferlist;
 using ceph::Formatter;
+
+std::optional<ceph::timespan> ceph_json::detail::decode_time(JSONObj* obj)
+{
+  constexpr uint64_t billion = 1'000'000'000;
+  constexpr auto max = std::numeric_limits<ceph::rep>::max();
+
+  if (obj->get_data_val().quoted) {
+    uint64_t epoch;
+    uint64_t nsec;
+    if (utime_t::parse_date(obj->get_data(), &epoch, &nsec) != 0 || nsec >= billion ||
+        epoch > (max - nsec) / billion) {
+      return std::nullopt;
+    }
+
+    return ceph::timespan{epoch * billion + nsec};
+  }
+
+  const auto& text = obj->get_data();
+  if (const auto seconds = ceph::parse<uint64_t>(text); seconds) {
+    if (*seconds > max / billion) {
+      return std::nullopt;
+    }
+
+    return ceph::timespan{*seconds * billion};
+  }
+
+  // Numeric JSON values are seconds, including fractions and exponent notation:
+  long double seconds;
+  const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), seconds);
+  if (error != std::errc{} || last != text.data() + text.size() ||
+      !std::isfinite(seconds) || seconds < 0) {
+    return std::nullopt;
+  }
+
+  // Round to nanoseconds before checking the floating-to-integer conversion:
+  const auto nsec = std::round(seconds * billion);
+  if (nsec >= std::ldexp(1.0L, std::numeric_limits<ceph::rep>::digits)) {
+    return std::nullopt;
+  }
+
+  return ceph::timespan{static_cast<ceph::rep>(nsec)};
+}
 
 // does not work, FIXME
 ostream& operator<<(ostream &out, const JSONObj &obj) {

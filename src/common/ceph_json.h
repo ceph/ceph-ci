@@ -860,42 +860,41 @@ inline void decode_json_obj(bufferlist& val, JSONObj *obj)
   }
 }
 
+namespace ceph_json::detail {
+
+std::optional<ceph::timespan> decode_time(JSONObj* obj);
+
+} // namespace ceph_json::detail
+
 inline void decode_json_obj(utime_t& val, JSONObj *obj)
 {
-  uint64_t epoch;
-  uint64_t nsec;
-  int r = utime_t::parse_date(obj->get_data(), &epoch, &nsec);
-  if (r == 0) {
-    val = utime_t(epoch, nsec);
-  } else {
+  const auto time = ceph_json::detail::decode_time(obj);
+  if (!time || std::chrono::duration_cast<std::chrono::seconds>(*time).count() >
+                 std::numeric_limits<uint32_t>::max()) {
     throw JSONDecoder::err("failed to decode utime_t");
   }
+
+  val = utime_t{*time};
 }
 
 inline void decode_json_obj(ceph::real_time& val, JSONObj *obj)
 {
-  uint64_t epoch;
-  uint64_t nsec;
-  int r = utime_t::parse_date(obj->get_data(), &epoch, &nsec);
-  if (r == 0) {
-    using namespace std::chrono;
-    val = real_time{seconds(epoch) + nanoseconds(nsec)};
-  } else {
+  const auto time = ceph_json::detail::decode_time(obj);
+  if (!time) {
     throw JSONDecoder::err("failed to decode real_time");
   }
+
+  val = ceph::real_time{*time};
 }
 
 inline void decode_json_obj(ceph::coarse_real_time& val, JSONObj *obj)
 {
-  uint64_t epoch;
-  uint64_t nsec;
-  int r = utime_t::parse_date(obj->get_data(), &epoch, &nsec);
-  if (r == 0) {
-    using namespace std::chrono;
-    val = coarse_real_time{seconds(epoch) + nanoseconds(nsec)};
-  } else {
+  const auto time = ceph_json::detail::decode_time(obj);
+  if (!time) {
     throw JSONDecoder::err("failed to decode coarse_real_time");
   }
+
+  val = ceph::coarse_real_time{*time};
 }
 
 inline void decode_json_obj(ceph_dir_layout& i, JSONObj *obj)
