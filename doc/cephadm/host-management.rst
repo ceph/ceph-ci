@@ -90,6 +90,11 @@ To add each new host to the cluster, perform two steps:
       ceph orch host add host4 10.10.0.104 --labels _admin
       ceph orch host add host4 10.10.0.104 --labels _admin,prometheus,mon,ethelmerman
 
+   When a host is added, cephadm sends a don't-fragment ping from the
+   active manager host to the new host, sized to the manager's NIC MTU,
+   to detect possible MTU mismatches. If the ping fails, the host is
+   still added and a warning is printed.
+
 
 .. _cephadm-removing-hosts:
 
@@ -271,6 +276,22 @@ to take a host out of maintenance mode:
    module commands (such as ``ceph orch . . .`` commands), and other issues.
    Use this flag only if you're absolutely certain that you know what you're
    doing.
+
+Unless the ``--force`` and ``--yes-i-really-mean-it`` flags are given (see
+the warning above), the ``enter`` command refuses to run in the following
+cases:
+
+* The cluster has only one host. Maintenance mode is not supported on
+  single-host clusters.
+* An upgrade is in progress, including an upgrade that is paused. To work on
+  a host in the middle of an upgrade, stop the upgrade by running
+  ``ceph orch upgrade stop``, put the host into maintenance mode, do the
+  work, take the host out of maintenance mode, and then start the upgrade
+  again with the same image or version. Starting the upgrade again is
+  harmless: cephadm skips the daemons that the stopped upgrade has already
+  upgraded and continues with the rest. Note that ``ceph orch upgrade start``
+  refuses to run while any host is in maintenance mode. See
+  :doc:`/cephadm/upgrade`.
 
 See also :ref:`cephadm-fqdn`.
 

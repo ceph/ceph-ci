@@ -2484,7 +2484,7 @@ To re-enable telemetry (and silence the alert), run the following command:
 
 .. prompt:: bash #
 
-   ceph telemetry on --license sharing-1-0
+   ceph telemetry on
 
 To disable telemetry (and silence the alert), run the following command:
 
@@ -2539,7 +2539,7 @@ To silence this alert, set :confval:`mon_warn_on_osd_down_out_interval_zero` to
 
 .. prompt:: bash #
 
-   ceph config global mon mon_warn_on_osd_down_out_interval_zero false
+   ceph config set mon mon_warn_on_osd_down_out_interval_zero false
 
 DASHBOARD_DEBUG
 _______________

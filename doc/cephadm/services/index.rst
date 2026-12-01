@@ -15,6 +15,7 @@ for details on individual services:
     mds
     nfs
     iscsi
+    nvmeof
     custom-container
     monitoring
     snmp-gateway
@@ -763,6 +764,8 @@ false. Examples:
       # Splitting implicitly disabled, one single argument
       - argument: "--title=Imported Documents"
 
+
+.. _cephadm-custom-config-files:
 
 Custom Config Files
 ===================
