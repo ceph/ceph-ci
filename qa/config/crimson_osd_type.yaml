@@ -1,0 +1,41 @@
+# Run the OSDs as crimson-osd in a suite written for classic; used by
+# qa/osd_type/crimson/ together with crimson_qa_overrides.yaml.
+#
+# Must stay overrides-only (no tasks:) so it can join any suite's matrix
+# without changing its task order. qa/tasks/ceph.py switches the ceph-osd
+# alternative to ceph-osd-crimson when crimson_compat is true. The rpm
+# ceph-osd package already requires ceph-osd-crimson, so no extra install.
+#
+# The objectstore comes from the suite's own objectstore facet: with the
+# bluestore variants crimson runs BlueStore through alienstore.
+overrides:
+  ceph:
+    conf:
+      global:
+        crimson_allow_pg_merge: true
+      osd:
+        # generic suites may co-locate more OSDs per host than crimson-rados
+        crimson cpu num: 3
+        # alienstore (BlueStore under crimson) logs through stderr
+        log to stderr: true
+        err to stderr: true
+        log flush on exit: true
+        log to file: false
+teuthology:
+  postmerge:
+    - |
+      -- yaml is a python dict: index missing keys through .get()
+      local yaml_get = py_attrgetter(yaml).get
+      -- A suite, or a subtree of one, opts out of crimson by setting
+      -- `crimson_unsupported: true` in any of its fragments.
+      if yaml_get("crimson_unsupported") then
+        log.debug("dropping crimson job: marked crimson_unsupported")
+        reject()
+      end
+      -- ceph-osd-crimson is built for rpm by default; deb only with the
+      -- pkg.ceph.crimson build profile.
+      local job_os = yaml_get("os_type") or os_type
+      if job_os == "ubuntu" or job_os == "debian" then
+        log.debug("dropping crimson job: no ceph-osd-crimson for %s", job_os)
+        reject()
+      end
