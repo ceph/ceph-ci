@@ -22,7 +22,6 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string.hpp>
 
-#include <cmath>
 #include <memory>
 #include <string>
 #include <fstream>
@@ -68,21 +67,65 @@ std::optional<ceph::timespan> ceph_json::detail::decode_time(JSONObj* obj)
     return ceph::timespan{*seconds * billion};
   }
 
-  // Numeric JSON values are seconds, including fractions and exponent notation:
-  long double seconds;
-  const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), seconds);
-  if (error != std::errc{} || last != text.data() + text.size() ||
-      !std::isfinite(seconds) || seconds < 0) {
-    return std::nullopt;
+  // Convert the parsed number's decimal coefficient to nanoseconds:
+  std::string_view number = text;
+  const bool negative = number.starts_with('-');
+  if (negative) {
+    number.remove_prefix(1);
   }
 
-  // Round to nanoseconds before checking the floating-to-integer conversion:
-  const auto nsec = std::round(seconds * billion);
-  if (nsec >= std::ldexp(1.0L, std::numeric_limits<ceph::rep>::digits)) {
-    return std::nullopt;
+  const auto exponent_pos = number.find_first_of("eE");
+  std::string coefficient{number.substr(0, exponent_pos)};
+  int64_t scale = 9;
+  if (exponent_pos != std::string_view::npos) {
+    auto exponent_text = number.substr(exponent_pos + 1);
+    if (exponent_text.starts_with('+')) {
+      exponent_text.remove_prefix(1);
+    }
+
+    const auto exponent = ceph::parse<int>(exponent_text);
+    if (!exponent) {
+      return std::nullopt;
+    }
+
+    scale += *exponent;
   }
 
-  return ceph::timespan{static_cast<ceph::rep>(nsec)};
+  const auto point = coefficient.find('.');
+  if (point != std::string::npos) {
+    scale -= static_cast<int64_t>(coefficient.size() - point - 1);
+    coefficient.erase(point, 1);
+  }
+
+  auto nsec = ceph::parse<uint64_t>(coefficient);
+  if (!nsec || (negative && *nsec != 0)) {
+    return std::nullopt;
+  }
+  if (*nsec == 0) {
+    return ceph::timespan::zero();
+  }
+
+  for (; scale > 0; --scale) {
+    if (*nsec > max / 10) {
+      return std::nullopt;
+    }
+
+    *nsec *= 10;
+  }
+  if (scale == 0) {
+    return ceph::timespan{*nsec};
+  }
+  if (scale < -19) {
+    return ceph::timespan::zero();
+  }
+
+  // Discard subnanosecond digits, rounding half a nanosecond upward:
+  uint64_t divisor = 1;
+  for (; scale < 0; ++scale) {
+    divisor *= 10;
+  }
+
+  return ceph::timespan{*nsec / divisor + (*nsec % divisor >= divisor / 2)};
 }
 
 // does not work, FIXME

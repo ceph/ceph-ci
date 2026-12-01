@@ -112,9 +112,13 @@ TEST(formatter, numeric_time)
     {"9.99999999e-1", 0, 999'999'999},
     {"4e-10", 0, 0},
     {"6e-10", 0, 1},
+    {"1.5e-9", 0, 2},
+    {"1e-30", 0, 0},
     {"0.9999999996", 1, 0},
     {"1e3", 1'000, 0},
     {"4294967295", numeric_limits<uint32_t>::max(), 0},
+    {"1700000000.125", 1'700'000'000, 125'000'000},
+    {"4294967295.9", numeric_limits<uint32_t>::max(), 900'000'000}
   };
 
   for (const auto& [json, seconds, nanoseconds] : cases) {
@@ -140,7 +144,7 @@ TEST(formatter, numeric_time)
 TEST(formatter, invalid_numeric_time)
 {
   for (const string_view json : {
-         "-1", "-4e-10", "-0.000000001", "1e30", "18446744074",
+         "-1", "-4e-10", "-0.000000001", "1e30", "18446744074", "18446744073.709553",
          "true", "false", "null", "[]", "{}", R"("not-a-date")"}) {
     SCOPED_TRACE(json);
     JSONParser parser;
@@ -157,10 +161,19 @@ TEST(formatter, invalid_numeric_time)
     EXPECT_EQ(4u, coarse.time_since_epoch().count());
   }
 
-  for (const uint64_t seconds : {4'294'967'296ULL, 18'446'744'073ULL}) {
-    SCOPED_TRACE(seconds);
+  const struct {
+    string_view json;
+    uint64_t nanoseconds;
+  } wide_cases[] = {
+    {"4294967296", 4'294'967'296'000'000'000ULL},
+    {"18446744073", 18'446'744'073'000'000'000ULL},
+    {"18446744073.70955", 18'446'744'073'709'550'000ULL}
+  };
+
+  for (const auto& [json, nanoseconds] : wide_cases) {
+    SCOPED_TRACE(json);
     JSONParser parser;
-    ASSERT_TRUE(parser.parse(string{"{\"time\":"} + to_string(seconds) + "}"));
+    ASSERT_TRUE(parser.parse(string{"{\"time\":"} + string{json} + "}"));
     utime_t time;
     EXPECT_THROW(JSONDecoder::decode_json("time", time, &parser, true), JSONDecoder::err);
 
@@ -168,8 +181,8 @@ TEST(formatter, invalid_numeric_time)
     ceph::coarse_real_time coarse;
     ASSERT_NO_THROW(JSONDecoder::decode_json("time", real, &parser, true));
     ASSERT_NO_THROW(JSONDecoder::decode_json("time", coarse, &parser, true));
-    EXPECT_EQ(std::chrono::seconds{seconds}, real.time_since_epoch());
-    EXPECT_EQ(std::chrono::seconds{seconds}, coarse.time_since_epoch());
+    EXPECT_EQ(ceph::timespan{nanoseconds}, real.time_since_epoch());
+    EXPECT_EQ(ceph::timespan{nanoseconds}, coarse.time_since_epoch());
   }
 }
 
