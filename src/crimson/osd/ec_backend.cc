@@ -452,9 +452,34 @@ void ECBackend::handle_sub_read_n_reply(
   ECSubRead &op,
   const ZTracer::Trace &)
 {
+  /* ReadPipeline::do_read_op() calls this for the read of the local shard
+   * instead of sending a message to ourselves. The callers of the read
+   * pipeline (the ECExtentCache, kick_reads() and others) expect the read to
+   * complete later, never on the stack of the call that starts it: classic
+   * gets this for free from the messenger.
+   *
+   * Start the store read at once. If it must wait for I/O, its reply runs in
+   * a later task anyway. If the store returns the data at once (a ready
+   * future), seastar would run the reply inline, inside
+   * ECExtentCache::Object::send_reads(). In that case, handle the reply from
+   * a new task, like a reply message to ourselves would.
+   */
   std::ignore = seastar::do_with(std::move(op), [this](auto&& op) {
-    return handle_rep_read_op(op).si_then([this](auto&& reply) {
-      return this->handle_rep_read_reply(reply);
+    auto read = handle_rep_read_op(op);
+    if (!read.available()) {
+      return std::move(read).si_then([this](auto&& reply) {
+        return this->handle_rep_read_reply(reply);
+      });
+    }
+    return std::move(read).si_then([this](auto&& reply) {
+      std::ignore = interruptor::make_interruptible(
+        seastar::yield()
+      ).then_interruptible([this, reply=std::move(reply)]() mutable {
+        std::ignore = seastar::do_with(std::move(reply), [this](auto& reply) {
+          return this->handle_rep_read_reply(reply);
+        });
+      });
+      return ll_read_ierrorator::now();
     });
   });
 }
