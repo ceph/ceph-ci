@@ -1,0 +1,72 @@
+meta:
+- desc: |
+   The upgrade is started without setting layer-plugin. Once the upgraded mgr
+   takes over, cephadm must pause with UPGRADE_LRC_LAYER_PLUGIN_UNSET before
+   any mon or OSD is upgraded, and pause again if resumed without the key.
+   Setting layer-plugin=jerasure and resuming must finish the upgrade with the
+   data squid wrote intact, including a two-chunk degraded read.
+tasks:
+- print: "**** seed a keyless LRC pool on squid"
+- workunit:
+    clients:
+      client.0:
+        - erasure-code/lrc-layer-plugin-upgrade.sh
+    env:
+      LRC_STEPS: seed expect-key:none degraded:obj-0:match
+- sequential: [ignore-auth-warn-cephadm]
+- print: "**** upgrade with cephadm; it must pause before any mon or OSD"
+- cephadm.shell:
+    env: [sha1]
+    mon.a:
+      - ceph config set global log_to_journald false --force
+      - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1
+      - for i in $(seq 1 60); do ceph orch upgrade status | jq -r '.message' | grep -q UPGRADE_LRC_LAYER_PLUGIN_UNSET && break; ceph orch ps; ceph versions; ceph orch upgrade status; sleep 30; done
+      - ceph orch upgrade status
+      - ceph health detail
+      - ceph versions
+      - ceph orch upgrade status | jq -r '.message' | grep UPGRADE_LRC_LAYER_PLUGIN_UNSET
+      - ceph orch upgrade status | jq -e '.is_paused'
+      - ceph health detail | grep UPGRADE_LRC_LAYER_PLUGIN_UNSET
+      - ceph health detail | grep lrc-upgrade-prof
+      - ceph versions | jq -r '.mgr | keys[]' | grep $sha1
+      - "! ceph versions | jq -r '.mon | keys[]' | grep $sha1"
+      - "! ceph versions | jq -r '.osd | keys[]' | grep $sha1"
+- print: "**** resume without the key; it must pause again"
+- cephadm.shell:
+    env: [sha1]
+    mon.a:
+      - ceph orch upgrade resume
+      - for i in $(seq 1 40); do ceph orch upgrade status | jq -r '.message' | grep -q UPGRADE_LRC_LAYER_PLUGIN_UNSET && break; sleep 15; done
+      - ceph orch upgrade status
+      - ceph orch upgrade status | jq -r '.message' | grep UPGRADE_LRC_LAYER_PLUGIN_UNSET
+      - "! ceph versions | jq -r '.mon | keys[]' | grep $sha1"
+      - "! ceph versions | jq -r '.osd | keys[]' | grep $sha1"
+- print: "**** set layer-plugin=jerasure while the mons and OSDs are still squid"
+- workunit:
+    clients:
+      client.0:
+        - erasure-code/lrc-layer-plugin-upgrade.sh
+    env:
+      LRC_STEPS: set-key:jerasure expect-key:jerasure
+- print: "**** resume; the upgrade must finish"
+- cephadm.shell:
+    env: [sha1]
+    mon.a:
+      - ceph orch upgrade resume
+      - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - ceph orch upgrade status
+      - ceph health detail
+      - ceph versions
+      - "! ceph orch upgrade status | jq -r '.message' | grep Error"
+      - ceph versions | jq -e '.overall | length == 1'
+      - ceph versions | jq -e '.overall | keys' | grep $sha1
+      - "! ceph health detail | grep LRC_LAYER_PLUGIN_UNSET"
+- print: "**** check data after the upgrade"
+- workunit:
+    clients:
+      client.0:
+        - erasure-code/lrc-layer-plugin-upgrade.sh
+    env:
+      LRC_STEPS: >-
+        expect-key:jerasure verify degraded:obj-0:match
+        require-release write:new verify degraded:new-0:match

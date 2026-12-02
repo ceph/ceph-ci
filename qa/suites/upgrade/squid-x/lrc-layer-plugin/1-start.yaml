@@ -1,0 +1,17 @@
+meta:
+- desc: |
+   Deploy squid with cephadm. Each 2-scenario fragment then seeds an LRC pool
+   and upgrades to the build under test (tracker 81369).
+tasks:
+- install:
+    branch: squid
+    exclude_packages:
+      - ceph-volume
+- print: "**** done install task..."
+- cephadm:
+    image: quay.ceph.io/ceph-ci/ceph:squid
+    compiled_cephadm_branch: squid
+- print: "**** done installing squid cephadm"
+- cephadm.shell:
+    mon.a:
+      - ceph config set mgr mgr/cephadm/use_repo_digest true --force

@@ -1,0 +1,10 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      # the health alerts this test triggers on purpose
+      - LRC_LAYER_PLUGIN_UNSET
+      # cluster log warning when the negative control changes the value
+      - changed layer-plugin
+      # cluster log errors if an upgraded OSD waits for the key
+      - will not boot
+      - not creating PGs of pool

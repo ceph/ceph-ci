@@ -1,0 +1,42 @@
+meta:
+- desc: |
+   layer-plugin=jerasure is set on squid before upgrading. The cephadm upgrade
+   must finish without pausing or raising LRC health errors, and the data
+   squid wrote must read back, including a two-chunk degraded read. A wrong
+   layer-plugin must then corrupt the same read (negative control).
+tasks:
+- print: "**** seed a keyless LRC pool on squid, then set layer-plugin=jerasure"
+- workunit:
+    clients:
+      client.0:
+        - erasure-code/lrc-layer-plugin-upgrade.sh
+    env:
+      LRC_STEPS: >-
+        seed expect-key:none degraded:obj-0:match
+        set-key:jerasure restart-osds verify degraded:obj-0:match
+- sequential: [ignore-auth-warn-cephadm]
+- print: "**** upgrade with cephadm; it must not pause"
+- cephadm.shell:
+    env: [sha1]
+    mon.a:
+      - ceph config set global log_to_journald false --force
+      - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1
+      - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - ceph orch upgrade status
+      - ceph health detail
+      - ceph versions
+      - "! ceph orch upgrade status | jq -r '.message' | grep Error"
+      - ceph versions | jq -e '.overall | length == 1'
+      - ceph versions | jq -e '.overall | keys' | grep $sha1
+      - "! ceph health detail | grep LRC_LAYER_PLUGIN_UNSET"
+- print: "**** check data after the upgrade, then the negative control"
+- workunit:
+    clients:
+      client.0:
+        - erasure-code/lrc-layer-plugin-upgrade.sh
+    env:
+      LRC_STEPS: >-
+        expect-key:jerasure verify degraded:obj-0:match
+        require-release write:new verify degraded:new-0:match
+        set-key:isa restart-osds degraded:obj-0:mismatch
+        set-key:jerasure restart-osds degraded:obj-0:match verify
