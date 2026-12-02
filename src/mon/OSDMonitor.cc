@@ -17701,6 +17701,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
         f->open_object_section("pool");
         f->dump_string("pool", p.pool_name);
+        f->dump_unsigned("pool_id", i.first);
         f->dump_unsigned("uptime",    p.uptime);
         f->dump_unsigned("downtime",  p.downtime);
         f->dump_float("mtbf",      mtbf);
