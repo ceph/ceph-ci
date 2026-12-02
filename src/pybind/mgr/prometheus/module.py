@@ -138,6 +138,25 @@ OSD_POOL_STATS = ('recovering_objects_per_sec', 'recovering_bytes_per_sec',
                   'recovering_keys_per_sec', 'num_objects_recovered',
                   'num_bytes_recovered', 'num_bytes_recovered')
 
+# Per pool data availability, from 'osd pool availability-status'.
+# (field in the command output, metric name, metric type, description)
+POOL_AVAILABILITY = (
+    ('score', 'pool_availability_score', 'gauge',
+     'Pool data availability score: MTBF / (MTBF + MTTR), 1 if the pool never failed'),
+    ('available', 'pool_available', 'gauge',
+     'Pool data availability status (1=available, 0=unavailable)'),
+    ('uptime', 'pool_uptime_seconds', 'counter',
+     'Time in seconds that the pool was available'),
+    ('downtime', 'pool_downtime_seconds', 'counter',
+     'Time in seconds that the pool was unavailable'),
+    ('num_failures', 'pool_availability_failures', 'counter',
+     'Number of times the pool became unavailable'),
+    ('mtbf', 'pool_mtbf_seconds', 'gauge',
+     'Pool mean time between failures in seconds'),
+    ('mttr', 'pool_mttr_seconds', 'gauge',
+     'Pool mean time to recover in seconds'),
+)
+
 OSD_FLAGS = ('noup', 'nodown', 'noout', 'noin', 'nobackfill', 'norebalance',
              'norecover', 'noscrub', 'nodeep-scrub')
 
@@ -1058,6 +1077,13 @@ class Module(MgrModule, OrchestratorClientMixin):
                 "OSD pool stats: {}".format(stat),
                 ('pool_id',)
             )
+        for _, path, metric_type, description in POOL_AVAILABILITY:
+            metrics[path] = Metric(
+                metric_type,
+                path,
+                description,
+                ('pool_id',)
+            )
         for state in PG_STATES:
             path = 'pg_{}'.format(state)
             metrics[path] = Metric(
@@ -1365,6 +1391,39 @@ class Module(MgrModule, OrchestratorClientMixin):
 
         for stat in OSD_BLOCKLIST:
             self.metrics['cluster_{}'.format(stat)].set(int(blocklist_count))
+
+    @profile_method()
+    def get_pool_availability(self) -> None:
+        ret, out, err = self.mon_command({
+            'prefix': 'osd pool availability-status',
+            'format': 'json'
+        })
+        if ret == -errno.EOPNOTSUPP:
+            # availability tracking is turned off (enable_availability_tracking)
+            self.log.debug('pool availability tracking is disabled')
+            return
+        if ret != 0:
+            self.log.error(f'Failed to get pool availability status: {err}')
+            return
+        try:
+            pools = json.loads(out)
+        except json.JSONDecodeError:
+            self.log.error('Failed to decode pool availability status')
+            return
+
+        # A monitor from before 'pool_id' was added to the output gives
+        # only the pool name.
+        pool_ids: Dict[str, int] = {}
+        if any('pool_id' not in pool for pool in pools):
+            pool_ids = {pool['pool_name']: pool['pool']
+                        for pool in self.get('osd_map')['pools']}
+        for pool in pools:
+            pool_id = pool.get('pool_id', pool_ids.get(pool.get('pool')))
+            if pool_id is None:
+                continue
+            for field, path, _, _ in POOL_AVAILABILITY:
+                if field in pool:
+                    self.metrics[path].set(float(pool[field]), (pool_id,))
 
     @profile_method()
     def get_fs(self) -> None:
@@ -2393,6 +2452,7 @@ class Module(MgrModule, OrchestratorClientMixin):
         self.get_df()
         self.get_osd_blocklisted_entries()
         self.get_pool_stats()
+        self.get_pool_availability()
         self.get_fs()
         self.get_osd_stats()
         self.get_quorum_status()

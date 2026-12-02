@@ -890,3 +890,6 @@ pool if needed with a command of the following form:
    ceph osd pool clear-availability-status <pool-name>
 
 .. note:: Clearing a score is not allowed if the feature itself is disabled.
+
+The Manager ``prometheus`` module exports these values as metrics. See
+:ref:`prometheus-pool-availability`.

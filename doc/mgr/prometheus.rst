@@ -308,6 +308,43 @@ encountered since the last ``clear`` command was issued:
     PG_DEGRADED               2021/09/17 00:11:59   2021/09/17 00:11:59       1   Yes
     3 health check(s) listed
 
+.. _prometheus-pool-availability:
+
+Pool Data Availability
+----------------------
+
+When the Monitors track the data availability score of each pool (see
+:ref:`data_availability_score`), the module exports the values that
+``ceph osd pool availability-status`` reports. Each metric has a ``pool_id``
+label. To get the pool name, join with ``ceph_pool_metadata``.
+
+=================================== ======= =======================================
+Metric                              Type    Description
+=================================== ======= =======================================
+``ceph_pool_availability_score``    gauge   MTBF / (MTBF + MTTR); 1 if the pool has
+                                            not failed
+``ceph_pool_available``             gauge   1 if the pool is available, 0 if not
+``ceph_pool_uptime_seconds``        counter Time that the pool was available
+``ceph_pool_downtime_seconds``      counter Time that the pool was unavailable
+``ceph_pool_availability_failures`` counter Number of times the pool became
+                                            unavailable
+``ceph_pool_mtbf_seconds``          gauge   Mean time between failures
+``ceph_pool_mttr_seconds``          gauge   Mean time to recover
+=================================== ======= =======================================
+
+For example:
+
+::
+
+    ceph_pool_availability_score{pool_id="2"} 0.851064
+    ceph_pool_available{pool_id="2"} 1.0
+
+The values are those that the Monitors last committed. When
+``ceph osd pool clear-availability-status`` clears a pool, its counters go
+back to zero. While availability tracking is turned off
+(``enable_availability_tracking`` is ``false``), the module does not export
+these metrics.
+
 
 .. _prometheus-rbd-io-statistics:
 .. _rbd-io-statistics:

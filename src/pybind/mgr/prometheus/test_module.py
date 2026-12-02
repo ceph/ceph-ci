@@ -1067,3 +1067,94 @@ class TestRgwZoneIds(TestCase):
         self.assertEqual(
             Module.get_rgw_zone_ids(self.module),
             {'1': 'z1', 'a': 'z1', '2': 'z2', 'b': 'z2'})
+
+
+class PoolAvailabilityMetricsTest(TestCase):
+    """Tests for the per pool data availability metrics."""
+
+    AVAILABILITY_STATUS = [
+        {'pool': 'rbd', 'pool_id': 2, 'uptime': 120, 'downtime': 21,
+         'mtbf': 120.0, 'mttr': 21.0, 'num_failures': 1,
+         'score': 0.851064, 'available': True},
+        {'pool': '.mgr', 'pool_id': 1, 'uptime': 86, 'downtime': 0,
+         'mtbf': 0.0, 'mttr': 0.0, 'num_failures': 0,
+         'score': 1.0, 'available': False},
+    ]
+
+    def setUp(self):
+        from prometheus.module import POOL_AVAILABILITY
+        self.fields = POOL_AVAILABILITY
+        self.module = mock.MagicMock(spec=Module)
+        self.module.log = mock.MagicMock()
+        self.module.metrics = {
+            path: Metric(metric_type, path, description, ('pool_id',))
+            for _, path, metric_type, description in POOL_AVAILABILITY
+        }
+        self.module.get_pool_availability = \
+            Module.get_pool_availability.__get__(self.module)
+
+    def _status(self, pools):
+        self.module.mon_command.return_value = (0, json.dumps(pools), '')
+
+    def test_metrics_set_per_pool_id(self):
+        self._status(self.AVAILABILITY_STATUS)
+        self.module.get_pool_availability()
+        self.module.mon_command.assert_called_once_with({
+            'prefix': 'osd pool availability-status',
+            'format': 'json'
+        })
+        self.module.get.assert_not_called()
+        for pool in self.AVAILABILITY_STATUS:
+            for field, path, _, _ in self.fields:
+                with self.subTest(pool=pool['pool'], metric=path):
+                    self.assertEqual(
+                        self.module.metrics[path].value[(pool['pool_id'],)],
+                        float(pool[field]))
+        self.assertEqual(
+            self.module.metrics['pool_available'].value,
+            {(2,): 1.0, (1,): 0.0})
+
+    def test_pool_name_fallback_for_old_mon(self):
+        old_status = [{k: v for k, v in pool.items() if k != 'pool_id'}
+                      for pool in self.AVAILABILITY_STATUS]
+        old_status.append(dict(old_status[0], pool='deleted'))
+        self._status(old_status)
+        self.module.get.return_value = {'pools': [
+            {'pool': 1, 'pool_name': '.mgr'},
+            {'pool': 2, 'pool_name': 'rbd'},
+        ]}
+        self.module.get_pool_availability()
+        self.module.get.assert_called_once_with('osd_map')
+        self.assertEqual(
+            self.module.metrics['pool_availability_score'].value,
+            {(2,): 0.851064, (1,): 1.0})
+
+    def test_tracking_disabled(self):
+        self.module.mon_command.return_value = (
+            -errno.EOPNOTSUPP, '', 'availability tracking is disabled')
+        self.module.get_pool_availability()
+        self.module.log.error.assert_not_called()
+        for metric in self.module.metrics.values():
+            self.assertEqual(metric.value, {})
+
+    def test_command_error(self):
+        self.module.mon_command.return_value = (-errno.EINVAL, '', 'bad')
+        self.module.get_pool_availability()
+        self.module.log.error.assert_called_once()
+        for metric in self.module.metrics.values():
+            self.assertEqual(metric.value, {})
+
+    def test_bad_json(self):
+        self.module.mon_command.return_value = (0, 'not json', '')
+        self.module.get_pool_availability()
+        self.module.log.error.assert_called_once()
+        for metric in self.module.metrics.values():
+            self.assertEqual(metric.value, {})
+
+    def test_metric_types(self):
+        from prometheus.module import Module as M
+        static = M._setup_static_metrics(mock.MagicMock(spec=M))
+        for _, path, metric_type, _ in self.fields:
+            with self.subTest(metric=path):
+                self.assertEqual(static[path].mtype, metric_type)
+                self.assertEqual(static[path].labelnames, ('pool_id',))
