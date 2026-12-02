@@ -10866,8 +10866,18 @@ void Server::_rename_apply(const MDRequestRef& mdr, CDentry *srcdn, CDentry *des
       mdr->clear_ambiguous_auth();
     }
 
-    if (destdn->is_auth())
+    if (destdn->is_auth()) {
       in->pop_and_dirty_projected_inode(mdr->ls, mdr);
+      if (destdn->get_dir()->get_inode()->is_stray()) {
+        // A stray migrated from another rank. Mark it like a stray this
+        // rank made (see prepare_stray_dentry() and _unlink_local()), or
+        // nothing evaluates it when its last reference is dropped.
+        destdn->state_set(CDentry::STATE_STRAY);
+        if (in->get_inode()->nlink == 0) {
+          in->state_set(CInode::STATE_ORPHAN);
+        }
+      }
+    }
   }
 
   // src
