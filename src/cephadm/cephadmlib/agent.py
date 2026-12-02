@@ -5,6 +5,8 @@ from typing import Optional, Any, Dict, Tuple
 import importlib
 import logging
 
+from .net_utils import wrap_ipv6
+
 logger = logging.getLogger()
 
 
@@ -62,6 +64,8 @@ def http_query(
     """
     url = f'https://{addr}:{port}{endpoint}'
     logger.debug(f'Sending query to {url} (compression={compress})')
+    url = f'https://{wrap_ipv6(addr)}:{port}{endpoint}'
+    logger.debug(f'sending query to {url}')
     try:
         req = (
             make_json_request(url, data, compress, headers)
