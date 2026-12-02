@@ -867,6 +867,64 @@ touch pin/placeholder
         # self.assertEqual(self.get_mdc_stat("strays_created", mds_id=rank_0_id), 1)
         # https://github.com/ceph/ceph/pull/44335#issuecomment-1125940158
 
+    def test_purge_of_open_file_migrated_on_shutdown(self):
+        """
+        That an unlinked file which a client holds open while its MDS
+        rank is shut down is purged by the rank it was migrated to once
+        the client closes it.
+        """
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+
+        self.mount_a.run_shell_payload("""
+mkdir pin
+touch pin/placeholder
+""")
+
+        self._force_migrate("pin")
+
+        # Hold the file open so that rank 1 cannot purge it
+        size_mb = 8
+        p = self.mount_a.open_background("pin/open_file")
+        self.mount_a.write_n_mb("pin/open_file", size_mb)
+        open_file_ino = self.mount_a.path_to_ino("pin/open_file")
+
+        # Unlink the dentry
+        self.mount_a.run_shell(["rm", "-f", "pin/open_file"])
+
+        # Wait to see the stray count increment
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_1_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+        # but not purged
+        self.assertEqual(self.get_mdc_stat("strays_created", mds_id=rank_1_id), 1)
+        self.assertEqual(self.get_mdc_stat("strays_enqueued", mds_id=rank_1_id), 0)
+
+        # Shut down rank 1, the stray is migrated to rank 0
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons(timeout=120)
+
+        # The file is still open: rank 0 has the stray and has not
+        # purged it
+        self.assertEqual(self.get_mdc_stat("num_strays", mds_id=rank_0_id), 1)
+        self.assertEqual(self.get_mdc_stat("strays_enqueued", mds_id=rank_0_id), 0)
+        self.assertTrue(self.fs.data_objects_present(open_file_ino, size_mb * 1024 * 1024))
+
+        # Now close the file
+        self.mount_a.kill_background(p)
+
+        # Nothing holds the stray on rank 0 any more: wait to see the
+        # purge counter increment, stray count go to zero
+        self._wait_for_counter("mds_cache", "strays_enqueued", 1, mds_id=rank_0_id)
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_0_id),
+            expect_val=0, timeout=60, reject_fn=lambda x: x > 1)
+        self._wait_for_counter("purge_queue", "pq_executed", 1, mds_id=rank_0_id)
+
+        # See that the data objects no longer exist
+        self.assertTrue(self.fs.data_objects_absent(open_file_ino, size_mb * 1024 * 1024))
+
+        self.await_data_pool_empty()
+
     def assert_backtrace(self, ino, expected_path):
         """
         Assert that the backtrace in the data pool for an inode matches
