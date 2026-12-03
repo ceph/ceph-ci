@@ -1285,7 +1285,8 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
   auto [validated, single_op, has_primary_ops, has_call] =
       validate(op, objecter, pi, cct);
 
-  if (has_call && !objecter.get_replica_read_policy_on_objclass()) {
+  if (has_call && pi->is_replicated() &&
+      !objecter.get_replica_read_policy_on_objclass()) {
     ldout(cct, DBG_LVL) << __func__ << " REJECT: object class call with "
                         << "rados_replica_read_policy_on_objclass disabled"
                         << dendl;
