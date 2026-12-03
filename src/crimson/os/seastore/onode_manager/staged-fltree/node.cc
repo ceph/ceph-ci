@@ -14,6 +14,7 @@
 #include "crimson/os/seastore/logging.h"
 
 #include "node_extent_manager.h"
+#include "node_identity_index.h"
 #include "node_impl.h"
 #include "stages/node_stage_layout.h"
 
@@ -66,6 +67,12 @@ tree_cursor_t::~tree_cursor_t()
   if (is_tracked()) {
     ref_leaf_node->do_untrack_cursor(*this);
   }
+}
+
+laddr_t tree_cursor_t::get_leaf_laddr() const
+{
+  assert(is_tracked());
+  return ref_leaf_node->get_laddr();
 }
 
 eagain_ifuture<Ref<tree_cursor_t>>
@@ -298,6 +305,12 @@ Node::Node(NodeImplURef&& impl) : impl{std::move(impl)} {}
 
 Node::~Node()
 {
+  if (node_index) {
+    assert(index_txn);
+    node_index->erase(*index_txn, impl->laddr(), this);
+    node_index = nullptr;
+    index_txn = nullptr;
+  }
   if (!is_tracked()) {
     // possible scenarios:
     //   a. I'm erased;
@@ -316,6 +329,28 @@ Node::~Node()
 level_t Node::level() const
 {
   return impl->level();
+}
+
+laddr_t Node::get_laddr() const
+{
+  return impl->laddr();
+}
+
+void Node::maybe_register(context_t c)
+{
+  if (!c.node_index) {
+    return;
+  }
+  if (node_index) {
+    if (node_index == c.node_index && index_txn == &c.t) {
+      return;
+    }
+    // Shared root tracker may reuse the same Node across transactions.
+    node_index->erase(*index_txn, impl->laddr(), this);
+  }
+  node_index = c.node_index;
+  index_txn = &c.t;
+  node_index->insert(c.t, impl->laddr(), *this);
 }
 
 eagain_ifuture<Node::search_result_t> Node::lower_bound(
@@ -695,6 +730,18 @@ eagain_ifuture<Ref<Node>> Node::load(
     context_t c, laddr_t addr, bool expect_is_level_tail)
 {
   LOG_PREFIX(OTree::Node::load);
+  if (c.node_index) {
+    if (auto found = c.node_index->find(c.t, addr); found) {
+      // Reuse wrapper already created (e.g. via try_load_leaf hint path).
+      if (unlikely(found->impl->is_level_tail() != expect_is_level_tail)) {
+        ERRORT("indexed load addr={}, is_level_tail={} error, "
+               "is_level_tail mismatch -- {}",
+               c.t, addr, expect_is_level_tail, found->get_name());
+        ceph_abort_msg("fatal error");
+      }
+      return eagain_iertr::make_ready_future<Ref<Node>>(std::move(found));
+    }
+  }
   return c.nm.read_extent(c.t, addr
   ).handle_error_interruptible(
     eagain_iertr::pass_further{},
@@ -749,7 +796,65 @@ eagain_ifuture<Ref<Node>> Node::load(
     } else {
       ceph_abort_msg("impossible path");
     }
+  }).si_then([c](Ref<Node> node) {
+    node->maybe_register(c);
+    return node;
   });
+}
+
+eagain_ifuture<std::optional<Ref<LeafNode>>> Node::try_load_leaf(
+    context_t c, laddr_t addr)
+{
+  LOG_PREFIX(OTree::Node::try_load_leaf);
+  if (c.node_index) {
+    if (auto found = c.node_index->find(c.t, addr); found) {
+      if (found->level() != 0) {
+        TRACET("hint addr={} resolved to non-leaf {}", c.t, addr, found->get_name());
+        return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+            std::nullopt);
+      }
+      return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+          Ref<LeafNode>(static_cast<LeafNode*>(found.get())));
+    }
+  }
+  return c.nm.read_extent(c.t, addr
+  ).safe_then([FNAME, c, addr](NodeExtentRef extent)
+                -> eagain_ifuture<std::optional<Ref<LeafNode>>> {
+    assert(extent);
+    auto header = extent->get_header();
+    auto field_type = header.get_field_type();
+    if (unlikely(!field_type)) {
+      TRACET("hint load addr={} invalid header -- {}",
+             c.t, addr, fmt::ptr(extent));
+      return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+          std::nullopt);
+    }
+    if (header.get_node_type() != node_type_t::LEAF) {
+      TRACET("hint load addr={} not a leaf -- {}",
+             c.t, addr, fmt::ptr(extent));
+      return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+          std::nullopt);
+    }
+    if (unlikely(extent->get_length() != c.vb.get_leaf_node_size())) {
+      TRACET("hint load addr={} leaf length mismatch -- {}",
+             c.t, addr, fmt::ptr(extent));
+      return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+          std::nullopt);
+    }
+    auto impl = LeafNodeImpl::load(extent, *field_type);
+    auto *derived_ptr = impl.get();
+    Ref<LeafNode> leaf = new LeafNode(derived_ptr, std::move(impl));
+    leaf->maybe_register(c);
+    return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+        std::move(leaf));
+  }).handle_error_interruptible(
+    eagain_iertr::pass_further{},
+    [FNAME, c, addr](auto e) {
+      TRACET("hint load addr={} soft-miss: {}", c.t, addr, e);
+      return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+          std::nullopt);
+    }
+  );
 }
 
 eagain_ifuture<NodeExtentMutable> Node::rebuild_extent(context_t c)
@@ -761,7 +866,15 @@ eagain_ifuture<NodeExtentMutable> Node::rebuild_extent(context_t c)
 
   // note: laddr can be changed after rebuild, but we don't fix the parent
   // mapping as it is part of the merge process.
-  return impl->rebuild_extent(c);
+  auto old_addr = impl->laddr();
+  return impl->rebuild_extent(c
+  ).si_then([this, old_addr](auto mut) {
+    if (node_index && impl->laddr() != old_addr) {
+      node_index->erase(*index_txn, old_addr, this);
+      node_index->insert(*index_txn, impl->laddr(), *this);
+    }
+    return mut;
+  });
 }
 
 eagain_ifuture<> Node::retire(context_t c, Ref<Node>&& this_ref)
@@ -1579,6 +1692,25 @@ eagain_ifuture<Ref<Node>> InternalNode::get_or_track_child(
       TRACET("loaded child tracked {} at pos({}) addr={}",
               c.t, found->second->get_name(), position, child_addr);
       return eagain_iertr::make_ready_future<Ref<Node>>(found->second);
+    }
+    // Leaf/internal may already be loaded via the location-hint fast path.
+    if (c.node_index) {
+      if (auto indexed = c.node_index->find(c.t, child_addr); indexed) {
+        TRACET("loaded child from node_index {} at pos({}) addr={}",
+               c.t, indexed->get_name(), position, child_addr);
+        if (indexed->level() + 1 != level()) {
+          ERRORT("indexed child {} error from parent {} at pos({}), level mismatch",
+                 c.t, indexed->get_name(), get_name(), position);
+          ceph_abort_msg("fatal error");
+        }
+        if (!indexed->is_tracked()) {
+          indexed->as_child(position, this);
+        } else {
+          assert(indexed->parent_info().ptr.get() == this);
+          assert(indexed->parent_info().position == position);
+        }
+        return eagain_iertr::make_ready_future<Ref<Node>>(std::move(indexed));
+      }
     }
     // the child is not loaded yet
     TRACET("loading child at pos({}) addr={} ...",

@@ -5,6 +5,7 @@
 
 #include <ostream>
 
+#include "common/hobject.h"
 #include "include/buffer.h"
 #include "crimson/common/type_helpers.h"
 
@@ -217,8 +218,18 @@ class Value {
   bool operator==(const Value& v) const { return p_cursor == v.p_cursor; }
   bool operator!=(const Value& v) const { return !(*this == v); }
 
+  /// Leaf laddr for the location-hint cache (cursor must be tracked).
+  laddr_t get_leaf_laddr() const {
+    assert(is_tracked());
+    return p_cursor->get_leaf_laddr();
+  }
+
+  /// Full tree key for the tracked cursor (includes shard/generation).
+  ghobject_t get_ghobj() const;
+
  protected:
-  Value(NodeExtentManager&, const ValueBuilder&, Ref<tree_cursor_t>&);
+  Value(NodeExtentManager&, const ValueBuilder&, Ref<tree_cursor_t>&,
+        NodeIdentityIndex* = nullptr);
 
   /// Extends the payload size.
   eagain_ifuture<> extend(Transaction&, value_size_t extend_size);
@@ -254,7 +265,7 @@ class Value {
  private:
   const value_header_t* read_value_header() const;
   context_t get_context(Transaction& t) {
-    return {nm, vb, t};
+    return {nm, vb, t, node_index};
   }
 
   std::pair<NodeExtentMutable&, ValueDeltaRecorder*>
@@ -263,6 +274,7 @@ class Value {
   NodeExtentManager& nm;
   const ValueBuilder& vb;
   Ref<tree_cursor_t> p_cursor;
+  NodeIdentityIndex* node_index = nullptr;
 
   template <typename ValueImpl>
   friend class Btree;
@@ -326,9 +338,10 @@ struct ValueBuilderImpl final : public ValueBuilder {
   ValueImpl build_value(const hobject_t &hobj,
 			NodeExtentManager& nm,
                         const ValueBuilder& vb,
-                        Ref<tree_cursor_t>& p_cursor) const {
+                        Ref<tree_cursor_t>& p_cursor,
+                        NodeIdentityIndex* node_index = nullptr) const {
     assert(vb.get_header_magic() == get_header_magic());
-    return ValueImpl(hobj, nm, vb, p_cursor);
+    return ValueImpl(hobj, nm, vb, p_cursor, node_index);
   }
 };
 

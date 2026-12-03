@@ -38,10 +38,13 @@ using DeltaRecorderURef = std::unique_ptr<DeltaRecorder>;
 using NodeExtentRef = crimson::os::seastore::TCachedExtentRef<NodeExtent>;
 using NodeExtentManagerURef = std::unique_ptr<NodeExtentManager>;
 using RootNodeTrackerURef = std::unique_ptr<RootNodeTracker>;
+class NodeIdentityIndex;
 struct context_t {
   NodeExtentManager& nm;
   const ValueBuilder& vb;
   Transaction& t;
+  // Optional per-tree index so hint loads and tree descent share Node wrappers.
+  NodeIdentityIndex* node_index = nullptr;
 };
 
 class LeafNodeImpl;

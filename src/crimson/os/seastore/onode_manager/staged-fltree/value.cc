@@ -26,8 +26,9 @@ ValueDeltaRecorder::get_encoded(NodeExtentMutable& payload_mut)
 
 Value::Value(NodeExtentManager& nm,
              const ValueBuilder& vb,
-             Ref<tree_cursor_t>& p_cursor)
-  : nm{nm}, vb{vb}, p_cursor{p_cursor} {}
+             Ref<tree_cursor_t>& p_cursor,
+             NodeIdentityIndex* node_index)
+  : nm{nm}, vb{vb}, p_cursor{p_cursor}, node_index{node_index} {}
 
 Value::~Value() {}
 
@@ -35,6 +36,12 @@ bool Value::is_tracked() const
 {
   assert(!p_cursor->is_end());
   return p_cursor->is_tracked();
+}
+
+ghobject_t Value::get_ghobj() const
+{
+  assert(is_tracked());
+  return p_cursor->get_key_view(vb.get_header_magic()).to_ghobj();
 }
 
 void Value::invalidate()

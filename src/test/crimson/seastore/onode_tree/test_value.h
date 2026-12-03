@@ -180,8 +180,9 @@ class TestValue final : public Value {
     const hobject_t &hobj,
     NodeExtentManager& nm,
     const ValueBuilder& vb,
-    Ref<tree_cursor_t>& p_cursor)
-    : Value(nm, vb, p_cursor) {}
+    Ref<tree_cursor_t>& p_cursor,
+    NodeIdentityIndex* node_index = nullptr)
+    : Value(nm, vb, p_cursor, node_index) {}
   ~TestValue() override = default;
 
   id_t get_id() const {

@@ -178,19 +178,43 @@ FLTreeOnodeManager::get_onode_ret FLTreeOnodeManager::get_onode(
       DEBUGT("no collection for {}", trans, cid);
       return crimson::ct_error::enoent::make();
     }
-    return tree_for(cid).find(
-      trans, hoid
-    ).si_then([&hoid, &trans, FNAME](auto cursor) -> get_onode_ret {
+    auto &tree = tree_for(cid);
+    auto try_remember = [this, &cid, &hoid](auto &cursor) {
+      if (!cursor.is_end()) {
+        remember_location(cid, hoid, cursor.value().get_leaf_laddr());
+      }
+    };
+    auto finish = [&hoid, &trans, FNAME, try_remember](auto cursor)
+        -> get_onode_ret {
       if (cursor.is_end()) {
         DEBUGT("no entry for {}", trans, hoid);
         return crimson::ct_error::enoent::make();
       }
+      try_remember(cursor);
       auto val = OnodeRef(new FLTreeOnode(hoid.hobj, cursor.value()));
       assert(val->get_clone_prefix());
-      return get_onode_iertr::make_ready_future<OnodeRef>(
-        val
-      );
-    });
+      return get_onode_iertr::make_ready_future<OnodeRef>(val);
+    };
+
+    if (location_cache.capacity() > 0) {
+      if (auto hint = location_cache.find({cid, hoid}); hint) {
+        return tree.find_by_leaf_hint(trans, hoid, *hint
+        ).si_then([this, &trans, &cid, &hoid, &tree, FNAME,
+                   finish = std::move(finish)](auto cursor) mutable
+                    -> get_onode_ret {
+          if (!cursor.is_end()) {
+            ++location_hint_hits;
+            TRACET("location hint hit for {}", trans, hoid);
+            return finish(std::move(cursor));
+          }
+          ++location_hint_misses;
+          forget_location(cid, hoid);
+          TRACET("location hint miss for {}, falling back", trans, hoid);
+          return tree.find(trans, hoid).si_then(std::move(finish));
+        });
+      }
+    }
+    return tree.find(trans, hoid).si_then(std::move(finish));
   });
 }
 
@@ -222,6 +246,7 @@ FLTreeOnodeManager::get_or_create_onode(
     OnodeTree::tree_value_config_t{sizeof(onode_layout_t)});
 
   auto flonode = new FLTreeOnode(hoid.hobj, cursor.value());
+  remember_location(cid, hoid, flonode->get_leaf_laddr());
   if (!created) {
     DEBUGT("onode exists for {}", trans, hoid);
     assert(flonode->get_clone_prefix());
@@ -299,6 +324,7 @@ FLTreeOnodeManager::erase_onode_ret FLTreeOnodeManager::erase_onode(
 {
   auto &flonode = static_cast<FLTreeOnode&>(*onode);
   assert(flonode.is_alive());
+  forget_location(cid, flonode.get_ghobj());
   flonode.mark_delete();
   return tree_for(cid).erase(trans, flonode);
 }
