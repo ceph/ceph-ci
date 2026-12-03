@@ -139,6 +139,7 @@ class TestAutoDeferredUpgrade(SubvolAutoUpgrade):
         self.assertEqual(status['status']['state'], 'pending')
         self.assert_not_upgraded(v1_subvol)
 
+        self.cancel_untracked_clone(v1_subvol)
         v1_subvol.rm('--force')
         self.wait_till_trash_is_empty()
 
@@ -167,6 +168,7 @@ class TestAutoDeferredUpgrade(SubvolAutoUpgrade):
         self.assert_not_upgraded(clone)
 
         self.config_set('mgr', 'mgr/volumes/pause_cloning', False)
+        self.fail_mgr()
         self.wait_for_clone(clone)
 
         # XXX: triggering auto-upgrade, cloning is over now

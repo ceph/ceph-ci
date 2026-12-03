@@ -139,6 +139,7 @@ class TestAutoDeferredUpgrade(SubvolAutoUpgrade):
         self.assertEqual(status['status']['state'], 'pending')
         self.assert_not_upgraded(v2_subvol)
 
+        self.cancel_untracked_clone(v2_subvol)
         v2_subvol.rm('--force')
         self.wait_till_trash_is_empty()
 

@@ -223,6 +223,34 @@ class SubvolAutoUpgrade(CephFSTestCase):
         src_meta.write(buf)
         m.write_file(src_meta_path, buf.getvalue(), sudo=True)
 
+    def cancel_untracked_clone(self, clone):
+        '''
+        Mark pending clone "clone" made by make_pending_clone() without
+        "track_id" as canceled, the way MGR does, so that it can be removed.
+        "clone cancel" can't do it since the clone isn't tracked.
+        '''
+        m = self.admin_mount
+        meta_path = clone.gen_meta_path().lstrip('/')
+        meta = m.read_file(meta_path, sudo=True)
+        self.assertIn('state = pending\n', meta)
+        meta = meta.replace('state = pending\n', 'state = canceled\n')
+        m.write_file(meta_path, meta, sudo=True)
+
+    def fail_mgr(self):
+        '''
+        Fail MGR over and wait till the volumes module is back. The cloner picks
+        up pending clones made by make_pending_clone() only when MGR starts,
+        just like those that pre-v3 MGR leaves behind across an upgrade.
+        '''
+        old_gid = self.mgr_cluster.get_active_gid()
+        self.mgr_cluster.mgr_fail()
+        self.wait_until_true(
+            lambda: self.mgr_cluster.get_active_gid() != old_gid, timeout=60)
+        self.wait_until_true(
+            lambda: self.run_ceph_cmd('fs volume ls',
+                                      check_status=False).exitstatus == 0,
+            timeout=60)
+
     def assert_not_upgraded(self, sv):
         '''
         Assert that pre-v3 subvol "sv" hasn't been auto-upgraded.
@@ -232,7 +260,7 @@ class SubvolAutoUpgrade(CephFSTestCase):
 
         m.run_shell(f'stat {sv.gen_mnt_path().lstrip("/")}', sudo=True)
         m.negtestcmd(args=f'stat {base_path}/roots', retval=1,
-                     errmsgs='No such file or directory')
+                     errmsgs='no such file or directory')
         meta = m.read_file(sv.gen_meta_path().lstrip('/'), sudo=True)
         self.assertIn(f'version = {sv.version}\n', meta)
 
