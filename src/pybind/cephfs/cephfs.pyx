@@ -548,7 +548,7 @@ class Utf8BytesWrapper:
         return self.data.decode(encoding, errors)
 
 
-def cstr(val, name, encoding=DEFAULT_ENCODING, opt=False) -> bytes:
+def cstr(val, name, encoding="utf-8", opt=False) -> bytes:
     """
     Create a byte string from a Python string
 
@@ -560,23 +560,15 @@ def cstr(val, name, encoding=DEFAULT_ENCODING, opt=False) -> bytes:
     """
     if opt and val is None:
         return None
-
-    val_type = type(val)
-
-    if val_type is bytes:
+    if isinstance(val, bytes):
         return val
-    elif val_type is str:
-        return val.encode(encoding)
-    elif val_type in (int, float, bool):
-        return str(val).encode(encoding)
-    elif val_type is Utf8BytesWrapper:
-        return val.data
-    elif hasattr(val, 'encode'):
-        return val.encode(encoding)
     else:
-        raise TypeError(f'Received invalid type for varible name = "{name}", '
-                        f'its value = {val}, val_type = {val_type}')
-
+        try:
+            v = val.encode(encoding)
+        except:
+            raise TypeError('%s must be encodeable as a bytearray' % name)
+        assert isinstance(v, bytes)
+        return v
 
 def cstr_list(list_str, name, encoding="utf-8"):
     return [cstr(s, name) for s in list_str]
