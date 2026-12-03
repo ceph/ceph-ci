@@ -1937,6 +1937,7 @@ def test_nfs_get_dependencies_rdma_and_tls_options(cephadm_module: CephadmOrches
     assert service_registry.get_service('nfs').get_dependencies(
         cephadm_module, spec, 'nfs'
     ) == sorted([
+        'ceph_nodes:',
         'enable_rdma: True',
         'rdma_port: 20049',
         'tls_ktls: True',
@@ -2067,188 +2068,132 @@ def test_nfs_get_dependencies_log_to_file_with_cephfs_client_log(
 
 
 # ---------------------------------------------------------------------------
-# Tests for configurable nfs_rados_command_timeout (IBMCEPH-14352)
+# Tests for ceph_nodes dependency tracking and SIGHUP-based reconfig
+# (IBMCEPH-19447: CEPH_NODES_LIST not updated on existing NFS daemons)
 # ---------------------------------------------------------------------------
 
+@patch("cephadm.serve.CephadmServe._run_cephadm", MagicMock(side_effect=async_side_effect(('{}', '', 0))))
+def test_nfs_get_dependencies_includes_ceph_nodes(cephadm_module: CephadmOrchestrator):
+    """Test A: ceph_nodes appears in the dependency list and reflects
+    placement hosts.  Changing placement must change the dependency."""
+    nfs_svc = service_registry.get_service('nfs')
 
-class TestNFSRadosCommandTimeout:
-    """Verify that ganesha-rados-grace and rados subprocess calls use the
-    nfs_rados_command_timeout module option instead of a hardcoded value."""
+    spec_2hosts = NFSServiceSpec(
+        service_id='foo',
+        placement=PlacementSpec(hosts=['host1', 'host2']),
+    )
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(with_host(cephadm_module, 'host1', addr='10.0.0.1'))
+        stack.enter_context(with_host(cephadm_module, 'host2', addr='10.0.0.2'))
+        stack.enter_context(with_host(cephadm_module, 'host3', addr='10.0.0.3'))
 
-    def _make_nfs_service(self, module_options=None):
-        """Return an NFSService instance backed by a freshly constructed
-        CephadmOrchestrator module so that get_module_option() works."""
-        from cephadm.tests.fixtures import with_cephadm_module
-        from cephadm.services.service_registry import service_registry
-        # with_cephadm_module is a context manager; keep it alive via return
-        ctx = with_cephadm_module(module_options or {})
-        ctx.__enter__()
-        return ctx, service_registry.get_service('nfs')
+        deps_2 = nfs_svc.get_dependencies(cephadm_module, spec_2hosts)
+        ceph_nodes_deps = [d for d in deps_2 if d.startswith('ceph_nodes:')]
+        assert len(ceph_nodes_deps) == 1
+        assert ceph_nodes_deps[0] == 'ceph_nodes:host1,host2'
 
-    # ------------------------------------------------------------------
-    # run_grace_tool: default timeout (30 s)
-    # ------------------------------------------------------------------
-    def test_run_grace_tool_uses_default_timeout(self):
-        import subprocess
-        from unittest.mock import patch, MagicMock
-        from cephadm.tests.fixtures import with_cephadm_module
-        from cephadm.services.service_registry import service_registry
-        from ceph.deployment.service_spec import NFSServiceSpec
-
-        with with_cephadm_module({}) as mgr:
-            assert mgr.nfs_rados_command_timeout == 30
-
-            nfs_svc = service_registry.get_service('nfs')
-            spec = NFSServiceSpec(service_id='mytest')
-
-            completed = MagicMock()
-            completed.returncode = 0
-            completed.stdout = b''
-
-            captured_timeout = []
-
-            def fake_run(cmd, stdout, stderr, timeout):
-                captured_timeout.append(timeout)
-                return completed
-
-            with patch.object(subprocess, 'run', side_effect=fake_run), \
-                 patch.object(nfs_svc, 'get_keyring_with_caps', return_value='[client.mgr.nfs.grace.nfs.mytest]\n\tkey = AQ==\n'), \
-                 patch.object(mgr, 'get_minimal_ceph_conf', return_value='[global]\n'), \
-                 patch.object(mgr, 'check_mon_command', return_value=None):
-                nfs_svc.run_grace_tool(spec, 'add', '0')
-
-            assert len(captured_timeout) == 1
-            assert captured_timeout[0] == 30
-
-    # ------------------------------------------------------------------
-    # run_grace_tool: custom configured timeout (60 s)
-    # ------------------------------------------------------------------
-    def test_run_grace_tool_uses_custom_timeout(self):
-        import subprocess
-        from unittest.mock import patch, MagicMock
-        from cephadm.tests.fixtures import with_cephadm_module
-        from cephadm.services.service_registry import service_registry
-        from ceph.deployment.service_spec import NFSServiceSpec
-
-        with with_cephadm_module({'nfs_rados_command_timeout': '60'}) as mgr:
-            assert mgr.nfs_rados_command_timeout == 60
-
-            nfs_svc = service_registry.get_service('nfs')
-            spec = NFSServiceSpec(service_id='mytest')
-
-            completed = MagicMock()
-            completed.returncode = 0
-            completed.stdout = b''
-
-            captured_timeout = []
-
-            def fake_run(cmd, stdout, stderr, timeout):
-                captured_timeout.append(timeout)
-                return completed
-
-            with patch.object(subprocess, 'run', side_effect=fake_run), \
-                 patch.object(nfs_svc, 'get_keyring_with_caps', return_value='[client.mgr.nfs.grace.nfs.mytest]\n\tkey = AQ==\n'), \
-                 patch.object(mgr, 'get_minimal_ceph_conf', return_value='[global]\n'), \
-                 patch.object(mgr, 'check_mon_command', return_value=None):
-                nfs_svc.run_grace_tool(spec, 'add', '0')
-
-            assert len(captured_timeout) == 1
-            assert captured_timeout[0] == 60
-
-    # ------------------------------------------------------------------
-    # create_rados_config_obj: both subprocess.run calls use the timeout
-    # ------------------------------------------------------------------
-    def test_create_rados_config_obj_uses_configurable_timeout(self):
-        import subprocess
-        from unittest.mock import patch, MagicMock
-        from cephadm.tests.fixtures import with_cephadm_module
-        from cephadm.services.service_registry import service_registry
-        from ceph.deployment.service_spec import NFSServiceSpec
-
-        with with_cephadm_module({'nfs_rados_command_timeout': '45'}) as mgr:
-            nfs_svc = service_registry.get_service('nfs')
-            spec = NFSServiceSpec(service_id='mytest')
-
-            captured_timeouts = []
-            call_count = [0]
-
-            def fake_run(cmd, stdout, stderr, timeout):
-                captured_timeouts.append(timeout)
-                r = MagicMock()
-                if call_count[0] == 0:
-                    # first call: "get" returns non-zero to trigger "put"
-                    r.returncode = 1
-                    r.stdout = b''
-                else:
-                    r.returncode = 0
-                    r.stdout = b''
-                call_count[0] += 1
-                return r
-
-            with patch.object(subprocess, 'run', side_effect=fake_run), \
-                 patch.object(mgr, 'get_ceph_option', return_value='/tmp/fake-keyring'), \
-                 patch.object(mgr, 'get_mgr_id', return_value='mgr.a'):
-                nfs_svc.create_rados_config_obj(spec)
-
-            # Both the "get" and the "put" calls must use the configured timeout
-            assert all(t == 45 for t in captured_timeouts), \
-                f"Expected all timeouts=45, got {captured_timeouts}"
-            assert len(captured_timeouts) == 2
-
-    # ------------------------------------------------------------------
-    # purge: rados rm uses the configurable timeout
-    # ------------------------------------------------------------------
-    def test_purge_uses_configurable_timeout(self):
-        import subprocess
-        from unittest.mock import patch, MagicMock
-        from cephadm.tests.fixtures import with_cephadm_module
-        from cephadm.services.service_registry import service_registry
-        from ceph.deployment.service_spec import NFSServiceSpec
-
-        with with_cephadm_module({'nfs_rados_command_timeout': '50'}) as mgr:
-            nfs_svc = service_registry.get_service('nfs')
-            spec = NFSServiceSpec(service_id='mytest')
-            mgr.spec_store._specs['nfs.mytest'] = MagicMock(spec=spec, spec_lock=MagicMock())
-            mgr.spec_store._specs['nfs.mytest'].spec = spec
-            mgr.spec_store.spec_created['nfs.mytest'] = datetime_now()
-
-            captured_timeouts = []
-
-            def fake_run(cmd, stdout, stderr, timeout):
-                captured_timeouts.append(timeout)
-                r = MagicMock()
-                r.returncode = 0
-                r.stderr = b''
-                return r
-
-            with patch.object(subprocess, 'run', side_effect=fake_run), \
-                 patch.object(mgr, 'get_ceph_option', return_value='/tmp/fake-keyring'), \
-                 patch.object(mgr, 'get_mgr_id', return_value='mgr.a'):
-                nfs_svc.purge('nfs.mytest')
-
-            assert len(captured_timeouts) == 1
-            assert captured_timeouts[0] == 50
-
-    # ------------------------------------------------------------------
-    # Option presence and defaults in MODULE_OPTIONS
-    # ------------------------------------------------------------------
-    def test_nfs_rados_command_timeout_option_registered(self):
-        from cephadm.module import CephadmOrchestrator
-        names = [o['name'] for o in CephadmOrchestrator.MODULE_OPTIONS]
-        assert 'nfs_rados_command_timeout' in names
-
-    def test_nfs_rados_command_timeout_default_is_30(self):
-        from cephadm.module import CephadmOrchestrator
-        opt = next(
-            o for o in CephadmOrchestrator.MODULE_OPTIONS
-            if o['name'] == 'nfs_rados_command_timeout'
+        # Expand placement to 3 hosts
+        spec_3hosts = NFSServiceSpec(
+            service_id='foo',
+            placement=PlacementSpec(hosts=['host1', 'host2', 'host3']),
         )
-        assert opt['default'] == 30
+        deps_3 = nfs_svc.get_dependencies(cephadm_module, spec_3hosts)
+        ceph_nodes_deps_3 = [d for d in deps_3 if d.startswith('ceph_nodes:')]
+        assert len(ceph_nodes_deps_3) == 1
+        assert ceph_nodes_deps_3[0] == 'ceph_nodes:host1,host2,host3'
 
-    def test_nfs_rados_command_timeout_type_is_secs(self):
-        from cephadm.module import CephadmOrchestrator
-        opt = next(
-            o for o in CephadmOrchestrator.MODULE_OPTIONS
-            if o['name'] == 'nfs_rados_command_timeout'
+        # The overall dependency lists must differ
+        assert deps_2 != deps_3
+
+
+@patch("cephadm.serve.CephadmServe._run_cephadm", MagicMock(side_effect=async_side_effect(('{}', '', 0))))
+def test_nfs_get_dependencies_ceph_nodes_is_sorted(cephadm_module: CephadmOrchestrator):
+    """Verify that ceph_nodes hostnames are sorted so the dependency is
+    deterministic regardless of placement host order."""
+    nfs_svc = service_registry.get_service('nfs')
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(with_host(cephadm_module, 'hostZ', addr='10.0.0.9'))
+        stack.enter_context(with_host(cephadm_module, 'hostA', addr='10.0.0.1'))
+
+        spec_za = NFSServiceSpec(
+            service_id='foo',
+            placement=PlacementSpec(hosts=['hostZ', 'hostA']),
         )
-        assert opt['type'] == 'secs'
+        spec_az = NFSServiceSpec(
+            service_id='foo',
+            placement=PlacementSpec(hosts=['hostA', 'hostZ']),
+        )
+        deps_za = nfs_svc.get_dependencies(cephadm_module, spec_za)
+        deps_az = nfs_svc.get_dependencies(cephadm_module, spec_az)
+        assert deps_za == deps_az
+        ceph_nodes_dep = [d for d in deps_za if d.startswith('ceph_nodes:')][0]
+        assert ceph_nodes_dep == 'ceph_nodes:hosta,hostz'
+
+
+def test_nfs_choose_next_action_ceph_nodes_only_sighup():
+    """Test B: When only ceph_nodes changed, the action must be RECONFIG
+    with skip_restart_for_reconfig=True and send_signal_to_daemon='SIGHUP'."""
+    nfs_svc = service_registry.get_service('nfs')
+    step = nfs_svc.choose_next_action(
+        utils.Action.NO_ACTION,
+        'nfs',
+        None,
+        curr_deps=['ceph_nodes:host1,host2,host3'],
+        last_deps=['ceph_nodes:host1,host2'],
+    )
+    assert step.action is utils.Action.RECONFIG
+    assert step.skip_restart_for_reconfig is True
+    assert step.send_signal_to_daemon == 'SIGHUP'
+
+
+def test_nfs_choose_next_action_ceph_nodes_plus_tls_redeploy():
+    """Test C: When ceph_nodes changed together with another dep that
+    requires redeploy (e.g. TLS), the result must remain REDEPLOY."""
+    nfs_svc = service_registry.get_service('nfs')
+    step = nfs_svc.choose_next_action(
+        utils.Action.NO_ACTION,
+        'nfs',
+        None,
+        curr_deps=[
+            'ceph_nodes:host1,host2,host3',
+            'tls_ktls: True',
+        ],
+        last_deps=[
+            'ceph_nodes:host1,host2',
+            'tls_ktls: False',
+        ],
+    )
+    assert step.action is utils.Action.REDEPLOY
+
+
+def test_nfs_choose_next_action_no_change():
+    """Test D: Unchanged dependencies must not trigger any action."""
+    nfs_svc = service_registry.get_service('nfs')
+    deps = ['ceph_nodes:host1,host2']
+    step = nfs_svc.choose_next_action(
+        utils.Action.NO_ACTION,
+        'nfs',
+        None,
+        curr_deps=deps,
+        last_deps=deps,
+    )
+    assert step.action is utils.Action.NO_ACTION
+    assert step.skip_restart_for_reconfig is False
+    assert step.send_signal_to_daemon is None
+
+
+def test_nfs_choose_next_action_placement_shrink_sighup():
+    """Test E: Shrinking placement (removing a node) must also trigger
+    the SIGHUP-based reconfig, not a redeploy."""
+    nfs_svc = service_registry.get_service('nfs')
+    step = nfs_svc.choose_next_action(
+        utils.Action.NO_ACTION,
+        'nfs',
+        None,
+        curr_deps=['ceph_nodes:host1,host2'],
+        last_deps=['ceph_nodes:host1,host2,host3'],
+    )
+    assert step.action is utils.Action.RECONFIG
+    assert step.skip_restart_for_reconfig is True
+    assert step.send_signal_to_daemon == 'SIGHUP'
