@@ -1079,9 +1079,11 @@ class SubvolOrch:
             f'(v2 dir, roots dir present?: {out.split()})'
         )
 
-    def assert_pre_v3(self, sv):
+    def assert_pre_v3(self, sv, attrs=True):
         """
         The subvolume is still v1/v2 and subvolume commands on it work as usual.
+        Its attributes are checked against those it was created with, unless
+        attrs is False (e.g., for a clone, which gets those of its source).
         """
         path = sv.getpath()
         assert path == f'/{sv.rel_data_path}', f'{sv}: getpath returned {path}'
@@ -1089,7 +1091,8 @@ class SubvolOrch:
         assert info['path'] == f'/{sv.rel_data_path}', f'{sv}: info = {info}'
         self.assert_snaps(sv)
         self.assert_pre_v3_layout(sv)
-        self.assert_attrs(sv, sv.rel_data_path)
+        if attrs:
+            self.assert_attrs(sv, sv.rel_data_path)
 
     def assert_attrs(self, sv, path):
         """
@@ -1653,7 +1656,8 @@ def verify_after_mgr_upgrade(ctx, config):
         assert not sv.exists(), f'purged subvolume {sv} still exists'
 
     def verify(c):
-        p.assert_pre_v3(c)
+        # attributes are checked against the source's by wait_for_clones()
+        p.assert_pre_v3(c, attrs=False)
         return c.rel_data_path
 
     p.wait_for_clones(verify)
