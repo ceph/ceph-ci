@@ -522,7 +522,7 @@ options:
     to true will have the recorded digest updated in that case, too, which
     allows the object to be recovered onto the other OSDs. If false, the
     object is left as inconsistent.
-  default: false
+  default: true
   see_also:
   - osd_scrub_auto_repair
   with_legacy: false
