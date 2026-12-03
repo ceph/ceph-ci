@@ -451,7 +451,7 @@ def task(ctx, config):
                     if config.get('fast_read', False):
                         manager.raw_cluster_cmd(
                             'osd', 'pool', 'set', pool, 'fast_read', 'true')
-                    if pct_update_delay:
+                    if pct_update_delay and not config.get('ec_pool', False):
                         manager.raw_cluster_cmd(
                             'osd', 'pool', 'set', pool,
                             'pct_update_delay', str(pct_update_delay))
