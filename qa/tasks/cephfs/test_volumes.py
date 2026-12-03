@@ -11340,9 +11340,15 @@ class TestMisc(TestVolumesHelper):
 
         self._fs_cmd("subvolume", "snapshot", "create", self.volname, subvolume, snapshot)
 
+        # reset both options at the end, else following tests in the job
+        # inherit a 60s clone delay.
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', 60)
+        self.addCleanup(self.config_rm, 'mgr',
+                        'mgr/volumes/snapshot_clone_delay')
 
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_no_wait', False)
+        self.addCleanup(self.config_rm, 'mgr',
+                        'mgr/volumes/snapshot_clone_no_wait')
 
         self._fs_cmd("subvolume", "snapshot", "clone", self.volname, subvolume, snapshot, clone)
 
