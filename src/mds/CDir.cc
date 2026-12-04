@@ -2823,9 +2823,12 @@ void CDir::_commit(version_t want, int op_prio)
 void CDir::_committed(int r, version_t v)
 {
   if (r < 0) {
-    // the directory could be partly purged during MDS failover
-    if (r == -ENOENT && committed_version == 0 &&
-	!inode->is_base() && get_parent_dir()->inode->is_stray()) {
+    // The purge queue removes the objects of a directory that is in a stray
+    // directory. It can run an item that the previous MDS queued while this
+    // MDS has the directory in its cache, before the first commit of the
+    // dirfrag or after it.
+    if (r == -ENOENT &&
+        !inode->is_base() && get_parent_dir()->inode->is_stray()) {
       r = 0;
       if (inode->snaprealm)
 	inode->state_set(CInode::STATE_MISSINGOBJS);
