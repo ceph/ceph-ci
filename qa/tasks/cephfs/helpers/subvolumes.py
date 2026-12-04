@@ -5,6 +5,8 @@ from dataclasses import dataclass, field, replace
 from logging import getLogger
 from textwrap import dedent
 from errno import ENOENT
+from configparser import ConfigParser
+from io import StringIO
 from os.path import join, basename, dirname
 from struct import pack
 from typing import Dict, Optional, Tuple
@@ -208,9 +210,18 @@ class SubvolAutoUpgrade(CephFSTestCase):
                     sudo=True)
 
         src_meta_path = src.gen_meta_path().lstrip('/')
-        src_meta = m.read_file(src_meta_path, sudo=True)
-        src_meta += f'\n[clone snaps]\n{track_id} = {snap_name}\n'
-        m.write_file(src_meta_path, src_meta, sudo=True)
+        # parse and write back with ConfigParser, like MGR's MetadataManager
+        # does, so that a second pending clone of "src" is added to the
+        # existing "clone snaps" section instead of a duplicate section that
+        # MGR can't parse.
+        src_meta = ConfigParser()
+        src_meta.read_string(m.read_file(src_meta_path, sudo=True))
+        if not src_meta.has_section('clone snaps'):
+            src_meta.add_section('clone snaps')
+        src_meta.set('clone snaps', track_id, snap_name)
+        buf = StringIO()
+        src_meta.write(buf)
+        m.write_file(src_meta_path, buf.getvalue(), sudo=True)
 
     def assert_not_upgraded(self, sv):
         '''
@@ -1181,7 +1192,7 @@ class SubvolV1Helper(V1V2Base):
 
         snap_path = self.gen_snap_path(snap_name).lstrip('/')
         self.mount.run_shell(f'mkdir {snap_path}', sudo=True)
-        self.mount.run_shell(f'stat ./{snap_path}')
+        self.mount.run_shell(f'stat ./{snap_path}', sudo=True)
 
         self.snap_names.append(snap_name)
         return snap_name
@@ -1275,7 +1286,7 @@ class SubvolV2Helper(V1V2Base):
 
         snap_path = self.gen_snap_path(snap_name).lstrip('/')
         self.mount.run_shell(f'mkdir {snap_path}', sudo=True)
-        self.mount.run_shell(f'stat ./{snap_path}')
+        self.mount.run_shell(f'stat ./{snap_path}', sudo=True)
 
         self.snap_names.append(snap_name)
         return snap_name

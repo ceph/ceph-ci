@@ -21,8 +21,7 @@ from ..snapshot_util import mksnap, rmsnap
 from ..template import SubvolumeOpType
 from ...utils import gen_uuid, verify_uuid, safe_join, to_utf8b, to_str
 from ...fs_util import (listdir, path_exists, listsnaps, has_snaps,
-                        is_inherited_snap, statx, get_all_xattrs,
-                        set_all_xattrs)
+                        is_inherited_snap)
 from ...exception import (VolumeException, MetadataMgrException, OpSmException,
                           IndexException, SubvolAutoUpgradeDeferred,
                           InvalidUuidError, V2UpgradeError, V1UpgradeError,
@@ -65,15 +64,6 @@ class SubvolHelper:
 
     def rmsnap(self, snap_path):
         return rmsnap(self.fs, snap_path)
-
-    def statx(self, path, fields=None):
-        return statx(self.fs, path, fields)
-
-    def get_all_xattrs(self, path):
-        return get_all_xattrs(self.fs, path)
-
-    def set_all_xattrs(self, path, xattrs):
-        return set_all_xattrs(self.fs, path, xattrs)
 
 
 class V1V2Base(SubvolHelper):
@@ -1722,16 +1712,8 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             # v2 UUID dir is absent if previous attempt of auto-upgrade has
             # renamed it already.
             if self.path_exists(v2_uuid_path):
-                uid, gid, mode = self.statx(v2_uuid_path, ('uid', 'gid',
-                                                           'mode'))
-                sv_xattrs = self.get_all_xattrs(v2_uuid_path)
                 self.fs.mkdirs(self.gen_incar_path(), 0o755)
                 self.fs.rename(v2_uuid_path, self.gen_mnt_path())
-
-                self.fs.chmod(self.gen_mnt_path(), mode)
-                self.fs.chown(self.gen_mnt_path(), uid, gid)
-                if sv_xattrs:
-                    self.set_all_xattrs(self.gen_mnt_path(), sv_xattrs)
 
             # retained v2 subvol has no UUID dir, v3 needs an incar that is
             # retained to represent it.
@@ -1848,16 +1830,8 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             # v1 UUID dir is absent if previous attempt of auto-upgrade has
             # renamed it already.
             if self.path_exists(v1_uuid_path):
-                uid, gid, mode = self.statx(v1_uuid_path, ('uid', 'gid',
-                                                           'mode'))
-                sv_xattrs = self.get_all_xattrs(v1_uuid_path)
                 self.fs.mkdirs(self.gen_incar_path(), 0o755)
                 self.fs.rename(v1_uuid_path, self.gen_mnt_path())
-
-                self.fs.chmod(self.gen_mnt_path(), mode)
-                self.fs.chown(self.gen_mnt_path(), uid, gid)
-                if sv_xattrs:
-                    self.set_all_xattrs(self.gen_mnt_path(), sv_xattrs)
 
             self.mark_subvolume()
             self.fs.setxattr(self.gen_mnt_path(), 'ceph.dir.subvolume', '0', 0)
