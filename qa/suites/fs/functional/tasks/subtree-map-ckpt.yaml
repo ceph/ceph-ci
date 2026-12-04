@@ -1,0 +1,17 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - Replacing daemon mds
+      - MDS_TRIM
+      - behind on trimming
+      - replayed ESubtreeMap
+      - failed to load the subtree map checkpoint
+      - subtree map checkpoint shard
+      # test_data_scan loses a directory object, and the scrub repair
+      # after the rebuild reports its backtrace
+      - bad backtrace on directory inode
+tasks:
+- cephfs_test_runner:
+    fail_on_skip: false
+    modules:
+      - tasks.cephfs.test_subtree_map_ckpt
