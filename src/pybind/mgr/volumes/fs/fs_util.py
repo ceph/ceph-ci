@@ -7,7 +7,6 @@ from ceph.deployment.service_spec import ServiceSpec, PlacementSpec
 import cephfs
 import orchestrator
 
-from .utils import to_str
 from .exception import VolumeException
 
 log = logging.getLogger(__name__)
@@ -235,41 +234,6 @@ def get_ancestor_xattr(fs, path, attr):
             raise VolumeException(-e.args[0], e.args[1])
         else:
             return get_ancestor_xattr(fs, os.path.split(path)[0], attr)
-
-
-def get_all_xattrs(fs, path):
-    '''
-    Get/return all xattrs present on the given path.
-
-    :returns: dict of xattr key and values
-    '''
-    _, keys = fs.listxattr(path)
-    if not keys:
-        return
-    keys = to_str(keys)
-    keys = keys.split('\x00')
-
-    sv_xattrs = {}
-    for xattr in keys:
-        if not xattr:
-            continue
-        val = fs.getxattr(path, xattr)
-        if val:
-            sv_xattrs[xattr] = val
-
-    return sv_xattrs
-
-
-def set_all_xattrs(fs, path, path_xattrs):
-    '''
-    Set all passed xattrs on the given path
-
-    :param xattrs: dict of xattr key and values
-    '''
-    for xattr, val in path_xattrs.items():
-        if not val:
-            continue
-        fs.setxattr(path, xattr, val)
 
 
 def create_base_dir(fs, path, mode):

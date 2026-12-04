@@ -877,6 +877,14 @@ class CephFSMountBase(object):
         kwargs.setdefault('stdout', StringIO())
         kwargs.setdefault('stderr', StringIO())
         kwargs.setdefault('timeout', 300)
+        # remote.run() doesn't accept "sudo", prefix the command with it
+        # instead, like run_shell_payload() does.
+        if kwargs.pop('sudo', False):
+            if isinstance(args, str):
+                args = f'sudo {args}'
+            else:
+                args = ['sudo'] + list(args)
+            kwargs['omit_sudo'] = False
 
         return self.client_remote.run(args=args, **kwargs)
 

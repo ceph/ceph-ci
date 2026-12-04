@@ -30,7 +30,7 @@ class VolumesError(Exception):
         if self.errno > 0:
             self.errno = -self.errno
 
-        log.info(self)
+        log.debug(self)
 
         # to be logged when an exceptions is left unhandled beyond bounds of
         # volumes plugin
@@ -150,7 +150,7 @@ class ClusterError(Exception):
         self._result_code = result_code
         self._result_str = result_str
 
-        log.info(self)
+        log.debug(self)
 
     def __str__(self):
         return (f'{self.__class__.__name__}: {self._result_code} '
