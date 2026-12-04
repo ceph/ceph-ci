@@ -56,7 +56,7 @@ struct ObjectPosition {
   static std::vector<ObjectPosition> generate_test_instances();
 };
 
-typedef std::list<ObjectPosition> ObjectPositions;
+using ObjectPositions = std::vector<ObjectPosition>;
 
 struct ObjectSetPosition {
   // stored in most-recent -> least recent committed entry order
