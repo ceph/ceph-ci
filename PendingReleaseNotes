@@ -83,6 +83,12 @@
   ``<account-id>:<topic>``, and ``:<topic>`` for a topic with neither. Run
   ``radosgw-admin metadata list topic`` to list the keys.
 
+* RGW: A persistent topic stored with a shard count of 0 is now read with one
+  shard. If its queue is missing, requests that notify the topic fail. To
+  create the queue, set a ``push-endpoint`` if the topic has none. Otherwise
+  write the topic's metadata again with ``radosgw-admin metadata get`` and
+  ``metadata put``.
+
 * RADOS: Erasure-coded (FastEC) and replicated pools can be stretched over two
   zones, one pool at a time, with ``ceph osd pool create --num_zones 2`` or
   ``ceph osd pool set <pool> num_zones 2``. See "Upgrading from Earlier
