@@ -2819,6 +2819,35 @@ class TestSubvolumes(TestVolumesHelper):
         # verify trash dir is clean
         self._wait_for_trash_empty()
 
+    def test_subvolume_create_idempotence_failure_keeps_data(self):
+        """
+        Test that a failed idempotent create of an existing subvolume leaves
+        the subvolume and its data in place.
+        """
+        subvolume = self._gen_subvol_name()
+        num_files = 4
+        self._fs_cmd("subvolume", "create", self.volname, subvolume,
+                     "--normalization", "nfd")
+        subvol_path = self._get_subvolume_path(self.volname, subvolume)
+        self._do_subvolume_io(subvolume, number_of_files=num_files)
+
+        # charmap can't be set on a non-empty dir, so this must fail
+        try:
+            self._fs_cmd("subvolume", "create", self.volname, subvolume,
+                         "--normalization", "nfd")
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.ENOTEMPTY)
+        else:
+            self.fail('expected idempotent create of non-empty subvol with '
+                      '"--normalization" to fail')
+
+        self.assertEqual(self._get_subvolume_path(self.volname, subvolume),
+                         subvol_path)
+        self.assertEqual(len(self.mount_a.ls(subvol_path)), num_files)
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+        self._wait_for_trash_empty()
+
     def test_subvolume_create_idempotence_resize(self):
         # create subvolume
         subvolume = self._gen_subvol_name()
