@@ -560,9 +560,14 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             (f'self.meta_file_name = {self.meta_file_name} '
              f'self.meta_path = {self.meta_path}')
 
-        if self.path_exists(self.meta_symlink_path, follow_symlink=False):
-            self.fs.unlink(self.meta_symlink_path)
-        self.fs.symlink(self.meta_file_name, self.meta_symlink_path[1:])
+        # make new link under temp name and rename it over old one, rename
+        # being atomic there's no window (e.g. mgr failover) in which ".meta"
+        # is missing and subvol looks like a legacy one.
+        tmp_path = safe_join(self.base_path, f'{META_FILE_NAME}.tmp')
+        if self.path_exists(tmp_path, follow_symlink=False):
+            self.fs.unlink(tmp_path)
+        self.fs.symlink(self.meta_file_name, tmp_path[1:])
+        self.fs.rename(tmp_path, self.meta_symlink_path)
 
         if old_uuid:
             log.debug(f'subvol {self.name}: meta link updated successfully')
