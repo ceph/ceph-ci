@@ -76,16 +76,6 @@ class MetadataManager(object):
         self.config_path = config_path
         self.config = configparser.ConfigParser()
 
-    def __str__(self):
-        rv = ''
-        for sec in self.config.sections():
-            rv += f'[{sec}]\n'
-            for opt, val in self.config.items(sec):
-                rv += f'{opt} = {val}\n'
-            rv += '\n'
-
-        return f'meta path = {self.config_path}. meta content - {rv}'
-
     def refresh(self):
         fd = None
         try:

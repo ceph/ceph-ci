@@ -414,7 +414,6 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
     @property
     def auth_md(self):
         if not self._auth_md:
-            log.debug(f'meta of subvol {self.name}, self.md = {self.md}')
             self._auth_md = AuthMetadataManager(self.fs)
         return self._auth_md
 
