@@ -236,21 +236,6 @@ class SubvolAutoUpgrade(CephFSTestCase):
         meta = meta.replace('state = pending\n', 'state = canceled\n')
         m.write_file(meta_path, meta, sudo=True)
 
-    def fail_mgr(self):
-        '''
-        Fail MGR over and wait till the volumes module is back. The cloner picks
-        up pending clones made by make_pending_clone() only when MGR starts,
-        just like those that pre-v3 MGR leaves behind across an upgrade.
-        '''
-        old_gid = self.mgr_cluster.get_active_gid()
-        self.mgr_cluster.mgr_fail()
-        self.wait_until_true(
-            lambda: self.mgr_cluster.get_active_gid() != old_gid, timeout=60)
-        self.wait_until_true(
-            lambda: self.run_ceph_cmd('fs volume ls',
-                                      check_status=False).exitstatus == 0,
-            timeout=60)
-
     def assert_not_upgraded(self, sv):
         '''
         Assert that pre-v3 subvol "sv" hasn't been auto-upgraded.

@@ -116,6 +116,9 @@ class TestAutoDeferredUpgrade(SubvolAutoUpgrade):
         self.config_set('mgr', 'mgr/volumes/pause_cloning', True)
 
     def tearDown(self):
+        # stop periodic rescans before super().tearDown() deletes the FS,
+        # else an async job can get stuck on the deleted FS.
+        self.config_set('mgr', 'mgr/volumes/periodic_async_work', False)
         self.config_set('mgr', 'mgr/volumes/pause_cloning', False)
         super().tearDown()
 
@@ -167,8 +170,11 @@ class TestAutoDeferredUpgrade(SubvolAutoUpgrade):
         self.assert_not_upgraded(src)
         self.assert_not_upgraded(clone)
 
+        # the cloner looks for clones on a volume only after MGR starts or a
+        # "snapshot clone" is run on it, none of which happens for a hand-made
+        # clone. make it check all volumes periodically to find it.
+        self.config_set('mgr', 'mgr/volumes/periodic_async_work', True)
         self.config_set('mgr', 'mgr/volumes/pause_cloning', False)
-        self.fail_mgr()
         self.wait_for_clone(clone)
 
         # XXX: triggering auto-upgrade, cloning is over now
