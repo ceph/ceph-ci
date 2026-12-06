@@ -123,7 +123,12 @@ class TestNthIncar(CephFSTestCase):
         sv.verify_snap_ls_for_all_incars()
         sv.verify_snap_getpath_for_all_incars()
 
+        # removing last snap of retained incar must remove its dir and meta
+        # file too, else they would be left behind in subvol base dir.
+        old_uuid = sv.incars[0].uuid
         sv.snap_rm(sv.incars[0].snap_names[0])
+        for path in (sv.gen_incar_path(old_uuid), sv.gen_meta_path(old_uuid)):
+            self.mount_a.negtestcmd(f'ls -d ./{path}', retval=ENOENT)
         sv.snap_rm(sv.incars[0].snap_names[0])
         self.mount_a.run_shell(f'ls ./{sv.gen_base_path()}')
         sv.rm()
