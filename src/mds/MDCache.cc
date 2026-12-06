@@ -13092,7 +13092,29 @@ void MDCache::handle_fragment_notify(const cref_t<MMDSFragmentNotify> &notify)
 
     mds->queue_waiters(waiters);
   } else {
-    ceph_abort();
+    // This rank trimmed the dirfrag and its inode, and the expire for the
+    // dirfrag had not reached the sender when it fragmented. That happens
+    // when another rank is auth for the inode: it got the expire for the
+    // inode, and no longer waited for this rank on the dirfragtree lock.
+    // The sender drops the expire for a dirfrag that it has fragmented,
+    // and it has made this rank a replica of the resulting dirfrags.
+    // Expire those.
+    auto expire = make_message<MCacheExpire>(mds->get_nodeid());
+    auto p = notify->basebl.cbegin();
+    while (!p.end()) {
+      dirfrag_t df;
+      __u32 nonce;
+      DECODE_START(1, p);
+      decode(df, p);
+      decode(nonce, p);
+      DECODE_FINISH(p);
+      dout(7) << __func__ << " don't have inode " << notify->get_ino()
+              << ", expiring dirfrag " << df << " nonce " << nonce << dendl;
+      expire->add_dir(df, df, nonce);
+    }
+    if (!expire->realms.empty()) {
+      mds->send_message_mds(expire, from);
+    }
   }
 
   if (notify->is_ack_wanted()) {
