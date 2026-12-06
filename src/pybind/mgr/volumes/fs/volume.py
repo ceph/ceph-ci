@@ -57,16 +57,8 @@ def name_to_json(names):
     convert the list of names to json
     """
     namedict = []
-    for i, n in enumerate(names):
-        if type(n) is bytes:
-            n = n.decode('utf-8')
-        elif type(n) is cephfs.Utf8BytesWrapper:
-            n = str(n)
-        else:
-            raise TypeError('"n" should be of type bytes or Utf8Bytes. '
-                            f'n = {n} type(n) = {type(n)}')
-
-        namedict.append({'name': n})
+    for i in range(len(names)):
+        namedict.append({'name': names[i].decode('utf-8')})
     return json.dumps(namedict, indent=4, sort_keys=True)
 
 

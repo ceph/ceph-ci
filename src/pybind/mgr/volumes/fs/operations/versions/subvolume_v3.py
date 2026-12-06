@@ -19,7 +19,7 @@ from ..rankevicter import RankEvicter
 from ..volume import get_mds_map
 from ..snapshot_util import mksnap, rmsnap
 from ..template import SubvolumeOpType
-from ...utils import gen_uuid, verify_uuid, safe_join, to_utf8b, to_str
+from ...utils import gen_uuid, verify_uuid, safe_join, to_bytes, to_str
 from ...fs_util import (listdir, path_exists, listsnaps, has_snaps,
                         is_inherited_snap)
 from ...exception import (VolumeException, MetadataMgrException, OpSmException,
@@ -31,11 +31,11 @@ from ...exception import (VolumeException, MetadataMgrException, OpSmException,
 log = getLogger(__name__)
 
 
-META_FILE_NAME: Final = to_utf8b('.meta')
+META_FILE_NAME: Final = '.meta'
 # incar = incarnation
-INCAR_BASE_DIR: Final = to_utf8b('roots')
-RETAINED_DIR: Final = to_utf8b('.retained')
-MNT_DIR: Final = to_utf8b('mnt')
+INCAR_BASE_DIR: Final = 'roots'
+RETAINED_DIR: Final = '.retained'
+MNT_DIR: Final = 'mnt'
 
 
 class SubvolHelper:
@@ -48,13 +48,13 @@ class SubvolHelper:
         self.spec = spec
 
     def list_dirs(self, path):
-        return to_utf8b(listdir(self.fs, path))
+        return [to_str(d) for d in listdir(self.fs, path)]
 
     def path_exists(self, path, follow_symlink=True):
         return path_exists(self.fs, path, follow_symlink=follow_symlink)
 
     def list_snaps(self, path):
-        return to_utf8b(listsnaps(self.fs, self.spec, path))
+        return [to_str(s) for s in listsnaps(self.fs, self.spec, path)]
 
     def has_snaps(self, path):
         return has_snaps(self.fs, self.spec, path)
@@ -243,8 +243,8 @@ class V1Incar(V1V2Base):
         # checking for "roots" alone would match v3 snap path of a subvol
         # named "roots" as well.
         uuid_path = dirname(dirname(dirname(path)))
-        return (to_utf8b(self.uuid) == basename(uuid_path) and
-                INCAR_BASE_DIR == basename(dirname(uuid_path)))
+        return (self.uuid == to_str(basename(uuid_path)) and
+                INCAR_BASE_DIR == to_str(basename(dirname(uuid_path))))
 
 
 class V2Incar(V1V2Base):
@@ -300,8 +300,8 @@ class V2Incar(V1V2Base):
         if self.empty:
             return
 
-        subvol_name = basename(self.base_path)
-        return (subvol_name == basename(dirname(dirname(path))))
+        subvol_name = to_str(basename(self.base_path))
+        return (subvol_name == to_str(basename(dirname(dirname(path)))))
 
 
 class SubvolumeV3(SubvolHelper, SubvolumeV2):
@@ -324,8 +324,8 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         self.spec = spec
         self.group = group
 
-        self.name = to_utf8b(name)
-        self.uuid = to_utf8b(uuid) if uuid else gen_uuid()
+        self.name = to_str(name)
+        self.uuid = to_str(uuid) if uuid else gen_uuid()
         verify_uuid(self.uuid)
 
         self.cmode = None
@@ -557,7 +557,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             (f'self.meta_file_name = {self.meta_file_name} '
              f'self.uuid = {self.uuid}')
 
-        assert self.meta_file_name == basename(self.meta_path), \
+        assert self.meta_file_name == to_str(basename(self.meta_path)), \
             (f'self.meta_file_name = {self.meta_file_name} '
              f'self.meta_path = {self.meta_path}')
 
@@ -915,7 +915,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
     def is_v3_snap_path(self, path):
         for i in range(3):
             path = dirname(path)
-        return (INCAR_BASE_DIR == basename(path))
+        return (INCAR_BASE_DIR == to_str(basename(path)))
 
 
     # ----- methods for snaps -----
@@ -981,7 +981,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             self._trash_pre_v3_incar_if_unneeded(pre_v3_uuid)
             should_purge = True
         elif self.is_v3_snap_path(snap_path):
-            uuid = basename(dirname(dirname(snap_path)))
+            uuid = to_str(basename(dirname(dirname(snap_path))))
             verify_uuid(uuid)
             if (self.is_incar_retained(uuid) and
                 not self.has_snaps(self.gen_snap_base_path(uuid))):
@@ -1129,7 +1129,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
             # v3 clones are tracked by <base>/roots/<uuid>/mnt, pre-v3 clones
             # by their base path.
-            if basename(snap_data_path) == to_str(MNT_DIR):
+            if basename(snap_data_path) == MNT_DIR:
                 subvol_base_path = dirname(dirname(dirname(snap_data_path)))
             else:
                 subvol_base_path = snap_data_path
@@ -1470,9 +1470,10 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
     def list_snapshots(self):
         '''
         :return: list of snap names
-        :rtype: list of str
+        :rtype: list of bytes
         '''
-        return self.get_snap_names()
+        # volume.py from main expects bytes
+        return [to_bytes(s) for s in self.get_snap_names()]
 
     def create_snapshot(self, snap_name):
         return self.create_snap(snap_name)
@@ -1558,7 +1559,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
 
             # v3 clones are tracked by <base>/roots/<uuid>/mnt, pre-v3 clones
             # by their base path.
-            if basename(clone_path) == to_str(MNT_DIR):
+            if basename(clone_path) == MNT_DIR:
                 clone_base_path = dirname(dirname(dirname(clone_path)))
             else:
                 clone_base_path = clone_path

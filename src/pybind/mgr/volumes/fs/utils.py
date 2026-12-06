@@ -5,21 +5,19 @@ from logging import getLogger
 
 from .exception import VolumeException, InvalidUuidError
 
-from cephfs import Utf8BytesWrapper, DEFAULT_ENCODING
-
 
 log = getLogger(__name__)
 
 
 def gen_uuid():
-    return to_utf8b(uuid4())
+    return str(uuid4())
 
 
 def verify_uuid(uuid):
     '''
     If UUID is invaid, raise InvalidUuidError.
     '''
-    assert type(uuid) in (bytes, str, Utf8BytesWrapper), \
+    assert type(uuid) in (bytes, str), \
         f'invalid type. type(uuid) = {type(uuid)} uuid = {uuid}'
 
     try:
@@ -30,22 +28,18 @@ def verify_uuid(uuid):
                                f'was raised by uuid module: {e}')
 
 
-def to_utf8b(*args, bytes_encoding=DEFAULT_ENCODING):
+def to_bytes(val):
     '''
-    utf8b = UTF-8 bytes
-    Convert all of args to bytes. Valid types: str, bytes, int, float and bool.
-
-    :rtype: Utf8BytesWrapper object or list of it
+    Convert val to UTF-8 encoded bytes. Valid types: str and bytes.
     '''
-    if len(args) == 1:
-        if type(args[0]) in (tuple, list):
-            return [Utf8BytesWrapper(a, bytes_encoding=bytes_encoding)
-                    for a in args[0]]
-        else:
-            return Utf8BytesWrapper(args[0], bytes_encoding=bytes_encoding)
+    if type(val) is bytes:
+        return val
+    elif type(val) is str:
+        return val.encode('utf-8')
     else:
-        return [Utf8BytesWrapper(a, bytes_encoding=bytes_encoding)
-                for a in args]
+        raise VolumeException(EINVAL,
+                              f'invalid type. type(val) = {type(val)} '
+                              f'val = {val}')
 
 
 def to_str(*args):
@@ -61,7 +55,7 @@ def to_str(*args):
             retval.append(val)
         elif val_type is bytes:
             retval.append(val.decode('utf-8'))
-        elif val_type in (int, float, bool, Utf8BytesWrapper):
+        elif val_type in (int, float, bool):
             retval.append(str(val))
         else:
             raise VolumeException(EINVAL,
@@ -76,19 +70,15 @@ def safe_join(*args) -> bytes:
     Convert members of args to bytes, pass them to os.path.join(), and return
     its return value.
 
-    Acceptable types: str, int, float, bool, UUID, Utf8BytesWrapper.
+    Acceptable types: str and bytes.
     '''
     assert args
-    args = [to_utf8b(val) for val in args]
+    join_args = [to_bytes(val) for val in args]
 
-    join_args = []
-
-    for i, val in enumerate(args):
-        if i > 0 and str(val).startswith('/'):
+    for val in join_args[1:]:
+        if val.startswith(b'/'):
             raise VolumeException(EINVAL,
                                   'safe_join() received non-first arg starting '
                                   f'with "/", args = {args}')
-        join_args.append(bytes(val))
 
-    # call to bytes() is redundant, it's here just workaround a mypy bug
-    return bytes(join(*join_args))
+    return join(*join_args)

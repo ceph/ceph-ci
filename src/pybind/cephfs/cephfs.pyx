@@ -25,7 +25,6 @@ from datetime import datetime
 import os
 import time
 import stat
-from uuid import UUID
 from typing import Any, Dict, Optional
 from logging import getLogger
 
@@ -465,87 +464,6 @@ cdef class SnapDiffHandle2(object):
         if ret < 0:
             raise make_ex(ret, "closesnapdiff2 failed")
 
-
-DEFAULT_ENCODING='utf-8'
-
-
-class Utf8BytesWrapper:
-    '''
-    Allows auto-conversion to and operating on mix of utf-8 encoded bytes and
-    str/int/float/bool
-    '''
-
-    def __init__(self, val, bytes_encoding=DEFAULT_ENCODING):
-        self._data = self.to_utf8b(val, bytes_encoding)
-
-    @property
-    def data(self):
-        assert type(self._data) is bytes
-
-        return self._data
-
-    def to_utf8b(self, val, bytes_encoding=DEFAULT_ENCODING):
-        '''
-        Convert val to UTF-8 encoded bytes.
-        '''
-        val_type = type(val)
-
-        if val_type is str:
-            return val.encode(DEFAULT_ENCODING)
-        elif val_type in (int, float, bool, UUID):
-            return str(val).encode(DEFAULT_ENCODING)
-        elif val_type is bytes:
-            if bytes_encoding != DEFAULT_ENCODING:
-                val = val.decode(bytes_encoding).encode(DEFAULT_ENCODING)
-            return val
-        elif val_type is self.__class__:
-            return val.data
-        elif hasattr(val, 'encode'):
-            return val.encode('utf-8')
-        else:
-            raise TypeError(f'invalid type. val_type = {val_type} val = {val}')
-
-    def __bytes__(self):
-        return self.data
-
-    def __str__(self):
-        return self.data.decode('utf-8')
-
-    def __format__(self, spec):
-        return format(self.data.decode('utf-8'), spec)
-
-    def __repr__(self):
-        return f'class {self.__class__.__name__}(data={self.data})'
-
-    def __add__(self, val):
-        return self.__class__(self.data + self.to_utf8b(val))
-
-    def __radd__(self, val):
-        return self.__class__(self.to_utf8b(val) + self.data)
-
-    def __eq__(self, val):
-        try:
-            return (self.data == self.to_utf8b(val))
-        except TypeError:
-            return NotImplemented
-
-    def __ne__(self, val):
-        try:
-            return (self.data != self.to_utf8b(val))
-        except TypeError:
-            return NotImplemented
-
-    def __contains__(self, val):
-        return (self.to_utf8b(val) in self.data)
-
-    def encode(self, encoding=DEFAULT_ENCODING):
-        if encoding == DEFAULT_ENCODING:
-            return self.data
-        else:
-            return self.data.decode(DEFAULT_ENCODING).encode(encoding)
-
-    def decode(self, encoding=DEFAULT_ENCODING, errors='strict'):
-        return self.data.decode(encoding, errors)
 
 
 def cstr(val, name, encoding="utf-8", opt=False) -> bytes:
