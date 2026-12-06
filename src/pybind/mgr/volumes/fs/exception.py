@@ -11,12 +11,12 @@ class VolumesError(Exception):
     Generic exception for CephFS volumes plugin.
     '''
 
-    def __init__(self, errno=None, errmsg=None, exception=None):
-        assert (errno and errmsg) or exception, \
-            f'errno = {errno} errmsg = {errmsg} exception = {exception}'
+    def __init__(self, error_code=None, error_message=None, exception=None):
+        assert error_code is not None or exception is not None, \
+            'either error_code or exception must be passed'
 
-        self.errno = errno
-        self.errmsg = errmsg
+        self.errno = error_code
+        self.errmsg = error_message
 
         self.exception = exception
         if self.exception:
@@ -80,7 +80,7 @@ class SubvolAutoUpgradeDeferred(VolumesError):
     '''
 
     def __init__(self, errmsg):
-        super().__init__(errno=ENOTSUP, errmsg=errmsg)
+        super().__init__(error_code=ENOTSUP, error_message=errmsg)
 
 
 class V2UpgradeError(VolumesError):
