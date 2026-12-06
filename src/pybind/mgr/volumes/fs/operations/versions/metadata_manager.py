@@ -16,6 +16,10 @@ log = logging.getLogger(__name__)
 # that is why we have a file level instance
 _lock = threading.Lock()
 
+# default for def_val params, means "no default: raise if missing". a
+# sentinel instead of '' so that '' and None can be real defaults.
+_MISSING = object()
+
 
 def _conf_reader(fs, fd, offset=0, length=4096):
     while True:
@@ -165,9 +169,9 @@ class MetadataManager(object):
         key = to_str(key)
         self.remove_option(self.GLOBAL_SECTION, key)
 
-    def get_option(self, sec, key, def_val=''):
+    def get_option(self, sec, key, def_val=_MISSING):
         if not self.config.has_section(sec):
-            if def_val == '':
+            if def_val is _MISSING:
                 raise MetadataMgrException(-errno.ENOENT,
                                            f"section '{sec}' does not exist")
             else:
@@ -176,13 +180,13 @@ class MetadataManager(object):
         if self.config.has_option(sec, key):
             return self.config.get(sec, key)
         else:
-            if def_val == '':
+            if def_val is _MISSING:
                 raise MetadataMgrException(-errno.ENOENT, f'no conf opt {key} '
                                            f'in section {sec}')
             else:
                 return def_val
 
-    def get_global_option(self, key, def_val=''):
+    def get_global_option(self, key, def_val=_MISSING):
         return self.get_option(MetadataManager.GLOBAL_SECTION, key, def_val)
 
     def list_all_options_from_section(self, section):
@@ -233,10 +237,10 @@ class MetadataManager(object):
     def rm_pre_v3_incar_sec(self):
         self.remove_section(self.PRE_V3_INCAR_SEC)
 
-    def get_pre_v3_uuid(self, def_val=''):
+    def get_pre_v3_uuid(self, def_val=_MISSING):
         return self.get_option(self.PRE_V3_INCAR_SEC, self.PRE_V3_UUID_KEY,
                                def_val)
 
-    def get_pre_v3_version(self, def_val=''):
+    def get_pre_v3_version(self, def_val=_MISSING):
         return self.get_option(self.PRE_V3_INCAR_SEC, self.PRE_V3_VERSION_KEY,
                                def_val)
