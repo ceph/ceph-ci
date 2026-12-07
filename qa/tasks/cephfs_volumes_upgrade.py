@@ -1290,6 +1290,22 @@ class SubvolOrch:
             assert out == 'yes', f'{sv}: retained snapshot {snap} not at {path}'
         self.assert_retained(sv)
 
+    def assert_retained_pre_v3_or_v3(self, sv):
+        """
+        With only MGR upgraded, a subvolume removed with --retain-snapshots
+        may already have been upgraded to v3. Unlike other v2 subvolumes, its
+        auto-upgrade isn't deferred until MDS is upgraded: it has no data dir
+        to set the prevpath xattr on, which is what an old MDS rejects.
+        """
+        ftype = self.admin_mount.get_shell_payload_stdout(
+            f"stat -c %F {sv.gen_base_path().lstrip('/')}/.meta", sudo=True
+        ).strip()
+        if ftype == 'regular file':
+            self.assert_retained_pre_v3(sv)
+        else:
+            self.assert_retained_v3_layout(sv)
+            self.assert_retained(sv, upgraded=True)
+
     def assert_retained_v3_layout(self, sv):
         """
         The subvolume, removed with --retain-snapshots before auto-upgrade, has
@@ -1662,7 +1678,7 @@ def verify_after_mgr_upgrade(ctx, config):
 
     p.wait_for_clones(verify)
     for sv in p.retained:
-        p.assert_retained_pre_v3(sv)
+        p.assert_retained_pre_v3_or_v3(sv)
     for spec in p.subvol_late_clones:
         p.create_late_clones(spec, p.src, SNAPNAME_2)
     for snap in (SNAPNAME, SNAPNAME_2):
