@@ -1,10 +1,6 @@
 from errno import errorcode, EACCES, ENOTSUP
-from logging import getLogger
 from sys import exc_info
 from traceback import format_exception, format_stack
-
-
-log = getLogger(__name__)
 
 
 class VolumesError(Exception):
@@ -153,8 +149,6 @@ class ClusterError(Exception):
         self._action = action
         self._result_code = result_code
         self._result_str = result_str
-
-        log.debug(self)
 
     def __str__(self):
         return (f'{self.__class__.__name__}: {self._result_code} '
