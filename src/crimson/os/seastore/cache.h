@@ -790,11 +790,17 @@ public:
 
   // laddr index: laddr -> cached metadata extent, to skip the LBA walk.
   // Any change to the mapping invalidates the extent, so a valid entry is safe.
+  //
+  // OMAP nodes: a child is reached through its parent's child pointer, so
+  // in practice the index serves the omap/xattr tree root, which every
+  // transaction otherwise finds with an LBA walk.
   static constexpr bool is_laddr_indexed(extent_types_t type) {
     switch (type) {
     case extent_types_t::COLL_BLOCK:
     case extent_types_t::ONODE_BLOCK_STAGED:
     case extent_types_t::LOG_NODE:
+    case extent_types_t::OMAP_INNER:
+    case extent_types_t::OMAP_LEAF:
       return true;
     default:
       return false;
