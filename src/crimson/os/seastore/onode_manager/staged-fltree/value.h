@@ -219,10 +219,7 @@ class Value {
   bool operator!=(const Value& v) const { return !(*this == v); }
 
   /// Leaf laddr for the location-hint cache (cursor must be tracked).
-  laddr_t get_leaf_laddr() const {
-    assert(is_tracked());
-    return p_cursor->get_leaf_laddr();
-  }
+  laddr_t get_leaf_laddr() const;
 
   /// Full tree key for the tracked cursor (includes shard/generation).
   ghobject_t get_ghobj() const;

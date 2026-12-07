@@ -179,40 +179,33 @@ FLTreeOnodeManager::get_onode_ret FLTreeOnodeManager::get_onode(
       return crimson::ct_error::enoent::make();
     }
     auto &tree = tree_for(cid);
-    auto try_remember = [this, &cid, &hoid](auto &cursor) {
-      if (!cursor.is_end()) {
-        remember_location(cid, hoid, cursor.value().get_leaf_laddr());
-      }
-    };
-    auto finish = [&hoid, &trans, FNAME, try_remember](auto cursor)
+    auto finish = [this, &cid, &hoid, &trans, FNAME](auto cursor)
         -> get_onode_ret {
       if (cursor.is_end()) {
         DEBUGT("no entry for {}", trans, hoid);
         return crimson::ct_error::enoent::make();
       }
-      try_remember(cursor);
+      remember_location(cid, hoid, cursor.value().get_leaf_laddr());
       auto val = OnodeRef(new FLTreeOnode(hoid.hobj, cursor.value()));
       assert(val->get_clone_prefix());
       return get_onode_iertr::make_ready_future<OnodeRef>(val);
     };
 
-    if (location_cache.capacity() > 0) {
-      if (auto hint = location_cache.find({cid, hoid}); hint) {
-        return tree.find_by_leaf_hint(trans, hoid, *hint
-        ).si_then([this, &trans, &cid, &hoid, &tree, FNAME,
-                   finish = std::move(finish)](auto cursor) mutable
-                    -> get_onode_ret {
-          if (!cursor.is_end()) {
-            ++location_hint_hits;
-            TRACET("location hint hit for {}", trans, hoid);
-            return finish(std::move(cursor));
-          }
-          ++location_hint_misses;
-          forget_location(cid, hoid);
-          TRACET("location hint miss for {}, falling back", trans, hoid);
-          return tree.find(trans, hoid).si_then(std::move(finish));
-        });
-      }
+    if (auto hint = find_location(cid, hoid); hint) {
+      return tree.find_by_leaf_hint(trans, hoid, *hint
+      ).si_then([this, &trans, &cid, &hoid, &tree, FNAME,
+                 finish = std::move(finish)](auto cursor) mutable
+                  -> get_onode_ret {
+        if (!cursor.is_end()) {
+          ++location_hint_hits;
+          TRACET("location hint hit for {}", trans, hoid);
+          return finish(std::move(cursor));
+        }
+        ++location_hint_misses;
+        forget_location(cid, hoid);
+        TRACET("location hint miss for {}, falling back", trans, hoid);
+        return tree.find(trans, hoid).si_then(std::move(finish));
+      });
     }
     return tree.find(trans, hoid).si_then(std::move(finish));
   });
@@ -241,6 +234,24 @@ FLTreeOnodeManager::get_or_create_onode(
 {
   LOG_PREFIX(FLTreeOnodeManager::get_or_create_onode);
   auto &tree = tree_for(cid);
+
+  // Overwrite-heavy paths (e.g. OP_WRITE) always come through here, not
+  // get_onode. Try the leaf hint before a full insert/find walk.
+  if (auto hint = find_location(cid, hoid); hint) {
+    auto cursor = co_await tree.find_by_leaf_hint(trans, hoid, *hint);
+    if (!cursor.is_end()) {
+      ++location_hint_hits;
+      TRACET("location hint hit for {}", trans, hoid);
+      remember_location(cid, hoid, cursor.value().get_leaf_laddr());
+      auto flonode = new FLTreeOnode(hoid.hobj, cursor.value());
+      assert(flonode->get_clone_prefix());
+      co_return flonode;
+    }
+    ++location_hint_misses;
+    forget_location(cid, hoid);
+    TRACET("location hint miss for {}, falling back to insert", trans, hoid);
+  }
+
   auto [cursor, created] = co_await tree.insert(
     trans, hoid,
     OnodeTree::tree_value_config_t{sizeof(onode_layout_t)});

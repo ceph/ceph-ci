@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "crimson/common/simple_lru.h"
@@ -12,28 +13,6 @@
 #include "crimson/os/seastore/onode_manager.h"
 #include "crimson/os/seastore/onode_manager/staged-fltree/value.h"
 #include "crimson/os/seastore/onode_manager/staged-fltree/tree.h"
-
-namespace crimson::os::seastore::onode {
-
-struct onode_loc_key_t {
-  coll_t cid;
-  ghobject_t oid;
-  bool operator==(const onode_loc_key_t& o) const noexcept {
-    return cid == o.cid && oid == o.oid;
-  }
-};
-
-} // namespace crimson::os::seastore::onode
-
-template <>
-struct std::hash<crimson::os::seastore::onode::onode_loc_key_t> {
-  std::size_t operator()(
-      const crimson::os::seastore::onode::onode_loc_key_t& k) const noexcept {
-    const std::size_t h1 = std::hash<coll_t>{}(k.cid);
-    const std::size_t h2 = std::hash<ghobject_t>{}(k.oid);
-    return h1 ^ (h2 + 0x9e3779b9 + (h1 << 6) + (h1 >> 2));
-  }
-};
 
 namespace crimson::os::seastore::onode {
 
@@ -436,9 +415,11 @@ class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
   // In-memory helper to represent the durable tree.
   std::map<coll_t, std::unique_ptr<OnodeTree>> trees;
 
-  // Soft leaf-location hints: (cid, oid) -> leaf laddr. Always key-verified.
-  using location_cache_t = SimpleLRU<onode_loc_key_t, laddr_t, false>;
-  location_cache_t location_cache;
+  // Soft leaf-location hints per collection: oid -> leaf laddr.
+  // Always key-verified on use. Sized by seastore_onode_location_cache_size.
+  using location_cache_t = SimpleLRU<ghobject_t, laddr_t, false>;
+  std::map<coll_t, location_cache_t> location_caches;
+  size_t location_cache_capacity = 0;
   uint64_t location_hint_hits = 0;
   uint64_t location_hint_misses = 0;
 
@@ -451,22 +432,47 @@ class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
     return *it->second;
   }
 
+  location_cache_t *location_cache_for(const coll_t &cid) {
+    if (location_cache_capacity == 0) {
+      return nullptr;
+    }
+    auto [it, inserted] = location_caches.try_emplace(
+        cid, location_cache_capacity);
+    return &it->second;
+  }
+
+  std::optional<laddr_t> find_location(
+      const coll_t &cid, const ghobject_t &oid) {
+    auto *cache = location_cache_for(cid);
+    if (!cache) {
+      return std::nullopt;
+    }
+    return cache->find(oid);
+  }
+
   void remember_location(const coll_t &cid, const ghobject_t &oid,
                          laddr_t leaf_laddr) {
-    if (location_cache.capacity() == 0) {
+    auto *cache = location_cache_for(cid);
+    if (!cache) {
       return;
     }
-    // SimpleLRU::insert does not overwrite; refresh after split/merge moves.
-    onode_loc_key_t key{cid, oid};
-    location_cache.erase(key);
-    location_cache.insert(key, leaf_laddr);
+    // find() bumps LRU; skip rewrite when the hint is already correct.
+    if (auto cur = cache->find(oid); cur) {
+      if (*cur == leaf_laddr) {
+        return;
+      }
+      cache->erase(oid);
+    }
+    // SimpleLRU::insert does not overwrite; erase first when laddr moved.
+    cache->insert(oid, leaf_laddr);
   }
 
   void forget_location(const coll_t &cid, const ghobject_t &oid) {
-    if (location_cache.capacity() == 0) {
+    auto *cache = location_cache_for(cid);
+    if (!cache) {
       return;
     }
-    location_cache.erase({cid, oid});
+    cache->erase(oid);
   }
 
   // Read-only onode ops (contains_onode/get_onode/list_onodes) can race
@@ -497,7 +503,7 @@ public:
     tm(tm), collection_manager(collection_manager),
     default_data_reservation(
       get_conf<uint64_t>("seastore_default_max_object_size")),
-    location_cache(
+    location_cache_capacity(
       get_conf<uint64_t>("seastore_onode_location_cache_size"))
   {}
 
@@ -512,8 +518,14 @@ public:
 
   void remove_tree(coll_t cid) final {
     trees.erase(cid);
-    // Leaf laddrs for this collection are no longer valid; drop all hints.
-    location_cache.clear();
+    // Only this collection's leaf laddrs are invalidated.
+    location_caches.erase(cid);
+  }
+
+  /// hint hits / stale-or-soft-misses (for A/B); lookups without a cached
+  /// entry are not counted as misses.
+  std::pair<uint64_t, uint64_t> get_location_hint_stats() const {
+    return {location_hint_hits, location_hint_misses};
   }
 
   contains_onode_ret contains_onode(

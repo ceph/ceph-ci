@@ -818,9 +818,19 @@ eagain_ifuture<std::optional<Ref<LeafNode>>> Node::try_load_leaf(
     }
   }
   return c.nm.read_extent(c.t, addr
-  ).safe_then([FNAME, c, addr](NodeExtentRef extent)
-                -> eagain_ifuture<std::optional<Ref<LeafNode>>> {
-    assert(extent);
+  ).handle_error_interruptible(
+    eagain_iertr::pass_further{},
+    crimson::ct_error::all_same_way(
+      [FNAME, c, addr](const std::error_code &e) {
+        TRACET("hint load addr={} soft-miss: {}", c.t, addr, e);
+        return eagain_iertr::make_ready_future<NodeExtentRef>();
+      })
+  ).si_then([FNAME, c, addr](NodeExtentRef extent)
+              -> eagain_ifuture<std::optional<Ref<LeafNode>>> {
+    if (!extent) {
+      return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
+          std::nullopt);
+    }
     auto header = extent->get_header();
     auto field_type = header.get_field_type();
     if (unlikely(!field_type)) {
@@ -847,14 +857,7 @@ eagain_ifuture<std::optional<Ref<LeafNode>>> Node::try_load_leaf(
     leaf->maybe_register(c);
     return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
         std::move(leaf));
-  }).handle_error_interruptible(
-    eagain_iertr::pass_further{},
-    [FNAME, c, addr](auto e) {
-      TRACET("hint load addr={} soft-miss: {}", c.t, addr, e);
-      return eagain_iertr::make_ready_future<std::optional<Ref<LeafNode>>>(
-          std::nullopt);
-    }
-  );
+  });
 }
 
 eagain_ifuture<NodeExtentMutable> Node::rebuild_extent(context_t c)

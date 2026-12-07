@@ -38,6 +38,12 @@ bool Value::is_tracked() const
   return p_cursor->is_tracked();
 }
 
+laddr_t Value::get_leaf_laddr() const
+{
+  assert(is_tracked());
+  return p_cursor->get_leaf_laddr();
+}
+
 ghobject_t Value::get_ghobj() const
 {
   assert(is_tracked());
