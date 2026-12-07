@@ -30,8 +30,6 @@ class VolumesError(Exception):
         if self.errno > 0:
             self.errno = -self.errno
 
-        log.debug(self)
-
         # to be logged when an exceptions is left unhandled beyond bounds of
         # volumes plugin
         self.traceback = 'Traceback -\n' + ''.join(format_stack())
