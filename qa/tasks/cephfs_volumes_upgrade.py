@@ -221,6 +221,8 @@ class SubvolOrch:
         self.snap_info = {}
         self.writers = []
         self.evict = {}
+        # set by release_pending_clones()
+        self.clones_released = False
 
     @classmethod
     def from_ctx(cls, ctx, config, specs=None):
@@ -301,7 +303,6 @@ class SubvolOrch:
         self.assert_clones_pending()
         for src, snap in self.clone_sources():
             self.assert_pending_clones(src, snap, 'yes')
-        self.set_mgr_config_and_wait('snapshot_clone_delay', 0)
 
         for sv in self.pre_v3_svs:
             self.record_fs_attrs(sv)
@@ -1435,6 +1436,33 @@ class SubvolOrch:
 
     # ----- post-upgrade -----
 
+    def release_pending_clones(self):
+        """
+        Let the clones held pending (by CLONE_DELAY) start, once no more
+        ceph-mgr restarts are expected: a clone that is being copied when
+        ceph-mgr restarts fails with EEXIST when the next ceph-mgr resumes it
+        (cptree() in cephfs.pyx doesn't allow existing dirs), which isn't
+        what this suite tests.
+
+        The cloner sleeps for snapshot_clone_delay, as it was when it picked a
+        clone up, so resetting the delay doesn't wake clones picked up
+        already. Fail ceph-mgr over to have them picked up again.
+        """
+        if self.clones_released:
+            return
+        self.set_mgr_config_and_wait('snapshot_clone_delay', 0)
+        self.manager.run_ceph_cmd('mgr fail')
+        self.manager.wait_for_mgr_available(timeout=300)
+
+        def volumes_ready():
+            p = self.manager.run_ceph_cmd(
+                f'fs subvolume ls {VOLNAME}', check_status=False,
+                stdout=StringIO())
+            return p.exitstatus == 0
+        self.wait_for('volumes module after mgr failover', volumes_ready,
+                      timeout=300)
+        self.clones_released = True
+
     def assert_upgrade_deferred_while_cloning(self):
         """
         Auto-upgrade is skipped and deferred for a clone that hasn't completed
@@ -1476,6 +1504,7 @@ class SubvolOrch:
 
         # clones first: auto-upgrade of their (v1) sources is deferred till
         # cloning is over.
+        self.release_pending_clones()
         self.assert_upgrade_deferred_while_cloning()
 
         def upgrade_verify_path(c):
@@ -1676,6 +1705,9 @@ def verify_after_mgr_upgrade(ctx, config):
         p.assert_pre_v3(c, attrs=False)
         return c.rel_data_path
 
+    # ceph-mgr is upgraded already, upgrading the rest of the cluster won't
+    # restart it.
+    p.release_pending_clones()
     p.wait_for_clones(verify)
     for sv in p.retained:
         p.assert_retained_pre_v3_or_v3(sv)
