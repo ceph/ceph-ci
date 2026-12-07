@@ -2023,7 +2023,7 @@ cdef class LibCephFS(object):
 
         return self.getxattr(path, name, size=size, follow_symlink=False)
 
-    def setxattr(self, path, name, value, flags=0, follow_symlink=True):
+    def setxattr(self, path, name, value, flags, follow_symlink=True):
         """
         Set an extended attribute on a file.
 
@@ -2035,10 +2035,10 @@ cdef class LibCephFS(object):
 
         name = cstr(name, 'name')
         path = cstr(path, 'path')
-        value = cstr(value, 'value')
-
         if not isinstance(flags, int):
             raise TypeError('flags must be a int')
+        if not isinstance(value, bytes):
+            raise TypeError('value must be a bytes')
 
         cdef:
             char *_path = path
@@ -2057,8 +2057,7 @@ cdef class LibCephFS(object):
                                     _value, _value_len, _flags)
 
         if ret < 0:
-            raise make_ex(ret, f"error in setxattr(): path={path}, name={name},"
-                               f"value={value}, flags={flags}")
+            raise make_ex(ret, "error in setxattr")
 
     def fsetxattr(self, fd, name, value, flags):
         """
@@ -2592,7 +2591,7 @@ cdef class LibCephFS(object):
         if ret < 0:
             raise make_ex(ret, "error in link")    
     
-    def readlink(self, path, size=4096) -> bytes:
+    def readlink(self, path, size) -> bytes:
         """
         Read a symbolic link.
       
@@ -3309,8 +3308,15 @@ cdef class LibCephFS(object):
 
         If src is regfile, symlink or something else, copy it to dst and return.
         '''
-        src_path = cstr(src_path, 'src_path')
-        dst_path = cstr(dst_path, 'dst_path')
+        if isinstance(src_path, str):
+            src_path = src_path.encode('utf-8')
+        else:
+            assert isinstance(src_path, bytes)
+
+        if isinstance(dst_path, str):
+            dst_path = dst_path.encode('utf-8')
+        else:
+            assert isinstance(dst_path, bytes)
 
         if not should_cancel:
             should_cancel = lambda: False

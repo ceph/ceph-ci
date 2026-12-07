@@ -496,7 +496,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         subvol_xattr = 'ceph.dir.subvolume'
         try:
             # MDS treats this as a no-op for already marked subvolume
-            self.fs.setxattr(self.gen_incar_path(), subvol_xattr, '1', 0)
+            self.fs.setxattr(self.gen_incar_path(), subvol_xattr, b'1', 0)
         except InvalidValue:
             raise VolumeException(EINVAL, f'invalid value for "{subvol_xattr}"')
         except Error as e:
@@ -1591,7 +1591,8 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         # path create a minute period between them during which MDS will reject
         # client requests, causing client IO interruption.
         try:
-            self.fs.setxattr(prev_subvol_mnt_path, xattr, prev_path)
+            self.fs.setxattr(prev_subvol_mnt_path, xattr, to_bytes(prev_path),
+                             0)
         except InvalidValue:
             # TODO: better to cache "mds is not upgraded yet somewhere" than
             # requesting MDS to apply prevpath xattr everytime.
@@ -1728,7 +1729,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
             # v2 subvol is marked as subvol at its base dir whereas v3 subvol
             # is marked at incar dir. unmark base dir first since MDS doesn't
             # allow marking a dir as subvol inside another subvol.
-            self.fs.setxattr(self.base_path, 'ceph.dir.subvolume', '0', 0)
+            self.fs.setxattr(self.base_path, 'ceph.dir.subvolume', b'0', 0)
             self.mark_subvolume()
 
             self.link_pre_v3_meta_file()
@@ -1839,7 +1840,7 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
                 self.fs.rename(v1_uuid_path, self.gen_mnt_path())
 
             self.mark_subvolume()
-            self.fs.setxattr(self.gen_mnt_path(), 'ceph.dir.subvolume', '0', 0)
+            self.fs.setxattr(self.gen_mnt_path(), 'ceph.dir.subvolume', b'0', 0)
 
             self.link_pre_v3_meta_file()
         except Exception as e:
