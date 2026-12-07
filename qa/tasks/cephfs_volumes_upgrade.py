@@ -29,6 +29,7 @@ holds the spec (sv.attrs).
 
 from configparser import ConfigParser
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from functools import wraps
 from io import StringIO
 from json import loads
@@ -156,12 +157,18 @@ STATE_RETAINED = 'snapshot-retained'
 BOUNDARY_FILE = 'vu_boundary'
 SNAP_METADATA_KEY = 'vu_snap_key'
 SNAP_INFO_KEPT = ('created_at', 'data_pool')
+# how much created_at of a snap may differ after auto-upgrade.
+SNAP_CREATED_AT_SLACK = timedelta(seconds=1)
 FS_VXATTRS = ('ceph.dir.layout.pool', 'ceph.dir.layout.pool_namespace',
               'ceph.quota.max_bytes', 'ceph.quota.max_files')
 INFO_KEPT = ('type', 'uid', 'gid', 'mode', 'data_pool', 'pool_namespace',
              'bytes_quota', 'created_at', 'earmark')
 CLONE_INFO_KEPT = ('uid', 'gid', 'mode', 'data_pool', 'pool_namespace',
                    'bytes_quota', 'earmark')
+
+
+def parse_created_at(created_at):
+    return datetime.strptime(created_at, '%Y-%m-%d %H:%M:%S.%f')
 
 
 def _get_mount(ctx, role):
@@ -706,6 +713,15 @@ class SubvolOrch:
                     for k in SNAP_INFO_KEPT
                     if recorded.get(k) != info.get(k)
                 }
+                # after auto-upgrade, created_at (ceph.snap.btime) of a
+                # snap was seen to be off by a few ms, so allow a little
+                # slack for it.
+                if upgraded and 'created_at' in diff and (
+                    abs(parse_created_at(info['created_at']) -
+                        parse_created_at(recorded['created_at']))
+                    <= SNAP_CREATED_AT_SLACK
+                ):
+                    del diff['created_at']
                 assert not diff, (
                     f'{sv}: snapshot {snap} info changed '
                     f'(expected, actual): {diff}'
