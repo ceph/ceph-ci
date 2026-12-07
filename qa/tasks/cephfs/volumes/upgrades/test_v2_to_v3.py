@@ -103,6 +103,35 @@ class TestBasic(SubvolAutoUpgrade):
         v3_subvol.rm()
         self.wait_till_trash_is_empty()
 
+    def test_snap_info_of_v2_snap(self):
+        '''
+        Test that "subvolume snapshot info" works for a v2 snap after subvol
+        is upgraded from v2 to v3. auto-upgrade moves v2 UUID dir under a
+        new snaprealm, after which MDS returns ENODATA for btime of the snap
+        data dir.
+        '''
+        v2_subvol = SubvolV2Helper(self.mon_manager, self.admin_mount,
+                                   self.fs.name, uuid=True)
+        v2_subvol.custom_create()
+        snap_name = v2_subvol.custom_create_snap()
+        v2_subvol.verify_custom_made_subvol()
+
+        # XXX: triggering auto-upgrade
+        v2_subvol.getpath()
+
+        # building v3 object, nothing more.
+        v3_subvol = SubvolV3Helper(subvol=v2_subvol)
+        v3_subvol.verify_uuid()
+
+        info = v3_subvol.snap_info(snap_name)
+        for key in ('created_at', 'data_pool', 'bytes_quota'):
+            self.assertIn(key, info)
+        self.assertEqual(info['has_pending_clones'], 'no')
+
+        v3_subvol.snap_rm(snap_name)
+        v3_subvol.rm()
+        self.wait_till_trash_is_empty()
+
 
 class TestAutoDeferredUpgrade(SubvolAutoUpgrade):
     '''
