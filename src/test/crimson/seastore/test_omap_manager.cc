@@ -245,6 +245,17 @@ struct omap_manager_test_t :
     return count;
   }
 
+  // The root extent that the laddr index holds for omap_root, or null.
+  CachedExtentRef get_indexed_root(const omap_root_t &omap_root) {
+    auto t = create_read_transaction();
+    auto type = omap_root.get_depth() > 1
+      ? extent_types_t::OMAP_INNER
+      : extent_types_t::OMAP_LEAF;
+    return with_trans_intr(*t, [&, this](auto &t) {
+      return cache->laddr_index_lookup(t, type, omap_root.get_location());
+    }).unsafe_get();
+  }
+
   void list(
     const omap_root_t &omap_root,
     Transaction &t,
@@ -872,6 +883,74 @@ TEST_P(omap_manager_test_t, txn_root_table_reset)
     check_mappings(omap_root, *t);
     submit_transaction(std::move(t));
     check_mappings(omap_root);
+  });
+}
+
+// OMAP nodes are in the laddr index, so a transaction finds a committed
+// omap root without an LBA walk. Each change of the root must keep the
+// index entry correct. Debug builds also walk the LBA tree on each index
+// hit and assert that it reaches the same extent.
+TEST_P(omap_manager_test_t, laddr_index_omap_root)
+{
+  run_async([this] {
+    logger().debug("== a new root is indexed at commit");
+    omap_root_t omap_root = initialize();
+    EXPECT_TRUE(get_indexed_root(omap_root));
+
+    logger().debug("== a mutation moves the entry to the new version");
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 8; ++i) {
+        set_random_key(omap_root, *t);
+      }
+      submit_transaction(std::move(t));
+    }
+    auto root = get_indexed_root(omap_root);
+    ASSERT_TRUE(root);
+    EXPECT_TRUE(root->is_stable());
+    check_mappings(omap_root);
+
+    logger().debug("== a root split indexes the new root");
+    {
+      auto t = create_mutate_transaction();
+      while (omap_root.get_depth() < 2) {
+        set_key(omap_root, *t, rand_name(STR_LEN),
+                rand_buffer(tree_growth_value_size));
+      }
+      submit_transaction(std::move(t));
+    }
+    EXPECT_TRUE(get_indexed_root(omap_root));
+    check_mappings(omap_root);
+
+    logger().debug("== after replay, the first read indexes the root");
+    replay();
+    EXPECT_FALSE(get_indexed_root(omap_root));
+    check_mappings(omap_root);
+    EXPECT_TRUE(get_indexed_root(omap_root));
+
+    logger().debug("== a root merge retires the old root");
+    {
+      auto old_root = omap_root;
+      auto t = create_mutate_transaction();
+      while (omap_root.get_depth() > 1 && !test_omap_mappings.empty()) {
+        rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      }
+      submit_transaction(std::move(t));
+      EXPECT_EQ(omap_root.get_depth(), 1U);
+      EXPECT_FALSE(get_indexed_root(old_root));
+    }
+    EXPECT_TRUE(get_indexed_root(omap_root));
+    check_mappings(omap_root);
+
+    logger().debug("== a clear removes the entry");
+    {
+      auto old_root = omap_root;
+      auto t = create_mutate_transaction();
+      clear(omap_root, *t);
+      submit_transaction(std::move(t));
+      test_omap_mappings.clear();
+      EXPECT_FALSE(get_indexed_root(old_root));
+    }
   });
 }
 
