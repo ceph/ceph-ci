@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from logging import getLogger
 from textwrap import dedent
 from errno import ENOENT
+from functools import partial
 from configparser import ConfigParser
 from io import StringIO
 from os.path import join, basename, dirname
@@ -1511,7 +1512,8 @@ class SubvolV3Helper(SubvolBase):
 
     def fetch_uuid(self):
         meta_file_name = self.mount.get_shell_stdout(
-                f'readlink ./{self.gen_meta_symlink_path()}').strip()
+                f'readlink ./{self.gen_meta_symlink_path()}',
+                sudo=True).strip()
         uuid = meta_file_name.replace('.meta.', '')
         verify_uuid(uuid)
         return uuid
@@ -1609,8 +1611,10 @@ class SubvolV3Helper(SubvolBase):
         else:
             path_uuid = self.get_uuid_from_path(path)
         verify_uuid(path_uuid)
+        # sudo, since a v2 clone's base dir has the source's mode and is
+        # owned by root, so it can be untraversable for a regular user.
         link = self.mount.get_shell_stdout(
-            f'readlink ./{self.gen_meta_symlink_path()}').strip()
+            f'readlink ./{self.gen_meta_symlink_path()}', sudo=True).strip()
         assert link == f'.meta.{path_uuid}', (
             f'{self}: .meta -> {link}, expected .meta.{path_uuid}')
         self.uuid = path_uuid
@@ -1650,19 +1654,23 @@ class SubvolV3Helper(SubvolBase):
         return v3_path.lstrip('/')
 
     def verify_layout(self):
-        self.mount.verify_path_is_dir(self.gen_base_path())
-        self.mount.verify_path_is_symlink(self.gen_meta_symlink_path())
-        self.mount.verify_path_is_reg(self.gen_meta_path())
-        self.mount.verify_path_is_dir(self.gen_incar_base_path())
+        # sudo, for the same reason as in verify_uuid().
+        is_dir = partial(self.mount.verify_path_is_dir, sudo=True)
+        is_reg = partial(self.mount.verify_path_is_reg, sudo=True)
+        is_symlink = partial(self.mount.verify_path_is_symlink, sudo=True)
+
+        is_dir(self.gen_base_path())
+        is_symlink(self.gen_meta_symlink_path())
+        is_reg(self.gen_meta_path())
+        is_dir(self.gen_incar_base_path())
 
         for incar in self.incars:
-            self.mount.verify_path_is_reg(self.gen_meta_path(incar.uuid))
-            self.mount.verify_path_is_dir(self.gen_incar_path(incar.uuid))
+            is_reg(self.gen_meta_path(incar.uuid))
+            is_dir(self.gen_incar_path(incar.uuid))
             if incar.retained:
-                self.mount.verify_path_is_dir(
-                    self.gen_retained_path(incar.uuid))
+                is_dir(self.gen_retained_path(incar.uuid))
             else:
-                self.mount.verify_path_is_dir(self.gen_mnt_path(incar.uuid))
+                is_dir(self.gen_mnt_path(incar.uuid))
 
             if not incar.snap_names:
                 continue
@@ -1679,7 +1687,7 @@ class SubvolV3Helper(SubvolBase):
 
         for path in snap_data_paths:
             try:
-                self.mount.verify_path_is_dir(path)
+                self.mount.verify_path_is_dir(path, sudo=True)
             except:
                 continue
             else:
