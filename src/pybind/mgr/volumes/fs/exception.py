@@ -1,6 +1,7 @@
 from errno import errorcode, EACCES, ENOTSUP
 from logging import getLogger
-from traceback import format_stack
+from sys import exc_info
+from traceback import format_exception, format_stack
 
 
 log = getLogger(__name__)
@@ -30,9 +31,14 @@ class VolumesError(Exception):
         if self.errno > 0:
             self.errno = -self.errno
 
-        # to be logged when an exceptions is left unhandled beyond bounds of
-        # volumes plugin
+        # full tracebacks are to be logged at debug level when an exception is
+        # left unhandled beyond bounds of volumes plugin. format_exc() won't
+        # log full traceback.
         self.traceback = 'Traceback -\n' + ''.join(format_stack())
+        cause = self.exception or exc_info()[1]
+        if cause is not None:
+            self.traceback += 'Caused by -\n' + ''.join(format_exception(
+                type(cause), cause, cause.__traceback__))
 
     def to_tuple(self):
         return self.errno, "", self.errmsg
