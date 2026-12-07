@@ -1168,8 +1168,18 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
                                   f'snapshot "{snap_name}" does not exist')
 
         snap_path = self.get_snap_data_path(snap_name)
+        # XXX: for a v2 snap, read btime from the snap dir (<base>/.snap/
+        # <snap>), not from the snap data dir in it. auto-upgrade moves v2
+        # UUID dir under roots/<uuid>, which is marked as subvol after the
+        # snap was taken, so MDS no longer finds the snap from the UUID dir
+        # and returns ENODATA for its btime. same order as in
+        # get_snap_data_path(): v1 snaps first.
+        btime_path = snap_path
+        if (not self.v1.get_snap_path(snap_name) and
+            (v2_snap_path := self.v2.get_snap_path(snap_name))):
+            btime_path = v2_snap_path
         try:
-            created_at = self.fs.getxattr(snap_path, 'ceph.snap.btime')
+            created_at = self.fs.getxattr(btime_path, 'ceph.snap.btime')
             created_at = datetime.fromtimestamp(float(created_at))
             created_at = str(created_at)
             data_pool = self.fs.getxattr(snap_path, 'ceph.dir.layout.pool')
