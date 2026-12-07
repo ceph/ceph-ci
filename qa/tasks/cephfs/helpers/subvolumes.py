@@ -1622,8 +1622,10 @@ class SubvolV3Helper(SubvolBase):
         assert self.uuid == old_uuid, (
             f'{self}: uuid changed {old_uuid} -> {self.uuid}')
         rel = old_data_path.lstrip('/')
-        out = self.mount.get_shell_stdout(
-            f'test -e {rel} && echo yes || echo no').strip()
+        # payload runs as a script; with get_shell_stdout() "exec" would
+        # apply to "test" alone and the echos would never run.
+        out = self.mount.get_shell_payload_stdout(
+            f'test -e {rel} && echo yes || echo no', sudo=True).strip()
         assert out == 'no', (
             f'{self}: pre-v3 data dir {old_data_path} still exists')
 
