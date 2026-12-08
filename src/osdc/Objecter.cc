@@ -243,6 +243,9 @@ void Objecter::handle_conf_change(const ConfigProxy& conf,
 				  const std::set <std::string> &changed)
 {
   if (changed.count("crush_location")) {
+    // Observers are called in no fixed order, so CephContext's own observer
+    // may not have parsed the new location yet.
+    cct->crush_location.update_from_conf();
     update_crush_location();
   }
   if (changed.count("rados_mon_op_timeout")) {

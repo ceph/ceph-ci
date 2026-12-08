@@ -558,3 +558,16 @@ TEST_F(TestReplicaLocalizedSplitRead, CacheOpsGoToPrimaryWithoutReplicaFlags)
                                     CEPH_OSD_FLAG_LOCALIZE_READS));
   }
 }
+
+// Config observers are called in no fixed order, so the Objecter can see a
+// crush_location change before CephContext has parsed the new location.
+TEST_F(TestReplicaLocalizedSplitRead, CrushLocationChangeSeenBeforeContextParsesIt)
+{
+  auto& conf = g_ceph_context->_conf;
+  const auto old_location = conf.get_val<std::string>("crush_location");
+  conf.set_val_or_die("crush_location", "datacenter=dc1");
+  objecter->handle_conf_change(conf, {"crush_location"});
+  EXPECT_EQ((std::multimap<std::string, std::string>{{"datacenter", "dc1"}}),
+            objecter->crush_location);
+  conf.set_val_or_die("crush_location", old_location);
+}
