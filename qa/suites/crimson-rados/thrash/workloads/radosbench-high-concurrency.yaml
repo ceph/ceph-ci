@@ -1,6 +1,9 @@
 overrides:
   ceph:
     conf:
+      # temporary: full OSD logs to trace scrub vs. client delete races
+      osd:
+        debug osd: 20
       client.0:
         debug ms: 1
         debug objecter: 20
