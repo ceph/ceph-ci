@@ -7773,23 +7773,13 @@ void OSD::dispatch_session_waiting(const ceph::ref_t<Session>& session, OSDMapRe
       //pools with pg_temp set, and later ones without OSD_STRETCH_ZONES for
       //such pools over zones. Correct the mistake here. A client of an
       //earlier release with OSD_STRETCH_ZONES computes the shard the current
-      //way once its map carries the current pool format, which the encoding
-      //features of the map it sent the op with say.
+      //way once the map carries the current pool format; one it sent before
+      //that epoch predates the pools' last_force_op_resend and the PG drops it.
       const auto& con = m->get_connection();
-      bool current_format = con->has_features(CEPH_FEATUREMASK_SERVER_TENTACLE);
-      if (!current_format &&
-          con->has_features(CEPH_FEATUREMASK_OSD_STRETCH_ZONES)) {
-        // a map this OSD no longer keeps is not read from the store for it
-        OSDMapRef opmap = osdmap;
-        if (m->get_map_epoch() != osdmap->get_epoch() &&
-            m->get_map_epoch() >= superblock.cluster_osdmap_trim_lower_bound) {
-          if (OSDMapRef older = service.try_get_map(m->get_map_epoch())) {
-            opmap = older;
-          }
-        }
-        current_format = HAVE_FEATURE(
-          opmap->get_encoding_features(), OSD_STRETCH_ZONES);
-      }
+      const bool current_format =
+        con->has_features(CEPH_FEATUREMASK_SERVER_TENTACLE) ||
+        (con->has_features(CEPH_FEATUREMASK_OSD_STRETCH_ZONES) &&
+         HAVE_FEATURE(osdmap->get_encoding_features(), OSD_STRETCH_ZONES));
       if (!current_format
           ? !osdmap->undo_pre_tentacle_primaryfirst(&pgid)
           : (con->get_peer_type() == CEPH_ENTITY_TYPE_CLIENT &&

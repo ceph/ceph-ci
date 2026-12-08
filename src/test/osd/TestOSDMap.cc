@@ -675,6 +675,9 @@ TEST_F(OSDMapTest, PoolFormatChangeResendsPools) {
     EXPECT_EQ(3u, inc.new_pools.size());
     EXPECT_EQ(0u, inc.new_pools[1].last_force_op_resend);
     EXPECT_EQ(flip, inc.new_pools[2].last_force_op_resend);
+    // a client of an earlier release resends on the older copies
+    EXPECT_EQ(flip, inc.new_pools[2].last_force_op_resend_prenautilus);
+    EXPECT_EQ(flip, inc.new_pools[2].last_force_op_resend_preluminous);
     EXPECT_EQ(flip, inc.new_pools[3].last_force_op_resend);
     plain.apply_incremental(inc);
   }
@@ -682,6 +685,8 @@ TEST_F(OSDMapTest, PoolFormatChangeResendsPools) {
   EXPECT_EQ(7, plain.get_pool_max());
   EXPECT_EQ(0u, plain.get_pg_pool(1)->last_force_op_resend);
   EXPECT_EQ(flip, plain.get_pg_pool(2)->last_force_op_resend);
+  EXPECT_EQ(flip, plain.get_pg_pool(2)->last_force_op_resend_prenautilus);
+  EXPECT_EQ(flip, plain.get_pg_pool(2)->last_force_op_resend_preluminous);
   EXPECT_EQ(flip, plain.get_pg_pool(3)->last_force_op_resend);
 
   // the flag never clears, so an OSD without the bit changes nothing; a
