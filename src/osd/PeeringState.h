@@ -1491,10 +1491,11 @@ public:
       boost::statechart::transition< AllReplicasRecovered, Recovered >,
       boost::statechart::transition< DoRecovery, WaitLocalRecoveryReserved >,
       boost::statechart::transition< RequestBackfill, WaitLocalBackfillReserved >,
-      boost::statechart::transition< DoPoolMigration, WaitLocalPoolMigrationReserved >
+      boost::statechart::custom_reaction< DoPoolMigration >
       > reactions;
     explicit Activating(my_context ctx);
     void exit();
+    boost::statechart::result react(const DoPoolMigration &evt);
   };
 
   struct Stray : boost::statechart::state< Stray, Started >,
@@ -2076,6 +2077,7 @@ private:
 		     bool request_pg_temp_change_only = false,
 		     bool *history_les_bound = nullptr,
 		     bool *repeat_getlog = nullptr);
+  void restore_async_recovery_targets();
 
   bool search_for_missing(
     const pg_info_t &oinfo, const pg_missing_t &omissing,

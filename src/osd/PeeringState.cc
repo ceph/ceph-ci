@@ -3082,6 +3082,18 @@ bool PeeringState::choose_acting(pg_shard_t &get_log_shard_id,
   return true;
 }
 
+// Request the pg_temp change that folds async_recovery_targets back into the
+// acting set, so a PG is not left undersized for a long-running operation.
+void PeeringState::restore_async_recovery_targets()
+{
+  if (async_recovery_targets.empty()) {
+    return;
+  }
+  pg_shard_t get_log_shard;
+  // FIXME: Uh-oh we have to check this return value; choose_acting can fail!
+  choose_acting(get_log_shard, true);
+}
+
 void PeeringState::log_weirdness()
 {
   if (pg_log.get_tail() != info.log_tail)
@@ -6329,7 +6341,11 @@ PeeringState::Backfilling::react(const Backfilled &c)
 boost::statechart::result
 PeeringState::Backfilling::react(const DoPoolMigration &c)
 {
+  DECLARE_LOCALS;
   backfill_release_reservations();
+  // Backfill is reached without passing through Recovered, so nothing has
+  // restored the async targets yet.
+  ps->restore_async_recovery_targets();
   return transit<WaitLocalPoolMigrationReserved>();
 }
 
@@ -7477,6 +7493,16 @@ void PeeringState::Activating::exit()
   pl->get_peering_perf().tinc(rs_activating_latency, dur);
 }
 
+boost::statechart::result
+PeeringState::Activating::react(const DoPoolMigration &evt)
+{
+  DECLARE_LOCALS;
+  // A PG needing neither recovery nor backfill reaches migration from here,
+  // without passing through Recovered, which is what normally restores these.
+  ps->restore_async_recovery_targets();
+  return transit<WaitLocalPoolMigrationReserved>();
+}
+
 PeeringState::WaitLocalRecoveryReserved::WaitLocalRecoveryReserved(my_context ctx)
   : my_base(ctx),
     NamedState(context< PeeringMachine >().state_history, "Started/Primary/Active/WaitLocalRecoveryReserved")
@@ -7671,14 +7697,7 @@ PeeringState::Recovering::react(const DoPoolMigration &evt)
   ps->state_clear(PG_STATE_FORCED_RECOVERY);
   pl->cancel_local_background_io_reservation();
   pl->publish_stats_to_osd();
-  // transit any async_recovery_targets back into acting
-  // so pg won't have to stay undersized for long
-  // as pool migration might take a long time to complete..
-  if (!ps->async_recovery_targets.empty()) {
-    pg_shard_t get_log_shard;
-    // FIXME: Uh-oh we have to check this return value; choose_acting can fail!
-    ps->choose_acting(get_log_shard, true);
-  }
+  ps->restore_async_recovery_targets();
   return transit<WaitLocalPoolMigrationReserved>();
 }
 
