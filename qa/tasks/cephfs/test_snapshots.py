@@ -726,6 +726,107 @@ class TestSnapshots(CephFSTestCase):
         self.delete_dir_and_snaps("accounts", new_limit + 1)
 
 
+class TestSnapRealmOlderSnaps(CephFSTestCase):
+    """
+    Creating a snaprealm on a dir (by snapshotting it or by marking it as a
+    subvolume) must not hide older snapshots of the parent realm from
+    content that existed when those snapshots were taken and was moved
+    under the dir afterwards, within the same realm.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.fs.set_allow_new_snaps(True)
+
+    def _sh(self, payload):
+        return self.mount_a.run_shell_payload(payload).stdout.getvalue()
+
+    def _remount(self):
+        # drop client caches, read snapshots as the MDS and OSDs have them
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+
+    def _create_realm(self, path, how):
+        if how == 'snap':
+            self._sh(f'mkdir {path}/.snap/s2 && rmdir {path}/.snap/s2')
+        elif how == 'subvol':
+            self.mount_a.setfattr(path, 'ceph.dir.subvolume', '1', sudo=True)
+        else:
+            raise ValueError(how)
+
+    def _cleanup(self):
+        self._sh('rmdir t/.snap/s1 && rm -rf t')
+
+    def _test_moved_dir(self, how):
+        self._sh('''
+            mkdir -p t/d/sub
+            echo keep > t/d/k
+            echo old-data > t/d/f
+            echo deep > t/d/sub/s
+            mkdir t/.snap/s1
+            mkdir t/b && mv t/d t/b/d
+            ''')
+        self._create_realm('t/b', how)
+        self._sh('''
+            printf NEW | dd of=t/b/d/f conv=notrunc status=none
+            chmod 600 t/b/d/k
+            ''')
+        self._remount()
+
+        self.assertEqual(self._sh('ls t/.snap/s1/d').split(),
+                         ['f', 'k', 'sub'])
+        self.assertEqual(self._sh('cat t/.snap/s1/d/f'), 'old-data\n')
+        self.assertEqual(self._sh('cat t/.snap/s1/d/k'), 'keep\n')
+        self.assertEqual(self._sh('stat -c %a t/.snap/s1/d/k').strip(),
+                         '644')
+        self.assertEqual(self._sh('cat t/.snap/s1/d/sub/s'), 'deep\n')
+        self.assertEqual(self._sh('cat t/b/d/f'), 'NEW-data\n')
+        self._cleanup()
+
+    def _test_moved_file(self, how):
+        self._sh('''
+            mkdir t
+            echo old-data > t/f
+            mkdir t/.snap/s1
+            mkdir t/b && mv t/f t/b/f
+            ''')
+        self._create_realm('t/b', how)
+        self._sh('printf NEW | dd of=t/b/f conv=notrunc status=none')
+        self._remount()
+
+        self.assertEqual(self._sh('cat t/.snap/s1/f'), 'old-data\n')
+        self.assertEqual(self._sh('cat t/b/f'), 'NEW-data\n')
+        self._cleanup()
+
+    def test_moved_dir_then_snap_on_new_parent(self):
+        """
+        Snapshot of a dir moved under a new dir that is snapshotted
+        afterwards keeps the dir's content.
+        """
+        self._test_moved_dir('snap')
+
+    def test_moved_dir_then_new_parent_marked_subvol(self):
+        """
+        Snapshot of a dir moved under a new dir that is marked as subvolume
+        afterwards keeps the dir's content.
+        """
+        self._test_moved_dir('subvol')
+
+    def test_moved_file_then_snap_on_new_parent(self):
+        """
+        Snapshot of a file moved under a new dir that is snapshotted
+        afterwards keeps the file's data.
+        """
+        self._test_moved_file('snap')
+
+    def test_moved_file_then_new_parent_marked_subvol(self):
+        """
+        Snapshot of a file moved under a new dir that is marked as subvolume
+        afterwards keeps the file's data.
+        """
+        self._test_moved_file('subvol')
+
+
 class TestSnapUpdateSessionOpenRace(CephFSTestCase):
     MDSS_REQUIRED = 2
     CLIENTS_REQUIRED = 2
