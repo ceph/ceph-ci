@@ -1,0 +1,20 @@
+# A map the four real OSDs cannot give the mgr: 100 fake OSDs that boot
+# and report PG stats but store nothing, with 16K PGs under their own
+# CRUSH root. Every two minutes 10% of them go out and come back in, so
+# the modules that react to OSDMap changes (balancer, pg_autoscaler,
+# progress) have work to do. The real OSDs keep mgrperf for radosbench.
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(OSDMAP_FLAGS\)
+      - \(OSD_
+tasks:
+  - exec:
+      client.0:
+        - ceph osd pool create mgrperf 256 256 --autoscale-mode=off
+        - ceph osd pool application enable mgrperf rados
+  - fake_osds:
+      client: client.1
+      count: 100
+      pgs: 16384
+      churn_interval: 120
