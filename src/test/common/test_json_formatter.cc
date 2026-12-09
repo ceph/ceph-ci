@@ -96,7 +96,6 @@ TEST(JSONDecoder, ListCompatibility)
   expect_sequence_decoding<std::list<decoded_key>>();
 }
 
-
 TEST(formatter, bug_37706) {
   vector<std::string> pgs;
 
