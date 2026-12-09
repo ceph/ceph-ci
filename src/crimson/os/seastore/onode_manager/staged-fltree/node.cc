@@ -2126,6 +2126,25 @@ LeafNode::lower_bound_tracked(
   return seastar::make_ready_future<search_result_t>(ret);
 }
 
+eagain_ifuture<Node::search_result_t>
+LeafNode::find_with_slot_hint(
+    context_t c, const key_hobj_t& key, const search_position_t& pos)
+{
+  key_view_t index_key;
+  const value_header_t* p_value_header = nullptr;
+  if (!pos.is_end() &&
+      impl->try_get_slot(pos, &index_key, &p_value_header) &&
+      index_key == key) {
+    assert(p_value_header);
+    search_result_t ret{
+        get_or_track_cursor(pos, index_key, p_value_header), MSTAT_EQ};
+    ret.validate_input_key(key, c.vb.get_header_magic());
+    return eagain_iertr::make_ready_future<search_result_t>(std::move(ret));
+  }
+  // Slot missing/stale or key mismatch — still search only this leaf.
+  return lower_bound(c, key);
+}
+
 eagain_ifuture<> LeafNode::do_get_tree_stats(context_t, tree_stats_t& stats)
 {
   auto nstats = impl->get_stats();

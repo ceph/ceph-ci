@@ -415,11 +415,20 @@ class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
   // In-memory helper to represent the durable tree.
   std::map<coll_t, std::unique_ptr<OnodeTree>> trees;
 
-  // Soft leaf-location hints per collection: oid -> leaf laddr.
-  // Always key-verified on use. Sized by seastore_onode_location_cache_size.
-  using location_cache_t = SimpleLRU<ghobject_t, laddr_t, false>;
+  // Soft lookup hints per collection: oid -> (leaf laddr, slot).
+  // Always key-verified on use (slot first, then leaf lower_bound).
+  // Sized by seastore_onode_location_cache_size.
+  struct onode_location_hint_t {
+    laddr_t leaf_laddr = L_ADDR_NULL;
+    search_position_t pos = search_position_t::end();
+    bool operator==(const onode_location_hint_t& o) const noexcept {
+      return leaf_laddr == o.leaf_laddr && pos == o.pos;
+    }
+  };
+  using location_cache_t = SimpleLRU<ghobject_t, onode_location_hint_t, false>;
   std::map<coll_t, location_cache_t> location_caches;
   size_t location_cache_capacity = 0;
+  uint64_t location_hint_lookups = 0;
   uint64_t location_hint_hits = 0;
   uint64_t location_hint_misses = 0;
 
@@ -441,7 +450,7 @@ class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
     return &it->second;
   }
 
-  std::optional<laddr_t> find_location(
+  std::optional<onode_location_hint_t> find_location(
       const coll_t &cid, const ghobject_t &oid) {
     auto *cache = location_cache_for(cid);
     if (!cache) {
@@ -451,20 +460,22 @@ class FLTreeOnodeManager : public crimson::os::seastore::OnodeManager {
   }
 
   void remember_location(const coll_t &cid, const ghobject_t &oid,
-                         laddr_t leaf_laddr) {
+                         laddr_t leaf_laddr,
+                         const search_position_t &pos) {
     auto *cache = location_cache_for(cid);
     if (!cache) {
       return;
     }
+    onode_location_hint_t hint{leaf_laddr, pos};
     // find() bumps LRU; skip rewrite when the hint is already correct.
     if (auto cur = cache->find(oid); cur) {
-      if (*cur == leaf_laddr) {
+      if (*cur == hint) {
         return;
       }
       cache->erase(oid);
     }
-    // SimpleLRU::insert does not overwrite; erase first when laddr moved.
-    cache->insert(oid, leaf_laddr);
+    // SimpleLRU::insert does not overwrite; erase first when hint moved.
+    cache->insert(oid, hint);
   }
 
   void forget_location(const coll_t &cid, const ghobject_t &oid) {
@@ -522,10 +533,8 @@ public:
     location_caches.erase(cid);
   }
 
-  /// hint hits / stale-or-soft-misses (for A/B); lookups without a cached
-  /// entry are not counted as misses.
-  std::pair<uint64_t, uint64_t> get_location_hint_stats() const {
-    return {location_hint_hits, location_hint_misses};
+  location_hint_stats_t get_location_hint_stats() const final {
+    return {location_hint_lookups, location_hint_hits, location_hint_misses};
   }
 
   contains_onode_ret contains_onode(

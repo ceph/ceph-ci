@@ -300,8 +300,9 @@ options:
 - name: seastore_onode_location_cache_size
   type: uint
   level: advanced
-  desc: Per-collection LRU size for SeaStore onode leaf-location hints
-        (ghobject -> leaf laddr). 0 disables the cache (default until A/B).
+  desc: Per-collection LRU size for SeaStore onode location hints
+        (ghobject -> leaf laddr + slot). Slot is key-verified first; stale
+        slots fall back to leaf lower_bound. 0 disables the cache.
   default: 0
 # TODO: implement sub-extent checksum and deprecate this configuration.
 - name: seastore_full_integrity_check

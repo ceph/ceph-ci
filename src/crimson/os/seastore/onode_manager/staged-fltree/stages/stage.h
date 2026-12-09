@@ -284,6 +284,14 @@ struct staged {
       assert(index < container.keys());
       seek_till_end(index);
     }
+    /// Soft seek for location-hint validation; false if index is out of range.
+    bool try_seek_at(index_t index) {
+      if (index >= container.keys()) {
+        return false;
+      }
+      seek_till_end(index);
+      return true;
+    }
     void seek_till_end(index_t index) {
       assert(!is_end());
       assert(this->index() == 0);
@@ -593,6 +601,19 @@ struct staged {
         ++container;
         --index;
       }
+    }
+    /// Soft seek for location-hint validation; false if index walks past end.
+    bool try_seek_at(index_t index) {
+      assert(!is_end());
+      assert(this->index() == 0);
+      while (index > 0) {
+        if (!container.has_next()) {
+          return false;
+        }
+        ++container;
+        --index;
+      }
+      return true;
     }
     void seek_till_end(index_t index) {
       assert(!is_end());
@@ -1038,6 +1059,46 @@ struct staged {
       } else {
         assert(!pp_value);
       }
+    }
+  }
+
+  /**
+   * try_get_slot
+   *
+   * Soft variant of get_slot for onode location hints. Returns false when any
+   * staged index is out of range instead of asserting — caller falls back to
+   * lower_bound on the leaf.
+   */
+  template <bool GET_KEY, bool GET_VAL>
+  static bool try_get_slot(
+      const container_t& container,        // IN
+      const position_t& pos,               // IN
+      key_view_t* p_index_key,             // OUT
+      const value_t** pp_value) {          // OUT
+    auto iter = iterator_t(container);
+    if (!iter.try_seek_at(pos.index)) {
+      return false;
+    }
+
+    if constexpr (GET_KEY) {
+      assert(p_index_key);
+      p_index_key->set(iter.get_key());
+    } else {
+      assert(!p_index_key);
+    }
+
+    if constexpr (!IS_BOTTOM) {
+      auto nxt_container = iter.get_nxt_container();
+      return NXT_STAGE_T::template try_get_slot<GET_KEY, GET_VAL>(
+          nxt_container, pos.nxt, p_index_key, pp_value);
+    } else {
+      if constexpr (GET_VAL) {
+        assert(pp_value);
+        *pp_value = iter.get_p_value();
+      } else {
+        assert(!pp_value);
+      }
+      return true;
     }
   }
 

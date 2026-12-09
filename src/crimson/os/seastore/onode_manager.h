@@ -85,6 +85,16 @@ public:
     const ghobject_t end,
     uint64_t limit) = 0;
 
+  /// Onode leaf-location hint cache stats (0s if unsupported / disabled path).
+  struct location_hint_stats_t {
+    uint64_t lookups = 0;      // get_onode + get_or_create_onode
+    uint64_t hits = 0;         // hint path found the key
+    uint64_t stale_misses = 0; // had a hint but validation failed
+  };
+  virtual location_hint_stats_t get_location_hint_stats() const {
+    return {};
+  }
+
   virtual ~OnodeManager() {}
 };
 using OnodeManagerRef = std::unique_ptr<OnodeManager>;

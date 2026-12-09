@@ -97,6 +97,16 @@ class Btree {
         &p_tree->node_index);
     }
 
+    laddr_t get_leaf_laddr() const {
+      assert(!is_end());
+      return p_cursor->get_leaf_laddr();
+    }
+
+    const search_position_t& get_search_position() const {
+      assert(!is_end());
+      return p_cursor->get_search_position();
+    }
+
     bool operator==(const Cursor& o) const { return operator<=>(o) == 0; }
 
     eagain_ifuture<Cursor> get_next(Transaction& t) {
@@ -218,22 +228,25 @@ class Btree {
   /**
    * find_by_leaf_hint
    *
-   * Soft-load leaf at leaf_hint and search only that leaf for obj.
-   * Returns an end Cursor on soft-miss or key mismatch (caller falls back
-   * to find()). Always key-verifies; never trusts the hint alone.
+   * Soft-load leaf at leaf_hint. Prefer slot pos_hint when key_at(pos) == obj;
+   * otherwise leaf lower_bound. Returns end Cursor on soft-miss / key not on
+   * leaf (caller falls back to find()). Always key-verifies.
    */
   eagain_ifuture<Cursor> find_by_leaf_hint(
-      Transaction& t, const ghobject_t& obj, laddr_t leaf_hint) {
+      Transaction& t, const ghobject_t& obj,
+      laddr_t leaf_hint, const search_position_t& pos_hint) {
     return seastar::do_with(
       key_hobj_t{obj},
-      [this, &t, leaf_hint](auto& key) -> eagain_ifuture<Cursor> {
+      [this, &t, leaf_hint, pos_hint](auto& key) -> eagain_ifuture<Cursor> {
         return Node::try_load_leaf(get_context(t), leaf_hint
-        ).si_then([this, &t, &key](auto maybe_leaf) -> eagain_ifuture<Cursor> {
+        ).si_then([this, &t, &key, pos_hint](auto maybe_leaf)
+                    -> eagain_ifuture<Cursor> {
           if (!maybe_leaf) {
             return eagain_iertr::make_ready_future<Cursor>(
                 Cursor::make_end(this));
           }
-          return (*maybe_leaf)->lower_bound(get_context(t), key
+          return (*maybe_leaf)->find_with_slot_hint(
+              get_context(t), key, pos_hint
           ).si_then([this](auto result) {
             if (result.match() == MatchKindBS::EQ) {
               return Cursor(this, result.p_cursor);

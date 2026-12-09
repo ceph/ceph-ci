@@ -433,6 +433,39 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
 #endif
   }
 
+  // LeafNodeImpl override (value_header_t). Internal instantiations return false.
+  bool try_get_slot(const search_position_t& pos,
+                    key_view_t* p_index_key = nullptr,
+                    const value_header_t** pp_value = nullptr) const override {
+    if constexpr (NODE_TYPE != node_type_t::LEAF) {
+      return false;
+    } else {
+      if (is_keys_empty() || pos.is_end()) {
+        return false;
+      }
+      bool ok;
+      if (p_index_key && pp_value) {
+        ok = stage_t::template try_get_slot<true, true>(
+            extent.read(), cast_down<STAGE>(pos), p_index_key, pp_value);
+      } else if (!p_index_key && pp_value) {
+        ok = stage_t::template try_get_slot<false, true>(
+            extent.read(), cast_down<STAGE>(pos), nullptr, pp_value);
+      } else if (p_index_key && !pp_value) {
+        ok = stage_t::template try_get_slot<true, false>(
+            extent.read(), cast_down<STAGE>(pos), p_index_key, nullptr);
+      } else {
+        ceph_abort_msg("impossible path");
+      }
+#ifndef NDEBUG
+      if (ok && pp_value) {
+        assert((const char*)(*pp_value) - extent.read().p_start() <
+               extent.get_length());
+      }
+#endif
+      return ok;
+    }
+  }
+
   void get_prev_slot(search_position_t& pos,
                      key_view_t* p_index_key = nullptr,
                      const value_t** pp_value = nullptr) const override {

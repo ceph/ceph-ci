@@ -319,6 +319,33 @@ void SeaStore::Shard::register_metrics(store_index_t store_index)
         sm::description("net onode-tree extents added(+)/removed(-)"),
         {sm::label_instance("shard_store_index", std::to_string(store_index))}
       ),
+      sm::make_counter(
+        "onode_location_hint_lookups",
+        [this] {
+          return onode_manager
+            ? onode_manager->get_location_hint_stats().lookups : 0;
+        },
+        sm::description("get_onode + get_or_create_onode calls"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "onode_location_hint_hits",
+        [this] {
+          return onode_manager
+            ? onode_manager->get_location_hint_stats().hits : 0;
+        },
+        sm::description("location-hint path found the onode key"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "onode_location_hint_stale_misses",
+        [this] {
+          return onode_manager
+            ? onode_manager->get_location_hint_stats().stale_misses : 0;
+        },
+        sm::description("cached hint present but key validation failed"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
     }
   );
 

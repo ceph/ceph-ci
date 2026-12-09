@@ -204,6 +204,14 @@ class LeafNodeImpl : public NodeImpl {
     ceph_abort_msg("impossible path");
   }
 
+  /// Soft get_slot for location hints; false if pos is out of range.
+  #pragma GCC diagnostic ignored "-Woverloaded-virtual"
+  virtual bool try_get_slot(const search_position_t&,                 // IN
+                            key_view_t* = nullptr,                    // OUT
+                            const value_header_t** = nullptr) const { // OUT
+    ceph_abort_msg("impossible path");
+  }
+
   #pragma GCC diagnostic ignored "-Woverloaded-virtual"
   virtual void get_prev_slot(search_position_t&,                       // IN&OUT
                              key_view_t* = nullptr,                    // OUT

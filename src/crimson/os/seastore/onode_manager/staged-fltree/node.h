@@ -122,6 +122,12 @@ class tree_cursor_t final
 
   laddr_t get_leaf_laddr() const;
 
+  /// Slot within the leaf for the location-hint cache (must be tracked).
+  const search_position_t& get_search_position() const {
+    assert(is_tracked());
+    return position;
+  }
+
   /**
    * is_invalid
    *
@@ -669,6 +675,16 @@ class LeafNode final : public Node {
   extent_len_t get_node_size() const;
   std::tuple<key_view_t, const value_header_t*> get_kv(const search_position_t&) const;
   eagain_ifuture<Ref<tree_cursor_t>> get_next_cursor(context_t, const search_position_t&);
+
+  /**
+   * find_with_slot_hint
+   *
+   * Soft-probe pos on this leaf; if key_at(pos) == key return EQ cursor.
+   * Otherwise fall back to lower_bound on this leaf only. Never trusts pos
+   * without a key compare; out-of-range pos is a soft miss into lower_bound.
+   */
+  eagain_ifuture<search_result_t> find_with_slot_hint(
+      context_t, const key_hobj_t&, const search_position_t& pos);
 
   /**
    * erase
