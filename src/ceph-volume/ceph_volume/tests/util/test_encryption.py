@@ -406,16 +406,8 @@ class TestValidateHwOpalCliArgs:
             )
         assert 'mutually exclusive' in str(err.value)
 
-    def test_tpm_requires_admin_env(self, factory, monkeypatch):
+    def test_tpm_ok_without_admin_env(self, factory, monkeypatch):
         monkeypatch.delenv('CEPH_VOLUME_OPAL_ADMIN_KEY', raising=False)
-        with pytest.raises(RuntimeError) as err:
-            encryption.validate_hw_opal_cli_args(
-                factory(hw_opal_only=True, dmcrypt=False, with_tpm=True)
-            )
-        assert 'CEPH_VOLUME_OPAL_ADMIN_KEY' in str(err.value)
-
-    def test_tpm_ok_with_admin_env(self, factory, monkeypatch):
-        monkeypatch.setenv('CEPH_VOLUME_OPAL_ADMIN_KEY', 'admin-pin')
         encryption.validate_hw_opal_cli_args(
             factory(hw_opal_only=True, dmcrypt=False, with_tpm=True)
         )
@@ -429,11 +421,6 @@ class TestGetOpalAdminKey:
     def test_prefers_env(self, monkeypatch):
         monkeypatch.setenv('CEPH_VOLUME_OPAL_ADMIN_KEY', 'admin-pin')
         assert encryption.get_opal_admin_key('luks-secret') == 'admin-pin'
-
-    def test_tpm_requires_env(self, monkeypatch):
-        monkeypatch.delenv('CEPH_VOLUME_OPAL_ADMIN_KEY', raising=False)
-        with pytest.raises(RuntimeError):
-            encryption.get_opal_admin_key('luks-secret', with_tpm=True)
 
 
 class TestHwOpalMappingName:
@@ -564,6 +551,35 @@ class TestResolveOpalAdminKeyForErase:
         with pytest.raises(RuntimeError) as err:
             encryption.resolve_opal_admin_key_for_erase()
         assert 'Unable to resolve OPAL admin key' in str(err.value)
+
+    @patch('ceph_volume.util.encryption.get_dmcrypt_key_with_lockbox_secret')
+    def test_prefers_management_key(self, m_get, monkeypatch):
+        monkeypatch.delenv('CEPH_VOLUME_OPAL_ADMIN_KEY', raising=False)
+        monkeypatch.delenv('CEPH_VOLUME_DMCRYPT_SECRET', raising=False)
+        m_get.return_value = 'mgmt-pin'
+        assert encryption.resolve_opal_admin_key_for_erase(
+            osd_fsid='fsid-1',
+            lockbox_secret='lockbox',
+        ) == 'mgmt-pin'
+        m_get.assert_called_once_with(
+            'fsid-1', 'lockbox', key_type='management'
+        )
+
+    @patch('ceph_volume.util.encryption.get_dmcrypt_key_with_lockbox_secret')
+    def test_falls_back_to_luks_key(self, m_get, monkeypatch):
+        monkeypatch.delenv('CEPH_VOLUME_OPAL_ADMIN_KEY', raising=False)
+        monkeypatch.delenv('CEPH_VOLUME_DMCRYPT_SECRET', raising=False)
+
+        def _side_effect(osd_fsid, lockbox_secret, key_type='luks'):
+            if key_type == 'management':
+                raise RuntimeError('missing')
+            return 'luks-secret'
+
+        m_get.side_effect = _side_effect
+        assert encryption.resolve_opal_admin_key_for_erase(
+            osd_fsid='fsid-1',
+            lockbox_secret='lockbox',
+        ) == 'luks-secret'
 
 
 class TestCephLockboxToken:

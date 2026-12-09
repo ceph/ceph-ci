@@ -103,6 +103,9 @@ class Raw(BaseObjectStore):
         if self.encrypted and not self.with_tpm:
             self.dmcrypt_key = os.getenv('CEPH_VOLUME_DMCRYPT_SECRET', '')
             self.secrets['dmcrypt_key'] = self.dmcrypt_key
+        elif self.hw_opal_only and self.with_tpm:
+            self.secrets['dmcrypt_key'] = self.dmcrypt_key
+        self.add_hw_opal_management_secret()
         if crush_device_class:
             self.secrets['crush_device_class'] = crush_device_class
 

@@ -347,6 +347,7 @@ class Zap:
             osd_id=str(osd_id) if osd_id else None,
             osd_fsid=str(osd_fsid) if osd_fsid else None,
             lockbox_secret=lockbox_secret or None,
+            device=luks_device,
         )
         mapping = encryption.hw_opal_mapping_name(luks_device)
         mapper_path = '/dev/mapper/%s' % mapping

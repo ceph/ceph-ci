@@ -5,7 +5,7 @@ import time
 import tempfile
 from ceph_volume import conf, terminal, process
 from ceph_volume.util import prepare as prepare_utils
-from ceph_volume.util import system, disk
+from ceph_volume.util import system, disk, constants
 from ceph_volume.util import encryption as encryption_utils
 from typing import Dict, Any, List, Optional, TYPE_CHECKING
 
@@ -52,13 +52,21 @@ class BaseObjectStore:
         encryption_utils.validate_hw_opal_cli_args(self.args)
         if getattr(self.args, 'dmcrypt', False) or self.hw_opal_only:
             self.encrypted = 1
-            if not self.with_tpm:
+            # hw-opal stores the OPAL admin PIN as dmcrypt_management_key, which
+            # requires a lockbox even when the LUKS key is TPM-sealed.
+            if not self.with_tpm or self.hw_opal_only:
                 self.cephx_lockbox_secret = prepare_utils.create_key()
                 self.secrets['cephx_lockbox_secret'] = \
                     self.cephx_lockbox_secret
         # If set, we skip mkfs-time discards by overriding bdev_enable_discard flag
         # for the `ceph-osd --mkfs` command.
         self.skip_mkfs_discard: bool = False
+
+    def add_hw_opal_management_secret(self) -> None:
+        if not self.hw_opal_only:
+            return
+        self.secrets[constants.DMCRYPT_MANAGEMENT_KEY_FIELD] = \
+            encryption_utils.get_opal_admin_key(self.dmcrypt_key)
 
     def get_ptuuid(self, argument: str) -> str:
         uuid = disk.get_partuuid(argument)
@@ -230,7 +238,7 @@ class BaseObjectStore:
                         'subsystem': f'ceph_fsid={self.osd_fsid}',
                         'label': f'ceph.osd_id={self.osd_id}',
                     })
-                    if not self.with_tpm and self.cephx_lockbox_secret:
+                    if self.cephx_lockbox_secret:
                         encryption_utils.write_ceph_lockbox_token(
                             path, self.cephx_lockbox_secret
                         )
@@ -248,11 +256,7 @@ class BaseObjectStore:
                         if self.hw_opal_only:
                             luks_cfg['label'] = f'ceph.osd_id={self.osd_id}'
                         encryption_utils.CephLuks2(path).config_luks2(luks_cfg)
-                        if (
-                            self.hw_opal_only
-                            and not self.with_tpm
-                            and self.cephx_lockbox_secret
-                        ):
+                        if self.hw_opal_only and self.cephx_lockbox_secret:
                             encryption_utils.write_ceph_lockbox_token(
                                 path, self.cephx_lockbox_secret
                             )

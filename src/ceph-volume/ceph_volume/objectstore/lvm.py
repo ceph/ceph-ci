@@ -69,8 +69,11 @@ class Lvm(BaseObjectStore):
                 if existing_key:
                     self.dmcrypt_key = existing_key
 
-        if self.encrypted and not self.with_tpm:
+        # hw-opal needs dmcrypt_key in secrets even with TPM so the mon can
+        # store dmcrypt_management_key (OPAL admin PIN) next to it.
+        if self.encrypted and (not self.with_tpm or self.hw_opal_only):
             self.secrets['dmcrypt_key'] = self.dmcrypt_key
+        self.add_hw_opal_management_secret()
 
         cluster_fsid = self.get_cluster_fsid()
 

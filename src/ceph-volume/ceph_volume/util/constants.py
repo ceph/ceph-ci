@@ -6,6 +6,10 @@ cephx_lockbox_secret_tag = 'ceph.cephx_lockbox_secret'
 # LUKS2 token type for OPAL (readable without unlock; coexists with systemd-tpm2)
 CEPH_LUKS_LOCKBOX_TOKEN_TYPE = 'ceph-osd-lockbox'
 
+# OSD secrets JSON field + mon KV suffix (dm-crypt/osd/<fsid>/management)
+DMCRYPT_MANAGEMENT_KEY = 'management'
+DMCRYPT_MANAGEMENT_KEY_FIELD = 'dmcrypt_management_key'
+
 # mount flags
 mount = dict(
     xfs=['rw', 'noatime' , 'inode64']

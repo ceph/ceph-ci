@@ -32,29 +32,14 @@ def validate_hw_opal_cli_args(args: Any) -> None:
         raise RuntimeError(
             '--dmcrypt and --hw-opal-only are mutually exclusive'
         )
-    # TPM seals the LUKS key and does not retain the OPAL admin PIN. Require a
-    # stable admin PIN from the environment so zap/erase remains possible.
-    if (
-        getattr(args, 'hw_opal_only', False)
-        and getattr(args, 'with_tpm', False)
-        and not os.environ.get('CEPH_VOLUME_OPAL_ADMIN_KEY')
-    ):
-        raise RuntimeError(
-            'CEPH_VOLUME_OPAL_ADMIN_KEY is required with '
-            '--hw-opal-only --with-tpm'
-        )
 
 
-def get_opal_admin_key(luks_key: str, with_tpm: bool = False) -> str:
+def get_opal_admin_key(luks_key: str) -> str:
+    # Optional CEPH_VOLUME_OPAL_ADMIN_KEY override. Default is the LUKS key,
+    # also sent as dmcrypt_management_key so zap can recover it from the mon.
     env_key = os.environ.get('CEPH_VOLUME_OPAL_ADMIN_KEY')
     if env_key:
         return env_key
-    if with_tpm:
-        raise RuntimeError(
-            'CEPH_VOLUME_OPAL_ADMIN_KEY is required with '
-            '--hw-opal-only --with-tpm'
-        )
-    # Reuse the LUKS key (also stored in the OSD lockbox) so zap can recover it.
     return luks_key
 
 
@@ -144,6 +129,7 @@ def resolve_opal_admin_key_for_erase(
     osd_id: Optional[str] = None,
     osd_fsid: Optional[str] = None,
     lockbox_secret: Optional[str] = None,
+    device: Optional[str] = None,
 ) -> str:
     admin_key = os.environ.get('CEPH_VOLUME_OPAL_ADMIN_KEY', '')
     if admin_key:
@@ -151,9 +137,36 @@ def resolve_opal_admin_key_for_erase(
     env_luks = os.environ.get('CEPH_VOLUME_DMCRYPT_SECRET', '')
     if env_luks:
         return env_luks
-    if lockbox_secret and osd_id and osd_fsid:
-        write_lockbox_keyring(osd_id, osd_fsid, lockbox_secret)
-        return get_dmcrypt_key(osd_id, osd_fsid)
+
+    if device:
+        if not lockbox_secret:
+            lockbox_secret = read_ceph_lockbox_token(device)
+        if not osd_fsid or not osd_id:
+            try:
+                luks2 = CephLuks2(device)
+            except RuntimeError:
+                luks2 = None
+            if luks2 is not None:
+                if not osd_fsid:
+                    osd_fsid = luks2.osd_fsid or None
+                if not osd_id:
+                    try:
+                        osd_id = osd_id_from_luks_label(luks2.get_label()) or None
+                    except RuntimeError:
+                        pass
+
+    if lockbox_secret and osd_fsid:
+        # Prefer dm-crypt/osd/<fsid>/management; fall back to /luks for older OSDs.
+        try:
+            return get_dmcrypt_key_with_lockbox_secret(
+                osd_fsid,
+                lockbox_secret,
+                key_type=constants.DMCRYPT_MANAGEMENT_KEY,
+            )
+        except RuntimeError:
+            return get_dmcrypt_key_with_lockbox_secret(
+                osd_fsid, lockbox_secret
+            )
     raise RuntimeError(
         'Unable to resolve OPAL admin key for erase. Set '
         'CEPH_VOLUME_OPAL_ADMIN_KEY or ensure the OSD lockbox key is available'
@@ -203,8 +216,9 @@ def read_ceph_lockbox_token(device: str) -> Optional[str]:
 def get_dmcrypt_key_with_lockbox_secret(
     osd_fsid: str,
     lockbox_secret: str,
+    key_type: str = 'luks',
 ) -> str:
-    """Fetch LUKS key from mon using a temporary lockbox keyring."""
+    """Fetch a dm-crypt KV secret using a temporary lockbox keyring."""
     with tempfile.TemporaryDirectory() as tmp:
         keyring = os.path.join(tmp, 'lockbox.keyring')
         _, err, returncode = process.call(
@@ -226,6 +240,7 @@ def get_dmcrypt_key_with_lockbox_secret(
             osd_id='',
             osd_fsid=osd_fsid,
             lockbox_keyring=keyring,
+            key_type=key_type,
         )
 
 
@@ -364,7 +379,7 @@ def prepare_hw_opal_device(
     if not device_has_luks2(device):
         luks_format_hw_opal(
             key,
-            get_opal_admin_key(key, with_tpm=bool(with_tpm)),
+            get_opal_admin_key(key),
             device,
         )
         if with_tpm and enroll_tpm2 is not None:
@@ -639,11 +654,10 @@ def dmcrypt_close(mapping, skip_path_check=False):
     # don't be strict about the remove call, but still warn on the terminal if it fails
     process.run(['cryptsetup', 'remove', mapping], stop_on_error=False)
 
-def get_dmcrypt_key(osd_id, osd_fsid, lockbox_keyring=None):
+def get_dmcrypt_key(osd_id, osd_fsid, lockbox_keyring=None, key_type='luks'):
     """
-    Retrieve the dmcrypt (secret) key stored initially on the monitor. The key
-    is sent initially with JSON, and the Monitor then mangles the name to
-    ``dm-crypt/osd/<fsid>/luks``
+    Retrieve a dm-crypt secret from the monitor. Keys are stored under
+    ``dm-crypt/osd/<fsid>/<key_type>`` (``luks`` or ``management``).
 
     The ``lockbox.keyring`` file is required for this operation, and it is
     assumed it will exist on the path for the same OSD that is being activated.
@@ -653,7 +667,7 @@ def get_dmcrypt_key(osd_id, osd_fsid, lockbox_keyring=None):
     if lockbox_keyring is None:
         lockbox_keyring = '/var/lib/ceph/osd/%s-%s/lockbox.keyring' % (conf.cluster, osd_id)
     name = 'client.osd-lockbox.%s' % osd_fsid
-    config_key = 'dm-crypt/osd/%s/luks' % osd_fsid
+    config_key = 'dm-crypt/osd/%s/%s' % (osd_fsid, key_type)
 
     mlogger.debug(f'Running ceph config-key get {config_key}')
     stdout, stderr, returncode = process.call(

@@ -64,9 +64,9 @@ def create_parser(prog: str, description: str) -> argparse.ArgumentParser:
         action='store_true',
         help=('Enable SED OPAL hardware-only encryption via cryptsetup '
               '--hw-opal-only. Implies encrypted OSD setup. Mutually exclusive '
-              'with --dmcrypt. CEPH_VOLUME_OPAL_ADMIN_KEY overrides the OPAL '
-              'admin password (defaults to the LUKS key / lockbox) and is '
-              'required with --with-tpm.'),
+              'with --dmcrypt. The OPAL admin PIN is stored as '
+              'dmcrypt_management_key; CEPH_VOLUME_OPAL_ADMIN_KEY optionally '
+              'overrides it (defaults to the LUKS key).'),
     )
     parser.add_argument(
         '--with-tpm',

@@ -20,6 +20,22 @@ class TestBaseObjectStore:
         assert bo.encrypted == 1
         assert bo.cephx_lockbox_secret == ['AQCee6ZkzhOrJRAAZWSvNC3KdXOpC2w8ly4AZQ==']
 
+    def test_init_hw_opal_with_tpm_creates_lockbox(self, factory):
+        args = factory(hw_opal_only=True, with_tpm=True)
+        bo = BaseObjectStore(args)
+        assert bo.encrypted == 1
+        assert bo.with_tpm == 1
+        assert bo.cephx_lockbox_secret == ['AQCee6ZkzhOrJRAAZWSvNC3KdXOpC2w8ly4AZQ==']
+        assert 'cephx_lockbox_secret' in bo.secrets
+
+    def test_add_hw_opal_management_secret(self, factory, monkeypatch):
+        monkeypatch.delenv('CEPH_VOLUME_OPAL_ADMIN_KEY', raising=False)
+        args = factory(hw_opal_only=True)
+        bo = BaseObjectStore(args)
+        bo.dmcrypt_key = 'luks-secret'
+        bo.add_hw_opal_management_secret()
+        assert bo.secrets['dmcrypt_management_key'] == 'luks-secret'
+
     def test_init_hw_opal_and_dmcrypt_raises(self, factory):
         args = factory(hw_opal_only=True, dmcrypt=True)
         with pytest.raises(RuntimeError) as err:

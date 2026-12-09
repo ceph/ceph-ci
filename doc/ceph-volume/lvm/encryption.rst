@@ -55,6 +55,10 @@ for the hardcoded (legacy) names used by ceph-disk.
   ``dmcrypt_key``. It is named *lockbox* because ceph-disk used to have an
   unencrypted partition named after it, which was used to store public keys and
   other OSD metadata.
+* ``dmcrypt_management_key`` (optional): A second secret stored at
+  ``dm-crypt/osd/<fsid>/management``. The lockbox client can read it like the
+  LUKS key. ``ceph-volume`` sets this for ``--hw-opal-only`` so the OPAL admin
+  PIN can be recovered on zap without ``CEPH_VOLUME_OPAL_ADMIN_KEY``.
 
 The naming convention is strict because Monitors supported the naming
 convention of ceph-disk, which used these key names. In order to maintain 

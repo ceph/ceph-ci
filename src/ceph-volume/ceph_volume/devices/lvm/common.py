@@ -90,9 +90,9 @@ common_args: Dict[str, Any] = {
         'help': ('Enable SED OPAL hardware-only encryption via cryptsetup '
                  '--hw-opal-only (LUKS on the physical device, LVM on the mapper). '
                  'Implies encrypted OSD setup. Mutually exclusive with --dmcrypt. '
-                 'CEPH_VOLUME_OPAL_ADMIN_KEY overrides the OPAL admin password '
-                 '(defaults to the LUKS key / lockbox secret) and is required '
-                 'with --with-tpm.'),
+                 'The OPAL admin PIN is stored as dmcrypt_management_key; '
+                 'CEPH_VOLUME_OPAL_ADMIN_KEY optionally overrides it '
+                 '(defaults to the LUKS key).'),
     },
     '--dmcrypt-format-opts': {
         'default': None,
