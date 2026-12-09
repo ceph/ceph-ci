@@ -11,12 +11,20 @@ class MonSession;
 
 extern const std::string KV_PREFIX;
 
+// Suffix under dm-crypt/osd/<uuid>/ for the optional management secret
+// accepted by `osd new` (JSON field "dmcrypt_management_key").
+extern const char DMCRYPT_MANAGEMENT_KEY[];
+
 class KVMonitor : public PaxosService
 {
   version_t version = 0;
   std::map<std::string,std::optional<ceph::buffer::list>> pending;
 
   bool _have_prefix(const std::string &prefix);
+  int _check_osd_secret(const std::string& key,
+                        const std::string& value,
+                        const std::string& what,
+                        std::stringstream& ss);
 
 public:
   KVMonitor(Monitor &m, Paxos &p, const std::string& service_name);
@@ -47,8 +55,11 @@ public:
   int validate_osd_new(
       const uuid_d& uuid,
       const std::string& dmcrypt_key,
+      const std::string& management_key,
       std::stringstream& ss);
-  void do_osd_new(const uuid_d& uuid, const std::string& dmcrypt_key);
+  void do_osd_new(const uuid_d& uuid,
+                  const std::string& dmcrypt_key,
+                  const std::string& management_key);
 
   void check_sub(MonSession *s);
   void check_sub(Subscription *sub);

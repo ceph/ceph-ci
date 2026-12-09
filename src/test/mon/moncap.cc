@@ -485,3 +485,28 @@ TEST(MonCap, ProfileRBDMirror) {
                                {"key", "rbd/mirror/peer/1/1234"},
                              }, true, false, false, {}));
 }
+
+// Lockbox cap built by AuthMonitor::validate_osd_new when
+// dmcrypt_management_key is set. Exact match on each config-key.
+TEST(MonCap, OSDLockboxManagementKey) {
+  const string uuid = "12345678-1234-1234-1234-123456789abc";
+  const string luks = "dm-crypt/osd/" + uuid + "/luks";
+  const string management = "dm-crypt/osd/" + uuid + "/management";
+  string capstr =
+    "allow command \"config-key get\" with key=\"" + luks + "\", "
+    "allow command \"config-key get\" with key=\"" + management + "\"";
+  MonCap cap;
+  ASSERT_TRUE(cap.parse(capstr, nullptr));
+
+  EntityName name;
+  name.from_str("client.osd-lockbox." + uuid);
+  auto can_get = [&](const string& key) {
+    return cap.is_capable(nullptr, name, "config-key", "config-key get",
+                          {{"key", key}}, true, false, false, {});
+  };
+  ASSERT_TRUE(can_get(luks));
+  ASSERT_TRUE(can_get(management));
+  ASSERT_FALSE(can_get("dm-crypt/osd/" + uuid + "/other"));
+  ASSERT_FALSE(can_get(luks + "-extra"));
+  ASSERT_FALSE(can_get("dm-crypt/osd/other/luks"));
+}

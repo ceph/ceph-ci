@@ -265,6 +265,7 @@ private:
       const uuid_d& uuid,
       const std::string& cephx_secret,
       const std::string& lockbox_secret,
+      const std::string& management_key,
       auth_entity_t& cephx_entity,
       auth_entity_t& lockbox_entity,
       std::stringstream& ss);
