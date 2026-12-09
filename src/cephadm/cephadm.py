@@ -126,6 +126,7 @@ from cephadmlib.net_utils import (
     check_subnet,
     get_fqdn,
     get_hostname,
+    get_route_interface,
     get_short_hostname,
     ip_in_subnets,
     is_ipv6,
@@ -166,7 +167,7 @@ from cephadmlib.decorators import (
     executes_early,
     require_image
 )
-from cephadmlib.host_facts import HostFacts, list_networks, list_rdma
+from cephadmlib.host_facts import HostFacts, get_interface_mtu, list_networks, list_rdma
 from cephadmlib.ssh import authorize_ssh_key, check_ssh_connectivity
 from cephadmlib.daemon_form import (
     DaemonForm,
@@ -1426,6 +1427,109 @@ def _deploy_metrics_push_timer(
     )
 
 
+def _deploy_gap_list_timer(
+    ctx: CephadmContext,
+    ident: 'DaemonIdentity',
+    gap_list: Dict[str, Any],
+) -> None:
+    """Set up a systemd timer that periodically runs rgw-gap-list
+    inside the gap-list container."""
+    # Fallback defaults mirror RGWGapListSpec.DEFAULT_* constants.
+    # The mgr always sends explicit values, so these only apply if the
+    # config dict is somehow incomplete. pool and sync_pool have no
+    # default: they include the zone name.
+    interval = int(gap_list.get('scan_interval', 1296000))
+    timeout = int(gap_list.get('scan_timeout', 86400))
+    max_age = int(gap_list.get('max_age', 604800))
+
+    # timeout sends SIGTERM first, then SIGKILL after kill_after, so a stuck
+    # scan does not keep running. systemd gets a little extra time so the
+    # script can still write the status before it is stopped.
+    kill_after = min(300, max(30, timeout // 10))
+    host_deadline = timeout + kill_after + 60
+    pool = gap_list.get('pool')
+    sync_pool = gap_list.get('sync_pool')
+    if not pool or not sync_pool:
+        raise Error('rgw-gap-list requires pool and sync_pool')
+    namespace = gap_list.get('namespace', 'rgw-gap-list')
+    inflight = int(gap_list.get('inflight', 15000))
+
+    # The container only has the daemon's own keyring, so the scan must
+    # authenticate as client.rgw-gap-list.<id> rather than client.admin.
+    client_name = f'client.rgw-gap-list.{ident.daemon_id}'
+    keyring_path = f'/var/lib/ceph/rgw-gap-list/ceph-{ident.daemon_id}/keyring'
+
+    # build CLI flags for rgw-gap-list
+    opts_parts = [
+        f'--ceph_client_name {shlex.quote(client_name)}',
+        f'--ceph_client_keyring {shlex.quote(keyring_path)}',
+        f'-a {max_age}',
+        f'-p {shlex.quote(pool)}',
+        f'-s {shlex.quote(sync_pool)}',
+        f'--namespace {shlex.quote(namespace)}',
+        f'-i {inflight}',
+    ]
+    bucket_list = gap_list.get('bucket_list', '')
+    if bucket_list:
+        opts_parts.append(f'-b {shlex.quote(bucket_list)}')
+    exclude_list = gap_list.get('exclude_list', '')
+    if exclude_list:
+        opts_parts.append(f'-e {shlex.quote(exclude_list)}')
+    extra_opts = gap_list.get('extra_opts', '')
+    if extra_opts:
+        # extra_opts is already checked in the spec. Split it and quote
+        # each part so something like '#' does not break the script.
+        opts_parts.extend(shlex.quote(tok) for tok in shlex.split(extra_opts))
+    opts = ' '.join(opts_parts)
+
+    data_dir = ident.data_dir(ctx.data_dir)
+    container_name = ident.container_name
+    legacy_container_name = ident.legacy_container_name
+    unit_id = f'gap-list@{ident.daemon_type}.{ident.daemon_id}'
+    script_path = os.path.join(data_dir, 'gap-list.run')
+    status_file = os.path.join(data_dir, 'gap-list.status')
+
+    # radosgw-admin, which the script runs as a subprocess, has no such
+    # flags and reads its identity from CEPH_ARGS instead.
+    ceph_args = f'-n {shlex.quote(client_name)} -k {shlex.quote(keyring_path)}'
+
+    engine = ctx.container_engine.path
+    script = templating.render(
+        ctx,
+        templating.Templates.gap_list_run,
+        status_file=status_file,
+        engine=engine,
+        container_name=container_name,
+        legacy_container_name=legacy_container_name,
+        ceph_args=ceph_args,
+        opts=opts,
+        timeout=timeout,
+        kill_after=kill_after,
+    )
+    with write_new(script_path, owner=None, perms=0o755) as f:
+        f.write(script)
+
+    logger.info(
+        f'Installing gap-list timer for {ident.daemon_name} '
+        f'(interval={interval}s)'
+    )
+    systemd_unit.install_timer_unit(
+        ctx,
+        fsid=ident.fsid,
+        unit_id=unit_id,
+        job_description=f'rgw-gap-list scan for {ident.daemon_name}',
+        script_path=script_path,
+        interval_sec=interval,
+        timeout_sec=host_deadline,
+        randomized_delay_sec=min(300, interval // 10),
+        # Run soon after (re)activation instead of a full interval later, so
+        # frequent reboots cannot indefinitely postpone the first scan on a
+        # long interval. max_age coordination makes an early run cheap: it
+        # only scans buckets that are actually due.
+        on_active_sec=min(600, interval),
+    )
+
+
 def deploy_daemon(
     ctx: CephadmContext,
     ident: 'DaemonIdentity',
@@ -1525,6 +1629,13 @@ def deploy_daemon(
                     desired=target if isinstance(target, dict) else None,
                     force_delete=bool(config_json.get('metrics_push_cleanup')),
                 )
+
+        if ident.daemon_type == 'rgw-gap-list':
+            config_json = fetch_configs(ctx)
+            gap_list = config_json.get('gap_list')
+            if gap_list:
+                assert isinstance(gap_list, dict)
+                _deploy_gap_list_timer(ctx, ident, gap_list)
 
     # only write out unit files and start daemon
     # with systemd if this is not a reconfig
@@ -1833,22 +1944,55 @@ class MgrListener(Thread):
         self.agent = agent
         self.stop = False
         self._listen_socket: Optional[ssl.SSLSocket] = None
+        # set if the listener stopped on an unexpected error; the agent
+        # exits when it sees it
+        self.error: Optional[str] = None
         super(MgrListener, self).__init__(target=self.run)
 
-    def run(self) -> None:
+    def setup(self) -> None:
+        """Bind the listen socket and set up TLS.
+
+        Called by the agent before it starts this thread, so that a
+        listener that can't start (bad or empty cert/key, port taken) makes
+        the agent exit instead of running on without a listener: the mgr
+        would then fail to reach it on every message while it keeps getting
+        its reports.
+        """
         listenSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # Allow rebinding after restart while the prior socket is in TIME_WAIT.
-        # Does not allow stealing a port from a live LISTEN socket.
-        listenSocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listenSocket.bind(('0.0.0.0', int(self.agent.listener_port)))
-        listenSocket.settimeout(60)
-        listenSocket.listen(1)
-        ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        ssl_ctx.verify_mode = ssl.CERT_REQUIRED
-        ssl_ctx.load_cert_chain(self.agent.listener_cert_path, self.agent.listener_key_path)
-        ssl_ctx.load_verify_locations(self.agent.ca_path)
-        secureListenSocket = ssl_ctx.wrap_socket(listenSocket, server_side=True)
+        try:
+            # Allow rebinding after restart while the prior socket is in TIME_WAIT.
+            # Does not allow stealing a port from a live LISTEN socket.
+            listenSocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listenSocket.bind(('0.0.0.0', int(self.agent.listener_port)))
+            listenSocket.settimeout(60)
+            listenSocket.listen(1)
+            ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+            ssl_ctx.load_cert_chain(self.agent.listener_cert_path, self.agent.listener_key_path)
+            ssl_ctx.load_verify_locations(self.agent.ca_path)
+            secureListenSocket = ssl_ctx.wrap_socket(listenSocket, server_side=True)
+        except Exception as e:
+            listenSocket.close()
+            raise Error(f'Failed to start agent listener on port {self.agent.listener_port}: {e}')
         self._listen_socket = secureListenSocket
+
+    def run(self) -> None:
+        try:
+            self._serve()
+        except Exception as e:
+            if self.stop:
+                return
+            self.error = str(e)
+            logger.error(f'Mgr Listener stopped: {e}')
+            self.agent.wakeup()
+        finally:
+            self._close_listen_socket()
+
+    def _serve(self) -> None:
+        if self._listen_socket is None:
+            self.setup()
+        secureListenSocket = self._listen_socket
+        assert secureListenSocket is not None
         while not self.stop:
             try:
                 try:
@@ -1891,14 +2035,18 @@ class MgrListener(Thread):
                     break
                 logger.error(f'Mgr Listener encountered exception: {e}')
 
-    def shutdown(self) -> None:
-        self.stop = True
-        if self._listen_socket is not None:
+    def _close_listen_socket(self) -> None:
+        sock = self._listen_socket
+        self._listen_socket = None
+        if sock is not None:
             try:
-                self._listen_socket.close()
+                sock.close()
             except Exception:
                 pass
-            self._listen_socket = None
+
+    def shutdown(self) -> None:
+        self.stop = True
+        self._close_listen_socket()
 
     def handle_json_payload(self, data: Dict[Any, Any]) -> None:
         if 'counter' in data:
@@ -1948,6 +2096,7 @@ class CephadmAgent(DaemonForm):
         self.target_ip = ''
         self.target_port = ''
         self.host = ''
+        self.target_changed = False
         self.daemon_dir = os.path.join(ctx.data_dir, self.fsid, f'{self.daemon_type}.{self.daemon_id}')
         self.config_path = os.path.join(self.daemon_dir, 'agent.json')
         self.keyring_path = os.path.join(self.daemon_dir, 'keyring')
@@ -1961,6 +2110,11 @@ class CephadmAgent(DaemonForm):
         self.ls_gatherer = AgentGatherer(self, lambda: self._get_ls(), 'Ls')
         self.volume_gatherer = AgentGatherer(self, lambda: self._ceph_volume(enhanced=False), 'Volume')
         self.device_enhanced_scan = False
+        # optional agent.json settings, overridden by pull_conf_settings()
+        self.initial_startup_delay_max = 0
+        self.jitter_seconds = 0
+        self.metadata_compresion_enabled = False
+        self.report_timeout = 10
         self.recent_iteration_run_times: List[float] = [0.0, 0.0, 0.0]
         self.recent_iteration_index: int = 0
         self.cached_ls_values: Dict[str, Dict[str, str]] = {}
@@ -1968,11 +2122,22 @@ class CephadmAgent(DaemonForm):
         self.ssl_ctx.check_hostname = True
         self.ssl_ctx.verify_mode = ssl.CERT_REQUIRED
 
+    # files the agent can't work without: an empty listener cert or key
+    # kills the listener, so the mgr can no longer reach the agent
+    non_empty_files = [
+        'root_cert.pem',
+        'listener.crt',
+        'listener.key',
+    ]
+
     def validate(self, config: Dict[str, str] = {}) -> None:
         # check for the required files
         for fname in self.required_files:
             if fname not in config:
                 raise Error('required file missing from config: %s' % fname)
+        for fname in self.non_empty_files:
+            if not (config[fname] or '').strip():
+                raise Error('required file is empty in config: %s' % fname)
 
     def write_required_files(self, config: Dict[str, str]) -> None:
         """Write agent required config files. These are the same set that
@@ -2060,6 +2225,7 @@ class CephadmAgent(DaemonForm):
         self.event.set()
 
     def pull_conf_settings(self) -> None:
+        previous_target = (self.target_ip, self.target_port)
         try:
             with open(self.config_path, 'r') as f:
                 config = json.load(f)
@@ -2067,15 +2233,29 @@ class CephadmAgent(DaemonForm):
                 self.target_port = config['target_port']
                 self.loop_interval = int(config['refresh_period'])
                 self.starting_port = int(config['listener_port'])
+                self.metadata_compresion_enabled = bool(config.get('metadata_compresion_enabled', False))
+                self.initial_startup_delay_max = int(config.get('initial_startup_delay_max', 0))
+                self.jitter_seconds = int(config.get('jitter_seconds', 0))
+                self.report_timeout = int(config['report_timeout'])
                 self.host = config['host']
                 # Older agent.json files do not contain this field. Keep the
                 # existing image inference fallback for upgrade compatibility.
                 if 'container_image' in config:
                     self.ctx.image = config['container_image'] or None
                 use_lsm = config['device_enhanced_scan']
+                logger.info(f'Agent configuration at startup: {config}')
         except Exception as e:
             self.shutdown()
             raise Error(f'Failed to get agent target ip and port from config: {e}')
+
+        current_target = (self.target_ip, self.target_port)
+        if previous_target[0] and previous_target != current_target:
+            self.target_changed = True
+            logger.info(
+                f'Target mgr changed from '
+                f'{previous_target[0]}:{previous_target[1]} to '
+                f'{self.target_ip}:{self.target_port}'
+            )
 
         try:
             with open(self.keyring_path, 'r') as f:
@@ -2092,8 +2272,15 @@ class CephadmAgent(DaemonForm):
         self.volume_gatherer.update_func(lambda: self._ceph_volume(enhanced=self.device_enhanced_scan))
 
     def run(self) -> None:
+
         self.pull_conf_settings()
         self.ssl_ctx.load_verify_locations(self.ca_path)
+
+        # Introduce the randomness in the initialization (up to initial_startup_delay_max delay)
+        if self.initial_startup_delay_max:
+            delay = random.uniform(0, self.initial_startup_delay_max)
+            logger.debug(f'Delaying startup for {delay} seconds.')
+            time.sleep(delay)
 
         try:
             for _ in range(1001):
@@ -2107,6 +2294,9 @@ class CephadmAgent(DaemonForm):
             raise Error(f'Failed to pick port for agent to listen on: {e}')
 
         if not self.mgr_listener.is_alive():
+            # raises if the listener can't start: exit (and let systemd
+            # retry) rather than keep reporting without a listener
+            self.mgr_listener.setup()
             self.mgr_listener.start()
 
         if not self.ls_gatherer.is_alive():
@@ -2116,6 +2306,18 @@ class CephadmAgent(DaemonForm):
             self.volume_gatherer.start()
 
         while not self.stop:
+            if self.target_changed:
+                self.target_changed = False
+                delay = random.uniform(0, self.jitter_seconds)
+                logger.info(
+                    f'Target mgr changed, delaying next metadata report '
+                    f'for {delay:.2f} seconds'
+                )
+                time.sleep(delay)
+
+            if self.mgr_listener.error is not None:
+                raise Error(f'Agent listener stopped: {self.mgr_listener.error}')
+
             start_time = time.monotonic()
             ack = self.ack
 
@@ -2146,11 +2348,23 @@ class CephadmAgent(DaemonForm):
                                               port=self.target_port,
                                               data=data,
                                               endpoint='/data',
-                                              ssl_ctx=self.ssl_ctx)
+                                              ssl_ctx=self.ssl_ctx,
+                                              compress=self.metadata_compresion_enabled,
+                                              # wait up to the report period set by the mgr
+                                              timeout=self.report_timeout,
+                                              headers={
+                                                  'X-Cephadm-Agent-Sent-At': str(time.time())
+                                              })
                 if status != 200:
                     logger.error(f'HTTP error {status} while querying agent endpoint: {response}')
                     raise RuntimeError(f'non-200 response <{status}> from agent endpoint: {response}')
                 response_json = json.loads(response)
+                if 'refresh_period' in response_json:
+                    self.loop_interval = int(response_json['refresh_period'])
+                if 'jitter_seconds' in response_json:
+                    self.jitter_seconds = int(response_json['jitter_seconds'])
+                if 'report_timeout' in response_json:
+                    self.report_timeout = int(response_json['report_timeout'])
                 total_request_time = datetime.timedelta(seconds=(time.monotonic() - send_time)).total_seconds()
                 logger.info(f'Received mgr response: "{response_json["result"]}" {total_request_time} seconds after sending request.')
             except Exception as e:
@@ -2162,7 +2376,10 @@ class CephadmAgent(DaemonForm):
             self.recent_iteration_index = (self.recent_iteration_index + 1) % 3
             run_time_average = sum(self.recent_iteration_run_times, 0.0) / len([t for t in self.recent_iteration_run_times if t])
 
-            self.event.wait(max(self.loop_interval - int(run_time_average), 0))
+            # Add ± jitter_seconds to introduce randomness
+            jitter = random.uniform(-self.jitter_seconds, self.jitter_seconds)
+            delay = max(self.loop_interval - int(run_time_average) + jitter, 0)
+            self.event.wait(delay)
             self.event.clear()
 
     def _ceph_volume(self, enhanced: bool = False) -> Tuple[str, bool]:
@@ -4746,6 +4963,10 @@ def command_rm_daemon(ctx):
         timer_unit_id = f'metrics-push@{ident.daemon_type}.{ident.daemon_id}'
         systemd_unit.remove_timer_unit(ctx, ctx.fsid, timer_unit_id)
 
+    if ident.daemon_type == 'rgw-gap-list':
+        timer_unit_id = f'gap-list@{ident.daemon_type}.{ident.daemon_id}'
+        systemd_unit.remove_timer_unit(ctx, ctx.fsid, timer_unit_id)
+
     if ident.daemon_type in ['mon', 'osd', 'prometheus'] and \
        not ctx.force_delete_data:
         # rename it out of the way -- do not delete
@@ -4927,6 +5148,11 @@ def _rm_cluster(ctx: CephadmContext, keep_logs: bool, zap_osds: bool) -> None:
             shutil.rmtree(p)
         else:
             unlink_file(p, missing_ok=True)
+    for p in unit_dir.glob(f'ceph-{ctx.fsid}-gap-list@*'):
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            unlink_file(p, missing_ok=True)
 
     # rm data
     shutil.rmtree(Path(ctx.data_dir) / ctx.fsid, ignore_errors=True)
@@ -5057,6 +5283,78 @@ def command_check_host(ctx: CephadmContext) -> None:
     logger.info('Host looks OK')
 
 ##################################
+
+
+def ping_overhead(ipv6: bool) -> int:
+    """IP + ICMP header overhead: IPv4 20+8 = 28, IPv6 40+8 = 48."""
+    return 48 if ipv6 else 28
+
+
+def command_check_mtu(ctx: CephadmContext) -> int:
+    """Don't-fragment ping to a target IP using this host's NIC MTU."""
+    target_ip = unwrap_ipv6(ctx.target_ip)
+    try:
+        ipv6 = ipaddress.ip_address(target_ip).version == 6
+    except ValueError:
+        raise Error(f'Invalid target IP: {ctx.target_ip}')
+
+    iface, route_mtu = get_route_interface(ctx, target_ip, ipv6)
+    if iface == 'lo':
+        logger.info('Target %s is local; skipping path MTU ping', target_ip)
+        return 0
+
+    # Prefer the route-level MTU (explicit per-route mtu or a cached PMTU) when
+    # present, since that is the effective MTU for traffic to this target; fall
+    # back to the NIC/link MTU otherwise.
+    try:
+        mtu = route_mtu if route_mtu else get_interface_mtu(iface)
+    except ValueError as e:
+        raise Error(str(e))
+    payload_size = mtu - ping_overhead(ipv6)
+    if payload_size <= 0:
+        raise Error(f'Invalid MTU {mtu} on interface {iface}')
+
+    check_mtu_ping(ctx, target_ip, payload_size, ipv6)
+    logger.info('MTU check OK for %s via %s (mtu=%s)', target_ip, iface, mtu)
+    return 0
+
+
+def check_mtu_ping(ctx: CephadmContext, addr: str, payload_size: int, ipv6: bool) -> None:
+    try:
+        ping_bin = find_program('ping')
+    except ValueError:
+        # iputils may be absent on minimal hosts and isn't validated by
+        # check-host; skip the MTU check rather than block host add.
+        logger.warning(
+            'Skipping MTU check for %s: ping binary not found '
+            '(install iputils to enable path MTU validation).', addr)
+        return
+    af = '-6' if ipv6 else '-4'
+
+    # Baseline reachability probe: small payload, fragmentation allowed. If this
+    # fails, ICMP is likely filtered or the host is briefly unreachable -- that's
+    # not an MTU problem, so warn and skip rather than report a false mismatch.
+    _, _, baseline_code = call(ctx, [ping_bin, af, '-c', '3', '-W', '2', addr],
+                               verbosity=CallVerbosity.SILENT)
+    if baseline_code:
+        logger.warning(
+            'Skipping MTU check for %s: baseline ping failed '
+            '(ICMP may be filtered or host temporarily unreachable).', addr)
+        return
+
+    # Path-MTU probe: large payload, don't fragment. -c 3 so a single dropped
+    # packet on a lossy link doesn't cause a false failure; ping exits 0 if any
+    # of the probes gets a reply.
+    cmd = [ping_bin, af, '-M', 'do', '-s', str(payload_size),
+           '-c', '3', '-W', '2', addr]
+    out, err, code = call(ctx, cmd, verbosity=CallVerbosity.SILENT)
+    if code:
+        overhead = ping_overhead(ipv6)
+        raise Error(
+            f'MTU validation failed for host {addr}. '
+            f'Could not send {payload_size + overhead} byte packet without fragmentation. '
+            f'{err or out}'
+        )
 
 
 def command_check_online(ctx: CephadmContext) -> int:
@@ -5631,6 +5929,9 @@ def _add_deploy_parser_args(
         '--container-init',
         action='store_true',
         default=CONTAINER_INIT,
+        help=argparse.SUPPRESS)
+    parser_deploy.add_argument(
+        '--auth-entity',
         help=argparse.SUPPRESS)
     parser_deploy.add_argument(
         '--memory-request',
@@ -6357,6 +6658,15 @@ def _get_parser():
         '--expect-hostname',
         help='Check that hostname matches an expected value')
 
+    parser_check_mtu = subparsers.add_parser(
+        'check-mtu',
+        help="verify path MTU to a target IP with a don't-fragment ping")
+    parser_check_mtu.set_defaults(func=command_check_mtu)
+    parser_check_mtu.add_argument(
+        '--target-ip',
+        required=True,
+        help='IP address to ping using the local interface MTU')
+
     parser_prepare_host = subparsers.add_parser(
         'prepare-host', help='prepare a host for cephadm use')
     parser_prepare_host.set_defaults(func=command_prepare_host)
@@ -6634,6 +6944,7 @@ def main() -> None:
         if ctx.func not in \
                 [
                     command_check_host,
+                    command_check_mtu,
                     command_check_online,
                     command_prepare_host,
                     command_setup_ssh_user,

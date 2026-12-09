@@ -217,8 +217,9 @@ commands, refer to `Virsh Command Reference`_.
 
    Replace ``{monitor-host}`` with the name of your host, and replace the
    pool and/or image name as necessary. You may add multiple ``<host>``
-   entries for your Ceph monitors. The ``dev`` attribute is the logical
-   device name that will appear under the ``/dev`` directory of your
+   entries for your Ceph monitors. The ``dev`` attribute is a logical
+   device name. It is a hint for the order of the disks, and the guest may
+   give the disk another name under the ``/dev`` directory of your
    VM. The optional ``bus`` attribute indicates the type of disk device to
    emulate. The valid settings are driver specific (e.g., "ide", "scsi",
    "virtio", "xen", "usb" or "sata").
@@ -244,13 +245,14 @@ commands, refer to `Virsh Command Reference`_.
 	sudo virsh secret-define --file secret.xml
 	{uuid of secret}
 
-#. Get the ``client.libvirt`` key and save the key string to a file. ::
+#. Get the ``client.libvirt`` key and save the key string to a file that only
+   you can read. ::
 
-	ceph auth get-key client.libvirt | sudo tee client.libvirt.key
+	(umask 077; ceph auth get-key client.libvirt > client.libvirt.key)
 
-#. Set the UUID of the secret. ::
+#. Set the value of the secret. ::
 
-	sudo virsh secret-set-value --secret {uuid of secret} --base64 $(cat client.libvirt.key) && rm client.libvirt.key secret.xml
+	sudo virsh secret-set-value --secret {uuid of secret} --file client.libvirt.key && rm client.libvirt.key secret.xml
 
    You must also set the secret manually by adding the following ``<auth>``
    entry to the ``<disk>`` element you entered earlier (replacing the
@@ -307,12 +309,12 @@ within your VM.
 
 .. _libvirt Virtualization API: https://www.libvirt.org
 .. _Block Devices and OpenStack: ../rbd-openstack
-.. _Block Devices and OpenNebula: https://docs.opennebula.io/stable/open_cluster_deployment/storage_setup/ceph_ds.html#datastore-internals
+.. _Block Devices and OpenNebula: https://docs.opennebula.io/stable/product/cluster_configuration/storage_system/ceph_ds/#datastore-internals
 .. _Block Devices and CloudStack: ../rbd-cloudstack
 .. _create an image: ../qemu-rbd#creating-images-with-qemu
 .. _Virsh Command Reference: https://libvirt.org/manpages/virsh.html
-.. _KVM/VirtManager: https://help.ubuntu.com/community/KVM/VirtManager
-.. _Disks: https://www.libvirt.org/formatdomain.html#elementsDisks
+.. _KVM/VirtManager: https://ubuntu.com/server/docs/how-to/virtualisation/virtual-machine-manager/
+.. _Disks: https://www.libvirt.org/formatdomain.html#hard-drives-floppy-disks-cdroms
 .. _rbd create: ../rados-rbd-cmds#creating-a-block-device-image
 .. _User Management - CLI: ../../rados/operations/user-management#command-line-usage
 .. _Virtio: https://www.linux-kvm.org/page/Virtio

@@ -240,11 +240,9 @@ public:
         }
       }
       encode_trace(payload, features);
-      if (header.version == HEAD_VERSION) {
-        // optional (a presence flag, then the hint). Appended last: older
-        // decoders, including the kernel's, stop before it
-        encode(core_hint, payload);
-      }
+      // optional (a presence flag, then the hint). Appended last, whatever
+      // the version: older decoders, including the kernel's, stop before it
+      encode(core_hint, payload);
     }
   }
   void decode_payload() override {
@@ -278,6 +276,10 @@ public:
       if (do_redirect)
 	decode(redirect, p);
       decode_trace(p);
+      // note: this HEAD_VERSION-only path is not the standard decode
+      // convention. Any field added here must also be decoded, gated on
+      // its version, in the generic 'else' branch below - which handles
+      // all other versions, including those newer than HEAD_VERSION.
       decode(core_hint, p);
     } else if (header.version < 2) {
       ceph_osd_reply_head head;
@@ -341,6 +343,9 @@ public:
       }
       if (header.version >= 8) {
         decode_trace(p);
+      }
+      if (header.version >= 9) {
+        decode(core_hint, p);
       }
     }
   }

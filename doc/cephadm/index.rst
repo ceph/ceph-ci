@@ -44,10 +44,12 @@ support older versions of Ceph.
     docker-live-restore
     adoption
     host-management
+    ports
     Service Management <services/index>
     certmgr
     upgrade
     Cephadm operations <operations>
+    config-options
     Client Setup <client-setup>
     troubleshooting
     Cephadm Feature Planning <../dev/cephadm/index>

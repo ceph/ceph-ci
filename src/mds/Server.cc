@@ -3721,6 +3721,16 @@ CInode* Server::prepare_new_inode(const MDRequestRef& mdr, CDir *dir, inodeno_t 
                  << dendl;
       }
     } else {
+      if (_useino && !mds->inotable->is_projected_free(_useino)) {
+        // The ino is not in the session's prealloc_inos any more, e.g. the
+        // session was closed in reconnect or evicted before its replayed
+        // create runs (mds_replay_unsafe_with_closed_session), and the
+        // closed session's delegated inos are not free in the inotable.
+        // Allocate a new one.
+        dout(10) << "prepare_new_inode " << _useino
+                 << " is not free, allocating a new ino" << dendl;
+        _useino = 0;
+      }
       mdr->alloc_ino =
        _inode->ino = mds->inotable->project_alloc_id(_useino);
       if (mdcache->test_and_clear_taken_inos(_inode->ino)) {
@@ -6037,7 +6047,15 @@ bool Server::xlock_policylock(const MDRequestRef& mdr, CInode *in, bool want_lay
 CInode* Server::try_get_auth_inode(const MDRequestRef& mdr, inodeno_t ino)
 {
   CInode *in = mdcache->get_inode(ino);
-  if (!in || in->state_test(CInode::STATE_PURGING)) {
+  if (!in) {
+    // A request that waited for an export to finish runs again after the
+    // inode has left the cache with its subtree. Look for the rank that has
+    // it now, as rdlock_path_pin_ref() does, rather than answer ESTALE.
+    dout(10) << __func__ << " " << ino << " is not in cache, looking for it" << dendl;
+    mdcache->find_ino_peers(ino, new C_MDS_TryFindInode(this, mdr, mdcache, ino));
+    return nullptr;
+  }
+  if (in->state_test(CInode::STATE_PURGING)) {
     respond_to_request(mdr, -ESTALE);
     return nullptr;
   }
@@ -9509,6 +9527,17 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
 {
   const auto& req = mdr->client_request;
   dout(7) << "handle_client_rename " << *req << dendl;
+
+  // a real forward happens while traversing the paths, before they are locked.
+  // A request from an mds is dropped, not sent on, so the target rank is only
+  // logged.
+  if (req->get_source().is_mds() &&
+      !(mdr->locking_state & MutationImpl::PATH_LOCKED) &&
+      g_conf().get_val<bool>("mds_inject_rename_forward")) {
+    dout(5) << " injecting a forward of a rename from mds" << dendl;
+    mdcache->request_forward(mdr, req->get_source().num());
+    return;
+  }
 
   filepath destpath = req->get_filepath();
   filepath srcpath = req->get_filepath2();

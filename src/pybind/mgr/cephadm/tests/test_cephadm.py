@@ -13,6 +13,7 @@ from cephadm.inventory import (
     HostCacheStatus,
     ClientKeyringSpec,
     SpecDescription,
+    SpecStore,
 )
 from cephadm.services.osd import OSD, OSDRemovalQueue, OsdIdClaims
 from cephadm.services.nvmeof import NvmeofService
@@ -140,11 +141,11 @@ def with_osd_daemon(cephadm_module: CephadmOrchestrator, _run_cephadm, host: str
     assert _run_cephadm.mock_calls == [
         mock.call(host, 'osd', 'ceph-volume',
                   ['--', '--log-level', 'info', 'lvm', 'list', '--format', 'json'],
-                  no_fsid=False, error_ok=False, image='', log_output=True, use_current_daemon_image=False),
+                  no_fsid=False, error_ok=False, image='', log_output=True, use_current_daemon_image=False, timeout=None),
         mock.call(host, f'osd.{osd_id}', ['_orch', 'deploy'], [], stdin=mock.ANY, error_ok=True, use_current_daemon_image=False),
         mock.call(host, 'osd', 'ceph-volume',
                   ['--', '--log-level', 'info', 'raw', 'list', '--format', 'json'],
-                  no_fsid=False, error_ok=False, image='', log_output=True, use_current_daemon_image=False),
+                  no_fsid=False, error_ok=False, image='', log_output=True, use_current_daemon_image=False, timeout=None),
     ]
     dd = cephadm_module.cache.get_daemon(f'osd.{osd_id}', host=host)
     assert dd.name() == f'osd.{osd_id}'
@@ -196,6 +197,10 @@ class TestCephadm(object):
         match_glob(new_mon, 'myhost')
         new_mgr = cephadm_module.get_unique_name('mgr', 'myhost', existing)
         match_glob(new_mgr, 'myhost.*')
+        # crash (and other host daemons) keep a stable id: the short hostname
+        crash_id = cephadm_module.get_unique_name(
+            'crash', 'node1.example.org', [])
+        assert crash_id == 'node1'
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
     def test_valid_url(self, cephadm_module):
@@ -294,6 +299,106 @@ class TestCephadm(object):
             cephadm_module.update_host_addr('test', '192.168.122.2')
             mock_reset.assert_called_with('test')
             assert mock_reset.call_count == 2
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.utils.resolve_ip")
+    def test_mtu_check_fail_still_adds_host(self, resolve_ip, cephadm_module):
+        """MTU probe fails → _add_host() still succeeds → host is in inventory → result contains WARNING."""
+        resolve_ip.return_value = '192.168.122.1'
+
+        # Add the mgr host first so ref_host is in inventory
+        mgr_host = 'mgr-host'
+        cephadm_module._add_host(HostSpec(mgr_host, '192.168.122.99'))
+
+        # Mock get_active_mgr to return mgr-host
+        mgr_dd = mock.MagicMock()
+        mgr_dd.hostname = mgr_host
+
+        # _run_cephadm that returns failure for check-mtu but success for everything else
+        async def _run_cephadm_mtu_fail(s, host, entity, cmd, e, **kwargs):
+            if cmd == 'check-mtu':
+                return [''], ['ERROR: MTU validation failed'], 1
+            if cmd == 'gather-facts':
+                return '{}', '', 0
+            return ['[]'], '', 0
+
+        with mock.patch.object(cephadm_module, 'get_active_mgr', return_value=mgr_dd), \
+             mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm_mtu_fail):
+            result = cephadm_module._add_host(HostSpec('newhost', '192.168.122.2'))
+
+        # Host was added despite the MTU failure
+        assert 'newhost' in cephadm_module.inventory
+        assert 'WARNING' in result
+        assert 'MTU' in result
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.utils.resolve_ip")
+    def test_mtu_check_ok_no_warning(self, resolve_ip, cephadm_module):
+        """MTU check passes → no warning in result."""
+        resolve_ip.return_value = '192.168.122.1'
+
+        mgr_host = 'mgr-host'
+        cephadm_module._add_host(HostSpec(mgr_host, '192.168.122.99'))
+
+        mgr_dd = mock.MagicMock()
+        mgr_dd.hostname = mgr_host
+
+        # _run_cephadm that returns success for check-mtu
+        async def _run_cephadm_mtu_ok(s, host, entity, cmd, e, **kwargs):
+            if cmd == 'check-mtu':
+                return ['MTU check OK'], [''], 0
+            if cmd == 'gather-facts':
+                return '{}', '', 0
+            return ['[]'], '', 0
+
+        with mock.patch.object(cephadm_module, 'get_active_mgr', return_value=mgr_dd), \
+             mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm_mtu_ok):
+            result = cephadm_module._add_host(HostSpec('newhost', '192.168.122.2'))
+
+        assert 'newhost' in cephadm_module.inventory
+        assert 'WARNING' not in result
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.utils.resolve_ip")
+    def test_mtu_check_ssh_error_still_adds(self, resolve_ip, cephadm_module):
+        """SSH error during MTU check → host added, no warning (logged at debug)."""
+        resolve_ip.return_value = '192.168.122.1'
+
+        mgr_host = 'mgr-host'
+        cephadm_module._add_host(HostSpec(mgr_host, '192.168.122.99'))
+
+        mgr_dd = mock.MagicMock()
+        mgr_dd.hostname = mgr_host
+
+        # _run_cephadm that raises for check-mtu
+        async def _run_cephadm_mtu_ssh_err(s, host, entity, cmd, e, **kwargs):
+            if cmd == 'check-mtu':
+                raise Exception('SSH connection failed')
+            if cmd == 'gather-facts':
+                return '{}', '', 0
+            return ['[]'], '', 0
+
+        with mock.patch.object(cephadm_module, 'get_active_mgr', return_value=mgr_dd), \
+             mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm_mtu_ssh_err):
+            result = cephadm_module._add_host(HostSpec('newhost', '192.168.122.2'))
+
+        assert 'newhost' in cephadm_module.inventory
+        assert 'WARNING' not in result
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.utils.resolve_ip")
+    def test_mtu_check_skipped_when_host_is_mgr(self, resolve_ip, cephadm_module):
+        """New host is the active mgr host → check skipped."""
+        resolve_ip.return_value = '192.168.122.1'
+
+        mgr_dd = mock.MagicMock()
+        mgr_dd.hostname = 'newhost'  # same as the host being added
+
+        with mock.patch.object(cephadm_module, 'get_active_mgr', return_value=mgr_dd):
+            result = cephadm_module._add_host(HostSpec('newhost', '192.168.122.1'))
+
+        assert 'newhost' in cephadm_module.inventory
+        assert 'WARNING' not in result
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
     def test_service_ls(self, cephadm_module):
@@ -1018,6 +1123,7 @@ class TestCephadm(object):
                         "image": '',
                         "deploy_arguments": [],
                         "params": {
+                            'auth_entity': 'client.crash.test',
                             'extra_container_args': [
                                 "--cpus=2",
                                 "--quiet",
@@ -1044,6 +1150,32 @@ class TestCephadm(object):
                     error_ok=True,
                     use_current_daemon_image=False,
                 )
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_crash_fqdn_host_keyring_uses_inventory_host(
+            self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        # The daemon id is the short hostname. The cephx key stays
+        # client.crash.<inventory host>, which is the FQDN here.
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        host = 'node1.example.org'
+        with with_host(cephadm_module, host):
+            with with_service(cephadm_module, ServiceSpec(service_type='crash'), CephadmOrchestrator.apply_crash):
+                deploys = [
+                    call for call in _run_cephadm.call_args_list
+                    if len(call.args) >= 3
+                    and call.args[1] == 'crash.node1'
+                    and call.args[2] == ['_orch', 'deploy']
+                ]
+                assert len(deploys) == 1
+                assert deploys[0].args[0] == host
+                payload = json.loads(deploys[0].kwargs['stdin'])
+                assert payload['name'] == 'crash.node1'
+                # the mgr passes the auth entity explicitly so the binary
+                # does not have to work it out from the keyring text
+                assert payload['params']['auth_entity'] == \
+                    'client.crash.node1.example.org'
+                assert payload['config_blobs']['keyring'].startswith(
+                    '[client.crash.node1.example.org]\n')
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_extra_entrypoint_args(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
@@ -1433,6 +1565,20 @@ class TestCephadm(object):
                 [('rgw-smb', '12347')],
                 {'12347': {'id': 'smb.rgw.cluster.nonexistent'}},
             ),
+            # nfs-ganesha registers in the service map as nfs.<cephadm daemon id>
+            (
+                [('nfs-ganesha', 'nfs.foo.0.0.host1.abcdef')],
+                [('nfs', 'foo.0.0.host1.abcdef')],
+                [],
+                {},
+            ),
+            (
+                [('nfs-ganesha', 'nfs.foo.0.0.host1.abcdef'),
+                 ('nfs-ganesha', 'nfs.foo.1.0.host2.ghijkl')],
+                [('nfs', 'foo.0.0.host1.abcdef')],
+                [('nfs', 'foo.1.0.host2.ghijkl')],
+                {},
+            ),
         ]
     )
     def test_check_for_stray_daemons(
@@ -1592,11 +1738,11 @@ class TestCephadm(object):
                 stdin='{"config": "", "keyring": ""}')
             _run_cephadm.assert_any_call(
                 'test', 'osd', 'ceph-volume', ['--', '--log-level', 'info', 'lvm', 'list', '--format', 'json'],
-                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False
+                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False, timeout=None
             )
             _run_cephadm.assert_any_call(
                 'test', 'osd', 'ceph-volume', ['--', '--log-level', 'info', 'raw', 'list', '--format', 'json'],
-                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False
+                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False, timeout=None
             )
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
@@ -1640,11 +1786,11 @@ class TestCephadm(object):
             )
             _run_cephadm.assert_any_call(
                 'test', 'osd', 'ceph-volume', ['--', '--log-level', 'info', 'lvm', 'list', '--format', 'json'],
-                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False
+                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False, timeout=None
             )
             _run_cephadm.assert_any_call(
                 'test', 'osd', 'ceph-volume', ['--', '--log-level', 'info', 'raw', 'list', '--format', 'json'],
-                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False
+                image='', no_fsid=False, error_ok=False, log_output=True, use_current_daemon_image=False, timeout=None
             )
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
@@ -2348,6 +2494,59 @@ class TestCephadm(object):
             'who': 'client.rgw.foo',
         })
         assert 'rgw.foo' in cephadm_module.spec_store.spec_deleted
+
+    def test_spec_store_undelete(self, cephadm_module: CephadmOrchestrator):
+        store = cephadm_module.spec_store
+        spec = ServiceSpec('crash', placement=PlacementSpec(host_pattern='*'))
+        store.save(spec)
+        assert not store.undelete('crash')
+        assert not store.undelete('not-there')
+
+        store.rm('crash')
+        assert 'crash' not in store.active_specs
+        assert store.undelete('crash')
+        assert 'crash' in store.active_specs
+        assert 'crash' not in store.spec_deleted
+
+        # the cancelled removal is persisted
+        reloaded = SpecStore(cephadm_module)
+        reloaded.load()
+        assert 'crash' in reloaded.active_specs
+        assert 'crash' not in reloaded.spec_deleted
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.module.CephadmOrchestrator._kick_serve_loop")
+    def test_apply_cancels_pending_removal(self, _kick_serve_loop, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'test'):
+            store = cephadm_module.spec_store
+            spec = ServiceSpec('crash', placement=PlacementSpec(host_pattern='*'))
+            store.save(spec)
+            store.rm('crash')
+            assert 'crash' in store.spec_deleted
+
+            msg = cephadm_module._apply_service_spec(
+                ServiceSpec('crash', placement=PlacementSpec(host_pattern='*')))
+            assert 'The removal has been cancelled' in msg
+            assert 'crash' in store.active_specs
+            assert 'crash' not in store.spec_deleted
+
+            # a plain apply of an active spec doesn't mention a removal
+            msg = cephadm_module._apply_service_spec(
+                ServiceSpec('crash', placement=PlacementSpec(host_pattern='*')))
+            assert 'removal' not in msg
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    @mock.patch("cephadm.module.CephadmOrchestrator._kick_serve_loop")
+    def test_preview_apply_keeps_pending_removal(self, _kick_serve_loop, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'test'):
+            store = cephadm_module.spec_store
+            store.save(ServiceSpec('crash', placement=PlacementSpec(host_pattern='*')))
+            store.rm('crash')
+
+            preview = ServiceSpec('crash', placement=PlacementSpec(host_pattern='*'),
+                                  preview_only=True)
+            cephadm_module._apply_service_spec(preview)
+            assert 'crash' in store.spec_deleted
 
     @mock.patch("cephadm.module.CephadmOrchestrator.get_foreign_ceph_option")
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
@@ -3268,10 +3467,10 @@ Traceback (most recent call last):
             assert _run_cephadm.mock_calls == [
                 mock.call('test', 'osd', 'ceph-volume',
                           ['--', '--log-level', 'info', 'inventory', '--format=json-pretty', '--filter-for-batch'], image='',
-                          no_fsid=False, error_ok=False, log_output=False, use_current_daemon_image=False),
+                          no_fsid=False, error_ok=False, log_output=False, use_current_daemon_image=False, timeout=None),
                 mock.call('test', 'osd', 'ceph-volume',
                           ['--', '--log-level', 'info', 'inventory', '--format=json-pretty'], image='',
-                          no_fsid=False, error_ok=False, log_output=False, use_current_daemon_image=False),
+                          no_fsid=False, error_ok=False, log_output=False, use_current_daemon_image=False, timeout=None),
             ]
 
     @mock.patch("cephadm.ssh.SSHManager._remote_connection")
@@ -4011,6 +4210,7 @@ Traceback (most recent call last):
                         HandleCommandResult(0, '', ''),
                         ('testpool', 'testgroup'),
                         True,
+                        False,
                     ),
                 ) as mock_ok_to_redeploy, mock.patch.object(
                     nvmeof_service,
@@ -4024,11 +4224,11 @@ Traceback (most recent call last):
                     cephadm_module,
                     '_daemon_action',
                 ) as mock_daemon_action:
-                    CephadmServe(
-                        cephadm_module
-                    )._check_daemons()
+                    serve = CephadmServe(cephadm_module)
+                    serve._check_daemons()
 
                 mock_ok_to_redeploy.assert_called_once()
+                assert serve._daemon_retry_requested is False
 
                 assert (
                     mock_ok_to_redeploy.call_args.kwargs[
@@ -4096,6 +4296,7 @@ Traceback (most recent call last):
                         ),
                         ('testpool', 'testgroup'),
                         False,
+                        True,
                     ),
                 ) as mock_ok_to_redeploy, mock.patch.object(
                     nvmeof_service,
@@ -4104,13 +4305,13 @@ Traceback (most recent call last):
                     cephadm_module,
                     '_daemon_action',
                 ) as mock_daemon_action:
-                    CephadmServe(
-                        cephadm_module
-                    )._check_daemons()
+                    serve = CephadmServe(cephadm_module)
+                    serve._check_daemons()
 
                 mock_ok_to_redeploy.assert_called_once()
                 mock_daemon_action.assert_not_called()
                 mock_enable_gateway.assert_not_called()
+                assert serve._daemon_retry_requested is True
 
                 # The action was deferred, so it should remain
                 # scheduled for a later serve iteration.
@@ -4174,6 +4375,7 @@ Traceback (most recent call last):
                     return_value=(
                         HandleCommandResult(0, '', ''),
                         ('testpool', 'testgroup'),
+                        False,
                         False,
                     ),
                 ) as mock_ok_to_redeploy, mock.patch.object(
@@ -4275,12 +4477,14 @@ Traceback (most recent call last):
                                 ),
                                 group,
                                 False,
+                                True,   # retry soon
                             )
 
                         return (
                             HandleCommandResult(0, '', ''),
                             group,
                             True,
+                            False,
                         )
 
                     with mock.patch.object(
@@ -4299,11 +4503,11 @@ Traceback (most recent call last):
                         cephadm_module,
                         '_daemon_action',
                     ) as mock_daemon_action:
-                        CephadmServe(
-                            cephadm_module
-                        )._check_daemons()
+                        serve = CephadmServe(cephadm_module)
+                        serve._check_daemons()
 
                     assert mock_ok_to_redeploy.call_count == 2
+                    assert serve._daemon_retry_requested is True
 
                     # Both gateways were considered, but after the
                     # first gateway from this group is redeployed,

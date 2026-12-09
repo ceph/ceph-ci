@@ -1333,7 +1333,6 @@ PG::run_executer_fut PG::run_executer(
     [FNAME, obc_data = duplicate_obc_data(obc), &ox, this](auto &obc) mutable {
       // First, revert the OBC state
       obc->update_from(obc_data);
-      ox.rollback_attr_cache();
       // Then clean up any prepared clone OBCs
       if (ox.has_cloning_ctx()) {
         const auto coid = ox.get_cloning_coid();
@@ -1869,7 +1868,8 @@ seastar::future<> PG::stop()
   co_await pg_mapping_notify_gate.close();
   co_await osdmap_gate.stop();
   co_await wait_for_active_blocker.stop();
-  client_request_orderer.clear_and_cancel(*this);
+  client_request_orderer.clear_and_cancel(*this,
+    std::make_exception_ptr(crimson::common::system_shutdown_exception{}));
   scrubber.stop();
   co_await recovery_handler->stop();
   co_await recovery_backend->stop();
@@ -1894,7 +1894,8 @@ void PG::on_change(ceph::os::Transaction &t) {
     client_request_orderer.requeue(this);
   } else {
     logger().debug("{} {}: dropping requests", *this, __func__);
-    client_request_orderer.clear_and_cancel(*this);
+    client_request_orderer.clear_and_cancel(*this,
+      std::make_exception_ptr(crimson::common::actingset_changed(false)));
   }
   scrubber.on_interval_change();
   obc_registry.invalidate_on_interval_change();

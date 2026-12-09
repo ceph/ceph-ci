@@ -153,7 +153,6 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL GNU)
   else()
     string(APPEND CMAKE_EXE_LINKER_FLAGS " -rdynamic")
   endif()
-  string(PREPEND CMAKE_CXX_FLAGS_DEBUG "-Og ")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wstrict-null-sentinel>)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Woverloaded-virtual>)
   # cmake does not add '-pie' for executables even if
@@ -187,7 +186,7 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_compile_options(
     -Wno-vla-cxx-extension)
   endif()
-  if(FREEBSD)
+  if(FREEBSD AND NOT CMAKE_LINKER_TYPE)
     # Need to use the GNU binutils linker to get versioning right.
     string(APPEND CMAKE_EXE_LINKER_FLAGS " -fuse-ld=/usr/local/bin/ld -Wno-unused-command-line-argument")
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " -fuse-ld=/usr/local/bin/ld -Wno-unused-command-line-argument")
@@ -204,6 +203,8 @@ add_compile_options($<$<COMPILE_LANG_AND_ID:CXX,AppleClang,Clang>:-Wconditional-
 # --copy-dt-needed-entries is a GNU ld option; lld, Apple's ld64 and
 # lld in MinGW mode reject it. Test the linker instead of the OS or
 # the compiler, since clang on Linux uses GNU ld by default.
+# Recheck on each configure, as the linker may have changed.
+unset(HAVE_LINK_COPY_DT_NEEDED_ENTRIES CACHE)
 check_linker_flag(CXX "-Wl,--copy-dt-needed-entries" HAVE_LINK_COPY_DT_NEEDED_ENTRIES)
 
 if(WITH_CEPH_DEBUG_MUTEX)
@@ -229,6 +230,15 @@ CHECK_C_COMPILER_FLAG("-D_GLIBCXX_ASSERTIONS" HAS_GLIBCXX_ASSERTIONS)
 if(HAS_GLIBCXX_ASSERTIONS AND CMAKE_BUILD_TYPE STREQUAL Debug)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-D_GLIBCXX_ASSERTIONS>)
 endif()
+
+foreach(lang C CXX)
+  # Before Clang 21, -Og was a bare alias for -O1: no debuggability gain to
+  # justify the build time. AppleClang 21 (Xcode 26.4) is LLVM 21 based too.
+  if(CMAKE_${lang}_COMPILER_ID STREQUAL GNU OR
+     (CMAKE_${lang}_COMPILER_ID MATCHES "Clang" AND CMAKE_${lang}_COMPILER_VERSION VERSION_GREATER_EQUAL 21))
+    string(PREPEND CMAKE_${lang}_FLAGS_DEBUG "-Og ")
+  endif()
+endforeach()
 
 # add BLAKE3 before we clobber CMAKE_ASM_COMPILER
 add_subdirectory(BLAKE3/c EXCLUDE_FROM_ALL)
@@ -460,6 +470,11 @@ else()
   set(fmt_VERSION "${FMT_VERSION}")
 endif()
 
+add_library(ceph-json-headers INTERFACE)
+target_link_libraries(ceph-json-headers INTERFACE
+  glaze::glaze
+  ${FMT_LIB})
+
 # in osd/PeeringState.h, the number of elements in PeeringState::Active::reactions
 # now exceeds the default value of BOOST_MPL_LIMIT_LIST_SIZE, which is 20, so we
 # override it. The limit must be a multiple of 10, and
@@ -549,7 +564,6 @@ set(libcommon_files
   ${CMAKE_BINARY_DIR}/src/include/ceph_ver.h
   ceph_ver.c
   global/global_context.cc
-  xxHash/xxhash.c
   include/invoke_date.cc
   include/object.cc
   include/client_t.cc
@@ -595,14 +609,19 @@ set(libcommon_files
 set_source_files_properties(ceph_ver.c
   APPEND PROPERTY OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/src/include/ceph_ver.h)
 add_library(common-objs OBJECT ${libcommon_files})
-target_link_libraries(common-objs legacy-option-headers)
-target_compile_definitions(common-objs PRIVATE
-  $<TARGET_PROPERTY:${FMT_LIB},INTERFACE_COMPILE_DEFINITIONS>)
+target_link_libraries(common-objs
+  PUBLIC legacy-option-headers
+  PRIVATE ceph-json-headers)
 
 if(WITH_JAEGER)
   add_dependencies(common-objs jaeger_base)
-  target_link_libraries(common-objs jaeger_base)
+  target_link_libraries(common-objs PUBLIC jaeger_base)
 endif()
+
+# GCC can't honor xxHash's always_inline hints at -Og (xxHash issue 943).
+add_library(xxhash_objs OBJECT xxHash/xxhash.c)
+target_compile_definitions(xxhash_objs PRIVATE
+  $<$<CONFIG:Debug>:XXH_NO_INLINE_HINTS=1>)
 
 CHECK_C_COMPILER_FLAG("-fvar-tracking-assignments" HAS_VTA)
 add_subdirectory(auth)
@@ -622,11 +641,13 @@ set(ceph_common_objs
   $<TARGET_OBJECTS:compressor_objs>
   $<TARGET_OBJECTS:common-objs>
   $<TARGET_OBJECTS:common_mountcephfs_objs>
+  $<TARGET_OBJECTS:xxhash_objs>
   $<TARGET_OBJECTS:crush_objs>
   $<TARGET_OBJECTS:json_spirit>
   $<TARGET_OBJECTS:erasure_code>)
 set(ceph_common_deps
   common_utf8 extblkdev arch crc32
+  ceph-json
   ${LIB_RESOLV}
   Boost::thread
   Boost::context
@@ -1135,7 +1156,10 @@ if(WITH_NVMEOF_GATEWAY_MONITOR_CLIENT)
     nvmeof/NVMeofGwMonitorGroupClient.cc
     nvmeof/NVMeofGwMonitorClient.cc)
   add_executable(ceph-nvmeof-monitor-client ${ceph_nvmeof_monitor_client_srcs})
-  add_dependencies(ceph-nvmeof-monitor-client ceph-common)
+  # Own target: Ninja runs protoc without waiting for the client's deps.
+  add_custom_target(nvmeof_protos
+    DEPENDS ${nvmeof_gateway_proto_srcs} ${nvmeof_monitor_proto_srcs})
+  add_dependencies(ceph-nvmeof-monitor-client nvmeof_protos)
   if(_HAVE_ABSEIL)
     target_compile_definitions(ceph-nvmeof-monitor-client PRIVATE HAVE_ABSEIL)
     target_compile_definitions(ceph-mon PRIVATE HAVE_ABSEIL)
@@ -1181,10 +1205,13 @@ endif(WITH_RBD)
 
 # RadosGW
 if(WITH_RADOSGW)
-  if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+  # s3select parquet, arrow flight and s3vectors (lancedb) use the Arrow C++ API
+  if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT OR WITH_RADOSGW_LANCEDB)
     if(WITH_SYSTEM_ARROW)
       find_package(Arrow 9 REQUIRED QUIET)
-      find_package(Parquet 9 REQUIRED QUIET)
+      if(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+        find_package(Parquet 9 REQUIRED QUIET)
+      endif()
     else()
       # find arrow's dependencies
       if (WITH_SYSTEM_UTF8PROC)
@@ -1198,7 +1225,7 @@ if(WITH_RADOSGW)
       include(BuildArrow)
       build_arrow()
     endif(WITH_SYSTEM_ARROW)
-  endif(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT)
+  endif(WITH_RADOSGW_SELECT_PARQUET OR WITH_RADOSGW_ARROW_FLIGHT OR WITH_RADOSGW_LANCEDB)
 
   add_subdirectory(crypto)
   add_subdirectory(libkmip)

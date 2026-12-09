@@ -12,6 +12,7 @@
 #include "common/ceph_crypto.h"
 #include "common/dout.h"
 #include "common/split.h"
+#include "common/strtol.h"
 #include "common/Formatter.h"
 #include "common/utf8.h"
 #include "common/ceph_json.h"
@@ -3624,16 +3625,15 @@ int RGWPostObj_ObjStore_S3::get_policy(optional_yield y)
       return -EINVAL;
     }
 
-    decoded_policy.append('\0'); // NULL terminate
-    ldpp_dout(this, 20) << "POST policy: " << decoded_policy.c_str() << dendl;
-
+    ldpp_dout(this, 20) << "POST policy: "
+                      << std::string_view{decoded_policy.c_str(), decoded_policy.length()} << dendl;
 
     int r = post_policy.from_json(decoded_policy, err_msg);
     if (r < 0) {
       if (err_msg.empty()) {
 	err_msg = "Failed to parse policy";
       }
-      ldpp_dout(this, 0) << "failed to parse policy" << dendl;
+      ldpp_dout(this, 0) << err_msg << dendl;
       return -EINVAL;
     }
 
@@ -3781,10 +3781,10 @@ void RGWPostObj_ObjStore_S3::send_response()
 
     part_str(parts, "success_action_status", &status_string);
 
-    int r = stringtoul(status_string, &status_int);
-    if (r < 0) {
-      op_ret = r;
-      goto done;
+    // an unparsable value defaults to 204, like any value outside 200/201.
+    // the object is already written, so don't turn this into an error
+    if (stringtoul(status_string, &status_int) < 0) {
+      status_int = 0;
     }
 
     switch (status_int) {
@@ -6156,12 +6156,11 @@ void update_attribute_map(const std::string& input, AttributeMap& map) {
   }
   ++token;
 
-  unsigned idx;
-  try {
-    idx = std::stoul(*token);
-  } catch (const std::invalid_argument&) {
+  const auto parsed = ceph::parse<unsigned>(*token);
+  if (!parsed) {
     return;
   }
+  const unsigned idx = *parsed;
   ++token;
 
   std::string key_or_value = "";
@@ -6668,7 +6667,10 @@ AWSGeneralAbstractor::get_auth_data(const req_state* const s) const
   AwsRoute route;
   std::tie(version, route) = discover_aws_flavour(s->info);
 
-  if (s->cct->_conf->rgw_s3_auth_disable_signature_url) {
+  /* x-amz-algorithm in the query means a presigned v4 url, even when signed in the header */
+  if (s->cct->_conf->rgw_s3_auth_disable_signature_url &&
+      (route == AwsRoute::QUERY_STRING ||
+       s->info.args.exists("x-amz-algorithm"))) {
     ldpp_dout(s, 10) << "Presigned URLs are disabled by admin" << dendl;
     throw -ERR_PRESIGNED_URL_DISABLED;
   }

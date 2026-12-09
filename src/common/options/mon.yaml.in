@@ -98,6 +98,17 @@ options:
   default: 7
   services:
   - mon
+- name: mon_nvmeofgw_delay_internal_failovers
+  type: secs
+  level: advanced
+  desc: Period in seconds in which no failovers are performed in GW's pool-group.
+        Used for self initiated failovers to prevent IO errors due to early blocklist
+        Examples of scenarios - GW delete, GW admin down.
+        Set to 0 to disable the delay (failover starts immediately).
+  default: 3
+  min: 0
+  services:
+  - mon
 - name: mon_nvmeofgw_skip_failovers_interval
   type: secs
   level: advanced
@@ -885,6 +896,22 @@ options:
   flags:
   - startup
   - no_mon_update
+- name: mon_auth_pending_key_ttl
+  type: secs
+  level: advanced
+  desc: How long a pending key may sit uncommitted before a health warning is raised
+  long_desc: >
+    After `ceph auth rotate-pending` (or `auth get-or-create-pending`) generates a new
+    pending key for an entity, the rotation is not complete until the new key
+    is first used or `auth commit-pending` is called to promote it. If a pending key remains
+    uncommitted for longer than this many seconds, the AUTH_PENDING_KEY_NOT_COMMITTED
+    health warning is raised so operators notice a stuck or abandoned rotation.
+    Set to 0 to disable the warning.
+  default: 1_day
+  services:
+  - mon
+  flags:
+  - runtime
 - name: mon_auth_validate_all_caps
   type: bool
   level: advanced

@@ -146,6 +146,18 @@ PGBackend::decode_metadata2(
           crimson::ct_error::object_corrupted::make()));
     }
   }
+  // A store that keeps the omap header with the xattrs gives it to us
+  // here. Keep it apart from the xattrs: on replicated pools,
+  // update_attr_cache() keeps it up to date.
+  if (const auto header_attr = store.f_store.get_omap_header_attr_name();
+      header_attr && !is_erasure()) {
+    if (auto it = attrs.find(*header_attr); it != attrs.end()) {
+      ret->omap_header = std::move(it->second);
+      attrs.erase(it);
+    } else {
+      ret->omap_header.emplace();
+    }
+  }
   ret->attr_cache = std::move(attrs);
   return loaded_object_md_t::ref(std::move(ret));
 }
@@ -869,7 +881,6 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
   crimson::osd::ObjectContextRef head,
   crimson::osd::ObjectContextLoader& obc_loader,
   const SnapContext &snapc,
-  ObjectContext::attr_cache_t& attr_cache,
   crimson::osd::ObjectContextRef& rollback_to)
 {
   const ceph_osd_op& op = osd_op.op;
@@ -881,8 +892,7 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
   target_coid.snap = snapid;
   return obc_loader.with_clone_obc_only<RWState::RWWRITE>(
     head, target_coid,
-    [this, &os, &txn, &delta_stats, &osd_op_params, snapid, &attr_cache,
-     &rollback_to]
+    [this, &os, &txn, &delta_stats, &osd_op_params, snapid, &rollback_to]
     (auto head_obc, auto resolved_obc) {
     if (resolved_obc->obs.oi.soid.is_head()) {
       // no-op: The resolved oid returned the head object
@@ -911,14 +921,10 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     txn.clone(coll->get_cid(), ghobject_t{resolved_obc->obs.oi.soid},
                                ghobject_t{os.oi.soid});
     //    The backend needs the clone obc, as PrimaryLogPG::_rollback_to()
-    //    adds it to the PGTransaction
+    //    adds it to the PGTransaction. When the request is submitted, the
+    //    backend copies the xattrs of the clone obc to the attr_cache of
+    //    the head.
     rollback_to = resolved_obc;
-    //    The head now has the xattrs of the clone. On EC pools,
-    //    ECTransaction copies them from the clone obc, as on the
-    //    classic OSD.
-    if (!is_erasure()) {
-      attr_cache = resolved_obc->attr_cache;
-    }
     //    Copy clone obc.os.oi to os.oi
     os.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
     os.oi.copy_user_bits(resolved_obc->obs.oi);
@@ -953,14 +959,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     // if there's no snapshot, we delete the object;
     // otherwise, do nothing.
     crimson::ct_error::enoent::handle(
-    [this, &os, snapid, &txn, &delta_stats, &snapc, &ss, &osd_op_params,
-     &attr_cache] {
+    [this, &os, snapid, &txn, &delta_stats, &snapc, &ss, &osd_op_params] {
       logger().debug("PGBackend::rollback: deleting head on {}"
                      " with snap_id of {}"
                      " because got ENOENT|whiteout on obc lookup",
                      os.oi.soid, snapid);
       return remove(os, txn, osd_op_params, delta_stats,
-                    should_whiteout(ss, snapc), os.oi.size, attr_cache
+                    should_whiteout(ss, snapc), os.oi.size
       ).handle_error_interruptible(
 	crimson::ct_error::enoent::handle([] {
 	  // We consider rolling back a non-existing head to
@@ -1119,8 +1124,7 @@ PGBackend::remove(ObjectState& os, ceph::os::Transaction& txn,
   osd_op_params_t& osd_op_params,
   object_stat_sum_t& delta_stats,
   bool whiteout,
-  int num_bytes,
-  ObjectContext::attr_cache_t& attr_cache)
+  int num_bytes)
 {
   if (!os.exists) {
     logger().debug("{} {} does not exist",__func__, os.oi.soid);
@@ -1132,7 +1136,6 @@ PGBackend::remove(ObjectState& os, ceph::os::Transaction& txn,
   }
   txn.remove(coll->get_cid(),
 	     ghobject_t{os.oi.soid, ghobject_t::NO_GEN, get_shard()});
-  attr_cache.clear();
 
   if (os.oi.is_omap()) {
     os.oi.clear_flag(object_info_t::FLAG_OMAP);
@@ -1209,20 +1212,29 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
-  object_stat_sum_t& delta_stats,
-  ObjectContext::attr_cache_t& attr_cache)
+  object_stat_sum_t& delta_stats)
 {
   if (local_conf()->osd_max_attr_size > 0 &&
       osd_op.op.xattr.value_len > local_conf()->osd_max_attr_size) {
     return crimson::ct_error::file_too_large::make();
   }
-  return crimson::os::with_store<
-    &crimson::os::FuturizedStore::Shard::get_max_attr_name_length
-  >(store).then([this, &os, &osd_op, &txn, &delta_stats, &attr_cache](unsigned store_max_name_len) {
+  return interruptor::make_interruptible(
+    setxattr_errorator::future<store_kv_limits_t>(get_store_kv_limits())
+  ).safe_then_interruptible([this, &os, &osd_op, &txn, &delta_stats](
+      store_kv_limits_t limits) -> setxattr_ierrorator::future<> {
     const auto max_name_len = std::min<uint64_t>(
-      store_max_name_len, local_conf()->osd_max_attr_name_len);
+      limits.max_attr_name_len, local_conf()->osd_max_attr_name_len);
     if (osd_op.op.xattr.name_len > max_name_len) {
       return setxattr_ierrorator::future<>(crimson::ct_error::enametoolong::make());
+    }
+    // The store keeps the name with a "_" prefix. A store transaction
+    // cannot fail, so reject an entry that the store cannot keep here.
+    const uint64_t kv_len =
+      uint64_t(1) + osd_op.op.xattr.name_len + osd_op.op.xattr.value_len;
+    if (kv_len > limits.max_kv_len) {
+      logger().info("setxattr on obj={}: name + value {} > store limit {}",
+                    os.oi.soid, kv_len, limits.max_kv_len);
+      return setxattr_ierrorator::future<>(crimson::ct_error::file_too_large::make());
     }
 
     maybe_create_new_object(os, txn, delta_stats);
@@ -1236,7 +1248,6 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
     }
     logger().debug("setxattr on obj={} for attr={}", os.oi.soid, name);
     txn.setattr(coll->get_cid(), ghobject_t{os.oi.soid}, name, val);
-    attr_cache[name] = val;
     delta_stats.num_wr++;
     return setxattr_ierrorator::future<>(seastar::now());
   });
@@ -1244,24 +1255,26 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
 
 PGBackend::get_attr_ierrorator::future<ceph::bufferlist>
 PGBackend::get_xattr_from_cache(
-  const ObjectState& os,
+  const hobject_t& soid,
+  bool exists,
   const ObjectContext::attr_cache_t& attr_cache,
   std::string&& name) const
 {
-  if (!os.exists) {
-    logger().debug("getxattr: object {} does not exist", os.oi.soid);
+  if (!exists) {
+    logger().debug("getxattr: object {} does not exist", soid);
     return crimson::ct_error::enoent::make();
   }
   if (auto cache_it = attr_cache.find(name); cache_it != std::end(attr_cache)) {
     return get_attr_ierrorator::make_ready_future<ceph::bufferlist>(
       cache_it->second);
   }
-  logger().debug("getxattr on obj={} for attr={}", os.oi.soid, name);
+  logger().debug("getxattr on obj={} for attr={}", soid, name);
   return crimson::ct_error::enodata::make();
 }
 
 PGBackend::get_attr_ierrorator::future<> PGBackend::getxattr(
-  const ObjectState& os,
+  const hobject_t& soid,
+  bool exists,
   const ObjectContext::attr_cache_t& attr_cache,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats) const
@@ -1274,7 +1287,7 @@ PGBackend::get_attr_ierrorator::future<> PGBackend::getxattr(
     name = "_" + aname;
   }
   return get_xattr_from_cache(
-    os, attr_cache, std::move(name)
+    soid, exists, attr_cache, std::move(name)
   ).safe_then_interruptible(
     [&delta_stats, &osd_op] (ceph::bufferlist&& val) {
     osd_op.outdata = std::move(val);
@@ -1286,13 +1299,14 @@ PGBackend::get_attr_ierrorator::future<> PGBackend::getxattr(
 }
 
 PGBackend::get_attr_ierrorator::future<> PGBackend::get_xattrs(
-  const ObjectState& os,
+  const hobject_t& soid,
+  bool exists,
   const ObjectContext::attr_cache_t& attr_cache,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats) const
 {
-  if (!os.exists) {
-    logger().debug("getxattrs: object {} does not exist", os.oi.soid);
+  if (!exists) {
+    logger().debug("getxattrs: object {} does not exist", soid);
     return crimson::ct_error::enoent::make();
   }
   std::vector<std::pair<std::string, bufferlist>> user_xattrs;
@@ -1352,7 +1366,8 @@ static int do_xattr_cmp_u64(int op, uint64_t lhs, bufferlist& rhs_xattr)
 }
 
 PGBackend::cmp_xattr_ierrorator::future<> PGBackend::cmp_xattr(
-  const ObjectState& os,
+  const hobject_t& soid,
+  bool exists,
   const ObjectContext::attr_cache_t& attr_cache,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats) const
@@ -1361,9 +1376,9 @@ PGBackend::cmp_xattr_ierrorator::future<> PGBackend::cmp_xattr(
   auto bp = osd_op.indata.cbegin();
   bp.copy(osd_op.op.xattr.name_len, name);
  
-  logger().debug("cmpxattr on obj={} for attr={}", os.oi.soid, name);
+  logger().debug("cmpxattr on obj={} for attr={}", soid, name);
   return get_xattr_from_cache(
-    os, attr_cache, std::move(name)
+    soid, exists, attr_cache, std::move(name)
   ).safe_then_interruptible(
     [&delta_stats, &osd_op] (auto &&xattr) -> cmp_xattr_ierrorator::future<> {
     delta_stats.num_rd++;
@@ -1440,8 +1455,7 @@ PGBackend::rm_xattr_iertr::future<>
 PGBackend::rm_xattr(
   ObjectState& os,
   const OSDOp& osd_op,
-  ceph::os::Transaction& txn,
-  ObjectContext::attr_cache_t& attr_cache)
+  ceph::os::Transaction& txn)
 {
   if (!os.exists || os.oi.is_whiteout()) {
     logger().debug("{}: {} DNE", __func__, os.oi.soid);
@@ -1451,7 +1465,6 @@ PGBackend::rm_xattr(
   string attr_name{"_"};
   bp.copy(osd_op.op.xattr.name_len, attr_name);
   txn.rmattr(coll->get_cid(), ghobject_t{os.oi.soid}, attr_name);
-  attr_cache.erase(attr_name);
   return rm_xattr_iertr::now();
 }
 
@@ -1521,11 +1534,17 @@ PGBackend::omap_get_header(
 PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_header(
   const ObjectState& os,
+  const std::optional<ceph::bufferlist>& cached_header,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats,
   uint32_t op_flags) const
 {
-  if (os.oi.is_omap()) {
+  if (os.oi.is_omap() && cached_header) {
+    osd_op.outdata = *cached_header;
+    delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
+    delta_stats.num_rd++;
+    return seastar::now();
+  } else if (os.oi.is_omap()) {
     return omap_get_header(
       coll, ghobject_t{os.oi.soid}, CEPH_OSD_OP_FLAG_FADVISE_DONTNEED
     ).safe_then_interruptible(
@@ -1570,10 +1589,11 @@ PGBackend::omap_get_keys(
   uint32_t num = 0;
   bool truncated = false;
   ObjectStore::omap_iter_seek_t start_from{start_after, ObjectStore::omap_iter_seek_t::UPPER_BOUND};
-  omap_iterate_cb_t callback = [&result, &num, &truncated, max_return]
+  omap_iterate_cb_t callback = [&result, &num, &truncated, max_return,
+    max_bytes=local_conf()->osd_max_omap_bytes_per_request]
     (std::string_view key, std::string_view value)
   {
-    if (num >= max_return) {
+    if (num >= max_return || result.length() >= max_bytes) {
       truncated = true;
       return ObjectStore::omap_iter_ret_t::STOP;
     }
@@ -1707,13 +1727,15 @@ PGBackend::omap_get_vals(
   start_from.seek_type = filter_prefix > start_after ?
                          ObjectStore::omap_iter_seek_t::LOWER_BOUND :
                          ObjectStore::omap_iter_seek_t::UPPER_BOUND;
-  omap_iterate_cb_t callback = [filter_prefix, max_return, &result, &num, &truncated]
+  omap_iterate_cb_t callback = [filter_prefix, max_return, &result, &num, &truncated,
+    max_bytes=local_conf()->osd_max_omap_bytes_per_request]
     (std::string_view key, std::string_view value)
   {
-    if (num >= max_return) {
-      truncated = true;
+    if (key.substr(0, filter_prefix.size()) != filter_prefix) {
+      return ObjectStore::omap_iter_ret_t::STOP;
     }
-    if (key.substr(0, filter_prefix.size()) != filter_prefix || truncated == true) {
+    if (num >= max_return || result.length() >= max_bytes) {
+      truncated = true;
       return ObjectStore::omap_iter_ret_t::STOP;
     }
 
@@ -1778,7 +1800,31 @@ PGBackend::omap_get_vals_by_keys(
     );
 }
 
-PGBackend::interruptible_future<>
+seastar::future<PGBackend::store_kv_limits_t>
+PGBackend::get_store_kv_limits()
+{
+  if (store_kv_limits) {
+    return seastar::make_ready_future<store_kv_limits_t>(*store_kv_limits);
+  }
+  return crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::get_kv_limits
+  >(store).then([this](store_kv_limits_t limits) {
+    store_kv_limits = limits;
+    return limits;
+  });
+}
+
+seastar::future<uint64_t>
+PGBackend::get_store_min_alloc_size()
+{
+  if (!store_min_alloc_size) {
+    store_min_alloc_size = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::get_min_alloc_size>(store);
+  }
+  co_return *store_min_alloc_size;
+}
+
+PGBackend::omap_set_ierrorator::future<>
 PGBackend::omap_set_vals(
   ObjectState& os,
   const OSDOp& osd_op,
@@ -1786,29 +1832,66 @@ PGBackend::omap_set_vals(
   osd_op_params_t& osd_op_params,
   object_stat_sum_t& delta_stats)
 {
-  maybe_create_new_object(os, txn, delta_stats);
-
   ceph::bufferlist to_set_bl;
+  // Largest key and largest key + value in the request, for the store
+  // limits below
+  uint64_t max_key_len = 0;
+  uint64_t max_kv_len = 0;
   try {
     auto p = osd_op.indata.cbegin();
     decode_str_str_map_to_bl(p, &to_set_bl);
+    // to_set_bl holds the encoded map<string, bufferlist>: read only the
+    // length of each key and value, and skip their bytes.
+    auto q = to_set_bl.cbegin();
+    uint32_t num;
+    decode(num, q);
+    while (num--) {
+      uint32_t klen, vlen;
+      decode(klen, q);
+      q += klen;
+      decode(vlen, q);
+      q += vlen;
+      max_key_len = std::max<uint64_t>(max_key_len, klen);
+      max_kv_len = std::max<uint64_t>(max_kv_len, uint64_t(klen) + vlen);
+    }
   } catch (buffer::error&) {
     throw crimson::osd::invalid_argument{};
   }
 
-  txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl);
-  osd_op_params.clean_regions.mark_omap_dirty();
-  delta_stats.num_wr++;
-  delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
-  if (!os.oi.is_omap()) {
-    os.oi.set_flag(object_info_t::FLAG_OMAP);
-    delta_stats.num_objects_omap++;
-  }
-  os.oi.clear_omap_digest();
-  return seastar::now();
+  return interruptor::make_interruptible(
+    omap_set_errorator::future<store_kv_limits_t>(get_store_kv_limits())
+  ).safe_then_interruptible([this, &os, &txn, &osd_op_params, &delta_stats,
+                             max_key_len, max_kv_len,
+                             to_set_bl=std::move(to_set_bl)](
+      store_kv_limits_t limits) mutable -> omap_set_ierrorator::future<> {
+    // A store transaction cannot fail, so reject an entry that the
+    // store cannot keep here, before the transaction has any of it.
+    if (max_key_len > limits.max_omap_key_len) {
+      logger().info("omap_set_vals on obj={}: key {} > store limit {}",
+                    os.oi.soid, max_key_len, limits.max_omap_key_len);
+      return crimson::ct_error::enametoolong::make();
+    }
+    if (max_kv_len > limits.max_kv_len) {
+      logger().info("omap_set_vals on obj={}: key + value {} > store limit {}",
+                    os.oi.soid, max_kv_len, limits.max_kv_len);
+      return crimson::ct_error::file_too_large::make();
+    }
+
+    maybe_create_new_object(os, txn, delta_stats);
+    txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl);
+    osd_op_params.clean_regions.mark_omap_dirty();
+    delta_stats.num_wr++;
+    delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
+    if (!os.oi.is_omap()) {
+      os.oi.set_flag(object_info_t::FLAG_OMAP);
+      delta_stats.num_objects_omap++;
+    }
+    os.oi.clear_omap_digest();
+    return omap_set_ierrorator::future<>(seastar::now());
+  });
 }
 
-PGBackend::interruptible_future<>
+PGBackend::omap_set_ierrorator::future<>
 PGBackend::omap_set_header(
   ObjectState& os,
   const OSDOp& osd_op,
@@ -1816,16 +1899,30 @@ PGBackend::omap_set_header(
   osd_op_params_t& osd_op_params,
   object_stat_sum_t& delta_stats)
 {
-  maybe_create_new_object(os, txn, delta_stats);
-  txn.omap_setheader(coll->get_cid(), ghobject_t{os.oi.soid}, osd_op.indata);
-  osd_op_params.clean_regions.mark_omap_dirty();
-  delta_stats.num_wr++;
-  if (!os.oi.is_omap()) {
-    os.oi.set_flag(object_info_t::FLAG_OMAP);
-    delta_stats.num_objects_omap++;
-  }
-  os.oi.clear_omap_digest();
-  return seastar::now();
+  return interruptor::make_interruptible(
+    omap_set_errorator::future<store_kv_limits_t>(get_store_kv_limits())
+  ).safe_then_interruptible([this, &os, &osd_op, &txn, &osd_op_params,
+                             &delta_stats](
+      store_kv_limits_t limits) -> omap_set_ierrorator::future<> {
+    // A store transaction cannot fail, so reject a header that the
+    // store cannot keep here.
+    if (osd_op.indata.length() > limits.max_omap_header_len) {
+      logger().info("omap_set_header on obj={}: header {} > store limit {}",
+                    os.oi.soid, osd_op.indata.length(),
+                    limits.max_omap_header_len);
+      return crimson::ct_error::file_too_large::make();
+    }
+    maybe_create_new_object(os, txn, delta_stats);
+    txn.omap_setheader(coll->get_cid(), ghobject_t{os.oi.soid}, osd_op.indata);
+    osd_op_params.clean_regions.mark_omap_dirty();
+    delta_stats.num_wr++;
+    if (!os.oi.is_omap()) {
+      os.oi.set_flag(object_info_t::FLAG_OMAP);
+      delta_stats.num_objects_omap++;
+    }
+    os.oi.clear_omap_digest();
+    return omap_set_ierrorator::future<>(seastar::now());
+  });
 }
 
 PGBackend::interruptible_future<> PGBackend::omap_remove_range(
@@ -2024,29 +2121,18 @@ void PGBackend::set_metadata(
   const hobject_t &obj,
   object_info_t &oi,
   const SnapSet *ss /* non-null iff head */,
-  ceph::os::Transaction& txn,
-  ObjectContext::attr_cache_t& attr_cache)
+  ceph::os::Transaction& txn)
 {
   ceph_assert((obj.is_head() && ss) || (!obj.is_head() && !ss));
-  // On EC pools, ECTransaction updates attr_cache from the transaction,
-  // as on the classic OSD. It must read the old OI from attr_cache first,
-  // to plan the write and to make the rollback info.
-  const bool update_cache = !is_erasure();
   {
     ceph::bufferlist bv;
     oi.encode(bv, CEPH_FEATURES_ALL);
     txn.setattr(coll->get_cid(), ghobject_t{obj}, OI_ATTR, bv);
-    if (update_cache) {
-      attr_cache[OI_ATTR] = std::move(bv);
-    }
   }
   if (ss) {
     ceph::bufferlist bss;
     encode(*ss, bss);
     txn.setattr(coll->get_cid(), ghobject_t{obj}, SS_ATTR, bss);
-    if (update_cache) {
-      attr_cache[SS_ATTR] = std::move(bss);
-    }
   }
 }
 

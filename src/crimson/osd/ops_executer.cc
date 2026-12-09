@@ -29,6 +29,20 @@ namespace {
   seastar::logger& logger() {
     return crimson::get_logger(ceph_subsys_osd);
   }
+
+  bool op_may_allocate(uint16_t op) {
+    switch (op) {
+    case CEPH_OSD_OP_CREATE:
+    case CEPH_OSD_OP_WRITE:
+    case CEPH_OSD_OP_WRITEFULL:
+    case CEPH_OSD_OP_WRITESAME:
+    case CEPH_OSD_OP_APPEND:
+    case CEPH_OSD_OP_COPY_FROM2:
+      return true;
+    default:
+      return false;
+    }
+  }
 }
 
 namespace crimson::osd {
@@ -476,7 +490,8 @@ auto OpsExecuter::do_read_attr_cache(Func&& f) {
     std::forward<Func>(f),
     pg->get_backend(),
     std::as_const(obc->attr_cache),
-    std::as_const(obc->obs));
+    obc->obs.oi.soid,
+    initial_obs_exists);
 }
 
 // Defined here because there is a circular dependency between OpsExecuter and PG
@@ -485,15 +500,6 @@ auto OpsExecuter::do_write_op(Func&& f, OpsExecuter::modified_by m) {
   ++num_write;
   check_init_op_params(m);
   return std::forward<Func>(f)(pg->get_backend(), obc->obs, txn);
-}
-template <class Func>
-auto OpsExecuter::do_write_op_attr_cache(Func&& f, OpsExecuter::modified_by m) {
-  ++num_write;
-  check_init_op_params(m);
-  if (!attr_cache_backup) {
-    attr_cache_backup = obc->attr_cache;
-  }
-  return std::forward<Func>(f)(pg->get_backend(), obc->obs, txn, obc->attr_cache);
 }
 OpsExecuter::call_errorator::future<> OpsExecuter::do_assert_ver(
   OSDOp& osd_op,
@@ -604,6 +610,24 @@ OpsExecuter::execute_op(OSDOp& osd_op)
 }
 
 OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
+OpsExecuter::do_execute_op_remote_full_checked(OSDOp& osd_op)
+{
+  // This reactor does not host the SeaStore shard. Asking it locally hits
+  // an inactive shard and aborts in get_sharded_store(). Query the reactor
+  // that owns the PG's data, then continue on this reactor.
+  if (co_await interruptor::make_interruptible(pg->is_store_full())) {
+    logger().debug(
+      "handling op {} on object {}: store full, returning EAGAIN",
+      ceph_osd_op_name(osd_op.op.op),
+      get_target());
+    co_await interruptible_errorated_future<osd_op_errorator>(
+      crimson::ct_error::eagain::make());
+    co_return;
+  }
+  co_await do_execute_op_body(osd_op);
+}
+
+OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
 OpsExecuter::do_execute_op(OSDOp& osd_op)
 {
   // TODO: dispatch via call table?
@@ -614,32 +638,29 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
     ceph_osd_op_name(osd_op.op.op),
     get_target());
   // Best-effort capacity gate (failsafe): drop data-allocating ops before a
-  // transaction is created if the local store is full. This is Crimson's
-  // analog to classic's osd_failsafe_full_ratio check (PrimaryLogPG.cc:2162),
-  // preventing allocator exhaustion assert aborts when the local store fills
-  // before the monitor's pool FLAG_FULL has propagated. We reply -EAGAIN so
-  // the client resends, matching both classic's silent drop and Crimson's own
-  // mon-driven full path (PG::run_executer_fut, pg.cc), rather than returning
-  // a result that depends on whether full flags have reached the client yet.
-  switch (osd_op.op.op) {
-  case CEPH_OSD_OP_CREATE:
-  case CEPH_OSD_OP_WRITE:
-  case CEPH_OSD_OP_WRITEFULL:
-  case CEPH_OSD_OP_WRITESAME:
-  case CEPH_OSD_OP_APPEND:
-  case CEPH_OSD_OP_COPY_FROM2:
-    return interruptor::make_interruptible(
-      pg->is_local_store_full()
-    ).then_interruptible(
-      [this, &osd_op](bool is_full)
-      -> interruptible_errorated_future<osd_op_errorator> {
-        if (is_full && !get_message().has_flag(CEPH_OSD_FLAG_FULL_TRY)) {
-          return crimson::ct_error::eagain::make();
-        }
-        return do_execute_op_body(osd_op);
-      });
-  default:
-    break;
+  // transaction is created if the store that will receive the write is full.
+  // This is Crimson's analog to classic's osd_failsafe_full_ratio check
+  // (PrimaryLogPG::do_op()), preventing allocator exhaustion assert aborts
+  // when the store fills before the monitor's pool FLAG_FULL has propagated.
+  // We reply -EAGAIN so the client resends, matching both classic's silent
+  // drop and Crimson's own mon-driven full path (PG::run_executer, pg.cc).
+  //
+  // When crimson has more reactors than seastore shards, the PG runs on an
+  // alien reactor whose local store shard is inactive. Fullness lives on the
+  // owning reactor; resident_store_full() is nullopt in that case.
+  if (op_may_allocate(osd_op.op.op) &&
+      !get_message().has_flag(CEPH_OSD_FLAG_FULL_TRY)) {
+    if (auto full = pg->resident_store_full()) {
+      if (*full) {
+        logger().debug(
+          "handling op {} on object {}: store full, returning EAGAIN",
+          ceph_osd_op_name(osd_op.op.op),
+          get_target());
+        return crimson::ct_error::eagain::make();
+      }
+    } else {
+      return do_execute_op_remote_full_checked(osd_op);
+    }
   }
   return do_execute_op_body(osd_op);
 }
@@ -670,24 +691,27 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
   case CEPH_OSD_OP_GETXATTR:
     return do_read_attr_cache([this, &osd_op](auto& backend,
 					      const auto& attr_cache,
-					      const auto& os) {
-      return backend.getxattr(os, attr_cache, osd_op, delta_stats);
+					      const auto& soid,
+					      bool exists) {
+      return backend.getxattr(soid, exists, attr_cache, osd_op, delta_stats);
     });
   case CEPH_OSD_OP_GETXATTRS:
     return do_read_attr_cache([this, &osd_op](auto& backend,
 					      const auto& attr_cache,
-					      const auto& os) {
-      return backend.get_xattrs(os, attr_cache, osd_op, delta_stats);
+					      const auto& soid,
+					      bool exists) {
+      return backend.get_xattrs(soid, exists, attr_cache, osd_op, delta_stats);
     });
   case CEPH_OSD_OP_CMPXATTR:
     return do_read_attr_cache([this, &osd_op](auto& backend,
 					      const auto& attr_cache,
-					      const auto& os) {
-      return backend.cmp_xattr(os, attr_cache, osd_op, delta_stats);
+					      const auto& soid,
+					      bool exists) {
+      return backend.cmp_xattr(soid, exists, attr_cache, osd_op, delta_stats);
     });
   case CEPH_OSD_OP_RMXATTR:
-    return do_write_op_attr_cache([&osd_op](auto& backend, auto& os, auto& txn, auto& attr_cache) {
-      return backend.rm_xattr(os, osd_op, txn, attr_cache);
+    return do_write_op([&osd_op](auto& backend, auto& os, auto& txn) {
+      return backend.rm_xattr(os, osd_op, txn);
     });
   case CEPH_OSD_OP_CREATE:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
@@ -706,13 +730,12 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
       return backend.writefull(os, osd_op, txn, *osd_op_params, delta_stats);
     });
   case CEPH_OSD_OP_ROLLBACK:
-    return do_write_op_attr_cache([this, &head=obc, &osd_op](
-      auto& backend, auto& os, auto& txn, auto& attr_cache) {
+    return do_write_op([this, &head=obc, &osd_op](
+      auto& backend, auto& os, auto& txn) {
       ceph_assert(obc->ssc);
       return backend.rollback(os, obc->ssc->snapset,
 			      osd_op, txn, *osd_op_params, delta_stats,
-                              head, pg->obc_loader, snapc, attr_cache,
-                              rollback_to);
+                              head, pg->obc_loader, snapc, rollback_to);
     });
   case CEPH_OSD_OP_APPEND:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
@@ -733,8 +756,8 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
       return backend.set_allochint(os, osd_op, txn, delta_stats);
     });
   case CEPH_OSD_OP_SETXATTR:
-    return do_write_op_attr_cache([this, &osd_op](auto& backend, auto& os, auto& txn, auto& attr_cache) {
-      return backend.setxattr(os, osd_op, txn, delta_stats, attr_cache);
+    return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
+      return backend.setxattr(os, osd_op, txn, delta_stats);
     });
   case CEPH_OSD_OP_DELETE:
   {
@@ -744,8 +767,8 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
                      __func__, obc->obs.oi.soid);
       whiteout = true;
     }
-    return do_write_op_attr_cache([this, whiteout](
-      auto& backend, auto& os, auto& txn, auto& attr_cache) {
+    return do_write_op([this, whiteout](
+      auto& backend, auto& os, auto& txn) {
       struct emptyctx_t {};
       return with_effect_on_obc(
 	emptyctx_t{},
@@ -761,7 +784,7 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
 	    num_bytes = obc->obs.oi.size;
 	  }
 	  return backend.remove(os, txn, *osd_op_params,
-				delta_stats, whiteout, num_bytes, attr_cache);
+				delta_stats, whiteout, num_bytes);
 	},
 	[](auto &&ctx, ObjectContextRef obc, Ref<PG>) {
 	  return seastar::do_for_each(
@@ -810,7 +833,8 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
   case CEPH_OSD_OP_OMAPGETHEADER:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
-      return backend.omap_get_header(os, osd_op, delta_stats);
+      return backend.omap_get_header(
+	os, std::as_const(obc->omap_header), osd_op, delta_stats);
     });
   case CEPH_OSD_OP_OMAPGETVALSBYKEYS:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
@@ -1016,8 +1040,7 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
       obc->obs.oi.soid,
       obc->obs.oi,
       obc->obs.oi.soid.is_head() ? &(obc->ssc->snapset) : nullptr,
-      txn,
-      obc->attr_cache);
+      txn);
   } else {
     // reset cached ObjectState without enforcing eviction
     obc->obs.oi = object_info_t(obc->obs.oi.soid);
@@ -1030,6 +1053,26 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
 // Defined here because there is a circular dependency between OpsExecuter and PG
 uint32_t OpsExecuter::get_pool_stripe_width() const {
   return pg->get_pgpool().info.get_stripe_width();
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
+uint64_t OpsExecuter::get_up_osd_features() const {
+  return pg->get_osdmap()->get_up_osd_features();
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
+ceph_release_t OpsExecuter::get_require_osd_release() const {
+  return pg->get_osdmap()->require_osd_release;
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
+ceph_release_t OpsExecuter::get_require_min_compat_client() const {
+  return pg->get_osdmap()->get_require_min_compat_client();
+}
+
+// Defined here because there is a circular dependency between OpsExecuter and PG
+seastar::future<uint64_t> OpsExecuter::get_store_min_alloc_size() {
+  return pg->get_backend().get_store_min_alloc_size();
 }
 
 // Defined here because there is a circular dependency between OpsExecuter and PG
@@ -1117,8 +1160,7 @@ pg_log_entry_t OpsExecuter::complete_cloning_ctx()
     cloning_ctx->coid,
     cloning_ctx->clone_obc->obs.oi,
     nullptr /* snapset */,
-    txn,
-    cloning_ctx->clone_obc->attr_cache);
+    txn);
 
   pg_log_entry_t ret{
     pg_log_entry_t::CLONE,
@@ -1180,11 +1222,8 @@ ObjectContextRef OpsExecuter::prepare_clone(
 
   clone_obc->set_clone_state(std::move(clone_obs));
   clone_obc->ssc = obc->ssc;
-  // No op of this request has run yet, so obc->attr_cache holds the
-  // xattrs that clone_for_write() copies to the clone. The clone does
-  // not get SS_ATTR.
-  clone_obc->attr_cache = obc->attr_cache;
-  clone_obc->attr_cache.erase(SS_ATTR);
+  // The backend fills clone_obc->attr_cache from the clone op in txn
+  // when the request is submitted.
   return clone_obc;
 }
 
@@ -1206,6 +1245,7 @@ OpsExecuter::OpsExecuter(Ref<PG> _pg,
     conn(conn),
     txn(pg->min_peer_features()),
     initial_obs_dirty(obc->obs.oi.is_dirty()),
+    initial_obs_exists(obc->obs.exists),
     snapc(_snapc)
 {
   if (op_info.may_write() && should_clone(*obc, snapc)) {

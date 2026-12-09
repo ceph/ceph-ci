@@ -3453,6 +3453,127 @@ cluster_network=3.3.3.0/24, 4.4.4.0/24
         assert not ipv6
         assert _str_to_networks(cluster_network) == ['3.3.3.0/24', '4.4.4.0/24']
 
+class TestGetRouteInterface:
+
+    CALL_MOCK = 'cephadmlib.net_utils.call'
+
+    def test_ipv4_returns_dev(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.5', 'dev': 'eth0', 'prefsrc': '192.168.1.1'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)) as _call:
+            assert get_route_interface(ctx, '192.168.1.5', False) == ('eth0', None)
+        cmd = _call.call_args.args[1]
+        assert cmd == ['ip', '-j', 'route', 'get', '192.168.1.5']
+
+    def test_ipv6_uses_dash_6_and_returns_dev(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '2001:db8::5', 'dev': 'eth1', 'prefsrc': '2001:db8::1'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)) as _call:
+            assert get_route_interface(ctx, '2001:db8::5', True) == ('eth1', None)
+        cmd = _call.call_args.args[1]
+        assert cmd == ['ip', '-6', '-j', 'route', 'get', '2001:db8::5']
+
+    def test_route_mtu_is_returned(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.5', 'dev': 'eth0', 'mtu': 1450}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            assert get_route_interface(ctx, '192.168.1.5', False) == ('eth0', 1450)
+
+    def test_local_route_type_returns_lo(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.1', 'dev': 'eth0', 'type': 'local'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            assert get_route_interface(ctx, '192.168.1.1', False) == ('lo', None)
+
+    def test_dev_lo_returns_lo(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '127.0.0.1', 'dev': 'lo'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            assert get_route_interface(ctx, '127.0.0.1', False) == ('lo', None)
+
+    def test_ip_command_failure_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=('', 'network is unreachable', 1)):
+            with pytest.raises(_cephadm.Error, match='ip route command failed'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_invalid_json_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=('not json', '', 0)):
+            with pytest.raises(_cephadm.Error, match='invalid JSON'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_empty_route_list_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=('[]', '', 0)):
+            with pytest.raises(_cephadm.Error, match='no route was returned'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_non_dict_route_entry_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(json.dumps(['oops']), '', 0)):
+            with pytest.raises(_cephadm.Error, match='unexpected route data'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+    def test_route_without_dev_raises(self):
+        from cephadmlib.net_utils import get_route_interface
+        route = json.dumps([{'dst': '192.168.1.5', 'prefsrc': '192.168.1.1'}])
+        ctx = _cephadm.CephadmContext()
+        with mock.patch(self.CALL_MOCK, return_value=(route, '', 0)):
+            with pytest.raises(_cephadm.Error, match='does not contain a network interface'):
+                get_route_interface(ctx, '192.168.1.5', False)
+
+
+class TestGetInterfaceMtu:
+
+    def test_valid_mtu(self):
+        from cephadmlib.host_facts import get_interface_mtu
+        with mock.patch('cephadmlib.host_facts.read_file', return_value='9000'):
+            assert get_interface_mtu('eth0') == 9000
+
+    def test_unknown_mtu_raises(self):
+        from cephadmlib.host_facts import get_interface_mtu
+        with mock.patch('cephadmlib.host_facts.read_file', return_value='Unknown'):
+            with pytest.raises(ValueError, match='Unable to determine MTU'):
+                get_interface_mtu('eth0')
+
+
+class TestCheckMtuPing:
+
+    def test_ipv4_payload_size_for_mtu_9000(self):
+        """MTU 9000 IPv4 → payload = 9000 - 28 = 8972, so -s 8972."""
+        ctx = _cephadm.CephadmContext()
+        with mock.patch('cephadm.find_program', return_value='/usr/bin/ping'), \
+             mock.patch('cephadm.call', return_value=('', '', 0)) as _call:
+            _cephadm.check_mtu_ping(ctx, '10.0.0.1', 8972, False)
+        # The path-MTU probe is the second call (first is baseline)
+        mtu_call = _call.call_args_list[1]
+        cmd = mtu_call.args[1]
+        assert '-s' in cmd
+        assert cmd[cmd.index('-s') + 1] == '8972'
+
+    def test_ipv6_payload_size_for_mtu_9000(self):
+        """MTU 9000 IPv6 → payload = 9000 - 48 = 8952, so -s 8952."""
+        ctx = _cephadm.CephadmContext()
+        with mock.patch('cephadm.find_program', return_value='/usr/bin/ping'), \
+             mock.patch('cephadm.call', return_value=('', '', 0)) as _call:
+            _cephadm.check_mtu_ping(ctx, '2001:db8::1', 8952, True)
+        mtu_call = _call.call_args_list[1]
+        cmd = mtu_call.args[1]
+        assert '-s' in cmd
+        assert cmd[cmd.index('-s') + 1] == '8952'
+        assert '-6' in cmd
+
+
 class TestSysctl:
     @mock.patch('cephadmlib.sysctl.sysctl_get')
     def test_filter_sysctl_settings(self, _sysctl_get):
@@ -3765,6 +3886,35 @@ class TestRmClusterConfigCleanup(fake_filesystem_unittest.TestCase):
         assert os.path.exists('/var/lib/keep-me/data')
         assert os.path.exists(other)
 
+    @mock.patch('cephadm.get_ceph_cluster_count', return_value=1)
+    @mock.patch('cephadm.daemons_summary', return_value=[])
+    @mock.patch('cephadmlib.systemd.terminate_service')
+    @mock.patch('cephadm.terminate_service')
+    @mock.patch('cephadmlib.call_wrappers.call', return_value=('', '', 0))
+    @mock.patch('cephadm.call', return_value=('', '', 0))
+    @mock.patch('cephadm.logger')
+    def test_gap_list_units_removed(
+        self, _logger, _call, _call2, _term, _term2, _daemons, _count
+    ):
+        """gap-list timer/service units and drop-in dirs must be removed."""
+        unit_dir = '/etc/systemd/system'
+        prefix = f'ceph-{self.TEST_FSID}-gap-list@rgw-gap-list.foo'
+        self.fs.create_file(f'{unit_dir}/{prefix}.service', contents='[Service]\n')
+        self.fs.create_file(f'{unit_dir}/{prefix}.timer', contents='[Timer]\n')
+        dropin = f'{unit_dir}/{prefix}.service.d'
+        self.fs.create_file(f'{dropin}/override.conf', contents='[Service]\n')
+        other_fsid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        other = f'{unit_dir}/ceph-{other_fsid}-gap-list@rgw-gap-list.foo.service'
+        self.fs.create_file(other, contents='[Service]\n')
+
+        ctx = self._make_ctx()
+        _cephadm._rm_cluster(ctx, keep_logs=True, zap_osds=False)
+
+        assert not os.path.exists(f'{unit_dir}/{prefix}.service')
+        assert not os.path.exists(f'{unit_dir}/{prefix}.timer')
+        assert not os.path.exists(dropin)
+        assert os.path.exists(other)
+
 
 def _metrics_endpoint_record(endpoint, url, zone):
     return (
@@ -3787,6 +3937,22 @@ def test_metrics_push_timer_repeats_after_the_run_finishes():
     assert 'OnActiveSec=60s' in unit
     assert 'OnUnitInactiveSec=60s' in unit
     assert 'OnUnitActiveSec=' not in unit
+
+
+def test_timer_initial_trigger_separate_from_interval():
+    from cephadmlib.templating import Templates
+    unit = _cephadm.templating.render(
+        _cephadm.CephadmContext(),
+        Templates.ceph_timer,
+        fsid='fsid',
+        job_description='rgw-gap-list scan',
+        interval_sec=1296000,
+        randomized_delay_sec=300,
+        on_active_sec=600,
+    )
+    # first run soon after activation, recurrence on the long interval
+    assert 'OnActiveSec=600s' in unit
+    assert 'OnUnitInactiveSec=1296000s' in unit
 
 
 def test_read_metrics_push_endpoint_roundtrip(tmp_path):
@@ -4110,3 +4276,106 @@ class TestZapOsds(object):
             },
         )
         assert zapped == []
+
+
+class TestGapListTimer:
+    def _deploy(self, tmp_path, gap_list):
+        ctx = _cephadm.CephadmContext()
+        ctx.data_dir = str(tmp_path)
+        ctx.container_engine = mock.Mock(path='/usr/bin/podman')
+        ident = _cephadm.DaemonIdentity('fsid', 'rgw-gap-list', 'host.abc')
+        (tmp_path / 'fsid' / 'rgw-gap-list.host.abc').mkdir(parents=True)
+        gap_list = {'pool': 'data', 'sync_pool': 'index', **gap_list}
+        with mock.patch('cephadmlib.systemd_unit.install_timer_unit') as timer:
+            _cephadm._deploy_gap_list_timer(ctx, ident, gap_list)
+        script = (
+            tmp_path / 'fsid' / 'rgw-gap-list.host.abc' / 'gap-list.run'
+        ).read_text()
+        return script, timer
+
+    def test_script_uses_daemon_identity_not_admin(self, tmp_path):
+        script, _ = self._deploy(
+            tmp_path, {'scan_interval': 900, 'scan_timeout': 200}
+        )
+        client = 'client.rgw-gap-list.host.abc'
+        keyring = '/var/lib/ceph/rgw-gap-list/ceph-host.abc/keyring'
+        # the script's own rados connection
+        assert f'--ceph_client_name {client}' in script
+        assert f'--ceph_client_keyring {keyring}' in script
+        # radosgw-admin subprocesses only understand CEPH_ARGS
+        assert f'CEPH_ARGS="-n {client} -k {keyring}"' in script
+        assert 'client.admin' not in script
+
+    def test_timeout_runs_inside_container_and_filter_is_anchored(
+        self, tmp_path
+    ):
+        script, timer = self._deploy(
+            tmp_path, {'scan_interval': 900, 'scan_timeout': 200}
+        )
+        # in-container timeout escalates to SIGKILL after a grace period
+        assert 'timeout --kill-after=30s 200s /usr/bin/rgw-gap-list' in script
+        assert '--filter "name=^' in script
+        assert timer.call_args.kwargs['interval_sec'] == 900
+        # host deadline outlasts in-container timeout (200) + grace (30) + 60
+        assert timer.call_args.kwargs['timeout_sec'] == 290
+        # First run fires soon after (re)activation, not a full interval
+        # later, so reboots cannot indefinitely postpone the initial scan.
+        assert timer.call_args.kwargs['on_active_sec'] == 600
+
+    def test_initial_trigger_capped_by_short_interval(self, tmp_path):
+        _, timer = self._deploy(
+            tmp_path, {'scan_interval': 400, 'scan_timeout': 200}
+        )
+        assert timer.call_args.kwargs['on_active_sec'] == 400
+
+    def test_host_deadline_outlasts_in_container_timeout(self, tmp_path):
+        # Large timeout: grace caps at 300, host deadline = timeout+300+60,
+        # and must be strictly greater than the in-container timeout so the
+        # wrapper always records a result before systemd force-stops it.
+        script, timer = self._deploy(
+            tmp_path, {'scan_interval': 1296000, 'scan_timeout': 86400}
+        )
+        assert 'timeout --kill-after=300s 86400s' in script
+        assert timer.call_args.kwargs['timeout_sec'] == 86760
+        assert timer.call_args.kwargs['timeout_sec'] > 86400
+
+    def test_options_are_quoted(self, tmp_path):
+        script, _ = self._deploy(
+            tmp_path,
+            {
+                'pool': 'a b',
+                'bucket_list': 'x; y',
+                'exclude_list': 'z',
+                'extra_opts': '-vv',
+            },
+        )
+        assert "-p 'a b'" in script
+        assert "-b 'x; y'" in script
+        assert '-e z' in script
+        assert script.rstrip().count('-vv') == 1
+
+    def test_missing_pools_are_rejected(self, tmp_path):
+        ctx = _cephadm.CephadmContext()
+        ctx.data_dir = str(tmp_path)
+        ctx.container_engine = mock.Mock(path='/usr/bin/podman')
+        ident = _cephadm.DaemonIdentity('fsid', 'rgw-gap-list', 'host.abc')
+        with pytest.raises(_cephadm.Error, match='pool and sync_pool'):
+            _cephadm._deploy_gap_list_timer(ctx, ident, {})
+
+    def test_script_missing_is_skipped_not_failed(self, tmp_path):
+        script, _ = self._deploy(tmp_path, {})
+        assert 'command -v /usr/bin/rgw-gap-list' in script
+        assert 'rgw-gap-list.py' not in script
+        assert '"reason\\": \\"script_missing' in script
+
+    def test_extra_opts_with_hash_produces_valid_bash(self, tmp_path):
+        # A stray '#' in extra_opts must not comment out the rest of the
+        # generated command line; each token is shell-quoted.
+        script, _ = self._deploy(tmp_path, {'extra_opts': '-vv #'})
+        assert "-vv '#'" in script
+        import shutil
+        bash = shutil.which('bash')
+        if bash:
+            p = tmp_path / 'fsid' / 'rgw-gap-list.host.abc' / 'gap-list.run'
+            rc = subprocess.run([bash, '-n', str(p)])
+            assert rc.returncode == 0

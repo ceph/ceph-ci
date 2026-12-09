@@ -1,4 +1,5 @@
 add_executable(crimson-osd
+  attr_cache_update.cc
   backfill_state.cc
   ec_backend.cc
   ec_recovery_backend.cc
@@ -19,6 +20,7 @@ add_executable(crimson-osd
   object_metadata_helper.cc
   ops_executer.cc
   osd_operation.cc
+  operation_throttler.cc
   osd_operations/ecrep_request.cc
   osd_operations/client_request.cc
   osd_operations/internal_client_request.cc

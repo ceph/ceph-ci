@@ -25,18 +25,10 @@ if(WITH_RADOSGW_ARROW_FLIGHT)
   message("-- arrow flight is installed")
 endif(WITH_RADOSGW_ARROW_FLIGHT)
 
-if(WITH_RADOSGW_LANCEDB AND NOT ARROW_LIBRARIES)
-  find_package(Arrow 9 REQUIRED QUIET)
-  foreach(_arrow_target Arrow::Arrow arrow_shared Arrow::arrow_shared arrow_static Arrow::arrow_static)
-    if(TARGET ${_arrow_target})
-      set(ARROW_LIBRARIES ${_arrow_target})
-      break()
-    endif()
-  endforeach()
-  if(NOT ARROW_LIBRARIES)
-    message(FATAL_ERROR "Arrow was found, but no Arrow library target is available for s3vectors")
-  endif()
-  message("-- linking Arrow for s3vectors: ${ARROW_LIBRARIES}")
+if(WITH_RADOSGW_LANCEDB AND NOT ARROW_LIBRARIES AND NOT ARROW_FLIGHT_LIBRARIES)
+  # rgw_s3vector.cc uses the Arrow C++ API; Arrow::Arrow is provided by
+  # find_package(Arrow) or build_arrow() in src/CMakeLists.txt
+  set(S3VECTOR_ARROW_LIBRARIES Arrow::Arrow)
 endif()
 
 if(CEPH_HAVE_ISAL)
@@ -394,8 +386,10 @@ target_link_libraries(rgw_common
     ${EXPAT_LIBRARIES}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
   PUBLIC
+    ceph-json-headers
     ${LUA_LIBRARIES}
     RapidJSON::RapidJSON
     Boost::context
@@ -507,8 +501,10 @@ if(WITH_RADOSGW_STANDALONE)
     ${EXPAT_LIBRARIES}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
     PUBLIC
+    ceph-json-headers
     ${LUA_LIBRARIES}
     RapidJSON::RapidJSON
     Boost::context
@@ -704,7 +700,14 @@ gperf_generate(${CMAKE_SOURCE_DIR}/src/rgw/rgw_iam_policy_keywords.gperf
 set_source_files_properties(rgw_iam_policy.cc PROPERTIES
   OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/src/rgw/rgw_iam_policy_keywords.frag.cc
   COMPILE_FLAGS -I${CMAKE_BINARY_DIR}/src/rgw)
-
+# Own target: Ninja runs gperf without waiting for rgw_common's dependencies,
+# and Make runs it once.
+add_custom_target(rgw_iam_policy_keywords
+  DEPENDS rgw_iam_policy_keywords.frag.cc)
+add_dependencies(rgw_common rgw_iam_policy_keywords)
+if(WITH_RADOSGW_STANDALONE)
+  add_dependencies(rgw_common_standalone rgw_iam_policy_keywords)
+endif()
 
 add_library(rgw_a STATIC
     ${rgw_a_srcs}
@@ -762,13 +765,12 @@ target_link_libraries(rgw_a
   PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
-    heap_profiler
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     OATH::OATH
   PUBLIC
     rgw_common
@@ -802,12 +804,12 @@ if(WITH_RADOSGW_STANDALONE)
     PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     OATH::OATH
     PUBLIC
     rgw_common_standalone
@@ -832,8 +834,11 @@ if(COMPILER_SUPPORTS_VLA_ERROR)
     $<$<COMPILE_LANGUAGE:CXX>:-Werror=vla>)
 endif()
 
+# rgw_heap_profiler.cc uses heap_profiler, which links tcmalloc. Keep both
+# out of rgw_a so that librgw does not depend on tcmalloc.
 set(radosgw_srcs
-  rgw_main.cc)
+  rgw_main.cc
+  rgw_heap_profiler.cc)
 
 add_executable(radosgw ${radosgw_srcs})
 
@@ -865,6 +870,7 @@ target_include_directories(radosgw
 target_link_libraries(radosgw PRIVATE
   legacy-option-headers
   ${rgw_libs}
+  heap_profiler
   ${ALLOC_LIBS})
 
 if(WITH_RADOSGW_FDB)
@@ -916,6 +922,7 @@ if(WITH_RADOSGW_STANDALONE)
   target_link_libraries(rgw-standalone PRIVATE
     legacy-option-headers
     rgw_a_standalone
+    heap_profiler
     ${ALLOC_LIBS})
 
   install(TARGETS rgw-standalone DESTINATION bin)
@@ -1129,7 +1136,6 @@ endif(WITH_TESTS)
 
 install(PROGRAMS
   rgw-gap-list
-  rgw-gap-list-comparator
   rgw-orphan-list
   rgw-restore-bucket-index
   DESTINATION bin)

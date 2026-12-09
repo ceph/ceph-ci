@@ -2053,6 +2053,18 @@ def _get_post_url(bucket_name):
     endpoint = get_config_endpoint()
     return '{endpoint}/{bucket_name}'.format(endpoint=endpoint, bucket_name=bucket_name)
 
+@pytest.mark.fails_on_aws
+def test_post_action_malformed_attributes():
+    url = _get_post_url('')
+    client = get_client()
+    for body in ('Action=InvalidAction&Attributes.entry.18446744073709551616.key=x',
+                 'Action=InvalidAction&Attributes.entry.1='):
+        r = requests.post(url, data=body,
+                          headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                          verify=get_config_ssl_verify(), timeout=10)
+        assert r.status_code == 405
+        client.list_buckets()
+
 def test_post_object_anonymous_request():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -2206,6 +2218,26 @@ def test_post_object_set_invalid_success_code():
     assert r.status_code == 204
     content = r.content.decode()
     assert content == ''
+
+def test_post_object_set_non_numeric_success_code():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    client.create_bucket(ACL='public-read-write', Bucket=bucket_name)
+
+    url = _get_post_url(bucket_name)
+    payload = OrderedDict([("key" , "foo.txt"),("acl" , "public-read"),\
+    ("success_action_status" , "not-a-number"),\
+    ("Content-Type" , "text/plain"),('file', ('bar'))])
+
+    r = requests.post(url, files=payload, verify=get_config_ssl_verify())
+    assert r.status_code == 204
+    content = r.content.decode()
+    assert content == ''
+
+    # the upload succeeded, so the object must be present
+    response = client.get_object(Bucket=bucket_name, Key='foo.txt')
+    body = _get_body(response)
+    assert body == 'bar'
 
 def test_post_object_upload_larger_than_chunk():
     bucket_name = get_new_bucket()
@@ -20659,8 +20691,13 @@ def _bucket_logging_cleanup(cleanup_type, logging_type, single_prefix, concurren
     elif single_prefix and logging_type == 'Standard' and cleanup_type == 'disabling':
           # A single shared log record is committed but the PutLogging op is not logged
           assert len(keys) == 1
+    elif single_prefix and logging_type == 'Standard' and cleanup_type == 'deletion':
+          # the shared pending log object is committed by the first deletion, and the record of
+          # each DeleteBucket op is committed in its own log object
+          assert len(keys) == num_buckets + 1
     elif logging_type == 'Standard' and cleanup_type == 'deletion':
-          #the log object is rolled over in source_bucket_cleanup() and in the log_record for a DeleteBucket op
+          # the pending log object is committed in source_bucket_cleanup(), and the record of
+          # the DeleteBucket op is committed in its own log object
          assert len(keys) == 2*num_buckets
     else:
         assert len(keys) == num_buckets
@@ -21024,7 +21061,9 @@ def _bucket_logging_partial_cleanup(cleanup_type, logging_type, concurrency):
     elif cleanup_type == 'updating':
         assert len(keys) == num_buckets
     elif logging_type == 'Standard' and cleanup_type == 'deletion':
-        assert len(keys) >=  (2* (num_buckets - 1)) + 1 and len(keys) <= 2 * num_buckets
+        # the shared pending log object is committed by the first deletion, the record of each
+        # DeleteBucket op is committed in its own log object, and the last bucket's records are flushed
+        assert len(keys) == (num_buckets - 1) + 2
     else:
         assert len(keys) == 2
 

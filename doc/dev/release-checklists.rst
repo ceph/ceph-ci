@@ -7,7 +7,7 @@ Dev Kickoff
 
 These steps should be taken when starting a new major release, just after
 the previous release has been tagged (vX.2.0) and that tag has been merged
-back into master.
+back into ``main``.
 
 X is the release we are just starting development on.  X-1 is the one
 that was just released (X-1).2.0.
@@ -133,6 +133,7 @@ In the `ceph/ceph-build.git` repo:
 CBT
 ---
 Completed once ``src/ceph_release`` has been updated to X:
+
 - [x] create CBT branch for new release at https://github.com/ceph/cbt/tree/main
 - [x] add mapping X -> release name to `CBT_RELEASE_MAP` in `ceph/qa/tasks/cbt.py`
 - [ ] schedule teuthology runs against ``main`` with all suites using CBT 

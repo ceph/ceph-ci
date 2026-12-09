@@ -1667,6 +1667,14 @@ Usage::
 
     osd reweight <int[0-]> <float[0.0-1.0]>
 
+Subcommand ``reweightn`` reweights multiple OSDs in a single OSD map epoch.
+<weights> is a JSON object mapping OSD IDs to weights, both given as strings.
+Each weight is a 16.16 fixed-point integer (``65536`` is 1.0), not a float.
+
+Usage::
+
+    ceph osd reweightn '{"<id>": "<int[0-65536]>", ...}'
+
 Subcommand ``reweight-by-pg`` reweight OSDs by PG distribution
 [overload-percentage-for-consideration, default 120].
 
@@ -1682,6 +1690,10 @@ limits reweight to those OSDs that are more than 20% over the average.
 Usage::
 
     ceph osd reweight-by-utilization {<int[100-]> {<float[0.0-]> {<int[0-]>}}} {--no-increasing}
+
+With ``--no-increasing`` (off by default), OSD weights will not be increased
+even if an OSD is underutilized. The same flag is accepted by
+``test-reweight-by-utilization``.
 
 Subcommand ``rm`` removes OSD(s) <id> [<id>...] from the OSD map.
 
@@ -2142,13 +2154,6 @@ Options
 .. option:: --connect-timeout CLUSTER_TIMEOUT
 
    Set a timeout for connecting to the cluster.
-
-.. option:: --no-increasing
-
-   ``--no-increasing`` is off by default. So increasing the OSD weight is allowed
-   using the ``reweight-by-utilization`` or ``test-reweight-by-utilization`` commands.
-   If this option is used with these commands, it will not increase OSD weight
-   even the OSD is underutilized.
 
 .. option:: --block
 

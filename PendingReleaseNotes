@@ -1,5 +1,10 @@
 >=22.0.0
 
+* CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
+  client with ``client_reconnect_stale`` may reconnect by itself after being
+  blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
+  now means no limit. The first such reconnect is always allowed.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
@@ -76,6 +81,15 @@
   erasure-coded pool that uses the ``default`` erasure code profile gets a
   profile of its own, such as ``mypool-k2-m2``, as does each new pool created
   without a named profile.
+
+* RGW: The default value of ``rgw_crypt_sse_algorithm`` changed from
+  ``aes-256-cbc`` to ``aes-256-gcm``, so newly written objects using
+  Server-Side Encryption are encrypted with AES-256-GCM. Existing objects are
+  unaffected and remain readable. Gateways older than Tentacle 20.2.5 cannot
+  decrypt AES-256-GCM objects. When upgrading from an older release, or when a
+  multisite configuration has zones running one, set
+  ``rgw_crypt_sse_algorithm`` to ``aes-256-cbc`` before the upgrade and remove
+  the setting once all gateways are upgraded.
 
 * RGW: The default value of ``rgw_rest_conn_connect_to_resolved_ips`` changed
   from ``false`` to ``true``.
@@ -155,6 +169,13 @@
   limits the number of concurrent background fetches.  This reduces latency in
   large directories while retaining cache warmth for hot directories.
 
+* BlueStore: The data cache budget is now split among the cache shards by the
+  bytes each shard holds (new option ``bluestore_cache_data_shard_weighted``,
+  default ``true``). A placement group always uses the same shard, so the even
+  split left part of the budget unused on most OSDs. The bytes beyond an even
+  split are asked of the memory autotuner at the lowest priority, so the data
+  cache grows into unclaimed memory and never takes another cache's recent
+  content. Set the option to ``false`` for the even split.
 * BlueStore: The experimental PMEM device backend has been removed, together
   with the ``pmem`` value of the ``bdev_type`` option and the DML/DSA offload
   path. The hardware it targeted, Intel Optane DC persistent memory, was
@@ -193,6 +214,12 @@
   A stale ``rwl`` in ceph.conf or the Monitor config store is merely ignored,
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
+
+>=21.2.2
+
+* RADOS: The ``upmap-remapped.py`` helper script, previously available only
+  from the Ceph source tree, is now installed as ``/usr/bin/upmap-remapped``
+  by the ``ceph-common`` package on both RPM- and Debian-based distributions.
 
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
@@ -313,11 +340,21 @@
   This enables proper pagination through versioned bucket listings without duplicates or
   infinite loops. For non-versioned buckets, use only ``--marker`` as before (backward compatible).
 
+* RGW: ``radosgw-admin bucket limit check`` accepts ``--bucket`` (and optional
+  ``--tenant``) to report sharding stats for a single bucket; ``--uid`` limits the
+  scan to one user's buckets (unchanged behavior, now documented).
 * RGW: ``radosgw-admin bucket suspend`` and ``bucket unsuspend`` can suspend an
   individual bucket without suspending its owner. S3 requests against a suspended
   bucket fail with ``403 BucketSuspended``. The ``suspended`` field is now included
   in ``radosgw-admin bucket stats`` output.
 
+* RGW: A new ``radosgw-admin bucket check orphan`` command identifies orphaned list
+  entries in versioned buckets: plain (listing) entries that have no corresponding
+  instance entry. Such entries appear in bucket listings but cannot be read, and can
+  cause lifecycle processing to fail with ENOENT. With the ``--fix`` flag, only orphaned
+  delete markers are removed; entries that still reference object data are reported and
+  skipped to avoid orphaning RADOS data. This is the inverse of ``bucket check unlinked``,
+  which finds instance entries that are missing their list entry.
 * RGW: OpenSSL engine support is deprecated in favor of provider support.
 
   * Removed the ``openssl_engine_opts`` configuration option. OpenSSL engine configuration in string format is no longer supported.
@@ -655,6 +692,15 @@
   read-only fsck, gated by the new ``bluestore_accept_corrupted_onode_recovery``
   option (``never`` or ``read-only``, default ``read-only``); mount, repair, and
   ``ceph-bluestore-tool trim`` still abort.
+* cephx: a new ``ceph auth rotate-pending <entity>`` command rotates a key in
+  two steps. The new key is stored as a *pending* key and the old key stays
+  valid until the new key is first used or ``ceph auth commit-pending <entity>``
+  is called, so a client is not locked out if the reply is lost in transit. A
+  retry returns the same pending key. ``auth rotate`` still replaces the key
+  immediately, and now also discards any pending key.
+* cephx: a new ``AUTH_PENDING_KEY_NOT_COMMITTED`` health warning is raised when
+  a key rotated via ``ceph auth rotate-pending`` (or ``auth get-or-create-pending``) is
+  left uncommitted for longer than ``mon_auth_pending_key_ttl``.
 
 >=20.0.0
 
@@ -890,6 +936,9 @@
 
 * NFS: cluster/export delete commands now throw a deprecation warning when
        used and will be removed in V release. 
+
+* RADOS: The `ceph osd pool set threshold` command is deprecated in favor of the
+  `ceph config set mgr mgr/pg_autoscaler/threshold` command.
 
 >=19.2.1
 

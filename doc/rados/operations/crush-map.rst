@@ -319,9 +319,20 @@ Ceph supports two types of weight sets:
 #. A **per-pool** weight set is more flexible in that it allows placement to
    be optimized for each data pool. Additionally, weights can be adjusted
    for each position of placement, allowing the optimizer to correct for a
-   subtle skew of data toward devices with small weights relative to their
-   peers (an effect that is usually apparent only in very large clusters
-   but that can cause balancing problems).
+   skew of data toward devices and buckets with small weights relative to
+   their peers.
+
+   This skew does not depend on the size of the cluster. It arises whenever
+   a rule places the replicas or shards of a PG on items of unequal weight,
+   for example hosts or racks: when a draw lands on an item that the PG
+   already uses, CRUSH draws again, and because larger items are more likely
+   to have been chosen already, the extra draws favor the smaller items. The
+   skew is greater when the items differ more in weight and when there are
+   few items relative to the number of replicas or shards. For example, if an
+   erasure-coded pool with six shards per PG uses a ``rack`` failure domain
+   with eight racks, three of which have half the weight of the other five,
+   then each of the three smaller racks receives about 30% more data than its
+   weight calls for.
 
 When weight sets are in use, the weights associated with each node in the
 hierarchy are visible in a separate column (labeled either as ``(compat)`` or
@@ -526,6 +537,54 @@ run a command of the following form:
 .. prompt:: bash #
 
    ceph osd crush rename-bucket {oldname} {newname}
+
+Swapping Buckets
+----------------
+
+To exchange the positions of two buckets in the CRUSH hierarchy in a single
+step, run a command of the following form:
+
+.. prompt:: bash $
+
+   ceph osd crush swap-bucket {source-bucket} {dest-bucket} [--yes-i-really-mean-it]
+
+The two buckets trade places: the name, contents, and weight of each bucket
+move to the other bucket's position in the hierarchy. Bucket IDs do not
+change. Because the swap is a single CRUSH map update, data moves once, from
+the OSDs that were under ``{dest-bucket}`` to the OSDs that were under
+``{source-bucket}``.
+
+The usual use is to replace a set of OSDs with new ones without draining the
+old OSDs to the rest of the cluster first. Add the new host (or rack) as a
+bucket that is not attached to the hierarchy, provision its OSDs, and then
+swap it with the bucket that it replaces. The new OSDs take over the old
+bucket's position, and the old OSDs are left in an unattached bucket from which
+they can be removed once the data has migrated:
+
+.. prompt:: bash $
+
+   ceph osd crush add-bucket newhost host
+   ceph osd crush swap-bucket newhost oldhost
+
+By default, the Monitor refuses the swap unless ``{source-bucket}`` is an
+orphan (that is, it has no parent in the hierarchy) and both buckets use the
+same bucket algorithm. Pass ``--yes-i-really-mean-it`` to override either
+check. Neither bucket may be an ancestor of the other, and both arguments must
+be buckets, not OSDs.
+
+For details on this command's parameters, see the following:
+
+``source-bucket``
+   :Description: The bucket whose contents take over the position of ``dest-bucket``. Normally an orphan bucket.
+   :Type: String
+   :Required: Yes
+   :Example: ``newhost``
+
+``dest-bucket``
+   :Description: The bucket that ``source-bucket`` replaces in the hierarchy.
+   :Type: String
+   :Required: Yes
+   :Example: ``oldhost``
 
 Removing a Bucket
 -----------------
