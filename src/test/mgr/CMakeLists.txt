@@ -116,3 +116,5 @@ target_link_libraries(ceph_test_mgr_fake_osd
   ${EXTRALIBS}
   ${CMAKE_DL_LIBS}
   )
+install(TARGETS ceph_test_mgr_fake_osd
+  DESTINATION ${CMAKE_INSTALL_BINDIR})
