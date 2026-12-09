@@ -21,6 +21,7 @@
 #include "mon/MonitorDBStore.h"
 #include "mon/MonMap.h"
 #include "mon/OSDMonitor.h"
+#include "mon/KVMonitor.h"
 #include "mon/MDSMonitor.h"
 #include "mon/ConfigMonitor.h"
 #include "mon/Paxos.h"
@@ -1353,6 +1354,7 @@ int AuthMonitor::validate_osd_new(
     const uuid_d& uuid,
     const string& cephx_secret,
     const string& lockbox_secret,
+    const string& management_key,
     auth_entity_t& cephx_entity,
     auth_entity_t& lockbox_entity,
     stringstream& ss)
@@ -1360,16 +1362,26 @@ int AuthMonitor::validate_osd_new(
 
   dout(10) << __func__ << " osd." << id << " uuid " << uuid << dendl;
 
+  // Same cap string as before when no management key is supplied, so
+  // `osd new` stays idempotent for OSDs created without one.
+  string lockbox_mon_cap =
+    "allow command \"config-key get\" "
+    "with key=\"dm-crypt/osd/" + stringify(uuid) + "/luks\"";
+  if (!management_key.empty()) {
+    ceph_assert(!lockbox_secret.empty());
+    lockbox_mon_cap +=
+      ", allow command \"config-key get\" "
+      "with key=\"dm-crypt/osd/" + stringify(uuid) + "/" +
+      DMCRYPT_MANAGEMENT_KEY + "\"";
+  }
+
   map<string,bufferlist> cephx_caps = {
     { "osd", _encode_cap("allow *") },
     { "mon", _encode_cap("allow profile osd") },
     { "mgr", _encode_cap("allow profile osd") }
   };
   map<string,bufferlist> lockbox_caps = {
-    { "mon", _encode_cap("allow command \"config-key get\" "
-        "with key=\"dm-crypt/osd/" +
-        stringify(uuid) +
-        "/luks\"") }
+    { "mon", _encode_cap(lockbox_mon_cap) }
   };
 
   bool has_lockbox = !lockbox_secret.empty();

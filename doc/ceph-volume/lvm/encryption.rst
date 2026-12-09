@@ -66,6 +66,13 @@ compatibility and prevent ceph-disk from breaking, ceph-volume uses the same
 naming convention *although it does not make sense for the new encryption
 workflow*.
 
+The monitor also accepts an optional ``dmcrypt_management_key`` next to
+``dmcrypt_key`` and ``cephx_lockbox_secret``. When it is set, the monitor
+stores the value at ``dm-crypt/osd/<fsid>/management`` and the lockbox client
+can ``config-key get`` it the same way it reads the LUKS key. ceph-volume does
+not set this field. It is a generic slot for a per-OSD management secret that
+is not the dm-crypt key (for example an OPAL admin PIN).
+
 After the common steps of setting up the OSD during the "prepare stage"
 (with :term:`BlueStore`), the logical volume is left ready
 to be activated, regardless of the state of the device (encrypted or

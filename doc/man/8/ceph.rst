@@ -873,7 +873,15 @@ destroyed OSD with a specific *id*. The new OSD will have the specified *uuid*,
 and the command expects a JSON file containing the base64 CephX key for auth
 entity *client.osd.<id>*, as well as optional base64 CephX key for dm-crypt
 lockbox access and a dm-crypt key. Specifying a dm-crypt key requires specifying
-the accompanying lockbox CephX key.
+the accompanying lockbox CephX key. An optional ``dmcrypt_management_key`` may
+be supplied together with those two secrets. The monitor stores it at
+``dm-crypt/osd/<uuid>/management`` and extends the lockbox client's
+``config-key get`` capability so it can read that key as well as
+``dm-crypt/osd/<uuid>/luks``. The value is a generic per-OSD management
+secret. It is not the dm-crypt key and it is not tied to a particular disk
+technology. Callers can use it for a credential that must be recovered later
+(for example an OPAL admin PIN) without keeping that credential outside the
+cluster.
 
 Usage::
 
@@ -893,6 +901,16 @@ Or::
         "cephx_secret": "AQBWtwhZdBO5ExAAIDyjK2Bh16ZXylmzgYYEjg==",
         "cephx_lockbox_secret": "AQDNCglZuaeVCRAAYr76PzR1Anh7A0jswkODIQ==",
         "dmcrypt_key": "<dm-crypt key>",
+        "crush_device_class": "myclass"
+    }
+
+Or::
+
+    {
+        "cephx_secret": "AQBWtwhZdBO5ExAAIDyjK2Bh16ZXylmzgYYEjg==",
+        "cephx_lockbox_secret": "AQDNCglZuaeVCRAAYr76PzR1Anh7A0jswkODIQ==",
+        "dmcrypt_key": "<dm-crypt key>",
+        "dmcrypt_management_key": "<management secret>",
         "crush_device_class": "myclass"
     }
 

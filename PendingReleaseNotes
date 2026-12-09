@@ -1,5 +1,13 @@
 >=22.0.0
 
+* RADOS: ``ceph osd new`` accepts an optional ``dmcrypt_management_key`` in the
+  secrets JSON, along with the existing lockbox and dm-crypt keys. The monitor
+  stores it at ``dm-crypt/osd/<uuid>/management`` and grants the lockbox client
+  ``config-key get`` on that key as well as on the LUKS key. The secret is
+  generic. Callers can use it for a per-OSD management credential that is not
+  the dm-crypt key (for example an OPAL admin PIN). Omitting the field keeps
+  the previous lockbox capability unchanged.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0

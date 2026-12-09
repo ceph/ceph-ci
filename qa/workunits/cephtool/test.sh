@@ -1466,6 +1466,7 @@ function gen_secrets_file()
   cephx_secret="\"cephx_secret\": \"$(ceph-authtool --gen-print-key)\""
   lb_secret="\"cephx_lockbox_secret\": \"$(ceph-authtool --gen-print-key)\""
   dmcrypt_key="\"dmcrypt_key\": \"$(ceph-authtool --gen-print-key)\""
+  management_key="\"dmcrypt_management_key\": \"$(ceph-authtool --gen-print-key)\""
 
   if [[ "$t" == "all" ]]; then
     echo "$cephx_secret,$lb_secret,$dmcrypt_key" >> $fn
@@ -1475,6 +1476,10 @@ function gen_secrets_file()
     echo "$lb_secret,$dmcrypt_key" >> $fn
   elif [[ "$t" == "no_lockbox" ]]; then
     echo "$cephx_secret,$dmcrypt_key" >> $fn
+  elif [[ "$t" == "management" ]]; then
+    echo "$cephx_secret,$lb_secret,$dmcrypt_key,$management_key" >> $fn
+  elif [[ "$t" == "management_only" ]]; then
+    echo "$cephx_secret,$management_key" >> $fn
   else
     echo "unknown gen_secrets_file() type \'$fn\'"
     return 1
@@ -1568,6 +1573,30 @@ function test_mon_osd_create_destroy()
   [[ $k == $s ]]
   ceph config-key exists dm-crypt/osd/$uuid/luks
 
+  # optional generic management secret, stored next to the luks key and
+  # readable by the same lockbox client
+  management_secrets=$(gen_secrets_file "management")
+  management_only=$(gen_secrets_file "management_only")
+  uuid_mgmt=$(uuidgen)
+  ceph osd new $uuid_mgmt -i $management_only 2>&1 | grep 'EINVAL'
+  id_mgmt=$(ceph osd new $uuid_mgmt -i $management_secrets)
+  ceph auth get client.osd-lockbox.$uuid_mgmt | grep "dm-crypt/osd/$uuid_mgmt/luks"
+  ceph auth get client.osd-lockbox.$uuid_mgmt | grep "dm-crypt/osd/$uuid_mgmt/management"
+  ceph config-key exists dm-crypt/osd/$uuid_mgmt/luks
+  ceph config-key exists dm-crypt/osd/$uuid_mgmt/management
+  k=$(ceph config-key get dm-crypt/osd/$uuid_mgmt/management)
+  s=$(cat $management_secrets | jq -r '.dmcrypt_management_key')
+  [[ $k == $s ]]
+  id_mgmt2=$(ceph osd new $uuid_mgmt -i $management_secrets)
+  [[ "$id_mgmt2" == "$id_mgmt" ]]
+  management_mismatch=$(gen_secrets_file "management")
+  ceph osd new $uuid_mgmt -i $management_mismatch 2>&1 | grep 'EEXIST'
+  ceph osd purge osd.$id_mgmt --yes-i-really-mean-it
+  expect_false ceph osd find $id_mgmt
+  expect_false ceph auth get-key client.osd-lockbox.$uuid_mgmt
+  expect_false ceph config-key exists dm-crypt/osd/$uuid_mgmt/luks
+  expect_false ceph config-key exists dm-crypt/osd/$uuid_mgmt/management
+
   osds=$(ceph osd ls)
   id2=$(ceph osd new $uuid2 -i $cephx_only)
   for i in $osds; do
@@ -1612,7 +1641,8 @@ function test_mon_osd_create_destroy()
   expect_false ceph config-key exists dm-crypt/osd/$uuid/luks
 
   rm $empty_secrets $empty_json $all_secrets $cephx_only \
-     $no_cephx $no_lockbox $bad_json
+     $no_cephx $no_lockbox $bad_json \
+     $management_secrets $management_only $management_mismatch
 
   for i in $(ceph osd ls); do
     [[ "$i" != "$id" ]]

@@ -26,6 +26,7 @@ static ostream& _prefix(std::ostream *_dout, const Monitor &mon,
 }
 
 const string KV_PREFIX = "mon_config_key";
+const char DMCRYPT_MANAGEMENT_KEY[] = "management";
 
 const int MAX_HISTORY = 50;
 
@@ -380,45 +381,80 @@ void KVMonitor::do_osd_destroy(int32_t id, uuid_d& uuid)
   for (auto& prefix : { dmcrypt_prefix, daemon_prefix }) {
     KeyValueDB::Iterator iter = mon.store->get_iterator(KV_PREFIX);
     iter->lower_bound(prefix);
-    if (iter->key().find(prefix) != 0) {
-      break;
+    while (iter->valid() &&
+           iter->key().find(prefix) == 0) {
+      pending[iter->key()].reset();
+      iter->next();
     }
-    pending[iter->key()].reset();
   }
 
   propose_pending();
 }
 
+int KVMonitor::_check_osd_secret(
+  const string& key,
+  const string& value,
+  const string& what,
+  stringstream& ss)
+{
+  bufferlist bl;
+  bl.append(value);
+
+  if (!mon.store->exists(KV_PREFIX, key)) {
+    return 0;
+  }
+
+  bufferlist existing_value;
+  int err = mon.store->get(KV_PREFIX, key, existing_value);
+  if (err < 0) {
+    dout(10) << __func__ << " unable to get " << what
+             << " from store (r = " << err << ")" << dendl;
+    return err;
+  }
+  if (existing_value.contents_equal(bl)) {
+    // stored value matches; this part of the op is idempotent.
+    return EEXIST;
+  }
+  ss << what << " already exists and does not match";
+  return -EEXIST;
+}
+
 int KVMonitor::validate_osd_new(
   const uuid_d& uuid,
   const string& dmcrypt_key,
+  const string& management_key,
   stringstream& ss)
 {
-  string dmcrypt_prefix = _get_dmcrypt_prefix(uuid, "luks");
-  bufferlist value;
-  value.append(dmcrypt_key);
-  
-  if (mon.store->exists(KV_PREFIX, dmcrypt_prefix)) {
-    bufferlist existing_value;
-    int err = mon.store->get(KV_PREFIX, dmcrypt_prefix, existing_value);
-    if (err < 0) {
-      dout(10) << __func__ << " unable to get dm-crypt key from store (r = "
-               << err << ")" << dendl;
-      return err;
-    }
-    if (existing_value.contents_equal(value)) {
-      // both values match; this will be an idempotent op.
-      return EEXIST;
-    }
-    ss << "dm-crypt key already exists and does not match";
+  int luks_err = _check_osd_secret(
+    _get_dmcrypt_prefix(uuid, "luks"),
+    dmcrypt_key,
+    "dm-crypt key",
+    ss);
+  if (luks_err < 0 || management_key.empty()) {
+    return luks_err;
+  }
+
+  int mgmt_err = _check_osd_secret(
+    _get_dmcrypt_prefix(uuid, DMCRYPT_MANAGEMENT_KEY),
+    management_key,
+    "dm-crypt management key",
+    ss);
+  if (mgmt_err < 0) {
+    return mgmt_err;
+  }
+  // Both keys must be present or both absent. A partial match is not
+  // an idempotent `osd new`.
+  if (luks_err != mgmt_err) {
+    ss << "dm-crypt management key does not match existing state";
     return -EEXIST;
   }
-  return 0;
+  return luks_err;
 }
 
 void KVMonitor::do_osd_new(
   const uuid_d& uuid,
-  const string& dmcrypt_key)
+  const string& dmcrypt_key,
+  const string& management_key)
 {
   ceph_assert(paxos.is_plugged());
   ceph_assert(is_writeable());
@@ -426,8 +462,15 @@ void KVMonitor::do_osd_new(
   string dmcrypt_key_prefix = _get_dmcrypt_prefix(uuid, "luks");
   bufferlist dmcrypt_key_value;
   dmcrypt_key_value.append(dmcrypt_key);
-
   pending[dmcrypt_key_prefix] = dmcrypt_key_value;
+
+  if (!management_key.empty()) {
+    string management_prefix =
+      _get_dmcrypt_prefix(uuid, DMCRYPT_MANAGEMENT_KEY);
+    bufferlist management_value;
+    management_value.append(management_key);
+    pending[management_prefix] = management_value;
+  }
 
   propose_pending();
 }
