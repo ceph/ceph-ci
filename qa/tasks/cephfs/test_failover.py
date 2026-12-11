@@ -621,6 +621,138 @@ class TestFailover(CephFSTestCase):
         self.mount_a.run_shell(["stat", "rejoin-file"])
 
 
+class TestRejoinLockState(CephFSTestCase):
+    CLIENTS_REQUIRED = 1
+    MDSS_REQUIRED = 4
+
+    DEFER = "mds_defer_rejoin_send_for_testing"
+
+    def _rejoin_status(self, name):
+        """
+        The rejoin gather sets of a daemon that is in up:rejoin, None if it
+        is in another state.
+        """
+        status = self.fs.mds_asok(["status"], mds_id=name).get("rejoin_status")
+        if status is None:
+            return None
+        return {k: set(int(r) for r in status[k].split(",") if r)
+                for k in ("rejoin_gather", "rejoin_ack_gather")}
+
+    def _filelock_state(self, ino, rank):
+        inode = self.fs.rank_tell(["dump", "inode", str(ino)], rank=rank)
+        # a lock that is sync and unlocked is dumped empty
+        return inode["filelock"].get("state", "sync")
+
+    def _continue(self, name):
+        try:
+            self.fs.mds_signal(name, signal.SIGCONT, silent=True)
+        except Exception:
+            log.exception("could not continue mds.%s", name)
+
+    def _rank_gids(self):
+        return {r["rank"]: r["gid"] for r in self.fs.get_ranks()
+                if r["state"] == "up:active"}
+
+    def test_peer_failure_after_rejoin_ack(self):
+        """
+        A peer that fails after a rejoining rank has acked the survivors must
+        not leave a survivor with a stale replica lock state.
+
+        The inode of d is auth on rank 0, its dirfrag is a subtree of rank 1
+        and rank 2 replicates the inode because it holds d/sub. Rank 0 fails.
+        Its replacement acks rank 2 (filelock of d: sync) and is kept in
+        rejoin by a stopped rank 1 that never acks. Rank 1 is then failed. The
+        weak rejoin of its replacement makes rank 0 put the filelock of d in
+        mix, as the dirfrag of d is a subtree root, and rank 2 is not acked a
+        second time. The next sync of that lock by rank 0 used to trip
+
+          ceph_assert(lock->get_state() == LOCK_LOCK || LOCK_MIX ||
+                      LOCK_MIX_SYNC || LOCK_MIX_SYNC2)
+
+        in Locker::handle_file_lock() on rank 2.
+        """
+        self.fs.set_max_mds(3)
+        self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(["mkdir", "-p", "d/sub"])
+        self.mount_a.run_shell(["touch", "d/sub/file"])
+        self.mount_a.setfattr("d", "ceph.dir.pin", "1")
+        self.mount_a.setfattr("d/sub", "ceph.dir.pin", "2")
+        self._wait_subtrees([("/d", 1), ("/d/sub", 2)], rank="all", path="/d")
+        ino = self.mount_a.path_to_ino("d")
+        for rank in range(3):
+            self.fs.rank_tell(["flush", "journal"], rank=rank)
+
+        # The export left the filelock of d in mix. A lookup syncs it, and
+        # with nothing changing in d it stays that way.
+        def filelock_synced():
+            self.mount_a.run_shell(["stat", "d"])
+            return all(self._filelock_state(ino, r) == "sync" for r in range(3))
+        self.wait_until_true(filelock_synced, timeout=60)
+        self.mount_a.umount_wait()
+        for rank in range(3):
+            self.assertEqual(self._filelock_state(ino, rank), "sync")
+
+        # Whichever standby takes rank 0 holds its rejoins, and with them the
+        # acks to the survivors, until told otherwise.
+        standbys = self.fs.get_standby_daemons()
+        self.assertTrue(standbys)
+        for name in standbys:
+            self.config_set(f"mds.{name}", self.DEFER, "true")
+            self.addCleanup(self.config_rm, f"mds.{name}", self.DEFER)
+
+        self.fs.rank_fail(rank=0)
+        self.fs.wait_for_state("up:rejoin", rank=0, timeout=120)
+        auth = self.fs.get_rank(rank=0)["name"]
+        self.assertIn(auth, standbys)
+
+        # Both survivors have sent their strong rejoin.
+        self.wait_until_true(
+            lambda: self._rejoin_status(auth)["rejoin_gather"] == set(),
+            timeout=60, period=1)
+
+        # Rank 1 goes quiet: it will not ack the weak rejoin of rank 0.
+        peer = self.fs.get_rank(rank=1)["name"]
+        self.fs.mds_signal(peer, signal.SIGSTOP)
+        self.addCleanup(self._continue, peer)
+
+        # Rank 0 sends its rejoins and acks both survivors. Rank 2 answers.
+        for name in standbys:
+            self.config_rm(f"mds.{name}", self.DEFER)
+        self.wait_until_true(
+            lambda: self._rejoin_status(auth) ==
+            {"rejoin_gather": set(), "rejoin_ack_gather": {1}},
+            timeout=60, period=1)
+
+        # The replacement of rank 1 is the stopped daemon itself: once it is
+        # failed and continued it respawns and takes the rank again.
+        self.fs.rank_fail(rank=1)
+        self.fs.mds_signal(peer, signal.SIGCONT)
+        self.fs.wait_for_daemons(timeout=180)
+
+        for rank in (0, 2):
+            log.info("rank %d: filelock of %#x is %s", rank, ino,
+                     self._filelock_state(ino, rank))
+
+        # A lookup of d rdlocks its filelock on rank 0.
+        gids = self._rank_gids()
+        self.assertEqual(sorted(gids), [0, 1, 2])
+        self.mount_a.mount_wait()
+        p = self.mount_a.run_shell(["stat", "d"], wait=False)
+
+        def stat_done():
+            self.assertEqual(
+                self._rank_gids(), gids,
+                "an MDS went away when rank 0 synced the filelock of d")
+            return p.finished
+        self.wait_until_true(stat_done, timeout=120)
+        p.wait()
+
+        # A crashed daemon is replaced only after the beacon grace.
+        time.sleep(self.fs.beacon_timeout)
+        self.assertEqual(self._rank_gids(), gids)
+
+
 class TestStandbyReplay(CephFSTestCase):
 
     CLIENTS_REQUIRED = 1
