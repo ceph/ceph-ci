@@ -6608,32 +6608,16 @@ PeeringState::WaitRemoteBackfillReserved::react(const RemoteBackfillReserved &ev
       context< Active >().remote_shards_to_reserve_backfill.end()) {
     // The primary never backfills itself
     ceph_assert(*backfill_osd_it != ps->pg_whoami);
-    auto space_info =
-      ps->get_backfill_reservation_space_info();
-    if (space_info) {
-      pl->send_cluster_message(
-        backfill_osd_it->osd,
-        TOPNSPC::make_message<MBackfillReserve>(
-          MBackfillReserve::REQUEST,
-          spg_t(context< PeeringMachine >().spgid.pgid, backfill_osd_it->shard),
-          ps->get_osdmap_epoch(),
-          std::move(*space_info),
-          ps->get_backfill_priority(),
-          num_bytes,
-          ps->peer_bytes[*backfill_osd_it]),
-        ps->get_osdmap_epoch());
-    } else {
-      pl->send_cluster_message(
-        backfill_osd_it->osd,
-        TOPNSPC::make_message<MBackfillReserve>(
-          MBackfillReserve::REQUEST,
-          spg_t(context< PeeringMachine >().spgid.pgid, backfill_osd_it->shard),
-          ps->get_osdmap_epoch(),
-          ps->get_backfill_priority(),
-          num_bytes,
-          ps->peer_bytes[*backfill_osd_it]),
-        ps->get_osdmap_epoch());
-    }
+    pl->send_cluster_message(
+      backfill_osd_it->osd,
+      TOPNSPC::make_message<MBackfillReserve>(
+        MBackfillReserve::REQUEST,
+        spg_t(context< PeeringMachine >().spgid.pgid, backfill_osd_it->shard),
+        ps->get_osdmap_epoch(),
+        ps->get_space_aware_local_backfill_priority(),
+        num_bytes,
+        ps->peer_bytes[*backfill_osd_it]),
+      ps->get_osdmap_epoch());
     ++backfill_osd_it;
   } else {
     ps->peer_bytes.clear();
@@ -7293,11 +7277,9 @@ PeeringState::RepNotRecovering::react(const RequestBackfillPrio &evt)
 
   DECLARE_LOCALS;
 
-  auto space_info = evt.space_info;
   if (!pl->try_reserve_recovery_space(
 	evt.primary_num_bytes, evt.local_num_bytes,
-        evt.primary_num_objects, 0,
-	space_info ? &*space_info : nullptr)) {
+        evt.primary_num_objects, 0)) {
     post_event(RejectTooFullRemoteReservation());
   } else {
     PGPeeringEventURef preempt;
@@ -7308,11 +7290,8 @@ PeeringState::RepNotRecovering::react(const RequestBackfillPrio &evt)
 	pl->get_osdmap_epoch(),
 	RemoteBackfillPreempted());
     }
-    const unsigned priority = ps->apply_backfill_space_priority(
-      evt.priority,
-      space_info);
     pl->request_remote_recovery_reservation(
-      priority,
+      evt.priority,
       std::make_unique<PGPeeringEvent>(
 	pl->get_osdmap_epoch(),
 	pl->get_osdmap_epoch(),

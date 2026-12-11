@@ -923,8 +923,7 @@ public:
     int64_t primary,
     int64_t local,
     int64_t primary_num_objects,
-    int64_t local_num_objects,
-    backfill_reservation_space_info_t *space_info = nullptr) override;
+    int64_t local_num_objects) override;
   void unreserve_recovery_space() override;
 
   // If num_bytes are inconsistent and local_num- goes negative

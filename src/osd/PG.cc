@@ -1739,8 +1739,7 @@ bool PG::try_reserve_recovery_space(
   int64_t primary_bytes,
   int64_t local_bytes,
   int64_t primary_num_objects,
-  int64_t local_num_objects,
-  backfill_reservation_space_info_t *space_info) {
+  int64_t local_num_objects) {
   // Use tentative_bacfill_full() to make sure enough
   // space is available to handle target bytes from primary.
 
@@ -1797,15 +1796,6 @@ bool PG::try_reserve_recovery_space(
 	     << dendl;
     return false;
   } else {
-    if (space_info &&
-        cct->_conf.get_val<bool>("osd_space_aware_backfill_priority")) {
-      const auto [before, after] = adjusted_ratio;
-      space_info->target_usage_before =
-	backfill_reservation_space_info_t::encode_usage_ratio(before);
-      space_info->target_usage_after =
-        std::max(space_info->target_usage_after,
-                 backfill_reservation_space_info_t::encode_usage_ratio(after));
-    }
     // Don't reserve space if skipped reservation check, this is used
     // to test the other backfill full check AND in case a corruption
     // of num_bytes requires ignoring that value and trying the
