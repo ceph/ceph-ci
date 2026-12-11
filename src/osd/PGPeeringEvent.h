@@ -184,24 +184,18 @@ struct RequestBackfillPrio : boost::statechart::event< RequestBackfillPrio > {
   int64_t primary_num_bytes;
   int64_t local_num_bytes;
   int64_t primary_num_objects;
-  std::optional<backfill_reservation_space_info_t> space_info;
   explicit RequestBackfillPrio(
     unsigned prio,
     int64_t pbytes,
     int64_t lbytes,
-    int64_t primary_num_objects,
-    std::optional<backfill_reservation_space_info_t> &&space_info) :
+    int64_t primary_num_objects) :
     boost::statechart::event< RequestBackfillPrio >(),
     priority(prio), primary_num_bytes(pbytes), local_num_bytes(lbytes),
-    primary_num_objects(primary_num_objects),
-    space_info(std::move(space_info)) {}
+    primary_num_objects(primary_num_objects) {}
   void print(std::ostream *out) const {
     *out << "RequestBackfillPrio: priority " << priority
          << " primary bytes " << primary_num_bytes
          << " local bytes " << local_num_bytes;
-    if (space_info) {
-      *out << " space info " << *space_info;
-    }
   }
 };
 
