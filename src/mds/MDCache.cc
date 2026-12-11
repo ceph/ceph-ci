@@ -4749,8 +4749,13 @@ void MDCache::handle_cache_rejoin_weak(const cref_t<MMDSCacheRejoin> &weak)
       dout(10) << " have " << *in << dendl;
 
       // scatter the dirlock, just in case?
-      if (!survivor && in->is_dir() && in->has_subtree_root_dirfrag())
-	in->filelock.set_state(LOCK_MIX);
+      if (!survivor && in->is_dir() && in->has_subtree_root_dirfrag()) {
+	if (rejoin_acked_replica(in)) {
+	  dout(10) << " not scattering dirlock, a replica is acked already" << dendl;
+	} else {
+	  in->filelock.set_state(LOCK_MIX);
+	}
+      }
 
       if (ack) {
 	acked_inodes.insert(in->vino());
@@ -5897,6 +5902,23 @@ void MDCache::rebuild_need_snapflush(CInode *head_in, SnapRealm *realm,
 }
 
 /*
+ * replicas take their lock states from our rejoin ack, and a peer gets
+ * acked only once (see rejoin_ack_sent).  so once we've acked someone
+ * who replicates this inode we can't go changing its lock states behind
+ * their back.  that has to wait till we're active and the Locker can
+ * tell them.
+ */
+bool MDCache::rejoin_acked_replica(const CInode *in) const
+{
+  for (const auto &r : in->get_replicas()) {
+    if (rejoin_ack_sent.count(r.first)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*
  * choose lock states based on reconnected caps
  */
 void MDCache::choose_lock_states_and_reconnect_caps()
@@ -5918,8 +5940,20 @@ void MDCache::choose_lock_states_and_reconnect_caps()
       for (const auto &it : q->second)
 	dirty_caps |= it.second.dirty_caps;
     }
-    in->choose_lock_states(dirty_caps);
-    dout(15) << " chose lock states on " << *in << dendl;
+    if (in->is_auth() && rejoin_acked_replica(in)) {
+      // someone failed after we sent our acks and we're gathering again.
+      // the replicas we acked won't hear about a new state, so stick to
+      // what we told them.  dirty scatterlocks get nudged once we're active.
+      for (auto lock : {&in->filelock, &in->nestlock, &in->dirfragtreelock}) {
+	if (lock->is_dirty()) {
+	  mds->locker->mark_updated_scatterlock(lock);
+	}
+      }
+      dout(15) << " kept lock states on " << *in << dendl;
+    } else {
+      in->choose_lock_states(dirty_caps);
+      dout(15) << " chose lock states on " << *in << dendl;
+    }
 
     if (in->snaprealm && !rejoin_pending_snaprealms.count(in)) {
       in->get(CInode::PIN_OPENINGSNAPPARENTS);
