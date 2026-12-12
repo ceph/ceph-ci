@@ -882,16 +882,17 @@ public:
     store_index_t source_store_index,
     crimson::os::CollectionRef source_coll);
 
-  // Called by a merge source (e.g. 2.f) before it sends READY.
-  // Same shard as target, or not seastore: returns true, nothing to do.
-  // Different shard: copies source to target's shard (true), or if the
-  // copy fails, cancels the merge (false).
-  seastar::future<bool> prepare_seastore_merge_source(
+  // Called by a merge source (e.g. 2.f) on EVERY OSD that holds it,
+  // during the merge itself, just before it is handed to target (2.7).
+  // Same shard as target, or not seastore: nothing to do.
+  // Different shard: copies source to target's shard (2.f_TEMP).
+  // The mon has already committed the merge, so there is no way to
+  // cancel: if the copy fails, the OSD stops and redoes it on restart.
+  seastar::future<> stage_merge_source_if_cross_shard(
     spg_t source,
+    spg_t target,
     store_index_t source_store_index,
-    crimson::os::CollectionRef source_coll,
-    unsigned pg_num,
-    unsigned pg_num_pending);
+    crimson::os::CollectionRef source_coll);
 
   // After a cross-shard merge is saved: delete source's ORIGINAL
   // collection (e.g. 2.f on shard 1) and its note in

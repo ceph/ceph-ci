@@ -370,8 +370,9 @@ ShardServices::read_collection_chunk(
 
   // Error handling: on a read error we do NOT crash the OSD. Each
   // handle_error below turns the store error into a normal exception, which
-  // makes this whole function fail. The caller can then cancel the merge
-  // (abort_seastore_cross_shard_merge) and leave the source PG where it is.
+  // makes this whole function fail. The caller
+  // (stage_merge_source_if_cross_shard) then stops the OSD, and the merge
+  // and copy are redone on restart.
 
   std::vector<copied_object_t> boxes;
   for (auto& oid : oids) {
@@ -604,41 +605,34 @@ seastar::future<> ShardServices::copy_merge_source_to_target_shard(
   INFO("source {} staged on shard {}: {} objects", source, target_core, copied);
 }
 
-seastar::future<bool> ShardServices::prepare_seastore_merge_source(
+seastar::future<> ShardServices::stage_merge_source_if_cross_shard(
   spg_t source,
+  spg_t target,
   store_index_t source_store_index,
-  crimson::os::CollectionRef source_coll,
-  unsigned pg_num,
-  unsigned pg_num_pending)
+  crimson::os::CollectionRef source_coll)
 {
-  LOG_PREFIX(ShardServices::prepare_seastore_merge_source);
+  LOG_PREFIX(ShardServices::stage_merge_source_if_cross_shard);
   // Only seastore has the per-shard problem.
   if (!is_seastore_objectstore()) {
-    co_return true;
-  }
-  // Is source really merging? If so, find its target 
-  spg_t target;
-  if (!source.is_merge_source(pg_num, pg_num_pending, &target)) {
-    co_return true;
+    co_return;
   }
   // Same (core, store) as target: normal merge works, no copy needed.
   if (co_await get_pg_core_and_store(source) ==
       co_await get_pg_core_and_store(target)) {
-    co_return true;
+    co_return;
   }
-  // Different shards: copy source to target's shard, then say READY.
+  // Different shards: copy source to target's shard (e.g. 2.f_TEMP).
   try {
     co_await copy_merge_source_to_target_shard(
       source, target, source_store_index, std::move(source_coll));
-    co_return true;
   } catch (const std::exception& e) {
-    ERROR("copy of source {} to target {}'s shard failed: {}; stopping merge",
+    // The mon already committed the merge, so we cannot cancel it.
+    // Stop the OSD: on restart, load_pgs deletes the half-done copy
+    // and replaying the map redoes the merge and the copy.
+    ERROR("copy of source {} to target {}'s shard failed: {}",
           source, target, e.what());
+    ceph_abort_msg("cross-shard merge copy failed");
   }
-  // Copy failed: cancel this merge (one source, one target).
-  co_await abort_seastore_cross_shard_merge(
-    target, source.pgid, nullptr, true);
-  co_return false;
 }
 
 seastar::future<> ShardServices::remove_merged_source_collection(spg_t source)

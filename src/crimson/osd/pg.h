@@ -667,11 +667,7 @@ public:
     merge_notify_gate.dispatch_in_background(
       "set_ready_to_merge_target", *this,
       [this, lu, les, lec] {
-        // No shard check here: the merge also needs READY from the source,
-        // and a cross-shard source only sends it after copying itself to
-        // this PG's shard
-        return shard_services.set_ready_to_merge_target(
-          pgid.pgid, lu, les, lec);
+        return shard_services.set_ready_to_merge_target(pgid.pgid, lu, les, lec);
       });
   }
   void set_ready_to_merge_source(eversion_t lu) final {
@@ -680,19 +676,10 @@ public:
     merge_notify_gate.dispatch_in_background(
       "set_ready_to_merge_source", *this,
       [this, lu] {
-        // Seastore: if the target is on another shard, copy this PG's
-        // objects there BEFORE saying READY (e.g. 2.f -> 2.7's shard).
-        // Safe: the PG is paused (PEERED+PREMERGE) while this runs.
-        const auto &pool = get_pool();
-        return shard_services.prepare_seastore_merge_source(
-          pgid, get_store_index(), get_collection_ref(),
-          pool.get_pg_num(), pool.get_pg_num_pending()
-        ).then([this, lu](bool ok) {
-          if (!ok) {
-            return seastar::now();
-          }
-          return shard_services.set_ready_to_merge_source(pgid.pgid, lu);
-        });
+        // No seastore copy here: only the primary says READY, but every
+        // OSD holding this PG merges, so the cross-shard copy happens at
+        // merge time instead (PGAdvanceMap::finish_merge_source).
+        return shard_services.set_ready_to_merge_source(pgid.pgid, lu);
       });
   }
 
