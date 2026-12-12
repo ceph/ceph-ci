@@ -1,0 +1,43 @@
+# tests.py subset covering index completion, bilog, datalog and realm reload
+tasks:
+- install:
+- ceph: {cluster: c1}
+- ceph: {cluster: c2}
+- rgw:
+    c1.client.0:
+      port: 8000
+    c1.client.1:
+      port: 8001
+    c2.client.0:
+      port: 8000
+    c2.client.1:
+      port: 8001
+- rgw-multisite:
+- rgw-multisite-tests:
+    config:
+      reconfigure_delay: 90
+      # slow under valgrind: 20 min per checkpoint
+      checkpoint_retries: 120
+      checkpoint_delay: 10
+    args:
+    - -a
+    - '!fails_with_rgw'
+    - tests.py:test_object_sync
+    - tests.py:test_object_delete
+    - tests.py:test_multi_object_delete
+    - tests.py:test_multipart_object_sync
+    - tests.py:test_versioned_object_incremental_sync
+    - tests.py:test_concurrent_versioned_object_incremental_sync
+    - tests.py:test_null_version_id_delete
+    - tests.py:test_version_suspended_incremental_sync
+    - tests.py:test_delete_marker_full_sync
+    - tests.py:test_suspended_delete_marker_full_sync
+    - tests.py:test_concurrent_delete_markers_incremental_sync
+    - tests.py:test_suspended_delete_marker_incremental_sync
+    - tests.py:test_bucket_versioning
+    - tests.py:test_versioned_bucket_sync_disable_enable_object_delete
+    - tests.py:test_bucket_reshard_incremental
+    - tests.py:test_bucket_reshard_full
+    - tests.py:test_bucket_index_log_trim
+    - tests.py:test_datalog_autotrim
+    - tests.py:test_period_update_commit

@@ -1,0 +1,20 @@
+# rgw/multisite/realms/two-zones.yaml without the args that run all of tests.py
+overrides:
+  rgw-multisite:
+    realm:
+      name: test-realm
+      is_default: true
+    zonegroups:
+      - name: test-zonegroup
+        is_master: true
+        is_default: true
+        endpoints: [c1.client.0]
+        enabled_features: ['resharding', 'notification_v2']
+        zones:
+          - name: test-zone1
+            is_master: true
+            is_default: true
+            endpoints: [c1.client.0]
+          - name: test-zone2
+            is_default: true
+            endpoints: [c2.client.0]

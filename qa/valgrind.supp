@@ -1085,3 +1085,11 @@
    fun:call_init*
    ...
 }
+{
+   rgw: RGWReadRemoteDataLogShardCR leaks http_op on shutdown; remove when fixed
+   Memcheck:Leak
+   match-leak-kinds: definite
+   ...
+   fun:_ZN27RGWReadRemoteDataLogShardCR7operateEPK18DoutPrefixProvider
+   ...
+}

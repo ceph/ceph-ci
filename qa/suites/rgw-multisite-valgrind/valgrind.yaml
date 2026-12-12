@@ -1,0 +1,18 @@
+# memcheck on each zone's endpoint gateway; definite leaks fail the job
+overrides:
+  install:
+    ceph:
+      debuginfo: true
+  ceph:
+    conf:
+      global:
+        osd heartbeat grace: 40
+      mon:
+        mon osd crush smoke test: false
+      osd:
+        osd fast shutdown: false
+  rgw:
+    c1.client.0:
+      valgrind: [--tool=memcheck, --max-threads=1024, --leak-check=full, --show-leak-kinds=definite, --errors-for-leak-kinds=definite] # http://tracker.ceph.com/issues/25214
+    c2.client.0:
+      valgrind: [--tool=memcheck, --max-threads=1024, --leak-check=full, --show-leak-kinds=definite, --errors-for-leak-kinds=definite]
