@@ -2319,7 +2319,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   });
 
   auto t_pre_gate = seastar::lowres_clock::now();
-  auto gate_units =
+  ctx.transaction->gate_units =
     co_await transaction_manager->get_writer_gate().acquire();
   auto gate_wait = seastar::lowres_clock::now() - t_pre_gate;
   transaction_manager->get_writer_gate().set_holder(*ctx.transaction);

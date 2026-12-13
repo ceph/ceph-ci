@@ -761,6 +761,8 @@ public:
   size_t get_num_omap_roots() const {
     return omap_roots.size();
   }
+
+  std::optional<seastar::semaphore_units<>> gate_units;
 private:
   friend class Cache;
   friend Ref make_test_transaction();
