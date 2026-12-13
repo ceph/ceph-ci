@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <array>
+#include <chrono>
+
 #include <seastar/core/future.hh>
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/sleep.hh>
@@ -42,6 +45,31 @@ class ClientRequest final
   seastar::promise<> on_complete;
   unsigned instance_id = 0;
   std::chrono::time_point<std::chrono::steady_clock> begin_time;
+
+public:
+  /// Points on the normal path of an op. The time from one point to the
+  /// next (from begin_time for the first) is one stage, summed per reactor
+  /// in the osd_client_request_stage_ns metrics.
+  enum class stage_mark_t : uint8_t {
+    pg_start,     // on the PG's reactor, PG found
+    admitted,     // map/active waits and the client throttle passed
+    get_obc,      // PG-wide get_obc stage entered
+    obc_ordered,  // per-object process stage entered
+    obc_locked,   // obc loaded and locked
+    executed,     // ops run (OpsExecuter)
+    submitted,    // transaction submitted to the store
+    committed,    // local and replica commits done
+    replied,      // reply handed to the connection
+    count
+  };
+private:
+  std::array<std::chrono::time_point<std::chrono::steady_clock>,
+	     static_cast<size_t>(stage_mark_t::count)> stage_marks{};
+  void mark_stage(stage_mark_t s) {
+    stage_marks[static_cast<size_t>(s)] = std::chrono::steady_clock::now();
+  }
+  /// add the stage times of a completed op to this reactor's metrics
+  void record_stage_times() const;
 
 public:
   epoch_t get_epoch_sent_at() const {
