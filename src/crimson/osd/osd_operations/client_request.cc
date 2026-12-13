@@ -16,9 +16,80 @@
 #include "osd/object_state_fmt.h"
 #include "osd/osd_perf_counters.h"
 
+#include <seastar/core/metrics.hh>
+#include <seastar/core/metrics_registration.hh>
+
 SET_SUBSYS(osd);
 
 namespace crimson::osd {
+
+namespace {
+
+/// Per-reactor sums of ClientRequest stage times, for ops that
+/// complete on the normal path (no error reply, no resend).
+struct client_request_stage_stats_t {
+  static constexpr size_t num_stages =
+    static_cast<size_t>(ClientRequest::stage_mark_t::count);
+  static constexpr std::array<const char*, num_stages> stage_names{
+    "pg_start", "admitted", "get_obc", "obc_ordered", "obc_locked",
+    "executed", "submitted", "committed", "replied"};
+  static constexpr std::array<const char*, 2> op_names{"read", "write"};
+
+  // [is_write][stage]
+  std::array<std::array<uint64_t, num_stages>, 2> sum_ns{};
+  std::array<uint64_t, 2> count{};
+  seastar::metrics::metric_groups metrics;
+
+  client_request_stage_stats_t() {
+    namespace sm = seastar::metrics;
+    for (size_t w = 0; w < 2; ++w) {
+      auto op = sm::label("op")(op_names[w]);
+      metrics.add_group("osd", {
+	sm::make_counter(
+	  "client_request_stage_ops", count[w],
+	  sm::description("client requests counted in client_request_stage_ns"),
+	  {op})});
+      for (size_t s = 0; s < num_stages; ++s) {
+	metrics.add_group("osd", {
+	  sm::make_counter(
+	    "client_request_stage_ns", sum_ns[w][s],
+	    sm::description("total time of client requests in each stage, "
+			    "ending at the named point"),
+	    {op, sm::label("stage")(stage_names[s])})});
+      }
+    }
+  }
+};
+
+client_request_stage_stats_t &get_stage_stats() {
+  // never freed: the metrics must not be unregistered after the reactor stops
+  static thread_local auto *stats = new client_request_stage_stats_t;
+  return *stats;
+}
+
+} // anonymous namespace
+
+void ClientRequest::record_stage_times() const
+{
+  auto &stats = get_stage_stats();
+  const size_t w = op_info.may_write() ? 1 : 0;
+  auto prev = begin_time;
+  for (size_t s = 0; s < stats.num_stages; ++s) {
+    const auto t = stage_marks[s];
+    if (t < prev) {
+      // a point was skipped (e.g. pg op path); do not count this op
+      return;
+    }
+    prev = t;
+  }
+  prev = begin_time;
+  for (size_t s = 0; s < stats.num_stages; ++s) {
+    stats.sum_ns[w][s] += std::chrono::duration_cast<std::chrono::nanoseconds>(
+      stage_marks[s] - prev).count();
+    prev = stage_marks[s];
+  }
+  ++stats.count[w];
+}
 
 
 void ClientRequest::Orderer::requeue(Ref<PG> pg)
@@ -160,6 +231,7 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
 
   DEBUGDPP("{} start", *pgref, *this);
   PG &pg = *pgref;
+  mark_stage(stage_mark_t::pg_start);
 
   // The admission turn was registered before releasing the shard pipeline.
   // Do not hold that pipeline while waiting for PG readiness or a slot.
@@ -205,6 +277,7 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
       scheduler::throttle_level_t::foreground, &ihref.admission_abort));
 
   ihref.admission_abort.check();
+  mark_stage(stage_mark_t::admitted);
 
   DEBUGDPP("{}.{}: entering wait_pg_ready stage",
 	   *pgref, *this, this_instance_id);
@@ -239,6 +312,7 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
            pg, *this, this_instance_id);
 
   co_await ihref.enter_stage<interruptor>(client_pp(pg).get_obc, *this);
+  mark_stage(stage_mark_t::get_obc);
 
   DEBUGDPP("{}.{}: entered get_obc stage", pg, *this, this_instance_id);
 
@@ -433,6 +507,7 @@ ClientRequest::process_op(
     m->get_hobj());
   co_await ihref.enter_stage<interruptor>(
     ihref.obc_orderer->obc_pp().process, *this);
+  mark_stage(stage_mark_t::obc_ordered);
 
   if (!pg->is_primary()) {
     DEBUGDPP(
@@ -497,6 +572,7 @@ ClientRequest::process_op(
     co_return;
   }
 
+  mark_stage(stage_mark_t::obc_locked);
   DEBUGDPP("{}.{}: obc {} loaded and locked, calling do_process",
 	   *pg, *this, this_instance_id, obc_manager.get_obc()->obs);
   co_await do_process(
@@ -599,6 +675,7 @@ ClientRequest::do_process(
     }
   };
 
+  mark_stage(stage_mark_t::executed);
   if (ret && !should_log_error(*ret)) {
     co_await reply_op_error(pg, -ret->value());
     co_return;
@@ -625,10 +702,12 @@ ClientRequest::do_process(
 	std::move(ox), m->ops);
       co_await std::move(submitted);
     }
+    mark_stage(stage_mark_t::submitted);
     co_await ihref.enter_stage<interruptor>(
       ihref.obc_orderer->obc_pp().wait_repop, *this);
 
     co_await std::move(all_completed);
+    mark_stage(stage_mark_t::committed);
   }
 
   co_await ihref.enter_stage<interruptor>(
@@ -709,6 +788,8 @@ ClientRequest::do_process(
     co_await interruptor::make_interruptible(
       get_foreign_connection().send_with_throttling(std::move(reply))
     );
+    mark_stage(stage_mark_t::replied);
+    record_stage_times();
   }
 }
 
