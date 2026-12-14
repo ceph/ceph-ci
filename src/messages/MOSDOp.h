@@ -41,7 +41,7 @@ namespace _mosdop {
 template<typename V>
 class MOSDOp final : public MOSDFastDispatchOp {
 private:
-  static constexpr int HEAD_VERSION = 9;
+  static constexpr int HEAD_VERSION = 10;
   static constexpr int COMPAT_VERSION = 3;
 
 private:
@@ -50,6 +50,7 @@ private:
   __u32 flags = 0;
   utime_t mtime;
   int32_t retry_attempt = -1;   // 0 is first attempt.  -1 if we don't know.
+  bool sent_to_migration_src = false;
 
   hobject_t hobj;
   spg_t pgid;
@@ -167,6 +168,13 @@ public:
    */
   int get_retry_attempt() const {
     return retry_attempt;
+  }
+  bool is_sent_to_migration_src() const {
+    ceph_assert(!final_decode_needed);
+    return sent_to_migration_src;
+  }
+  void set_sent_to_migration_src(bool s = true) {
+    sent_to_migration_src = s;
   }
   uint64_t get_features() const {
     if (features)
@@ -400,8 +408,9 @@ struct ceph_osd_request_head {
       encode(retry_attempt, payload);
       encode(features, payload);
     } else {
-      // latest v9 opentelemetry trace
-      header.version = HEAD_VERSION;
+      // latest v10; v9 (opentelemetry trace) lacks only the trailing
+      // pool migration field
+      header.version = HAVE_FEATURE(features, SERVER_VAMPIRE) ? HEAD_VERSION : 9;
 
       encode(pgid, payload);
       encode(hobj.get_hash(), payload);
@@ -429,6 +438,8 @@ struct ceph_osd_request_head {
 
       encode(retry_attempt, payload);
       encode(features, payload);
+      if (header.version >= 10)
+	encode(sent_to_migration_src, payload);
     }
   }
 
@@ -437,8 +448,10 @@ struct ceph_osd_request_head {
     ceph_assert(partial_decode_needed && final_decode_needed);
     p = std::cbegin(payload);
 
-    // Always keep here the newest version of decoding order/rule
-    if (header.version == HEAD_VERSION) {
+    // Always keep here the newest version of decoding order/rule.
+    // v9 onwards share these leading fields; later versions only append
+    // to the tail, which finish_decode() handles.
+    if (header.version >= 9) {
       decode(pgid, p);
       uint32_t hash;
       decode(hash, p);
@@ -608,6 +621,9 @@ struct ceph_osd_request_head {
 
     decode(features, p);
 
+    if (header.version >= 10)
+      decode(sent_to_migration_src, p);
+
     hobj.pool = pgid.pgid.pool();
     hobj.set_key(oloc.key);
     hobj.nspace = oloc.nspace;
@@ -636,6 +652,8 @@ struct ceph_osd_request_head {
 	    << " snapc " << get_snap_seq() << "=" << snaps;
 	if (is_retry_attempt())
 	  out << " RETRY=" << get_retry_attempt();
+	if (sent_to_migration_src)
+	  out << " MIGRATION_SRC";
       } else {
 	out << " " << get_raw_pg() << " (undecoded)";
       }
