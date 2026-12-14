@@ -12327,6 +12327,14 @@ int RGWRados::check_disk_state(const DoutPrefixProvider *dpp,
     bucket_info.layout.logs.back().layout.type != rgw::BucketLogType::FIFO;
   uint8_t suggest_flag = (is_inindex && svc.zone->need_to_log_data() ? CEPH_RGW_DIR_SUGGEST_LOG_OP : 0);
 
+  if (list_state.key.instance.empty() &&
+      (list_state.flags & rgw_bucket_dir_entry::FLAG_VER)) {
+    // a null instance's key is the plain key (the version marker)
+    ldout_bitx(bitx, dpp, 10) << "INFO: " << __func__ <<
+      ": skipping versioned null instance " << list_state.key << dendl_bitx;
+    return 0;
+  }
+
   std::string loc;
 
   rgw_obj obj(bucket_info.bucket, list_state.key);

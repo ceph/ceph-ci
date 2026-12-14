@@ -1588,6 +1588,8 @@ public:
     instance_entry.flags = rgw_bucket_dir_entry::FLAG_DELETE_MARKER;
     instance_entry.meta = meta;
     instance_entry.tag = "delete-marker";
+    // pending ops read by init() belong to another entry
+    instance_entry.pending_map.clear();
 
     initialized = true;
   }
