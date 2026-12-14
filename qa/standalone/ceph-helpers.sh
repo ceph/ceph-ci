@@ -2704,6 +2704,10 @@ function flush_pg_stats()
     # sends its boot message, but it may not accept 'ceph tell' for a short
     # while; retry for OSDs that the osdmap says are up before skipping them.
     local tell_retries=${FLUSH_PG_STATS_TELL_RETRIES:-15}
+    # Local: bash scoping is dynamic, so without this the loops below would
+    # overwrite same-named variables of every caller up the stack, e.g. the
+    # 'osd' that a test picked for its next objectstore_tool call.
+    local ids seqs osd seq s
 
     ids=`ceph osd ls`
     seqs=''
