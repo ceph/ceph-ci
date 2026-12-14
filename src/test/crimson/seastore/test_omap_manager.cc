@@ -1585,6 +1585,193 @@ TEST_P(log_manager_trim_test_t, trim_after_log_rewrite_in_merged_txn)
   });
 }
 
+// SeaStore merges queued client transactions into one transaction, so one
+// transaction can hold the pg log writes of several OSD ops, each with an
+// optional trim (OP_OMAP_RMKEYS of trimmed log and dup keys) before its
+// setkeys, as PGLog::_write_log_and_missing() orders them. This test runs
+// random sequences of such writes, merges a random number of them into each
+// transaction, and checks the log against a model after every commit.
+struct log_manager_merged_trim_test_t : log_manager_fastinfo_test_t {
+  static constexpr size_t DUP_VAL = 60;
+
+  struct params_t {
+    unsigned ops = 3000;
+    unsigned max_ops_per_txn = 16;
+    unsigned trim_every = 4;        // a trim in 1 of trim_every ops, on average
+    unsigned max_trim = 40;         // log entries removed by one trim
+    size_t log_target = 200;        // trim only when the log is longer
+    size_t max_dups = 300;
+  };
+
+  std::map<std::string, bufferlist> model;
+  std::deque<uint64_t> log_versions;
+  std::deque<uint64_t> dup_versions;
+  // the OSD writes of the last transaction, for failure messages
+  std::string txn_trace;
+
+  std::string dup_key(uint64_t v) const {
+    // pg_log_dup_t::get_key_name()
+    return "dup_" + log_key(v);
+  }
+
+  // the omap ops of one OSD write, in the order PGLog uses
+  void osd_write(Transaction &t, omap_root_t &root, const params_t &p) {
+    std::set<std::string> rm;
+    std::map<std::string, bufferlist> km;
+    if (log_versions.size() > p.log_target && rand() % p.trim_every == 0) {
+      const unsigned n = 1 + rand() % p.max_trim;
+      // old dups first, so that the dups this trim adds stay
+      const size_t new_dups = std::min<size_t>(n, log_versions.size());
+      while (!dup_versions.empty() &&
+             dup_versions.size() + new_dups > p.max_dups) {
+        rm.insert(dup_key(dup_versions.front()));
+        model.erase(dup_key(dup_versions.front()));
+        dup_versions.pop_front();
+      }
+      for (unsigned i = 0; i < n && !log_versions.empty(); ++i) {
+        const auto v = log_versions.front();
+        log_versions.pop_front();
+        rm.insert(log_key(v));
+        model.erase(log_key(v));
+        dup_versions.push_back(v);
+        km[dup_key(v)] = rand_buffer(DUP_VAL);
+      }
+    }
+    log_versions.push_back(++head);
+    km[log_key(head)] = rand_buffer(LOG_VAL);
+    km[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+    txn_trace += fmt::format(" [write {}: rm {}, set {}]", head, rm.size(),
+                             km.size());
+    if (!rm.empty()) {
+      with_trans_intr(t, [&](auto &t) {
+        return get_lm().omap_rm_keys(root, t, rm);
+      }).unsafe_get();
+    }
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, km);
+    }).unsafe_get();
+    for (auto &[k, v] : km) {
+      model[k] = v;
+    }
+  }
+
+  void check_model(omap_root_t &root) {
+    auto t = create_read_transaction();
+    auto config = OMapManager::omap_list_config_t()
+      .without_max()
+      .with_inclusive(true, true);
+    // omap_list() keeps references to the bounds across suspension points
+    const std::optional<std::string> first, last;
+    auto [complete, kvs] = with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_list(root, t, first, last, config);
+    }).unsafe_get();
+    std::ostringstream diff;
+    for (auto &[k, v] : kvs) {
+      auto it = model.find(k);
+      if (it == model.end()) {
+        diff << " extra " << k;
+      } else if (!(v == it->second)) {
+        diff << " value of " << k;
+      }
+    }
+    for (auto &[k, v] : model) {
+      if (!kvs.contains(k)) {
+        diff << " missing " << k;
+      }
+    }
+    ASSERT_TRUE(diff.str().empty()) << "omap differs from the model:"
+                                    << diff.str();
+  }
+
+  // A log chain node whose entries are all removed is freed, unless it is
+  // the head: a node left without live entries is leaked.
+  void check_no_dead_nodes(omap_root_t &root) {
+    auto t = create_read_transaction();
+    auto addr = root.addr;
+    for (size_t n = 0; addr != L_ADDR_NULL; ++n) {
+      auto node = read_node(*t, addr);
+      size_t live = 0;
+      node->for_each_live_entry([&live](const auto &, uint32_t) {
+        ++live;
+        return false;
+      });
+      EXPECT_TRUE(n == 0 || live > 0)
+        << "log chain node " << n << " has no live entries";
+      addr = node->get_prev_addr();
+    }
+  }
+
+  void run(const params_t &p) {
+    auto root = init_root();
+    unsigned done = 0;
+    while (done < p.ops) {
+      auto t = create_mutate_transaction();
+      txn_trace.clear();
+      const unsigned n = std::min(1 + rand() % p.max_ops_per_txn, p.ops - done);
+      for (unsigned i = 0; i < n; ++i) {
+        osd_write(*t, root, p);
+      }
+      submit_transaction(std::move(t));
+      done += n;
+      {
+        SCOPED_TRACE("after " + std::to_string(head) +
+                     " writes, last transaction:" + txn_trace);
+        check_model(root);
+        check_one_live_fastinfo(root);
+        check_no_dead_nodes(root);
+      }
+      if (::testing::Test::HasFatalFailure() ||
+          ::testing::Test::HasNonfatalFailure()) {
+        return;
+      }
+    }
+    replay_log();
+    check_model(root);
+    check_one_live_fastinfo(root);
+    check_no_dead_nodes(root);
+  }
+};
+
+TEST_P(log_manager_merged_trim_test_t, merged_writes_and_trims)
+{
+  run_async([this] {
+    run(params_t{});
+  });
+}
+
+// one OSD write per transaction, as without merging, for comparison
+TEST_P(log_manager_merged_trim_test_t, single_writes_and_trims)
+{
+  run_async([this] {
+    params_t p;
+    p.max_ops_per_txn = 1;
+    run(p);
+  });
+}
+
+// trims that remove more than a node of log entries
+TEST_P(log_manager_merged_trim_test_t, merged_long_trims)
+{
+  run_async([this] {
+    params_t p;
+    p.max_trim = 150;
+    p.trim_every = 8;
+    run(p);
+  });
+}
+
+// the same with one OSD write per transaction
+TEST_P(log_manager_merged_trim_test_t, single_long_trims)
+{
+  run_async([this] {
+    params_t p;
+    p.max_ops_per_txn = 1;
+    p.max_trim = 150;
+    p.trim_every = 8;
+    run(p);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
@@ -1614,6 +1801,19 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
   log_manager_trim_test,
   log_manager_trim_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  log_manager_merged_trim_test,
+  log_manager_merged_trim_test_t,
   ::testing::Combine(
     ::testing::Values (
       "segmented",
