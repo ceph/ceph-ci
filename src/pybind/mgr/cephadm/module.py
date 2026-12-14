@@ -3107,6 +3107,7 @@ Then run the following:
             self.set_health_warning("HOST_IN_MAINTENANCE", f"{len(in_maintenance)} {s} in maintenance mode", 1, [
                                     f"{h} is in maintenance" for h in in_maintenance])
 
+
     def _get_host_osd_ids(self, hostname: str) -> List[int]:
         """Return the ids of the OSDs cephadm runs on the given host. These
         are the OSDs that 'cephadm host-maintenance enter' stops."""
@@ -3175,6 +3176,22 @@ Then run the following:
                     del host['maintenance_noout']
                     self.inventory.save()
             raise
+
+    @staticmethod
+    def _host_maintenance_failed(code: int, err: List[str]) -> bool:
+        """True if `cephadm host-maintenance` did not complete successfully.
+
+        The binary writes success/failed/skipped to stderr and returns 1 on
+        failure. Unexpected crashes (for example a Python traceback) will not
+        start with 'failed' or 'ERROR', so the exit code must be honored too.
+        """
+        msg = ''
+        if err:
+            msg = err[0].strip().split('\n')[-1]
+        if code:
+            return True
+        return msg.startswith('failed') or msg.startswith('ERROR')
+
 
     @handle_orch_error
     @host_exists()
@@ -3330,10 +3347,10 @@ Then run the following:
                 outs, errs, _code = self.wait_async(
                     CephadmServe(self)._run_cephadm(hostname, cephadmNoImage,
                                                     'host-maintenance', ['exit'], error_ok=True))
-            returned_msg = errs[0].split('\n')[-1]
-            if (returned_msg.startswith('failed') or returned_msg.startswith('ERROR')):
+            returned_msg = errs[0].split('\n')[-1] if errs else ''
+            if self._host_maintenance_failed(_code, errs):
                 self.log.warning(
-                    f"Failed to exit maintenance state for host {hostname}, cluster {self._cluster_fsid}")
+                    f"Failed to exit maintenance state for host {hostname}, cluster {self._cluster_fsid}: {returned_msg}")
                 if not force:
                     raise OrchestratorError(
                         f"Failed to exit maintenance state for host {hostname}, cluster {self._cluster_fsid}", errno=errno.EPERM)
