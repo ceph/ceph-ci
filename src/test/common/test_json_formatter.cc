@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <list>
 #include <vector>
+#include <sstream>
 #include <iterator>
 
 #include <gtest/gtest.h>
@@ -30,7 +31,6 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <sstream>
 
 #ifndef _WIN32
 #include <sys/mman.h>
