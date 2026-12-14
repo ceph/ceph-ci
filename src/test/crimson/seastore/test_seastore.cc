@@ -1727,22 +1727,152 @@ TEST_P(seastore_test_t, batch_limit_keeps_order)
   });
 }
 
-TEST_P(seastore_test_t, batch_solo_op)
+// An OMAP removal does not stop a batch: the queued transactions behind the
+// first one are merged, the removal included.
+TEST_P(seastore_test_t, batch_merges_omap_rmkeys)
 {
   run_async([this] {
+    auto &obj = get_object(make_oid(0));
+    obj.touch(*sharded_seastore);
+    {
+      CTransaction t;
+      bufferlist bl;
+      bl.append("value");
+      obj.set_omaps(t, {{"key", bl}, {"other", bl}});
+      sharded_seastore->do_transaction(coll, std::move(t)).get();
+    }
     std::vector<CTransaction> txns;
     txns.push_back(make_write_txn(coll_name, make_oid(0), 4096, 'a'));
     txns.push_back(make_write_txn(coll_name, make_oid(1), 4096, 'b'));
     {
       CTransaction t;
-      t.omap_rmkeys(coll_name, make_oid(0), std::set<std::string>{"key"});
+      obj.rm_omaps(t, {"key"});
       txns.push_back(std::move(t));
     }
     txns.push_back(make_write_txn(coll_name, make_oid(2), 4096, 'c'));
-    EXPECT_EQ(submit_concurrently(std::move(txns)), 4u);
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 2u);
     check_contents(make_oid(0), 4096, 'a');
     check_contents(make_oid(1), 4096, 'b');
     check_contents(make_oid(2), 4096, 'c');
+    obj.check_omap_key(*sharded_seastore, "key");
+    obj.check_omap_key(*sharded_seastore, "other");
+  });
+}
+
+// The OSD writes of several PGs, merged into batches: each OSD write sets a
+// pg log entry and the _fastinfo of its pgmeta object, and every few writes
+// it trims the oldest log entries into dup entries, with OMAP_RMKEYS before
+// the setkeys as PGLog does. Check the pgmeta omaps against a model after
+// every round.
+TEST_P(seastore_test_t, batch_pg_log_writes_and_trims)
+{
+  run_async([this] {
+    constexpr int num_colls = 3;
+    constexpr int rounds = 40;
+    constexpr int writes_per_round = 8;
+    constexpr size_t log_target = 64;
+    constexpr size_t max_dups = 96;
+    const epoch_t epoch = 11;
+
+    struct pg_t_state {
+      coll_t cid;
+      CollectionRef coll;
+      std::unique_ptr<object_state_t> pgmeta;
+      std::deque<version_t> log;
+      std::deque<version_t> dups;
+      version_t head = 0;
+    };
+    std::vector<pg_t_state> pgs;
+    for (int c = 0; c < num_colls; ++c) {
+      pg_t_state pg;
+      if (c == 0) {
+        pg.cid = coll_name;
+        pg.coll = coll;
+      } else {
+        pg.cid = coll_t{spg_t{pg_t{static_cast<ps_t>(c), 0}}};
+        pg.coll = sharded_seastore->create_new_collection(pg.cid).get();
+        CTransaction t;
+        t.create_collection(pg.cid, 0);
+        sharded_seastore->do_transaction(pg.coll, std::move(t)).get();
+      }
+      pg.pgmeta = std::make_unique<object_state_t>(
+        object_state_t{pg.cid, pg.coll, make_oid(1000 + c)});
+      pg.pgmeta->touch(*sharded_seastore);
+      pg.pgmeta->set_log_object(*sharded_seastore);
+      pgs.push_back(std::move(pg));
+    }
+
+    auto key = [epoch](version_t v) {
+      return eversion_t(epoch, v).get_key_name();
+    };
+    auto dup_key = [&key](version_t v) {
+      return "dup_" + key(v);
+    };
+    auto value = [](size_t len, version_t v) {
+      bufferlist bl;
+      bl.append(std::string(len, static_cast<char>('a' + v % 26)));
+      return bl;
+    };
+    auto osd_write = [&](pg_t_state &pg, int i) {
+      CTransaction t;
+      std::map<std::string, bufferlist> km;
+      if (pg.log.size() > log_target && i % 3 == 0) {
+        std::set<std::string> rm;
+        const size_t n = 1 + (pg.head * 7) % 20;
+        while (!pg.dups.empty() && pg.dups.size() + n > max_dups) {
+          rm.insert(dup_key(pg.dups.front()));
+          pg.dups.pop_front();
+        }
+        for (size_t j = 0; j < n && !pg.log.empty(); ++j) {
+          const auto v = pg.log.front();
+          pg.log.pop_front();
+          rm.insert(key(v));
+          pg.dups.push_back(v);
+          km[dup_key(v)] = value(60, v);
+        }
+        pg.pgmeta->rm_omaps(t, rm);
+      }
+      pg.log.push_back(++pg.head);
+      km[key(pg.head)] = value(240, pg.head);
+      km["_fastinfo"] = value(160, pg.head);
+      pg.pgmeta->set_omaps(t, km);
+      // a data write of the same OSD op
+      bufferlist data = value(4096, pg.head);
+      t.write(pg.cid, make_oid(2000 + i), 0, data.length(), data);
+      return t;
+    };
+    auto check = [&] {
+      for (auto &pg : pgs) {
+        std::map<std::string, bufferlist>::iterator refiter;
+        auto &obj = *pg.pgmeta;
+        obj.check_omap(*sharded_seastore, refiter,
+          [&obj, &refiter](std::string_view k, std::string_view v) {
+            return obj.check_iterate(k, v, refiter);
+          });
+      }
+    };
+
+    uint64_t txns = 0;
+    uint64_t batches = 0;
+    for (int r = 0; r < rounds; ++r) {
+      const auto before = seastore_shard().get_num_batches();
+      std::vector<seastar::future<>> futs;
+      for (int i = 0; i < writes_per_round; ++i) {
+        for (auto &pg : pgs) {
+          futs.push_back(sharded_seastore->do_transaction(
+            pg.coll, osd_write(pg, i)));
+          ++txns;
+        }
+      }
+      seastar::when_all_succeed(futs.begin(), futs.end()).get();
+      batches += seastore_shard().get_num_batches() - before;
+      check();
+      if (HasFailure()) {
+        return;
+      }
+    }
+    // the trims did not stop the merging
+    EXPECT_LT(batches * 4, txns);
   });
 }
 
