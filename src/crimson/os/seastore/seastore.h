@@ -310,8 +310,29 @@ public:
       uint64_t journal_bytes = 0;
       std::chrono::steady_clock::time_point enqueued;
     };
+    /**
+     * batch_admission_t
+     *
+     * What a batch must hold before it may build: a throttler slot, its
+     * projected usage reserved, and the writer gate. Taken by
+     * dispatch_batches() and handed to run_one_batch(), which owns all
+     * three from there on.
+     */
+    struct batch_admission_t {
+      io_usage_t usage;
+      writer_gate_t::units_t gate_units;
+      seastar::lowres_clock::duration throttler_wait{0};
+      seastar::lowres_clock::duration reserve_wait{0};
+      seastar::lowres_clock::duration gate_wait{0};
+    };
+
     std::deque<batch_entry_t> pending_txns;
+    // Set while dispatch_batches() is looping.
     bool batch_in_flight = false;
+    // Batches handed to run_one_batch() and not yet committed. The dispatcher
+    // stops waiting for a batch once it reaches the device, so this is what
+    // umount() has to drain.
+    uint64_t inflight_batches = 0;
 
     uint64_t batch_max_txns = 0;
     uint64_t batch_max_bytes = 0;
@@ -320,7 +341,12 @@ public:
     ceph::os::Transaction build_next_batch(
       std::vector<seastar::promise<>>& pending_txns_promises,
       std::vector<std::chrono::steady_clock::time_point>& enqueued);
-    seastar::future<> run_one_batch(ceph::os::Transaction&& t);
+    seastar::future<batch_admission_t> admit_one_batch(
+      ceph::os::Transaction& t);
+    seastar::future<> run_one_batch(
+      ceph::os::Transaction&& t,
+      std::vector<seastar::promise<>>&& pending_txns_promises,
+      batch_admission_t&& adm);
 
     TransactionManager::read_extent_iertr::future<std::optional<unsigned>>
     get_coll_bits(CollectionRef ch, Transaction &t) const;
@@ -575,6 +601,12 @@ public:
       seastar::metrics::histogram xattr_tree_kv_size;
       seastar::metrics::histogram batch_txns;
       seastar::metrics::histogram batch_bytes;
+      // Pipeline probe: how often is there work still queued at the moment a
+      // batch is admitted, i.e. when the previous batch released the writer
+      // gate at prepare_record()?  batches_with_pending / batches_total is
+      // the fraction of batches that actually had something to overlap with.
+      uint64_t batches_total = 0;
+      uint64_t batches_with_pending = 0;
 
       // same metrics collected two more times for high tail txns.
       std::array<seastar::metrics::histogram, STAGE_MAX> stage_lat_slow;

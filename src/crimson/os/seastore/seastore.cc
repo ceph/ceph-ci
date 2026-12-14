@@ -504,6 +504,21 @@ void SeaStore::Shard::register_metrics(store_index_t store_index)
                         "the shard"),
         {sm::label_instance("shard_store_index", std::to_string(store_index))}
       ),
+      // Pipeline probe counters
+      sm::make_counter(
+        "batches_total",
+        [this] { return stats.batches_total; },
+        sm::description("total batches dispatched by this shard"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "batches_with_pending",
+        [this] { return stats.batches_with_pending; },
+        sm::description("batches where pending_txns was non-empty when the "
+                        "batch was admitted (i.e. a second transaction was "
+                        "ready to overlap)"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
     }
   );
 }
@@ -900,16 +915,17 @@ base_ertr::future<> SeaStore::Shard::umount()
   if(!store_active) {
     co_return;
   }
-  if (batch_in_flight) {
-    // Wait for the submitted transactions to commit: batch_in_flight is
-    // set as long as any are queued or being committed.
+  if (batch_in_flight || inflight_batches) {
+    // Wait for the submitted transactions to commit: batch_in_flight is set
+    // while the dispatcher is looping, inflight_batches counts the batches
+    // it handed off and no longer waits for.
     // This must precede TransactionManager::close(): it first stops the
     // background processes, which a pending transaction might wait on
     // (e.g. for space reservation), and closing the journal with a record
     // write outstanding asserts in RecordSubmitter::close().
-    INFO("waiting for the in-flight transactions ({} still queued)",
-         pending_txns.size());
-    while (batch_in_flight) {
+    INFO("waiting for the in-flight transactions ({} still queued, {} on the "
+         "device)", pending_txns.size(), inflight_batches);
+    while (batch_in_flight || inflight_batches) {
       co_await seastar::sleep(std::chrono::milliseconds(10));
     }
     INFO("in-flight transactions committed");
@@ -2271,22 +2287,74 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
     DEBUG("draining {} txns, committing batch ({} ops)",
           pending_txns_promises.size(), merged.get_num_ops());
     add_batch_sample(pending_txns_promises.size(), merged.get_num_bytes());
-    co_await run_one_batch(std::move(merged));
-    DEBUG("committed batch of {} txns", pending_txns_promises.size());
-    for (auto& p : pending_txns_promises) {
-      p.set_value();
+
+    // Admission ends on the writer gate, which the previous batch releases
+    // once its record has been prepared and handed to the device. So this
+    // resumes while that record is still in flight, and the batch below
+    // builds against it rather than after it. The gate is what bounds the
+    // pipeline: one batch building, one batch on the device.
+    auto adm = co_await admit_one_batch(merged);
+
+    ++stats.batches_total;
+    if (!pending_txns.empty()) {
+      ++stats.batches_with_pending;
     }
+
+    // Not awaited: the batch completes on its own, acks its own clients and
+    // drops its own admission. Ordering across batches is held by the write
+    // pipeline (DeviceSubmission is OrderedConcurrent, Finalize is
+    // OrderedExclusive), not by this loop.
+    ++inflight_batches;
+    std::ignore = run_one_batch(
+      std::move(merged), std::move(pending_txns_promises), std::move(adm));
   }
   DEBUG("drained, gate open");
   batch_in_flight = false;
 }
 
+auto SeaStore::Shard::admit_one_batch(ceph::os::Transaction& t)
+  -> seastar::future<batch_admission_t>
+{
+  batch_admission_t adm;
+
+  ++(shard_stats.pending_io_num);
+  // The transaction itself is created in run_one_batch(), so starting_io_num
+  // no longer covers anything here; kept so the sub-counters still partition
+  // pending_io_num.
+  ++(shard_stats.starting_io_num);
+  assert(shard_stats.starting_io_num);
+  --(shard_stats.starting_io_num);
+  ++(shard_stats.waiting_throttler_io_num);
+
+  auto t_pre_throttler = seastar::lowres_clock::now();
+  co_await throttler.get(1);
+  adm.throttler_wait = seastar::lowres_clock::now() - t_pre_throttler;
+
+  assert(shard_stats.waiting_throttler_io_num);
+  --(shard_stats.waiting_throttler_io_num);
+  ++(shard_stats.processing_inlock_io_num);
+
+  // Reserve before taking the writer gate, see writer_gate_t.
+  adm.usage = estimate_writer_usage(t);
+  auto t_pre_reserve = seastar::lowres_clock::now();
+  co_await transaction_manager->reserve_writer_usage(adm.usage);
+  adm.reserve_wait = seastar::lowres_clock::now() - t_pre_reserve;
+
+  auto t_pre_gate = seastar::lowres_clock::now();
+  adm.gate_units = co_await transaction_manager->get_writer_gate().acquire();
+  adm.gate_wait = seastar::lowres_clock::now() - t_pre_gate;
+
+  co_return adm;
+}
+
 seastar::future<> SeaStore::Shard::run_one_batch(
-  ceph::os::Transaction&& _t)
+  ceph::os::Transaction&& _t,
+  std::vector<seastar::promise<>>&& _promises,
+  batch_admission_t&& _adm)
 {
   LOG_PREFIX(SeaStoreS::run_one_batch);
-  ++(shard_stats.pending_io_num);
-  ++(shard_stats.starting_io_num);
+  auto adm = std::move(_adm);
+  auto pending_txns_promises = std::move(_promises);
 
   auto flags = _t.get_fadvise_flags();
   internal_context_t ctx{
@@ -2297,31 +2365,16 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       flags)
   };
 
-  assert(shard_stats.starting_io_num);
-  --(shard_stats.starting_io_num);
-  ++(shard_stats.waiting_throttler_io_num);
-
-  auto t_pre_throttler = seastar::lowres_clock::now();
-  co_await throttler.get(1);
-  auto throttler_wait = seastar::lowres_clock::now() - t_pre_throttler;
-
-  assert(shard_stats.waiting_throttler_io_num);
-  --(shard_stats.waiting_throttler_io_num);
-  ++(shard_stats.processing_inlock_io_num);
-
-  // Reserve before taking the writer gate, see writer_gate_t.
-  const auto usage = estimate_writer_usage(ctx.ext_transaction);
-  auto t_pre_reserve = seastar::lowres_clock::now();
-  co_await transaction_manager->reserve_writer_usage(usage);
-  auto reserve_wait = seastar::lowres_clock::now() - t_pre_reserve;
+  // Admission was taken in dispatch_batches(); the gate moves onto the
+  // transaction, which releases it at prepare_record().
+  const auto usage = adm.usage;
+  const auto throttler_wait = adm.throttler_wait;
+  const auto reserve_wait = adm.reserve_wait;
+  const auto gate_wait = adm.gate_wait;
   auto release_usage = seastar::defer([this, usage] {
     transaction_manager->release_writer_usage(usage);
   });
-
-  auto t_pre_gate = seastar::lowres_clock::now();
-  ctx.transaction->gate_units =
-    co_await transaction_manager->get_writer_gate().acquire();
-  auto gate_wait = seastar::lowres_clock::now() - t_pre_gate;
+  ctx.transaction->gate_units = std::move(adm.gate_units);
   transaction_manager->get_writer_gate().set_holder(*ctx.transaction);
 
   co_await with_trans_intr(
@@ -2422,6 +2475,17 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   --(shard_stats.pending_io_num);
   // XXX: it's wrong to assume no failure
   --(shard_stats.processing_postlock_io_num);
+
+  // Ack only now, the record is committed. Batches reach here in submission
+  // order: the last stage they pass through, write_pipeline.finalize, is an
+  // OrderedExclusivePhaseT and nothing below suspends.
+  DEBUG("committed batch of {} txns", pending_txns_promises.size());
+  for (auto& p : pending_txns_promises) {
+    p.set_value();
+  }
+
+  assert(inflight_batches);
+  --inflight_batches;
 }
 
 
