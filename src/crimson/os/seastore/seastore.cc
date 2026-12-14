@@ -2111,9 +2111,9 @@ void SeaStore::Shard::transaction_dump(ceph::os::Transaction &t) {
 }
 
 // Whether a client txn may be merged with others into one seastore batch
-// (build_next_batch). Default is yes, specific op patterns opt out and run solo.
-
-// Bathced pg-log trim (OP_OMAP_RMKEYS / OP_OMAP_RMKEYRANGE)
+// (build_next_batch). Default is yes, specific op patterns opt out and run solo:
+// clones, whose journal size the batch limits cannot bound, and collection ops.
+// OMAP removals are batched: every OSD write whose pg log trims carries one.
 static bool txn_is_batchable(ceph::os::Transaction& t)
 {
   using ceph::os::Transaction;
@@ -2121,8 +2121,6 @@ static bool txn_is_batchable(ceph::os::Transaction& t)
   while (i.have_op()) {
     auto op = i.decode_op();
     switch (op->op) {
-    case Transaction::OP_OMAP_RMKEYS:
-    case Transaction::OP_OMAP_RMKEYRANGE:
     case Transaction::OP_CLONE:
     case Transaction::OP_CLONERANGE:
     case Transaction::OP_CLONERANGE2:
