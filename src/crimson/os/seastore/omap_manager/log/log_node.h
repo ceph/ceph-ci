@@ -148,27 +148,32 @@ public:
     return l;
   }
 
-  std::optional<bufferlist> get_latest_d_bitmap() {
-    std::optional<bufferlist> ret = std::nullopt;
+  // The latest REMOVE or INIT: replay leaves the deletion bitmap of the node
+  // as this delta sets it (INIT clears it).
+  const delta_t *get_latest_bitmap_delta() const {
     for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
-      if (it->op == delta_t::op_t::REMOVE) {
-	ret = it->val;
-	return ret;
+      if (it->op == delta_t::op_t::REMOVE ||
+	  it->op == delta_t::op_t::INIT) {
+	return &*it;
       }
     }
-    return ret;
+    return nullptr;
   }
 
-  std::optional<delta_t> get_latest_write_delta() {
-    std::optional<delta_t> ret = std::nullopt;
-    for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
-      if (it->op == delta_t::op_t::APPEND ||
-	it->op == delta_t::op_t::OVERWRITE) {
-	ret = *it;
-	return ret;
+  // Whether replay appends, overwrites or clears entries of the node.
+  bool has_entry_ops() const {
+    for (const auto &i : buffer) {
+      if (i.op == delta_t::op_t::APPEND ||
+	  i.op == delta_t::op_t::OVERWRITE ||
+	  i.op == delta_t::op_t::INIT) {
+	return true;
       }
     }
-    return ret;
+    return false;
+  }
+
+  const std::vector<delta_t> &get_deltas() const {
+    return buffer;
   }
 
   DENC(delta_buffer_t, v, p) {
@@ -490,6 +495,10 @@ public:
 
     uint64_t get_chunk_idx() const {
       return get_node_key().chunk_idx;
+    }
+
+    uint32_t get_val_length() const {
+      return get_node_key().val_len;
     }
   };
   
@@ -830,6 +839,128 @@ struct LogNode
     return is_mutation_pending() ? &delta_buffer : nullptr;
   }
 
+  /*
+   * A LogNode changed in a transaction shares its buffer with the committed
+   * version, so its appends and overwrites stay in delta_buffer until
+   * prepare_commit() applies them. The transaction must still see them: it
+   * can change the node again, for example when SeaStore merges several
+   * client transactions into one. The view of the node is the committed
+   * entries with the APPEND, OVERWRITE and INIT deltas replayed over them in
+   * order, as prepare_commit() will apply them, and the deletion bitmap of
+   * get_live_bitmap(). An entry of the view is a committed entry or the delta
+   * that wrote it. It has the read interface of const_iterator, and it is
+   * valid until the node or its delta_buffer changes.
+   */
+  class view_entry_t {
+    std::optional<const_iterator> committed;
+    const delta_t *pending = nullptr;
+  public:
+    explicit view_entry_t(const const_iterator &it) : committed(it) {}
+    explicit view_entry_t(const delta_t &d) : pending(&d) {}
+
+    std::string_view get_key_view() const {
+      return pending ? std::string_view(pending->key) :
+	committed->get_key_view();
+    }
+    std::string get_key() const {
+      return std::string(get_key_view());
+    }
+    // The delta owns its value and never changes it, so sharing it is safe.
+    ceph::bufferlist get_val() const {
+      if (pending) {
+	ceph::bufferlist bl;
+	bl.append(pending->val);
+	return bl;
+      }
+      return committed->get_val();
+    }
+    ceph::bufferlist get_val_shallow() const {
+      return pending ? get_val() : committed->get_val_shallow();
+    }
+    uint64_t get_chunk_idx() const {
+      // multi block values are written to new nodes only, never as deltas
+      return pending ? 0 : committed->get_chunk_idx();
+    }
+    uint32_t get_val_length() const {
+      return pending ? pending->val.length() : committed->get_val_length();
+    }
+  };
+
+  // Whether the view differs from the committed entries.
+  bool has_pending_entries() const {
+    auto p = maybe_get_delta_buffer();
+    return p && p->has_entry_ops();
+  }
+
+  std::vector<view_entry_t> get_view_entries() const {
+    std::vector<view_entry_t> entries;
+    entries.reserve(get_size() + get_reserved_size());
+    for (auto iter = iter_begin(); iter != iter_end(); ++iter) {
+      entries.emplace_back(iter);
+    }
+    if (auto p = maybe_get_delta_buffer()) {
+      for (const auto &d : p->get_deltas()) {
+	switch (d.op) {
+	case delta_t::op_t::APPEND:
+	  entries.emplace_back(d);
+	  break;
+	case delta_t::op_t::OVERWRITE:
+	  // replay overwrites the newest entry at that point
+	  assert(!entries.empty());
+	  entries.back() = view_entry_t(d);
+	  break;
+	case delta_t::op_t::INIT:
+	  entries.clear();
+	  break;
+	default:
+	  break;
+	}
+      }
+    }
+    return entries;
+  }
+
+  /*
+   * Invoke fn(entry, index) for every entry of the view, removed or not,
+   * stopping early if fn returns true. Without pending entries, entry is a
+   * const_iterator and the view is not built.
+   */
+  template <typename F>
+  void for_each_view_entry(F&& fn) const {
+    if (!has_pending_entries()) {
+      uint32_t index = 0;
+      for (auto iter = iter_begin(); iter != iter_end(); ++iter, ++index) {
+	if (fn(*iter, index)) {
+	  return;
+	}
+      }
+      return;
+    }
+    auto entries = get_view_entries();
+    for (uint32_t index = 0; index < entries.size(); ++index) {
+      if (fn(entries[index], index)) {
+	return;
+      }
+    }
+  }
+
+  // The number of entries in the view, removed or not.
+  uint32_t get_view_size() const {
+    auto p = maybe_get_delta_buffer();
+    if (!p) {
+      return get_size();
+    }
+    uint32_t size = get_size();
+    for (const auto &d : p->get_deltas()) {
+      if (d.op == delta_t::op_t::APPEND) {
+	++size;
+      } else if (d.op == delta_t::op_t::INIT) {
+	size = 0;
+      }
+    }
+    return size;
+  }
+
   void append_multi_block_kv(Transaction &t, const std::string &key,
     const ceph::bufferlist &val, const uint16_t idx);
 
@@ -883,26 +1014,34 @@ struct LogNode
       return std::nullopt;
     }
 
-    auto iter = iter_begin();
-
-    uint32_t index = 0;
     bool remove = false;
     std::string last;
     d_bitmap_t map = get_live_bitmap();
-    while(iter != iter_end()) {
-      auto key = iter->get_key();
+    for_each_view_entry([&](const auto &ent, uint32_t index) {
+      auto key = ent.get_key_view();
       if (s <= key && key <= e) {
 	map.set_bitmap(index);
 	remove = true;
 	last = key;
       }
-      index++;
-      iter++;
-    };
+      return false;
+    });
     if (remove) {
       set_bitmap(map);
     }
     return last;
+  }
+
+  // Mark the entries of the view at these indexes removed.
+  void remove_entries_at(const std::vector<uint32_t> &indexes) {
+    if (indexes.empty()) {
+      return;
+    }
+    d_bitmap_t map = get_live_bitmap();
+    for (auto index : indexes) {
+      map.set_bitmap(index);
+    }
+    set_bitmap(map);
   }
 
   bool is_removable();
@@ -932,17 +1071,12 @@ struct LogNode
   template <typename F>
   void for_each_live_entry(F&& fn) const {
     d_bitmap_t bitmap = get_live_bitmap();
-    uint32_t index = 0;
-    auto iter = iter_begin();
-    while (iter != iter_end()) {
-      if (!bitmap.is_set(index)) {
-	if (fn(*iter, index)) {
-	  return;
-	}
+    for_each_view_entry([&](const auto &ent, uint32_t index) {
+      if (bitmap.is_set(index)) {
+	return false;
       }
-      ++iter;
-      ++index;
-    }
+      return static_cast<bool>(fn(ent, index));
+    });
   }
 
   void list(const std::optional<std::string> &first,
@@ -999,24 +1133,41 @@ struct LogNode
     return (capacity() - get_entry_size(ksize, 0));
   }
 
+  // Invoke fn(first entry of the view) and return its result, or return
+  // empty_ret if the view is empty.
+  template <typename R, typename F>
+  R with_first_view_entry(R empty_ret, F&& fn) const {
+    std::optional<R> ret;
+    for_each_view_entry([&](const auto &ent, uint32_t) {
+      ret = fn(ent);
+      return true;
+    });
+    return ret ? *ret : empty_ret;
+  }
+
   // Only valid on a non-empty node, as with has_multi_block_kv().
   std::string_view get_first_key() const {
-    return iter_begin()->get_key_view();
+    return with_first_view_entry(std::string_view{}, [](const auto &ent) {
+      return ent.get_key_view();
+    });
   }
 
   bool is_first_multi_block(const std::string &key) const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() == 1 && iter->get_key_view() == key);
+    return with_first_view_entry(false, [&key](const auto &ent) {
+      return ent.get_chunk_idx() == 1 && ent.get_key_view() == key;
+    });
   }
 
   bool has_multi_block_kv() const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() >= 1);
+    return with_first_view_entry(false, [](const auto &ent) {
+      return ent.get_chunk_idx() >= 1;
+    });
   }
 
   bool has_multi_block_kv(const std::string &key) const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() >= 1 && iter->get_key_view() == key);
+    return with_first_view_entry(false, [&key](const auto &ent) {
+      return ent.get_chunk_idx() >= 1 && ent.get_key_view() == key;
+    });
   }
 
   void update_delta() {

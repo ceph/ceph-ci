@@ -149,7 +149,7 @@ LogManager::omap_set_keys(
     }
     for (auto &[key, val] : kvs) {
       const bool ends_with_ow_key = is_log_key(key) &&
-	cur->get_size() + cur->get_reserved_size() > 0 && cur->can_ow();
+	cur->get_view_size() > 0 && cur->can_ow();
       const bool multi_block =
 	cur->get_max_val_length(key.size()) < val.length();
       const bool can_reuse_ow_slot = ends_with_ow_key && !multi_block &&
@@ -680,7 +680,7 @@ LogManager::remove_kv_set(
 
   // Iterative rather than recursive: the chain can hold a hundred nodes or
   // more, and there is nothing to do on the way back up.
-  std::vector<std::string_view> found;
+  std::vector<uint32_t> found;
   while (dst != L_ADDR_NULL && !keys.empty()) {
     auto extent = co_await log_load_extent<LogNode>(
       t, dst, BEGIN_KEY, END_KEY);
@@ -702,26 +702,20 @@ LogManager::remove_kv_set(
     }
 
     // One pass over the node answers the lookup for every key still pending.
-    // found holds views into the node's buffer, which extent keeps alive;
-    // removing an entry only flips bits in the deletion bitmap, so they stay
-    // valid while we act on them below.
+    // Non-log keys are never duplicated across the chain, so the entry found
+    // here is the only one - which is why take() can strike the key off.
     found.clear();
     extent->for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
-      auto key = ent.get_key_view();
-      if (keys.take(key)) {
-	found.push_back(key);
+      if (keys.take(ent.get_key_view())) {
+	found.push_back(index);
       }
       return keys.empty();
     });
     LogNodeRef p = extent;
     if (!found.empty()) {
+      // A mutable copy shares the view of extent, so the indexes stay valid.
       auto mut = tm.get_mutable_extent(t, extent)->template cast<LogNode>();
-      for (const auto &key : found) {
-	// Non-log keys are never duplicated across the chain, so the entry
-	// removed here is the only one - which is why take() above could
-	// strike the key off before we got here.
-	mut->remove_entry(key);
-      }
+      mut->remove_entries_at(found);
       DEBUGT("removed {} keys from {}, {} remaining",
 	t, found.size(), *mut, keys.size());
       p = mut;

@@ -105,18 +105,7 @@ void LogNode::append_remove(ceph::bufferlist bl) {
 }
 
 bool LogNode::is_removable() {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    auto ret = p->get_latest_d_bitmap();
-    if (ret) {
-      d_bitmap_t bitmap;
-      auto biter = (*ret).cbegin();
-      decode(bitmap, biter);
-      return bitmap.is_all_set(get_size() + get_reserved_size());
-    }
-  }
-  auto bitmap = get_d_bitmap();
-  return bitmap.is_all_set(get_size());
+  return get_live_bitmap().is_all_set(get_view_size());
 }
 
 void LogNode::set_cur_bitmap(uint32_t begin, uint32_t end) {
@@ -136,8 +125,11 @@ void LogNode::set_bitmap(d_bitmap_t map) {
 d_bitmap_t LogNode::get_live_bitmap() const {
   d_bitmap_t bitmap = get_d_bitmap();
   if (auto p = maybe_get_delta_buffer()) {
-    if (auto ret = p->get_latest_d_bitmap()) {
-      auto it = (*ret).cbegin();
+    if (auto d = p->get_latest_bitmap_delta()) {
+      if (d->op == delta_t::op_t::INIT) {
+	return d_bitmap_t();
+      }
+      auto it = d->val.cbegin();
       decode(bitmap, it);
     }
   }
@@ -203,40 +195,40 @@ LogNode::get_value_ret LogNode::get_value(const std::string &key, copy_t c)
 
 bool LogNode::remove_entry(std::string_view key)
 {
-  auto iter = iter_begin();
-  uint32_t index = 0;
-  bool removed = false;
-  while(iter != iter_end()) {
-    if (iter->get_key_view() == key) {
-      set_cur_bitmap(index, index);
-      // Duplicate keys may exist if the old entry was removed.
-      removed = true;
+  std::vector<uint32_t> indexes;
+  for_each_view_entry([&](const auto &ent, uint32_t index) {
+    // Duplicate keys may exist if the old entry was removed.
+    if (ent.get_key_view() == key) {
+      indexes.push_back(index);
     }
-    index++;
-    iter++;
-  };
-  return removed;
+    return false;
+  });
+  // key may point into this node's delta_buffer, so change the node only
+  // after the scan
+  remove_entries_at(indexes);
+  return !indexes.empty();
 }
 
 void LogNode::remove_last_entry()
 {
-  // appends journaled in this transaction are counted in reserved_size,
-  // not in get_size(), until the delta is applied
-  const uint32_t size = get_size() + get_reserved_size();
+  // the view counts the appends journaled in this transaction
+  const uint32_t size = get_view_size();
   assert(size > 0);
   set_cur_bitmap(size - 1, size - 1);
 }
 
 bool LogNode::log_less_than(std::string_view str) const
 {
-  if (get_size() == 0) {
+  if (get_view_size() == 0) {
     return false;
   }
   // the live log keys of a node are in order, so a live last key is enough
   d_bitmap_t bitmap = get_live_bitmap();
-  std::string_view last_key = iter_rbegin()->get_key_view();
-  if (!bitmap.is_set(get_size() - 1) && is_log_key(last_key)) {
-    return last_key < str;
+  if (!has_pending_entries()) {
+    std::string_view last_key = iter_rbegin()->get_key_view();
+    if (!bitmap.is_set(get_size() - 1) && is_log_key(last_key)) {
+      return last_key < str;
+    }
   }
   bool all_less = false;
   for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
@@ -267,19 +259,17 @@ bool LogNode::log_has_larger_than(std::string_view str) const
 
 bool LogNode::can_ow()
 {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    auto ret = p->get_latest_write_delta();
-    if (ret && (*ret).key == get_ow_key()) {
-      return true;
-    } else if (ret && (*ret).key != get_ow_key()) {
-      return false;
-    }
+  // The newest entry of the view must be a live _fastinfo: overwriting a
+  // removed one would leave the new entry removed.
+  const uint32_t size = get_view_size();
+  if (size == 0 || get_live_bitmap().is_set(size - 1)) {
+    return false;
   }
-  if (is_ow_key(get_last_key())) {
-    return true;
+  if (!has_pending_entries()) {
+    return is_ow_key(get_last_key());
   }
-  return false;
+  auto entries = get_view_entries();
+  return is_ow_key(std::string(entries.back().get_key_view()));
 }
 
 int LogKVNodeLayout::_ow_gap_from_last_entry(const size_t key, const size_t val)
@@ -319,29 +309,23 @@ bool LogNode::expect_overflow(const std::string &key,
 }
 
 int LogNode::ow_gap_from_last_entry(const size_t key, const size_t val) {
-  int gap = 0;
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    auto ret = p->get_latest_write_delta();
-    if (ret && (*ret).key == get_ow_key()) {
-      auto old_size = get_entry_size((*ret).key.size(), (*ret).val.length());
-      auto new_size = get_entry_size(key, val);
-      if (new_size > old_size) {
-        gap = new_size - old_size;
-      }
-    } else {
-      gap = _ow_gap_from_last_entry(key, val);
-    }
-  } else {
-    gap = _ow_gap_from_last_entry(key, val);
+  if (!has_pending_entries()) {
+    return _ow_gap_from_last_entry(key, val);
   }
-  return gap;
+  // the entry to overwrite is the newest entry of the view
+  auto entries = get_view_entries();
+  assert(!entries.empty());
+  const auto &last = entries.back();
+  assert(is_ow_key(std::string(last.get_key_view())));
+  return static_cast<int>(get_entry_size(key, val)) -
+    static_cast<int>(get_entry_size(last.get_key_view().size(),
+                                    last.get_val_length()));
 }
 
 LogNode::range_t LogNode::has_between(const std::optional<std::string>& start,
   const std::optional<std::string>& end) {
   assert(start);
-  if (get_size() == 0) {
+  if (get_view_size() == 0) {
     return range_t::NO_BETWEEN;
   }
   std::string_view s(*start);
@@ -352,15 +336,15 @@ LogNode::range_t LogNode::has_between(const std::optional<std::string>& start,
   // The newest entry is the one the loop below reaches last, so test it up
   // front: trimming the most recent keys is the common case and this answers
   // it without a scan.
-  if (in_range(get_last_key())) {
+  if (!has_pending_entries() && in_range(get_last_key())) {
     return range_t::HAS_BETWEEN;
   }
-  for (auto iter = iter_begin(); iter != iter_end(); ++iter) {
-    if (in_range(iter->get_key())) {
-      return range_t::HAS_BETWEEN;
-    }
-  }
-  return range_t::NO_BETWEEN;
+  bool found = false;
+  for_each_view_entry([&](const auto &ent, uint32_t) {
+    found = in_range(ent.get_key_view());
+    return found;
+  });
+  return found ? range_t::HAS_BETWEEN : range_t::NO_BETWEEN;
 }
 
 }
