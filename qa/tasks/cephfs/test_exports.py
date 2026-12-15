@@ -641,45 +641,18 @@ done
         for s in self._get_subtrees(status=self.status, rank="all", path="/tree/small"):
             self.assertFalse(s['distributed_ephemeral_pin'])
 
-    def _wait_dist_tree_ranks(self, path, ranks, timeout=150):
-        """
-        Wait until every dirfrag of @path is on one of @ranks, and the
-        distribution has settled.  Returns the auth rank of each dirfrag.
-        """
-        try:
-            with safe_while(sleep=5, tries=timeout//5) as proceed:
-                while proceed():
-                    auth = self._wait_dist_tree(path, 1, timeout=timeout)
-                    log.info(f"{path}: dirfrags on {sorted(set(auth.values()))}, want {sorted(ranks)}")
-                    if set(auth.values()) <= set(ranks):
-                        return auth
-        except MaxWhileTries as e:
-            raise RuntimeError(f"{path} did not move to ranks {sorted(ranks)}") from e
-
     def test_ephemeral_pin_dist_tree_bal_mask(self):
         """
-        That ceph.dir.bal.mask on the directory of a ceph.dir.pin.fragtree
-        policy limits the ranks the fragments are distributed over, and
-        that changing the mask moves them.
+        That a ceph.dir.bal.mask on the directory of a ceph.dir.pin.fragtree
+        policy does not limit the ranks the fragments are distributed over:
+        the policy wins on its own directory, as any pin does.
         """
 
         self.mount_a.run_shell_payload("mkdir -p tree")
         self.mount_a.setfattr("tree", "ceph.dir.bal.mask", "1,2")
         self._setup_big_dir(tree="tree")
-        auth = self._wait_dist_tree_ranks("/tree/a/big", {1, 2})
-        # both ranks of the mask get a share
-        self.assertEqual(set(auth.values()), {1, 2})
-
-        self.mount_a.setfattr("tree", "ceph.dir.bal.mask", "2")
-        self._wait_dist_tree_ranks("/tree/a/big", {2})
-
-        # a mask with no rank below max_mds leaves nothing to deal out to
-        self.mount_a.setfattr("tree", "ceph.dir.bal.mask", "5")
-        self._wait_no_dist_tree("/tree/a/big")
-
-        # without the mask they spread over all the ranks again
-        self.mount_a.setfattr("tree", "ceph.dir.bal.mask", "-1")
-        self._wait_dist_tree("/tree/a/big", 3)
+        auth = self._wait_dist_stable("/tree/a/big", 3)
+        self.assertEqual(set(auth.values()), {0, 1, 2})
 
     def test_ephemeral_pin_dist_tree_bal_mask_below(self):
         """
@@ -697,21 +670,39 @@ done
             lambda: set(self._dirfrag_auth("/tree/a/big").values()) == {0},
             timeout=150)
 
+    def test_ephemeral_pin_dist_tree_bal_mask_below_small(self):
+        """
+        That a ceph.dir.bal.mask between a ceph.dir.pin.fragtree policy and
+        a fragmented directory that is too small for the policy hides the
+        policy here too: changing the mask leaves the fragments where they
+        are instead of gathering them to the auth of the directory.
+        """
+
+        self._setup_big_dir(tree="tree")
+        self.mount_a.setfattr("tree/a", "ceph.dir.bal.mask", "0,1,2")
+        before = self._wait_dist_stable("/tree/a/big", 3)
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        # the same ranks: only the mask is requeued
+        self.mount_a.setfattr("tree/a", "ceph.dir.bal.mask", "2,1,0")
+        for _ in range(6):
+            time.sleep(5)
+            auth = self._dirfrag_auth("/tree/a/big")
+            log.info(f"/tree/a/big: {self._dist_map(auth)}")
+            self.assertEqual(auth, before)
+
     def test_ephemeral_pin_dist_tree_fs_bal_rank_mask(self):
         """
-        That the file system's bal_rank_mask limits the ranks a
-        ceph.dir.pin.fragtree policy with no ceph.dir.bal.mask distributes
-        the fragments over.
+        That the file system's bal_rank_mask, which is for the balancer,
+        does not limit the ranks a ceph.dir.pin.fragtree policy distributes
+        the fragments over, as it does not limit a distributed ephemeral
+        pin.
         """
 
+        # no cleanup: tearDown removes the file system
         self.fs.set_bal_rank_mask("0x6")
-        self.addCleanup(self.fs.set_bal_rank_mask, "-1")
         self._setup_big_dir(tree="tree")
-        auth = self._wait_dist_tree_ranks("/tree/a/big", {1, 2})
-        self.assertEqual(set(auth.values()), {1, 2})
-
-        self.fs.set_bal_rank_mask("-1")
-        self._wait_dist_tree("/tree/a/big", 3)
+        auth = self._wait_dist_stable("/tree/a/big", 3)
+        self.assertEqual(set(auth.values()), {0, 1, 2})
 
     def _assert_one_rank(self, path, secs=30):
         """
