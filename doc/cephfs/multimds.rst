@@ -237,12 +237,13 @@ its rank when its directory splits further, but most fragments move when
 ephemeral pin takes precedence, following the rule of the closest parent
 described below. Set the attribute to 0 or remove it to clear the policy.
 
-The policy keeps to ``ceph.dir.bal.mask`` (see :ref:`bal-rank-mask`): a mask
-on the directory of the policy or above it limits the ranks the fragments are
-distributed over to the ranks of the mask, and with no such mask the file
-system's ``bal_rank_mask`` does. A mask on a directory below the policy takes
-precedence for that directory and everything below it, as it does over any
-pin above it.
+Like the other pins, the policy uses every rank below ``max_mds``: neither
+the file system's ``bal_rank_mask`` nor a ``ceph.dir.bal.mask`` on the
+directory of the policy or above it limits it (see
+:ref:`ceph.dir.bal.mask <bal-rank-mask>`). A ``ceph.dir.bal.mask`` on a
+directory below the policy takes precedence for that directory and
+everything below it, as it does over any pin above it: the fragments there
+are left to the balancer.
 
 Each fragment placed on a rank other than its parent's is a subtree of its
 own. To avoid many small subtrees,
