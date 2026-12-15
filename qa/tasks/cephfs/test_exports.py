@@ -965,6 +965,36 @@ setfattr -n ceph.dir.pin.fragtree -v 1 tree
         except MaxWhileTries as e:
             raise RuntimeError("distribution not restored after failover") from e
 
+    def test_ephemeral_pin_dist_tree_failover_min_entries(self):
+        """
+        That a rank that fails and comes back learns again from the auth
+        of a directory that it is large enough for its
+        ceph.dir.pin.fragtree policy, when
+        mds_export_ephemeral_fragtree_min_entries is set: the decision
+        is not journaled, and the rejoin does not carry it.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 500)
+        self._setup_big_dir(tree="tree")
+        before = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        ino = self.mount_a.path_to_ino("tree/a/big")
+        auth = self._dirfrag_auth("/tree/a")
+        self.assertEqual(set(auth.values()), {0})
+        self.assertIn(1, set(dict(before).values()))
+        self.fs.rank_fail(rank=1)
+        self.status = self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload("ls -l tree/a/big > /dev/null")
+
+        def large():
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=1,
+                                      status=self.status)
+            log.info(f"rank 1: {inode['states']}")
+            return 'disttreelarge' in inode['states']
+        self.wait_until_true(large, timeout=60)
+        after = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        log.info(f"before={before}\nafter={after}")
+        self.assertEqual(after, before)
+
     def test_ephemeral_pin_dist_tree_shrink_mds(self):
         """
         That shrinking max_mds moves the distributed dirfrags off the
@@ -1005,6 +1035,28 @@ for ((i = 1000; i < 2000; i++)); do
 done
 """)
         self._wait_dist_tree("/tree/a/big", 3)
+
+    def test_ephemeral_pin_dist_tree_min_entries_lowered(self):
+        """
+        That lowering mds_export_ephemeral_fragtree_min_entries below
+        the size of a fragmented directory distributes it, with no further
+        change to the directory, and raising it again gathers it back.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._setup_big_dir(tree="tree", count=1000)
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        self.wait_until_true(
+            lambda: len(self._dirfrag_auth("/tree/a/big")) > 1, timeout=60)
+        time.sleep(10)
+        self.assertEqual(set(self._dirfrag_auth("/tree/a/big").values()), prank)
+        self.config_set('mds', 'mds_export_ephemeral_fragtree_min_entries', 500)
+        self._wait_dist_tree("/tree/a/big", 3)
+        self.config_set('mds', 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._wait_no_dist_tree("/tree/a/big")
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth("/tree/a/big").values()) == prank,
+            timeout=150)
 
     def test_ephemeral_pin_dist_tree_min_entries_importer(self):
         """
