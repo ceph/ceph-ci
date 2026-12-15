@@ -540,17 +540,17 @@ distributes the unpinned subtrees of the root ``/`` directory from ``0`` to ``5`
 The ``/usr/share/images`` directory will be pinned to rank 1, while the ``/usr/share/images/jpg``
 directory may be dynamically split into rank 2 and 3.
 
-A ``ceph.dir.pin.fragtree`` policy (see :ref:`cephfs-ephemeral-pinning`) keeps
-to the ``ceph.dir.bal.mask`` of its directory or of the closest parent that has
-one. For example:
+The same holds for a ``ceph.dir.pin.fragtree`` policy (see
+:ref:`cephfs-ephemeral-pinning`). For example:
 
 ::
 
-    setfattr -n ceph.dir.bal.mask -v 1,2 /scratch
     setfattr -n ceph.dir.pin.fragtree -v 1 /scratch
+    setfattr -n ceph.dir.bal.mask -v 2,3 /scratch/build
 
 The fragments of the large directories below ``/scratch`` are distributed
-over ranks 1 and 2 only.
+over all the ranks, except below ``/scratch/build``, which may be balanced
+over ranks 2 and 3.
 
 While ``ceph.dir.bal.mask`` functions similarly to ``ceph.dir.pin`` when it has only one MDS rank,
 its distinct advantage lies in its flexibility.
