@@ -5715,7 +5715,8 @@ void CInode::queue_export_pin(mds_rank_t export_pin)
       // clear aux subtrees, or take a fragment that a tree policy no
       // longer distributes back to the subtree of its parent?
       queue = dir->state_test(CDir::STATE_AUXSUBTREE) ||
-	      (dir->is_subtree_root() && is_dist_tree_gathered());
+	      (dir->is_subtree_root() && is_dist_tree_gathered() &&
+	       is_dist_tree_placed(dir));
     }
 
     if (queue)
@@ -6044,6 +6045,19 @@ bool CInode::is_dist_tree_gathered() const
       return false;
     in = pdn->get_dir()->get_inode();
   }
+}
+
+bool CInode::is_dist_tree_placed(const CDir *dir) const
+{
+  /* The policy makes the fragments it puts on a rank aux subtrees there,
+   * and they land on the rank dist_tree_rank() maps them to.  The bit is
+   * not journaled and is set only at the next tick after an import, so
+   * the rank is checked as well.  A fragment the balancer exported is
+   * neither, and is left where the balancer put it.
+   */
+  return dir->state_test(CDir::STATE_AUXSUBTREE) ||
+	 mdcache->dist_tree_rank(ino(), dir->get_frag()) ==
+	   mdcache->mds->get_nodeid();
 }
 
 void CInode::set_export_pin(mds_rank_t rank)

@@ -302,6 +302,9 @@ void MDBalancer::handle_export_pins(void)
 	    remove = false;
 	}
       } else if (target == MDS_RANK_NONE) {
+	// before the aux bit is cleared below
+	const bool placed = dir->is_subtree_root() &&
+			    in->is_dist_tree_placed(dir);
 	if (dir->state_test(CDir::STATE_AUXSUBTREE)) {
 	  if (dir->is_frozen() || dir->is_freezing()) {
 	    // try again later
@@ -318,7 +321,8 @@ void MDBalancer::handle_export_pins(void)
 	   * mds_export_ephemeral_fragtree_min_entries: its
 	   * fragments go back to the subtree of its parent, on the auth of
 	   * the inode.  Nothing else would move them, as there is no export
-	   * pin.  An empty one is sent back by the importer anyway.
+	   * pin.  An empty one is sent back by the importer anyway.  A
+	   * fragment the balancer moved is not the policy's to take back.
 	   */
 	  auto auth = in->authority();
 	  if (auth.second != CDIR_AUTH_UNKNOWN ||
@@ -328,7 +332,7 @@ void MDBalancer::handle_export_pins(void)
 	  }
 	  if (auth.first == mds->get_nodeid()) {
 	    mds->mdcache->try_subtree_merge(dir);
-	  } else if (dir->get_num_head_items() > 0) {
+	  } else if (placed && dir->get_num_head_items() > 0) {
 	    dout(10) << " gather tree-distributed " << *dir << " to mds."
 		     << auth.first << dendl;
 	    mds->mdcache->migrator->export_dir(dir, auth.first);

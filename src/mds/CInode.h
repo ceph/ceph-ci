@@ -1084,6 +1084,9 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   // not distribute it (it is too small): its fragments belong in the
   // subtree of its parent
   bool is_dist_tree_gathered() const;
+  // whether a dirfrag of it, a subtree root here, was put on this rank by
+  // a ceph.dir.pin.fragtree policy, not moved here by the balancer
+  bool is_dist_tree_placed(const CDir *dir) const;
   // on the auth, whether the replicas have not been sent the current
   // decision on the size yet
   bool is_dist_tree_unshared() const;
