@@ -2438,6 +2438,35 @@ class TestSubvolumeGroups(TestVolumesHelper):
         if len(subvolumegroupls) > 0:
             raise RuntimeError("Expected the 'fs subvolumegroup ls' command to output an empty list")
 
+    def test_subvolumegroup_pin_fragtree(self):
+        """
+        That "fs subvolumegroup pin ... fragtree" sets ceph.dir.pin.fragtree
+        on the group directory, and that the subvolumes created in the group
+        do not get the policy set on themselves.
+        """
+        group = "pinme"
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+        self._fs_cmd("subvolumegroup", "pin", self.volname, group, "fragtree", "True")
+        path = self._get_subvolume_group_path(self.volname, group)
+        xattr = "ceph.dir.pin.fragtree"
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "1")
+
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--group_name", group)
+        subpath = self._get_subvolume_path(self.volname, subvolume, group_name=group)
+        subpath = os.path.dirname(subpath) # get subvolume path
+        self.assertEqual(self.mount_a.getfattr(subpath, xattr), "0")
+
+        self._fs_cmd("subvolumegroup", "pin", self.volname, group, "fragtree", "0")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "0")
+
+        # remove subvolume and group
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, group)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
     def test_subvolumegroup_pin_distributed(self):
         self.fs.set_max_mds(2)
         status = self.fs.wait_for_daemons()
@@ -4340,6 +4369,35 @@ class TestSubvolumes(TestVolumesHelper):
             self._fs_cmd("subvolume", "deauthorize", self.volname, subvolumes[i], auth_id, "--group_name", group)
             self._fs_cmd("subvolume", "rm", self.volname, subvolumes[i], "--group_name", group)
         self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_subvolume_pin_fragtree(self):
+        """
+        That "fs subvolume pin ... fragtree" sets ceph.dir.pin.fragtree on
+        the subvolume and rejects a value that is not a boolean.
+        """
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        path = self._get_subvolume_path(self.volname, subvolume)
+        path = os.path.dirname(path) # get subvolume path
+        xattr = "ceph.dir.pin.fragtree"
+
+        self._fs_cmd("subvolume", "pin", self.volname, subvolume, "fragtree", "1")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "1")
+        self._fs_cmd("subvolume", "pin", self.volname, subvolume, "fragtree", "false")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "0")
+        try:
+            self._fs_cmd("subvolume", "pin", self.volname, subvolume, "fragtree", "foo")
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.EINVAL)
+        else:
+            self.fail("expected the fragtree pin with value 'foo' to fail")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "0")
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
 
     def test_subvolume_pin_random(self):
         self.fs.set_max_mds(2)
