@@ -768,17 +768,21 @@ setfattr -n ceph.dir.pin.distributed -v 1 tree/a
         self._setup_big_dir(tree="tree")
         before = self._wait_dist_stable("/tree/a/big", 3)
         # The 1000 files of _setup_big_dir() are about 16 in each of the
-        # 64 dirfrags of the distribution.  Lower the split size, so that
-        # the 1000 files added below, 31 per dirfrag in all, split them
-        # again; creates in a distributed directory are slow with some
-        # clients, so add no more files than that.
-        self.config_set('mds', 'mds_bal_split_size', 20)
+        # 64 dirfrags of the distribution.  Lower the split size below
+        # that: a dirfrag splits the next time it is accessed.  Access
+        # them with a few creates and a listing of the directory from a
+        # fresh mount; creates in a distributed directory are slow with
+        # some clients, so do not rely on many of them.
+        self.config_set('mds', 'mds_bal_split_size', 10)
         self.mount_a.run_shell_payload("""
 set -e
-for ((i = 1000; i < 2000; i++)); do
+for ((i = 1000; i < 1100; i++)); do
     touch "tree/a/big/f$i"
 done
 """)
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell_payload("ls -l tree/a/big > /dev/null")
         after = self._wait_dist_stable("/tree/a/big", 3)
         log.info(f"before: {self._dist_map(before)}")
         log.info(f"after: {self._dist_map(after)}")
