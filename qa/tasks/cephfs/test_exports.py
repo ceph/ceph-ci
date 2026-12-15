@@ -1488,7 +1488,11 @@ done
         forwards = sum(after[r][1] - before[r][1] for r in after)
         log.info(f"{requests} requests, {forwards} forwarded: {before} -> {after}")
         self.assertGreater(requests, nfiles)
-        self.assertLess(forwards, requests // 20)
+        # Each pass is a new client: it learns the rank of a fragment from
+        # the first reply for it, and its first lookup there goes to the
+        # auth of the directory and is forwarded once.  Without the routing
+        # to the fragment auth about two thirds of the lookups would be.
+        self.assertLess(forwards, requests // 4)
         auth = ranks()
         log.info(f"{path}: {auth}")
         self.assertFalse(any(rep for _, rep in auth.values()))
