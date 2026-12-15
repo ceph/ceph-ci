@@ -2595,8 +2595,8 @@ done
             self._fs_cmd("subvolume", "rm", self.volname, subvolume, group)
             self._fs_cmd("subvolumegroup", "rm", self.volname, group)
 
-        # verify trash dir is clean
-        self._wait_for_trash_empty()
+        # verify trash dir is clean: the purge unlinks 2000 files
+        self._wait_for_trash_empty(timeout=300)
 
     def test_subvolumegroup_pin_distributed(self):
         self.fs.set_max_mds(2)
