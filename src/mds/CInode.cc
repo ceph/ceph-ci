@@ -6024,7 +6024,10 @@ bool CInode::is_dist_tree_gathered() const
       !mdcache->get_export_ephemeral_distributed_config())
     return false;
   /* The same walk as get_export_pin(): an export pin or a distributed
-   * ephemeral pin on the way up decides instead of the tree policy.
+   * ephemeral pin on the way up decides instead of the tree policy, and a
+   * ceph.dir.bal.mask below the policy hides it.  A mask on the directory
+   * of the policy does not: the policy wins there, as any pin does over
+   * the mask on its own directory.
    */
   for (const CInode *in = this; ; ) {
     if (in->is_system())
@@ -6037,6 +6040,8 @@ bool CInode::is_dist_tree_gathered() const
       return false;
     if (in->get_inode()->get_ephemeral_dist_tree_pin())
       return true;
+    if (in->has_bal_rank_mask())
+      return false;
     in = pdn->get_dir()->get_inode();
   }
 }
