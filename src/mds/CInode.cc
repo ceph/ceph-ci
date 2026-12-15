@@ -3510,6 +3510,10 @@ void CInode::choose_lock_state(SimpleLock *lock, int allissued)
   if (is_auth()) {
     if (lock->is_xlocked()) {
       // do nothing here
+    } else if (lock->get_state() == LOCK_PRE_SCAN) {
+      // rejoin is gathering again and the file was picked for size recovery
+      // in an earlier round.  it's auth pinned for that, so leave it to
+      // MDCache::identify_files_to_recover().
     } else if (lock->get_state() != LOCK_MIX) {
       if (issued & (CEPH_CAP_GEXCL | CEPH_CAP_GBUFFER))
 	lock->set_state(LOCK_EXCL);

@@ -6695,13 +6695,20 @@ void MDCache::identify_files_to_recover()
       }
     }
 
-    if (recover) {
-      if (in->filelock.is_stable()) {
-	in->auth_pin(&in->filelock);
-      } else {
-	ceph_assert(in->filelock.get_state() == LOCK_XLOCKSNAP);
+    // if another rank failed during rejoin, we're gathering again and may
+    // have picked this file in an earlier round.  it's in PRE_SCAN and auth
+    // pinned then, so don't pin it again, it just needs to go back on the
+    // queue (even if the missing cap has turned up since).
+    const bool prescan = in->filelock.get_state() == LOCK_PRE_SCAN;
+    if (recover || prescan) {
+      if (!prescan) {
+	if (in->filelock.is_stable()) {
+	  in->auth_pin(&in->filelock);
+	} else {
+	  ceph_assert(in->filelock.get_state() == LOCK_XLOCKSNAP);
+	}
+	in->filelock.set_state(LOCK_PRE_SCAN);
       }
-      in->filelock.set_state(LOCK_PRE_SCAN);
       rejoin_recover_q.push_back(in);
     } else {
       rejoin_check_q.push_back(in);
