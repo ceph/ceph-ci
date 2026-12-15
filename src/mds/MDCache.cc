@@ -1581,6 +1581,21 @@ void MDCache::project_subtree_rename(CInode *diri, CDir *olddir, CDir *newdir)
   projected_subtree_renames[diri].push_back(pair<CDir*,CDir*>(olddir, newdir));
 }
 
+// whether @in or a directory above it carries a ceph.dir.pin.fragtree
+// policy
+static bool has_dist_tree_policy_above(const CInode *in)
+{
+  while (in) {
+    if (in->get_inode()->get_ephemeral_dist_tree_pin())
+      return true;
+    const CDentry *pdn = in->get_parent_dn();
+    if (!pdn)
+      break;
+    in = pdn->get_dir()->get_inode();
+  }
+  return false;
+}
+
 void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
 {
   dout(10) << "adjust_subtree_after_rename " << *diri << " from " << *olddir << dendl;
@@ -1664,13 +1679,18 @@ void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
       mds->balancer->adjust_pop_for_rename(newdir, dir, true);
   }
 
-  /* A ceph.dir.pin.fragtree policy above a fragmented directory decides
-   * where its dirfrags go (see CInode::get_export_pin()).  A rename to another parent can bring the
-   * fragmented directories of the renamed tree under a policy or take
-   * them out of one, which nothing else would look at until they split
-   * or merge again: requeue them, as setting or clearing the policy does.
+  /* A ceph.dir.pin.fragtree policy above a fragmented directory
+   * decides where its dirfrags go (see CInode::get_export_pin()).  A
+   * rename to another parent can bring the fragmented directories of the
+   * renamed tree under a policy or take them out of one, which nothing
+   * else would look at until they split or merge again: requeue them, as
+   * setting or clearing the policy does.  A policy inside the renamed
+   * tree moves with it, so only the two parents matter, and without a
+   * policy above either of them nothing changes.
    */
-  if (olddir != newdir && diri->is_dir()) {
+  if (olddir != newdir && diri->is_dir() &&
+      (has_dist_tree_policy_above(olddir->get_inode()) ||
+       has_dist_tree_policy_above(newdir->get_inode()))) {
     if (fragmented_dirs.count(diri))
       diri->maybe_export_pin(true);
     diri->maybe_export_pin_fragmented_descendants();

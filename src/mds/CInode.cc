@@ -6088,6 +6088,11 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
    * only for the tree policy that would distribute its own fragments.
    */
   bool tree_only = false;
+  /* A ceph.dir.bal.mask was passed on the way up, while looking for the
+   * policy of a random pin below it: a tree policy above the mask is
+   * hidden by it.
+   */
+  bool masked = false;
   const bool dist_config = mdcache->get_export_ephemeral_distributed_config();
   while (true) {
     if (in->is_system())
@@ -6118,8 +6123,8 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
       if (in != this)
 	fragged_fg = dir->get_frag();
     }
-    if (fragged && in->get_inode()->get_ephemeral_dist_tree_pin() &&
-	dist_config) {
+    if (fragged && !masked &&
+	in->get_inode()->get_ephemeral_dist_tree_pin() && dist_config) {
       if (fragged == this)
 	return MDS_RANK_EPHEMERAL_DIST;
       return mdcache->dist_tree_rank(fragged->ino(), fragged_fg);
@@ -6147,8 +6152,10 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
     /* The nearest policy up the tree wins: a ceph.dir.bal.mask hides the
      * export pins of the directories above it. A pin on the directory
      * that carries the mask was returned above and wins over the mask. */
-    if (r_target == MDS_RANK_NONE && in->has_bal_rank_mask()) {
-      break;
+    if (in->has_bal_rank_mask()) {
+      if (r_target == MDS_RANK_NONE)
+	break;
+      masked = true;
     }
 
     if (!inherit && !tree_only) {
