@@ -2373,10 +2373,16 @@ done
         self.fs.rank_asok(['dirfrag', 'split', '/hot', '0/0', '2'], rank=0, status=self.status)
         self.wait_until_true(lambda: len(self._dirfrags(0)) == 4 and len(self._dirfrags(1)) == 4,
                              timeout=60)
-        self.fs.rank_asok(['dirfrag', 'merge', '/hot', '0/0'], rank=0, status=self.status)
         try:
             with safe_while(sleep=2, tries=30) as proceed:
                 while proceed():
+                    # The auth refuses the merge while it is still
+                    # committing the split, which takes until the next
+                    # journal flush: ask again until it merges.
+                    if len(self._dirfrags(0)) > 1:
+                        self.fs.rank_asok(['dirfrag', 'merge', '/hot', '0/0'], rank=0,
+                                          status=self.status)
+                        time.sleep(1)
                     auth = self._dirfrags(0)
                     rep = self._dirfrags(1)
                     log.info(f"rank 0: {[(d['dirfrag'], d['is_rep']) for d in auth]}, "
