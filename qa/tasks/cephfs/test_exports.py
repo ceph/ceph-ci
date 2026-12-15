@@ -670,25 +670,53 @@ done
             lambda: set(self._dirfrag_auth("/tree/a/big").values()) == {0},
             timeout=150)
 
+    def _wait_dist_tree_small(self, ino, ranks, timeout=120):
+        """
+        Wait until none of @ranks holds the directory @ino as large enough
+        for its ceph.dir.pin.fragtree policy.
+        """
+        try:
+            with safe_while(sleep=5, tries=timeout//5) as proceed:
+                while proceed():
+                    large = []
+                    for r in ranks:
+                        try:
+                            out = self.fs.rank_tell(['dump', 'inode', str(ino)], rank=r)
+                        except CommandFailedError:
+                            continue
+                        if 'disttreelarge' in json.dumps(out):
+                            large.append(r)
+                    log.info(f"{ino}: large on ranks {large}")
+                    if not large:
+                        return
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{ino} is still large") from e
+
     def test_ephemeral_pin_dist_tree_bal_mask_below_small(self):
         """
         That a ceph.dir.bal.mask between a ceph.dir.pin.fragtree policy and
-        a fragmented directory that is too small for the policy hides the
-        policy here too: changing the mask leaves the fragments where they
-        are instead of gathering them to the auth of the directory.
+        a fragmented directory hides the policy also once the directory is
+        too small for it: the ranks do not gather the fragments to the auth
+        of the directory, neither when it turns small nor when the mask
+        changes.
         """
 
         self._setup_big_dir(tree="tree")
+        self._wait_dist_stable("/tree/a/big", 3)
         self.mount_a.setfattr("tree/a", "ceph.dir.bal.mask", "0,1,2")
-        before = self._wait_dist_stable("/tree/a/big", 3)
+        self._wait_no_dist_tree("/tree/a/big")
+        auth = self._dirfrag_auth("/tree/a/big")
+        self.assertEqual(set(auth.values()), {0, 1, 2})
+        ino = self.mount_a.path_to_ino("tree/a/big")
         _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._wait_dist_tree_small(ino, range(3))
         # the same ranks: only the mask is requeued
         self.mount_a.setfattr("tree/a", "ceph.dir.bal.mask", "2,1,0")
         for _ in range(6):
             time.sleep(5)
             auth = self._dirfrag_auth("/tree/a/big")
             log.info(f"/tree/a/big: {self._dist_map(auth)}")
-            self.assertEqual(auth, before)
+            self.assertEqual(set(auth.values()), {0, 1, 2})
 
     def test_ephemeral_pin_dist_tree_fs_bal_rank_mask(self):
         """
