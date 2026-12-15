@@ -721,6 +721,16 @@ PGBackend::write_iertr::future<> PGBackend::write(
     return crimson::ct_error::file_too_large::make();
   }
 
+  if (os.oi.truncate_seq == 1 && os.oi.truncate_size == (-1ULL)) {
+    // recorded by a write from before -1 truncates were altered (see
+    // OpsExecuter::do_execute_op()). The object was never truncated, and
+    // with seq 1 left in place every write that extends it would be taken
+    // for an old one below. PrimaryLogPG has no counterpart for this, the
+    // classic osd never records this pair.
+    os.oi.truncate_seq = 0;
+    os.oi.truncate_size = 0;
+  }
+
   if (auto seq = os.oi.truncate_seq;
       seq != 0 && op.extent.truncate_seq < seq) {
     // old write, arrived after trimtrunc
