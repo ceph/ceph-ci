@@ -16,6 +16,7 @@
 #include "osd_operation.h"
 #include "osd/osd_types_fmt.h"
 #include "msg/MessageRef.h"
+#include "crimson/common/config_cacher.h"
 #include "crimson/common/exception.h"
 #include "crimson/common/shared_lru.h"
 #include "crimson/os/futurized_collection.h"
@@ -421,6 +422,7 @@ class ShardServices : public OSDMapService,
   /// guarantee it has finished before *this is destroyed.
   seastar::gate scrub_gate;
   ScrubScheduler scrub_scheduler;
+  crimson::common::ConfigCacher<bool> skip_data_digest{"osd_skip_data_digest"};
 
   std::array<uint64_t,
     static_cast<size_t>(OperationTypeCode::last_op)> pg_op_shard_local{};
@@ -572,8 +574,12 @@ public:
   /// are destroyed, so an in-flight prepare_scrub() cannot resume into a
   /// destroyed ShardServices.
   seastar::future<> stop() {
+    skip_data_digest.stop();
     scrub_timer.cancel();
     return scrub_gate.close();
+  }
+  bool get_skip_data_digest() const noexcept {
+    return *skip_data_digest;
   }
   ~ShardServices() {
     scrub_timer.cancel();
