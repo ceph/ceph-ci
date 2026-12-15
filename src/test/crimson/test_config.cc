@@ -7,6 +7,7 @@
 #include <seastar/core/smp.hh>
 #include "common/ceph_argparse.h"
 #include "common/config_obs.h"
+#include "crimson/common/config_cacher.h"
 #include "crimson/common/config_proxy.h"
 #include "test/crimson/ctest_utils.h"
 
@@ -122,12 +123,67 @@ static seastar::future<> test_parse_argv()
   });
 }
 
+
+struct ShardedBoolCacher {
+  crimson::common::ConfigCacher<bool> cacher;
+  explicit ShardedBoolCacher(std::string opt) : cacher(std::move(opt)) {}
+  bool value() const noexcept { return *cacher; }
+  seastar::future<> stop() {
+    cacher.stop();
+    return seastar::make_ready_future<>();
+  }
+};
+
+static seastar::future<> test_config_cacher()
+{
+  const std::string opt = "osd_skip_data_digest";
+  auto cachers = seastar::make_lw_shared<seastar::sharded<ShardedBoolCacher>>();
+  return crimson::common::sharded_conf().start(EntityName{}, "ceph"sv).then([] {
+    return crimson::common::sharded_conf().invoke_on(0, &Config::start);
+  }).then([cachers, opt] {
+    return cachers->start(opt);
+  }).then([cachers] {
+    return cachers->invoke_on_all([](ShardedBoolCacher& c) {
+      if (c.value() != false) {
+        throw std::runtime_error("unexpected initial ConfigCacher value");
+      }
+    });
+  }).then([opt] {
+    return crimson::common::local_conf().set_val(opt, "true");
+  }).then([cachers] {
+    return cachers->invoke_on_all([](ShardedBoolCacher& c) {
+      if (c.value() != true) {
+        throw std::runtime_error("ConfigCacher did not observe set_val(true)");
+      }
+    });
+  }).then([opt] {
+    return crimson::common::local_conf().rm_val(opt);
+  }).then([cachers] {
+    return cachers->invoke_on_all([](ShardedBoolCacher& c) {
+      if (c.value() != false) {
+        throw std::runtime_error("ConfigCacher did not observe rm_val reset");
+      }
+    });
+  }).then([cachers] {
+    return cachers->stop();
+  }).then([opt] {
+    // Verify removed observers are no longer notified on subsequent updates.
+    return crimson::common::local_conf().set_val(opt, "true");
+  }).finally([cachers] {
+    return cachers->stop();
+  }).finally([] {
+    return crimson::common::sharded_conf().stop();
+  });
+}
+
 int main(int argc, char** argv)
 {
   seastar::app_template app{get_smp_opts_from_ctest()};
   return app.run(argc, argv, [&] {
     return test_config().then([] {
       return test_parse_argv();
+    }).then([] {
+      return test_config_cacher();
     }).then([] {
       std::cout << "All tests succeeded" << std::endl;
     }).handle_exception([] (auto eptr) {
