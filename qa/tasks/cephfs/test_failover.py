@@ -622,7 +622,7 @@ class TestFailover(CephFSTestCase):
 
 
 class TestRejoinLockState(CephFSTestCase):
-    CLIENTS_REQUIRED = 1
+    CLIENTS_REQUIRED = 2
     MDSS_REQUIRED = 4
 
     DEFER = "mds_defer_rejoin_send_for_testing"
@@ -653,21 +653,9 @@ class TestRejoinLockState(CephFSTestCase):
         return {r["rank"]: r["gid"] for r in self.fs.get_ranks()
                 if r["state"] == "up:active"}
 
-    def test_peer_failure_after_rejoin_ack(self):
+    def _setup_dirs(self):
         """
-        Fail a rank while another rank is in rejoin and has already acked
-        the survivors. The survivors should not end up with a stale lock
-        state.
-
-        The inode of d is auth on rank 0, the dirfrag of d is pinned to rank
-        1, and rank 2 has a replica of the inode since d/sub is pinned there.
-
-        Rank 0 is failed. Its replacement acks rank 2 (filelock of d is sync)
-        and then stays in rejoin, since rank 1 is SIGSTOPped and never acks.
-        Now rank 1 is failed. The weak rejoin from the new rank 1 used to make
-        rank 0 flip the filelock of d to mix without rank 2 knowing, and rank
-        2 would then crash in Locker::handle_file_lock() (LOCK_AC_SYNC for a
-        lock that's already sync) the next time rank 0 synced the lock.
+        / stays on rank 0, d is pinned to rank 1 and d/sub to rank 2.
         """
         self.fs.set_max_mds(3)
         self.fs.wait_for_daemons()
@@ -677,22 +665,14 @@ class TestRejoinLockState(CephFSTestCase):
         self.mount_a.setfattr("d", "ceph.dir.pin", "1")
         self.mount_a.setfattr("d/sub", "ceph.dir.pin", "2")
         self._wait_subtrees([("/d", 1), ("/d/sub", 2)], rank="all", path="/d")
-        ino = self.mount_a.path_to_ino("d")
-        for rank in range(3):
-            self.fs.rank_tell(["flush", "journal"], rank=rank)
 
-        # Exporting d leaves its filelock in mix. stat it till the lock is
-        # sync everywhere, nothing touches d after this so it stays sync.
-        def filelock_synced():
-            self.mount_a.run_shell(["stat", "d"])
-            return all(self._filelock_state(ino, r) == "sync" for r in range(3))
-        self.wait_until_true(filelock_synced, timeout=60)
-        self.mount_a.umount_wait()
-        for rank in range(3):
-            self.assertEqual(self._filelock_state(ino, rank), "sync")
-
-        # No way to tell which standby picks up rank 0, so make all of them
-        # hold back the rejoins (and with that the acks to the survivors).
+    def _fail_rank0(self):
+        """
+        Fail rank 0 and make its replacement hold back the rejoins, and with
+        that the acks to the survivors. Returns the standbys that were told
+        to do so.
+        """
+        # No way to tell which standby picks up rank 0, so set it on all.
         standbys = self.fs.get_standby_daemons()
         self.assertTrue(standbys)
         for name in standbys:
@@ -700,6 +680,13 @@ class TestRejoinLockState(CephFSTestCase):
             self.addCleanup(self.config_rm, f"mds.{name}", self.DEFER)
 
         self.fs.rank_fail(rank=0)
+        return standbys
+
+    def _ack_survivors(self, standbys):
+        """
+        Let the new rank 0 ack rank 1 and 2, but keep it in rejoin by stopping
+        rank 1 before that. Returns the names of the rank 0 and 1 daemons.
+        """
         self.fs.wait_for_state("up:rejoin", rank=0, timeout=120)
         auth = self.fs.get_rank(rank=0)["name"]
         self.assertIn(auth, standbys)
@@ -722,12 +709,54 @@ class TestRejoinLockState(CephFSTestCase):
             lambda: self._rejoin_status(auth) ==
             {"rejoin_gather": set(), "rejoin_ack_gather": {1}},
             timeout=60, period=1)
+        return auth, peer
 
-        # Fail rank 1 and continue the daemon right away, it respawns as a
-        # standby. Either this one or the old rank 0 daemon takes rank 1.
+    def _fail_rank1(self, peer):
+        """
+        Fail the stopped rank 1, which makes rank 0 gather rejoins again, and
+        wait for all ranks to be active.
+        """
+        # Continue the daemon right away, it respawns as a standby. Either
+        # this one or the old rank 0 daemon takes rank 1.
         self.fs.rank_fail(rank=1)
         self.fs.mds_signal(peer, signal.SIGCONT)
         self.fs.wait_for_daemons(timeout=180)
+
+    def test_peer_failure_after_rejoin_ack(self):
+        """
+        Fail a rank while another rank is in rejoin and has already acked
+        the survivors. The survivors should not end up with a stale lock
+        state.
+
+        The inode of d is auth on rank 0, the dirfrag of d is pinned to rank
+        1, and rank 2 has a replica of the inode since d/sub is pinned there.
+
+        Rank 0 is failed. Its replacement acks rank 2 (filelock of d is sync)
+        and then stays in rejoin, since rank 1 is SIGSTOPped and never acks.
+        Now rank 1 is failed. The weak rejoin from the new rank 1 used to make
+        rank 0 flip the filelock of d to mix without rank 2 knowing, and rank
+        2 would then crash in Locker::handle_file_lock() (LOCK_AC_SYNC for a
+        lock that's already sync) the next time rank 0 synced the lock.
+        """
+        self.mount_b.umount_wait()
+        self._setup_dirs()
+        ino = self.mount_a.path_to_ino("d")
+        for rank in range(3):
+            self.fs.rank_tell(["flush", "journal"], rank=rank)
+
+        # Exporting d leaves its filelock in mix. stat it till the lock is
+        # sync everywhere, nothing touches d after this so it stays sync.
+        def filelock_synced():
+            self.mount_a.run_shell(["stat", "d"])
+            return all(self._filelock_state(ino, r) == "sync" for r in range(3))
+        self.wait_until_true(filelock_synced, timeout=60)
+        self.mount_a.umount_wait()
+        for rank in range(3):
+            self.assertEqual(self._filelock_state(ino, rank), "sync")
+
+        standbys = self._fail_rank0()
+        _, peer = self._ack_survivors(standbys)
+        self._fail_rank1(peer)
 
         for rank in (0, 2):
             log.info("rank %d: filelock of %#x is %s", rank, ino,
@@ -756,6 +785,86 @@ class TestRejoinLockState(CephFSTestCase):
         for rank in (0, 2):
             self.assertEqual(self._filelock_state(ino, rank), "sync")
         self.fs.kill_op(reqid, rank=0)
+
+    def test_file_recovery_after_rejoin_ack(self):
+        """
+        Same as above, but with a file that needs its size recovered.
+
+        f is on rank 0 and rank 2 has a replica of it through a hard link in
+        d/sub. The client writing to f dies along with rank 0, so the new rank
+        0 finds a client range without a cap and puts the filelock of f in
+        PRE_SCAN. That happens before it acks rank 2, so the lock has to stay
+        like that when rank 1 fails and rank 0 gathers rejoins again.
+        MDCache::identify_files_to_recover() then comes across f a second
+        time. It should neither assert on the lock state nor pin f again.
+        """
+        content = "content"
+
+        self._setup_dirs()
+        # Link f before mount_b gets to it. f has to be ours for that when
+        # fs.protected_hardlinks is set.
+        self.mount_a.run_shell(["touch", "f"])
+        self.mount_a.run_shell(["ln", "f", "d/sub/link"])
+        ino = self.mount_a.path_to_ino("f")
+
+        writer_id = self.mount_b.get_global_id()
+        writer = self.mount_b.open_background("f", content=content)
+        try:
+            # Get the data out of mount_b, it can't write anything back after
+            # it's killed. Waiting for mount_a to see the size isn't enough,
+            # the MDS can know the size while mount_b still buffers the data.
+            self.mount_b.run_shell(["sync", "f"])
+            for rank in range(3):
+                self.fs.rank_tell(["flush", "journal"], rank=rank)
+
+            inode = self.fs.rank_tell(["dump", "inode", str(ino)], rank=0)
+            self.assertTrue(inode["is_auth"])
+            self.assertIn("2", inode["auth_state"]["replicas"])
+            self.assertIn(writer_id,
+                          [r["client"] for r in inode["client_ranges"]])
+
+            self.mount_b.kill()
+            standbys = self._fail_rank0()
+
+            # Don't wait for the reconnect timeout. This can't be done before
+            # rank 0 is failed, it would recover f right there.
+            self.fs.wait_for_state("up:reconnect", rank=0, timeout=120)
+            self.fs.rank_asok(["session", "evict", str(writer_id)], rank=0)
+
+            auth, peer = self._ack_survivors(standbys)
+
+            def dump_f():
+                return self.fs.mds_asok(["dump", "inode", str(ino)],
+                                        mds_id=auth)
+
+            def recovered():
+                perf = self.fs.mds_asok(["perf", "dump", "mds_cache"],
+                                        mds_id=auth)
+                return perf["mds_cache"]["recovery_completed"]
+
+            # Make sure that f got picked for recovery in the first round,
+            # there's nothing to test otherwise.
+            inode = dump_f()
+            self.assertEqual(inode["filelock"].get("state"), "*->scan")
+            self.assertIn("2", inode["auth_state"]["replicas"])
+            self.assertEqual(recovered(), 0)
+
+            gids = {r: self.fs.get_rank(rank=r)["gid"] for r in (0, 2)}
+            self._fail_rank1(peer)
+            now = self._rank_gids()
+            self.assertEqual({r: now.get(r) for r in (0, 2)}, gids,
+                             "rank 0 or 2 went away when rank 1 was failed")
+
+            # f is recovered once rank 0 is active, and isn't left pinned
+            self.wait_until_true(lambda: recovered() > 0, timeout=60)
+            self.wait_until_true(lambda: dump_f()["auth_pins"] == 0,
+                                 timeout=60)
+            self.assertEqual(self.mount_a.read_file("d/sub/link"), content)
+        finally:
+            # The writer can't be killed as long as its mount is cut off
+            self.mount_b.resume_netns()
+            self.mount_b.kill_background(writer)
+            self.mount_b.kill_cleanup()
 
 
 class TestStandbyReplay(CephFSTestCase):
