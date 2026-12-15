@@ -2467,6 +2467,81 @@ class TestSubvolumeGroups(TestVolumesHelper):
         # verify trash dir is clean
         self._wait_for_trash_empty()
 
+    def _fragtree_dist_subtrees(self, path, status):
+        subtrees = self._get_subtrees(status=status, rank="all", path=path)
+        return [s for s in subtrees if s['dir']['path'] == path and
+                                       s['distributed_ephemeral_pin'] and
+                                       s['auth_first'] == s['export_pin_target']]
+
+    def test_subvolumegroup_pin_fragtree_distributes(self):
+        """
+        That the fragtree pin type set on a subvolume group spreads the
+        dirfrags of a large directory in one of its subvolumes over the
+        ranks, that the same directory in a subvolume of an unpinned group
+        stays on one rank, and that clearing the pin gathers the dirfrags
+        back.
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_export_ephemeral_distributed', True)
+        self.config_set('mds', 'mds_bal_split_size', 100)
+        self.config_set('mds', 'mds_bal_merge_size', 1)
+        self.config_set('mds', 'mds_bal_fragment_interval', 1)
+
+        bigs = {}
+        for group in ("pinme", "nopin"):
+            self._fs_cmd("subvolumegroup", "create", self.volname, group)
+            if group == "pinme":
+                self._fs_cmd("subvolumegroup", "pin", self.volname, group, "fragtree", "1")
+            subvolume = self._gen_subvol_name()
+            self._fs_cmd("subvolume", "create", self.volname, subvolume, "--group_name", group)
+            path = self._get_subvolume_path(self.volname, subvolume, group_name=group)
+            big = os.path.join(path, "big")
+            self.mount_a.run_shell_payload(f"""
+set -e
+mkdir {big}
+for ((i = 0; i < 1000; i++)); do
+    touch "{big}/f$i"
+done
+""")
+            bigs[group] = (subvolume, "/" + big)
+
+        # the large directory in the pinned group gets spread: its dirfrags
+        # that are not on the rank of its parent become distributed subtrees
+        pinned = bigs["pinme"][1]
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    dist = self._fragtree_dist_subtrees(pinned, status)
+                    log.info(f"{pinned}: {len(dist)} distributed subtrees")
+                    if dist:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{pinned} was not distributed") from e
+
+        # not in the unpinned group, nor merely from the split
+        self.assertEqual(self._fragtree_dist_subtrees(bigs["nopin"][1], status), [])
+
+        # clearing the pin gathers the dirfrags back
+        self._fs_cmd("subvolumegroup", "pin", self.volname, "pinme", "fragtree", "0")
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    dist = self._fragtree_dist_subtrees(pinned, status)
+                    log.info(f"{pinned}: {len(dist)} distributed subtrees left")
+                    if not dist:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{pinned} is still distributed") from e
+
+        # remove subvolumes and groups
+        for group, (subvolume, _) in bigs.items():
+            self._fs_cmd("subvolume", "rm", self.volname, subvolume, group)
+            self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
     def test_subvolumegroup_pin_distributed(self):
         self.fs.set_max_mds(2)
         status = self.fs.wait_for_daemons()
