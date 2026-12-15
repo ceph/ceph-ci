@@ -266,6 +266,12 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
   if (ephemeral_pin_config_changed) {
     std::vector<CInode*> migrate;
     migrate.assign(export_ephemeral_pins.begin(), export_ephemeral_pins.end());
+    /* A ceph.dir.pin.fragtree policy may now distribute a fragmented
+     * directory that it did not before, which has no ephemeral pin yet. */
+    for (auto in : fragmented_dirs) {
+      if (!in->is_ephemerally_pinned())
+	migrate.push_back(in);
+    }
     for (auto& in : migrate) {
       in->maybe_export_pin(true);
     }
