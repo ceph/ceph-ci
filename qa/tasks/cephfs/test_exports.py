@@ -634,14 +634,24 @@ done
         self.fs.rank_fail(rank=1)
         self.status = self.fs.wait_for_daemons()
 
-        time.sleep(30) # waiting for something to not happen
-        subtrees = self._wait_random_subtrees(1, status=self.status, rank=1)
-        after = [(s['dir']['path'], s['auth_first']) for s in subtrees]
-        after.sort();
-        log.info(f"subtrees before: {before}")
-        log.info(f"subtrees after: {after}")
+        # The rank that takes over rebuilds its cache from the journal. A
+        # pinned directory whose entries are only in journal segments that
+        # were already trimmed comes back empty in cache, and an empty import
+        # is handed back to the auth of its inode, which exports it again
+        # only once it has entries in cache. Load the directories again, from
+        # a fresh mount so that the client cannot answer from its own cache.
+        self.mount_a.remount()
+        self.mount_a.run_shell_payload("ls -R tree > /dev/null")
 
-        self.assertEqual(before, after)
+        def pinned_back():
+            subtrees = self._get_subtrees(status=self.status, rank=1)
+            after = sorted((s['dir']['path'], s['auth_first']) for s in subtrees
+                           if s['random_ephemeral_pin'] and
+                              s['auth_first'] == s['export_pin_target'])
+            log.info(f"subtrees before: {before}")
+            log.info(f"subtrees after: {after}")
+            return after == before
+        self.wait_until_true(pinned_back, timeout=120)
 
     def test_ephemeral_pin_grow_mds(self):
         """
