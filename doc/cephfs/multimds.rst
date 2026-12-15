@@ -237,6 +237,16 @@ its rank when its directory splits further, but most fragments move when
 ephemeral pin takes precedence, following the rule of the closest parent
 described below. Set the attribute to 0 or remove it to clear the policy.
 
+On the directory of the policy itself, an export pin or a distributed
+ephemeral pin takes precedence over the policy, for that directory and
+everything below it. A random ephemeral pin policy set there pins the
+directories below it at random as usual; the fragmented directories that
+it does not pin are distributed by the fragtree policy, while a randomly
+pinned directory keeps its pin. A fragtree policy leaves alone the fragments
+that the balancer moves: when their directory shrinks below the threshold
+described below, only the fragments that the policy placed go back to the
+rank of their parent.
+
 Like the other pins, the policy uses every rank below ``max_mds``: neither
 the file system's ``bal_rank_mask`` nor a ``ceph.dir.bal.mask`` on the
 directory of the policy or above it limits it (see
