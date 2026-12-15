@@ -858,7 +858,11 @@ setfattr -n ceph.dir.pin.fragtree -v 1 tree
         self._setup_big_dir(path="out/big")
         self._assert_one_rank("/out/big", secs=15)
 
-        self.mount_a.run_shell_payload("mv out/big tree/a/big")
+        # a rename with no policy above either parent changes nothing
+        self.mount_a.run_shell_payload("mkdir out2 && mv out/big out2/big")
+        self._assert_one_rank("/out2/big", secs=15)
+
+        self.mount_a.run_shell_payload("mv out2/big tree/a/big")
         self._wait_dist_tree("/tree/a/big", 3)
 
         self.mount_a.run_shell_payload("mv tree/a/big out/big2")
@@ -1261,33 +1265,72 @@ done
         except MaxWhileTries as e:
             raise RuntimeError(f"{path} did not go back to the rank of its parent") from e
 
-    def test_ephemeral_pin_dist_tree_random_between(self):
+    def test_ephemeral_pin_dist_tree_gather_keeps_moved(self):
         """
-        That a directory randomly pinned by a ceph.dir.pin.random policy
-        between ceph.dir.pin.fragtree and a fragmented directory
-        takes precedence: a fragmented directory below it that was not
-        randomly pinned itself stays with it, on one rank, and is not
-        distributed.
+        That the ranks do not gather to its auth the fragments of a
+        directory too small for its ceph.dir.pin.fragtree policy that were
+        moved by other means, like the balancer: only the fragments the
+        policy put on a rank are its to take back.
         """
 
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self.mount_a.run_shell_payload("""
+set -ex
+mkdir -p tree/a/big
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+for ((i = 0; i < 20; i++)); do
+    touch "tree/a/big/pre$i"
+done
+""")
+        # move the directory, not fragmented yet, as the balancer would
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth("/tree/a/big").values()) == {0},
+            timeout=60)
+        self.fs.rank_asok(['export', 'dir', '/tree/a/big', '1'], rank=0,
+                          status=self.status)
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth("/tree/a/big").values()) == {1},
+            timeout=60)
+        # it fragments on rank 1
+        self._setup_big_dir()
+        self.wait_until_true(
+            lambda: len(self._dirfrag_auth("/tree/a/big")) > 4, timeout=120)
+        # requeue every fragmented directory
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 99999)
+        # those the policy maps to rank 1 may go back to rank 0, the rest
+        # stays where it was moved
+        for _ in range(8):
+            time.sleep(5)
+            auth = self._dirfrag_auth("/tree/a/big")
+            log.info(f"/tree/a/big: {self._dist_map(auth)}")
+            self.assertIn(1, set(auth.values()))
+        self._wait_no_dist_tree("/tree/a/big", timeout=30)
+
+    def _check_random_between(self, base, setup):
+        """
+        Create fragmented directories @base/c$c/big after running @setup,
+        which sets ceph.dir.pin.random 0.5 above them, and check that each
+        big directory whose parent was randomly pinned but which was not
+        itself stays with its parent, on one rank, and is not distributed.
+        """
         n = 24
         _config_set_tmp(self, 'mds_bal_split_size', 100)
         _config_set_tmp(self, 'mds_bal_merge_size', 1)
         _config_set_tmp(self, 'mds_bal_fragment_interval', 1)
         self.mount_a.run_shell_payload(f"""
 set -ex
-mkdir -p tree/r
-setfattr -n ceph.dir.pin.fragtree -v 1 tree
-setfattr -n ceph.dir.pin.random -v 0.5 tree/r
+mkdir -p {base}
+{setup}
 for ((c = 0; c < {n}; c++)); do
-    mkdir -p tree/r/c$c/big
+    mkdir -p {base}/c$c/big
     for ((i = 0; i < 400; i++)); do
-        touch "tree/r/c$c/big/f$i"
+        touch "{base}/c$c/big/f$i"
     done
 done
 """)
+        top = "/" + base.split("/")[0]
         def random_pinned():
-            subtrees = self._get_subtrees(status=self.status, rank="all", path="/tree/r")
+            subtrees = self._get_subtrees(status=self.status, rank="all", path=top)
             return set(s['dir']['path'] for s in subtrees if s['random_ephemeral_pin'])
         # wait until the random pins have all become subtrees
         prev = None
@@ -1299,17 +1342,17 @@ done
                 prev = pinned
         # the directories whose parent was randomly pinned but which were not
         cases = [c for c in range(n)
-                 if f"/tree/r/c{c}" in pinned and f"/tree/r/c{c}/big" not in pinned]
+                 if f"/{base}/c{c}" in pinned and f"/{base}/c{c}/big" not in pinned]
         log.info(f"randomly pinned: {sorted(pinned)}; checking {cases}")
         self.assertTrue(cases)
 
         def settled():
             pinned = random_pinned()
             for c in cases:
-                big = f"/tree/r/c{c}/big"
+                big = f"/{base}/c{c}/big"
                 self.assertNotIn(big, pinned)
                 auth = self._dirfrag_auth(big)
-                crank = set(self._dirfrag_auth(f"/tree/r/c{c}").values())
+                crank = set(self._dirfrag_auth(f"/{base}/c{c}").values())
                 dist = [s for s in self._get_subtrees(status=self.status, rank="all", path=big)
                         if s['dir']['path'] == big and s['distributed_ephemeral_pin']]
                 log.info(f"{big}: {len(auth)} dirfrags on {set(auth.values())}, parent on {crank}, {len(dist)} distributed")
@@ -1323,6 +1366,36 @@ done
                 ok = ok + 1 if settled() else 0
                 if ok >= 4:
                     break
+
+    def test_ephemeral_pin_dist_tree_random_between(self):
+        """
+        That a directory randomly pinned by a ceph.dir.pin.random policy
+        between ceph.dir.pin.fragtree and a fragmented directory
+        takes precedence: a fragmented directory below it that was not
+        randomly pinned itself stays with it, on one rank, and is not
+        distributed.
+        """
+
+        self._check_random_between("tree/r", """
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+setfattr -n ceph.dir.pin.random -v 0.5 tree/r
+""")
+
+    def test_ephemeral_pin_dist_tree_random_bal_mask(self):
+        """
+        That a ceph.dir.bal.mask between a ceph.dir.pin.fragtree policy and
+        a randomly pinned directory hides the policy, also when the
+        ceph.dir.pin.random policy of that pin is above the tree policy: a
+        fragmented directory below the randomly pinned one that was not
+        randomly pinned itself stays with it, on one rank, and is not
+        distributed.
+        """
+
+        self._check_random_between("rp/tree/m", """
+setfattr -n ceph.dir.pin.random -v 0.5 rp
+setfattr -n ceph.dir.pin.fragtree -v 1 rp/tree
+setfattr -n ceph.dir.bal.mask -v 0,1,2 rp/tree/m
+""")
 
     def test_ephemeral_random(self):
         """
