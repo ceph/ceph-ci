@@ -563,7 +563,9 @@ void CInode::pop_and_dirty_projected_inode(LogSegmentRef const& ls, const Mutati
 
   if (pin_updated || bal_rank_mask_updated)
     maybe_export_pin(true);
-  if (tree_pin_updated)
+  /* a ceph.dir.bal.mask hides a ceph.dir.pin.fragtree policy above it from
+   * the fragmented directories below it */
+  if (tree_pin_updated || bal_rank_mask_updated)
     maybe_export_pin_fragmented_descendants();
 }
 
@@ -2253,6 +2255,8 @@ void CInode::decode_lock_ixattr(bufferlist::const_iterator& p)
 
   std::string bal_rank_mask = get_bal_rank_mask_from_xattrs(false);
   maybe_export_pin(prev_bal_rank_mask != bal_rank_mask);
+  if (prev_bal_rank_mask != bal_rank_mask)
+    maybe_export_pin_fragmented_descendants();
 }
 
 void CInode::encode_lock_isnap(bufferlist& bl)
