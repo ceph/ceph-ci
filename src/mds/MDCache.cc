@@ -1658,6 +1658,18 @@ void MDCache::adjust_subtree_after_rename(CInode *diri, CDir *olddir, bool pop)
       mds->balancer->adjust_pop_for_rename(newdir, dir, true);
   }
 
+  /* A ceph.dir.pin.fragtree policy above a fragmented directory decides
+   * where its dirfrags go (see CInode::get_export_pin()).  A rename to another parent can bring the
+   * fragmented directories of the renamed tree under a policy or take
+   * them out of one, which nothing else would look at until they split
+   * or merge again: requeue them, as setting or clearing the policy does.
+   */
+  if (olddir != newdir && diri->is_dir()) {
+    if (fragmented_dirs.count(diri))
+      diri->maybe_export_pin(true);
+    diri->maybe_export_pin_fragmented_descendants();
+  }
+
   show_subtrees();
 }
 
