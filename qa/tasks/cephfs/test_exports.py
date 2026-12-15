@@ -2,6 +2,9 @@ import logging
 import random
 import signal
 import time
+
+import gevent
+
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.exceptions import CommandFailedError
@@ -698,6 +701,89 @@ done
         log.info("{0} migrations have occured due to the cluster resizing".format(count))
         # rebalancing from 3 -> 2 may cause half of rank 0/1 to move and all of rank 2
         self.assertLessEqual((count/len(subtrees_old)), (1.0/3.0/2.0 + 1.0/3.0/2.0 + 1.0/3.0)*1.25) # aka .66 with 25% overbudget
+
+class TestGhostSessionCleanup(CephFSTestCase):
+    """
+    Importer must not keep force-opened sessions for clients that
+    disappear on the exporter mid-migration.
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 2
+
+    def test_export_no_ghost_session(self):
+        """
+        Close the holding client on the exporter after caps are encoded
+        but before the importer finishes force-open.  The import must
+        complete without leaving a ghost session or raising
+        MDS_CLIENT_LATE_RELEASE.
+
+        Timing is made deterministic with mds_inject_migrator_session_race:
+        the importer pauses on MExportDir until another client connects,
+        which is the same window Ganesha teardown hits during a cross-rank
+        rename (shared finish_export_inode_caps path).
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.fs.set_session_timeout(30)
+
+        # Stable subtree on the importer so mount_b can wake the inject.
+        self.mount_b.run_shell_payload("mkdir -p gate")
+        self.mount_b.setfattr("gate", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/gate", 1)], status=status, rank=1)
+
+        # Holding client with live caps on the exporter (rank 0).
+        self.mount_a.run_shell_payload("mkdir -p tree && touch tree/file")
+        holder = self.mount_a.open_background("tree/file")
+        client_id = self.mount_a.get_global_id()
+
+        self.fs.rank_asok(
+            ["config", "set", "mds_inject_migrator_session_race", "true"],
+            rank=1, status=status)
+
+        export = gevent.spawn(
+            lambda: self.fs.rank_asok(
+                ["export", "dir", "/tree", "1"], rank=0, status=status))
+
+        # Exporter has encoded caps into MExportDir; importer is paused.
+        time.sleep(5)
+
+        # Same role as nfs cluster rm / Ganesha exit during migration.
+        self.fs.rank_asok(
+            ["session", "evict", "%s" % client_id], rank=0, status=status)
+        try:
+            holder.stdin.close()
+        except Exception:
+            pass
+        try:
+            holder.wait()
+        except CommandFailedError:
+            pass
+
+        # Resume import: drop the inject, then open a session to rank 1.
+        self.fs.rank_asok(
+            ["config", "set", "mds_inject_migrator_session_race", "false"],
+            rank=1, status=status)
+        self.mount_b.run_shell(["ls", "gate"])
+
+        export.get(timeout=120)
+
+        def no_ghost_session():
+            sessions = self.fs.rank_asok(["session", "ls"], rank=1, status=status)
+            return all(
+                s["id"] != client_id
+                for s in sessions
+                if s.get("state") not in ("closed",))
+
+        self.wait_until_true(no_ghost_session, timeout=60)
+
+        # A ghost session would warn within session_timeout; stay clean.
+        time.sleep(35)
+        health = self.ceph_cluster.mon_manager.get_mon_health()
+        checks = health.get("checks", {})
+        self.assertNotIn("MDS_CLIENT_LATE_RELEASE", checks)
+        self.assertNotIn("MDS_CLIENT_LATE_RELEASE_MANY", checks)
+
+        self.mount_a.kill_cleanup()
 
 class TestDumpExportStates(CephFSTestCase):
     MDSS_REQUIRED = 2
