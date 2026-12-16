@@ -3402,19 +3402,6 @@ void MDCache::handle_mds_recovery(mds_rank_t who)
     }
   }
 
-  /* The rank lost the decision of the auth on the size of the
-   * directories it replicates, CInode::STATE_DISTTREELARGE: it is not
-   * journaled, and the rejoin ack does not carry it.  Mark the decision
-   * as not shared, so that MDBalancer::handle_export_pins() moves the
-   * filelock along and sends it again.
-   */
-  if (get_ephemeral_dist_tree_min_entries() > 0) {
-    for (auto in : fragmented_dirs) {
-      if (in->is_auth() && in->is_replica(who))
-	in->set_dist_tree_large(!in->is_dist_tree_fragmented());
-    }
-  }
-
   kick_open_ino_peers(who);
   kick_find_ino_peers(who);
 
@@ -5578,6 +5565,9 @@ void MDCache::handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &ack)
     auto q = lockbl.cbegin();
     in->_decode_locks_rejoin(q, rejoin_waiters, rejoin_eval_locks, survivor);
     in->state_clear(CInode::STATE_REJOINING);
+    // the size decision is not journaled: a rank that comes back has lost it
+    if (ack->has_dist_tree_large && in->is_dir())
+      in->set_dist_tree_large(ack->dist_tree_large.count(in->vino()));
     dout(10) << " got inode locks " << *in << dendl;
   }
 
