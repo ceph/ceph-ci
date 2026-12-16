@@ -28,6 +28,7 @@ overrides:
       - overall HEALTH_
 # valgrind is slow.. we might get PGs stuck peering etc
       - \(PG_
+      - BLUESTORE_SLOW_OP_ALERT
 # mons sometimes are left off of initial quorum due to valgrind slowness.  ok to ignore here because we'll still catch an actual crash due to the core
       - \(MON_DOWN\)
       - \(SLOW_OPS\)
@@ -38,6 +39,7 @@ overrides:
       mon: [--tool=memcheck, --leak-check=full, --show-reachable=yes]
       osd: [--tool=memcheck]
       mds: [--tool=memcheck]
+      # definite leaks only: mgr _exit()s on SIGTERM, so live objects show
+      # as reachable (https://tracker.ceph.com/issues/38621)
+      mgr: [--tool=memcheck, --leak-check=full, --show-leak-kinds=definite, --errors-for-leak-kinds=definite]
     stop-daemons-timeout: 1200
-# https://tracker.ceph.com/issues/38621
-#      mgr: [--tool=memcheck]

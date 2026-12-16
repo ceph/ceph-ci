@@ -833,11 +833,11 @@
 }
 
 {
-  broad fallback for hard-to-match CPython leak stacks seen in ceph-mgr
+  CPython-owned allocations seen in ceph-mgr (not mgr C++ code)
   Memcheck:Leak
   match-leak-kinds: all
-  ...
-  fun:*Py*
+  fun:*alloc
+  obj:*/libpython*.so*
   ...
 }
 
