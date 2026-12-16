@@ -975,7 +975,7 @@ setfattr -n ceph.dir.pin.fragtree -v 1 tree
         of a directory that it is large enough for its
         ceph.dir.pin.fragtree policy, when
         mds_export_ephemeral_fragtree_min_entries is set: the decision
-        is not journaled, and the rejoin does not carry it.
+        is not journaled, the auth sends it with the rejoin ack.
         """
 
         _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 500)
@@ -995,6 +995,53 @@ setfattr -n ceph.dir.pin.fragtree -v 1 tree
             log.info(f"rank 1: {inode['states']}")
             return 'disttreelarge' in inode['states']
         self.wait_until_true(large, timeout=60)
+        after = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        log.info(f"before={before}\nafter={after}")
+        self.assertEqual(after, before)
+
+    def test_ephemeral_pin_dist_tree_failover_idle(self):
+        """
+        That the filelock of an idle distributed directory comes to rest
+        when mds_export_ephemeral_fragtree_min_entries is set, and that a
+        rank that fails then learns from the rejoin ack of the auth that
+        the directory is large enough, without any other lock message,
+        and keeps its dirfrags.
+        """
+
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 500)
+        self._setup_big_dir(tree="tree")
+        before = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
+        ino = self.mount_a.path_to_ino("tree/a/big")
+        self.assertIn(1, set(dict(before).values()))
+        self.mount_a.umount_wait() # no caps: nothing moves the filelock
+
+        def inode(rank):
+            return self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank,
+                                     status=self.status)
+        def filelock(rank):
+            # SimpleLock::dump() leaves out a sync lock that nobody holds
+            return inode(rank)['filelock'].get('state', 'sync')
+        # the auth stops nudging the filelock once the replicas have the
+        # decision: sync on both ranks for 20s
+        stable = [0]
+        def at_rest():
+            s0, s1 = filelock(0), filelock(1)
+            log.info(f"filelock: rank 0 {s0} rank 1 {s1}")
+            stable[0] = stable[0] + 1 if s0 == s1 == 'sync' else 0
+            return stable[0] >= 4
+        self.wait_until_true(at_rest, timeout=300, period=5)
+
+        self.fs.rank_fail(rank=1)
+        self.status = self.fs.wait_for_daemons()
+        states = inode(1)['states']
+        log.info(f"rank 1 after the failover: {states}")
+        self.assertIn('disttreelarge', states)
+        # a few looks at the pins
+        for _ in range(15):
+            cur = self._dist_map(self._dirfrag_auth("/tree/a/big"))
+            moved = [(f, r) for f, r in cur if r != dict(before).get(f)]
+            self.assertEqual(moved, [], "dirfrags moved after the failover")
+            time.sleep(2)
         after = self._dist_map(self._wait_dist_stable("/tree/a/big", 3))
         log.info(f"before={before}\nafter={after}")
         self.assertEqual(after, before)
