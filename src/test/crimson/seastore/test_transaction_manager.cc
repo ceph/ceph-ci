@@ -2464,13 +2464,35 @@ TEST_P(tm_single_device_test_t, zero_cow_onode_and_lba)
       auto nem = mut->get_mutable();
       nem.set_relative(1024, 'Z', 256);
 
+      // Creating an unrelated READ transaction must NOT eagerly materialize
       auto tr = create_read_test_transaction();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      ASSERT_EQ(prior->get_bptr().c_str(), borrowed_ptr);
+
+      // Reading the borrowed extent lazily materializes prior bit-for-bit
+      auto read_ext = with_trans_intr(*tr.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      ASSERT_EQ(read_ext.get(), prior.get());
       ASSERT_FALSE(mut->is_borrowed_buffer());
       ASSERT_EQ(mut->get_bptr().c_str(), borrowed_ptr);
       ASSERT_NE(prior->get_bptr().c_str(), borrowed_ptr);
       ASSERT_EQ(std::memcmp(orig_onode.data(), prior->get_bptr().c_str(), 16384), 0);
       ASSERT_EQ(prior->calc_crc32c(), orig_onode_crc);
       ASSERT_EQ(mut->get_bptr().c_str()[1024], 'Z');
+
+      // While tr holds prior (active_readers > 0), a new writer cannot borrow prior
+      tw.t.reset();
+      ASSERT_GT(prior->get_active_readers(), 0u);
+      {
+        auto tw2 = create_transaction();
+        auto mut2 = cache->duplicate_for_write(*tw2.t, prior)->cast<SeastoreNodeExtent>();
+        ASSERT_FALSE(mut2->is_borrowed_buffer());
+        ASSERT_NE(mut2->get_bptr().c_str(), prior->get_bptr().c_str());
+      }
+      // Once tr destructs, active_readers returns to 0 and borrowing works again
+      tr.t.reset();
+      ASSERT_EQ(prior->get_active_readers(), 0u);
     }
 
     // 4. Retire after borrow + abort restores prior bit-for-bit
