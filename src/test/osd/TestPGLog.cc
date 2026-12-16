@@ -4348,3 +4348,153 @@ TEST_F(PGLogTestRebuildMissing, read_log_and_missing_rebuild_zone1_shard) {
   EXPECT_EQ(eversion_t(6, 3), missing.get_items().at(written).need);
   EXPECT_FALSE(missing.is_missing(skipped));
 }
+
+TEST_F(PGLogTestRebuildMissing, skip_unchanged_rollback_watermarks) {
+  hobject_t log_hoid;
+  log_hoid.pool = 1;
+  log_hoid.oid = "log";
+  ghobject_t log_oid(log_hoid);
+  hobject_t obj = mk_obj(42);
+
+  // Initial full rewrite writes both watermarks
+  pg_log_entry_t e1 = mk_ple_mod(obj, eversion_t(1, 1), eversion_t(0, 0));
+  log.add(e1);
+  mark_log_for_rewrite();
+  {
+    ObjectStore::Transaction t;
+    map<string, bufferlist> km;
+    write_log_and_missing(t, &km, test_coll, log_oid, true);
+    EXPECT_TRUE(km.contains("can_rollback_to"));
+    EXPECT_TRUE(km.contains("rollback_info_trimmed_to"));
+    if (!km.empty()) {
+      t.omap_setkeys(test_coll, log_oid, km);
+    }
+    ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+  }
+
+  // Incremental write with applied=true does not advance watermarks -> omitted
+  pg_log_entry_t e2 = mk_ple_mod(obj, eversion_t(1, 2), eversion_t(1, 1));
+  add(e2, NonPrimaryFalse, true, &info, nullptr);
+  {
+    ObjectStore::Transaction t;
+    map<string, bufferlist> km;
+    write_log_and_missing(t, &km, test_coll, log_oid, true);
+    EXPECT_TRUE(km.contains(e2.get_key_name()));
+    EXPECT_FALSE(km.contains("can_rollback_to"));
+    EXPECT_FALSE(km.contains("rollback_info_trimmed_to"));
+    if (!km.empty()) {
+      t.omap_setkeys(test_coll, log_oid, km);
+    }
+    ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+  }
+
+  // Rollforward advances can_rollback_to & rollback_info_trimmed_to -> written
+  LogHandler h;
+  roll_forward_to(eversion_t(1, 2), &info, &h);
+  EXPECT_TRUE(needs_write());
+  {
+    ObjectStore::Transaction t;
+    map<string, bufferlist> km;
+    write_log_and_missing(t, &km, test_coll, log_oid, true);
+    EXPECT_TRUE(km.contains("can_rollback_to"));
+    EXPECT_TRUE(km.contains("rollback_info_trimmed_to"));
+    eversion_t decoded_crt, decoded_ritt;
+    {
+      auto bp = km["can_rollback_to"].cbegin();
+      decode(decoded_crt, bp);
+    }
+    {
+      auto bp = km["rollback_info_trimmed_to"].cbegin();
+      decode(decoded_ritt, bp);
+    }
+    EXPECT_EQ(decoded_crt, eversion_t(1, 2));
+    EXPECT_EQ(decoded_ritt, eversion_t(1, 2));
+    if (!km.empty()) {
+      t.omap_setkeys(test_coll, log_oid, km);
+    }
+    ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+  }
+
+  // Full rewrite (mark_log_for_rewrite) writes watermarks even if unchanged
+  mark_log_for_rewrite();
+  {
+    ObjectStore::Transaction t;
+    map<string, bufferlist> km;
+    write_log_and_missing(t, &km, test_coll, log_oid, true);
+    EXPECT_TRUE(km.contains("can_rollback_to"));
+    EXPECT_TRUE(km.contains("rollback_info_trimmed_to"));
+    if (!km.empty()) {
+      t.omap_setkeys(test_coll, log_oid, km);
+    }
+    ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+  }
+
+  // read_log_and_missing resets cached watermarks -> next write emits them
+  info.last_update = eversion_t(1, 2);
+  clear();
+  ostringstream err;
+  read_log_and_missing(store.get(), ch, log_oid, info, err, false, false);
+  EXPECT_EQ(eversion_t(1, 2), get_can_rollback_to());
+
+  pg_log_entry_t e3 = mk_ple_mod(obj, eversion_t(1, 3), eversion_t(1, 2));
+  add(e3, NonPrimaryFalse, true, &info, nullptr);
+  {
+    ObjectStore::Transaction t;
+    map<string, bufferlist> km;
+    write_log_and_missing(t, &km, test_coll, log_oid, true);
+    EXPECT_TRUE(km.contains(e3.get_key_name()));
+    EXPECT_TRUE(km.contains("can_rollback_to"));
+    EXPECT_TRUE(km.contains("rollback_info_trimmed_to"));
+  }
+}
+
+TEST_F(PGLogTest, encode_with_checksum_roundtrip) {
+  hobject_t obj = mk_obj(7);
+  pg_log_entry_t entry = mk_ple_mod_rb(
+    obj, eversion_t(2, 5), eversion_t(2, 4), osd_reqid_t());
+  entry.user_version = 99;
+  bufferlist val;
+  val.append("attr_payload");
+  std::map<std::string, std::optional<bufferlist>> old_attrs;
+  old_attrs.emplace("user.test", val);
+  entry.mod_desc.setattrs(old_attrs);
+
+  // Single-buffer path (empty bl with pre-reserve, matching _write_log_and_missing)
+  {
+    bufferlist bl(sizeof(entry) * 2);
+    entry.encode_with_checksum(bl);
+
+    bufferlist expected;
+    bufferlist inner;
+    entry.encode(inner);
+    __u32 crc = inner.crc32c(0);
+    encode(inner, expected);
+    encode(crc, expected);
+    EXPECT_EQ(bl, expected);
+
+    pg_log_entry_t decoded;
+    auto p = bl.cbegin();
+    decoded.decode_with_checksum(p);
+    EXPECT_TRUE(p.end());
+    EXPECT_EQ(decoded.version, entry.version);
+    EXPECT_EQ(decoded.prior_version, entry.prior_version);
+    EXPECT_EQ(decoded.soid, entry.soid);
+    EXPECT_EQ(decoded.user_version, entry.user_version);
+  }
+
+  // Non-empty bl / multi-buffer fallback path
+  {
+    bufferlist bl;
+    encode(uint32_t{0x12345678}, bl);
+    entry.encode_with_checksum(bl);
+    auto p = bl.cbegin();
+    uint32_t prefix = 0;
+    decode(prefix, p);
+    EXPECT_EQ(prefix, 0x12345678u);
+    pg_log_entry_t decoded;
+    decoded.decode_with_checksum(p);
+    EXPECT_TRUE(p.end());
+    EXPECT_EQ(decoded.version, entry.version);
+    EXPECT_EQ(decoded.soid, entry.soid);
+  }
+}
