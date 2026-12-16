@@ -1957,6 +1957,7 @@ private:
   size_t active_weak_read_transactions = 0;
   size_t active_write_transactions = 0;
   std::vector<CachedExtentRef> borrowed_mutating_extents;
+  crimson::common::UndoArena undo_arena;
 
   void materialize_all_borrowed_extents();
   void undo_and_release_borrowed_extent(CachedExtent &ext);
