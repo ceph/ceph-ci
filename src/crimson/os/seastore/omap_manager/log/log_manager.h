@@ -141,6 +141,12 @@ public:
   omap_set_keys_ret omap_set_keys(omap_root_t &log_root,
     Transaction &t, std::map<std::string, ceph::bufferlist> kvs) final;
 
+  omap_set_keys_ret omap_set_keys_ow_tail(
+    omap_root_t &log_root,
+    Transaction &t,
+    LogNodeRef ext,
+    std::map<std::string, ceph::bufferlist> &kvs);
+
   // see omap_set_keys
   omap_set_key_ret omap_set_key(
     omap_root_t &log_root,
@@ -472,8 +478,14 @@ inline bool is_dup_log_key(const std::string &s) {
   return s.starts_with("dup_");
 }
 
-inline bool is_ow_key(const std::string &s) {
+inline bool is_ow_key(std::string_view s) {
   return s == fastinfo_key;
+}
+
+inline bool is_ow_meta_key(std::string_view s) {
+  return s == fastinfo_key ||
+    s == "can_rollback_to" ||
+    s == "rollback_info_trimmed_to";
 }
 
 inline std::string get_ow_key() {

@@ -31,6 +31,8 @@ void delta_t::replay(LogKVNodeLayout &l) {
     l._set_d_bitmap(bitmap);
   } else if (op == op_t::OVERWRITE) {
     l._overwrite(key, val);
+  } else if (op == op_t::TRUNCATE) {
+    l._truncate(static_cast<uint32_t>(prev.get_low64()));
   }
 }
 
@@ -105,18 +107,13 @@ void LogNode::append_remove(ceph::bufferlist bl) {
 }
 
 bool LogNode::is_removable() {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    auto ret = p->get_latest_d_bitmap();
-    if (ret) {
-      d_bitmap_t bitmap;
-      auto biter = (*ret).cbegin();
-      decode(bitmap, biter);
-      return bitmap.is_all_set(get_size() + get_reserved_size());
-    }
+  const int64_t eff_size = static_cast<int64_t>(get_size()) + reserved_size;
+  assert(eff_size >= 0);
+  if (eff_size == 0) {
+    return true;
   }
-  auto bitmap = get_d_bitmap();
-  return bitmap.is_all_set(get_size());
+  d_bitmap_t bitmap = get_live_bitmap();
+  return bitmap.is_all_set(static_cast<uint64_t>(eff_size));
 }
 
 void LogNode::set_cur_bitmap(uint32_t begin, uint32_t end) {
@@ -136,9 +133,39 @@ void LogNode::set_bitmap(d_bitmap_t map) {
 d_bitmap_t LogNode::get_live_bitmap() const {
   d_bitmap_t bitmap = get_d_bitmap();
   if (auto p = maybe_get_delta_buffer()) {
-    if (auto ret = p->get_latest_d_bitmap()) {
-      auto it = (*ret).cbegin();
-      decode(bitmap, it);
+    uint32_t cur_sz = get_size();
+    for (const auto &d : p->get_buffer()) {
+      switch (d.op) {
+      case delta_t::op_t::INIT:
+        bitmap.init();
+        cur_sz = 0;
+        break;
+      case delta_t::op_t::REMOVE: {
+        auto it = d.val.cbegin();
+        decode(bitmap, it);
+        break;
+      }
+      case delta_t::op_t::APPEND:
+        bitmap.clear_bitmap(cur_sz);
+        ++cur_sz;
+        break;
+      case delta_t::op_t::OVERWRITE:
+        assert(cur_sz > 0);
+        bitmap.clear_bitmap(cur_sz - 1);
+        break;
+      case delta_t::op_t::TRUNCATE: {
+        const uint32_t n = static_cast<uint32_t>(d.prev.get_low64());
+        assert(n <= cur_sz);
+        for (uint32_t i = cur_sz - n; i < cur_sz; ++i) {
+          bitmap.clear_bitmap(i);
+        }
+        cur_sz -= n;
+        break;
+      }
+      case delta_t::op_t::ADD_PREV:
+      case delta_t::op_t::ADD_DUP_ADDR:
+        break;
+      }
     }
   }
   return bitmap;
@@ -203,18 +230,22 @@ LogNode::get_value_ret LogNode::get_value(const std::string &key, copy_t c)
 
 bool LogNode::remove_entry(std::string_view key)
 {
+  d_bitmap_t map = get_live_bitmap();
   auto iter = iter_begin();
   uint32_t index = 0;
   bool removed = false;
-  while(iter != iter_end()) {
-    if (iter->get_key_view() == key) {
-      set_cur_bitmap(index, index);
+  while (iter != iter_end()) {
+    if (!map.is_set(index) && iter->get_key_view() == key) {
+      map.set_bitmap(index);
       // Duplicate keys may exist if the old entry was removed.
       removed = true;
     }
     index++;
     iter++;
-  };
+  }
+  if (removed) {
+    set_bitmap(map);
+  }
   return removed;
 }
 
@@ -222,9 +253,37 @@ void LogNode::remove_last_entry()
 {
   // appends journaled in this transaction are counted in reserved_size,
   // not in get_size(), until the delta is applied
-  const uint32_t size = get_size() + get_reserved_size();
+  const int64_t size = static_cast<int64_t>(get_size()) + get_reserved_size();
   assert(size > 0);
-  set_cur_bitmap(size - 1, size - 1);
+  set_cur_bitmap(static_cast<uint32_t>(size - 1),
+                 static_cast<uint32_t>(size - 1));
+}
+
+void LogNode::truncate_tail(uint32_t count, uint32_t freed_bytes)
+{
+  if (count == 0) {
+    return;
+  }
+  auto p = maybe_get_delta_buffer();
+  if (!p) {
+    _truncate(count);
+    return;
+  }
+  auto &buf = p->get_mutable_buffer();
+  while (count > 0 && !buf.empty() &&
+         buf.back().op == delta_t::op_t::APPEND) {
+    const uint32_t entry_sz = get_entry_size(
+      buf.back().key.size(), buf.back().val.length());
+    buf.pop_back();
+    reserved_len -= static_cast<int32_t>(entry_sz);
+    reserved_size -= 1;
+    --count;
+    assert(freed_bytes >= entry_sz);
+    freed_bytes -= entry_sz;
+  }
+  if (count > 0) {
+    journal_append_truncate(count, freed_bytes, p);
+  }
 }
 
 bool LogNode::log_less_than(std::string_view str) const
@@ -270,14 +329,16 @@ bool LogNode::can_ow()
   auto p = maybe_get_delta_buffer();
   if (p) {
     auto ret = p->get_latest_write_delta();
-    if (ret && (*ret).key == get_ow_key()) {
-      return true;
-    } else if (ret && (*ret).key != get_ow_key()) {
+    if (ret && is_ow_key(ret->key)) {
+      const int64_t eff_size = static_cast<int64_t>(get_size()) + reserved_size;
+      return eff_size > 0 &&
+        !get_live_bitmap().is_set(static_cast<uint32_t>(eff_size - 1));
+    } else if (ret) {
       return false;
     }
   }
-  if (is_ow_key(get_last_key())) {
-    return true;
+  if (get_size() > 0 && is_ow_key(get_last_key_view())) {
+    return !get_live_bitmap().is_set(get_size() - 1);
   }
   return false;
 }
@@ -286,13 +347,13 @@ int LogKVNodeLayout::_ow_gap_from_last_entry(const size_t key, const size_t val)
 {
   iterator iter(this, get_last_pos());
   auto last = iter->get_node_key();
-  assert(iter->get_key() == get_ow_key());
-  return get_entry_size(key, val) 
+  assert(is_ow_key(iter->get_key_view()));
+  return get_entry_size(key, val)
     - get_entry_size(last.key_len, last.val_len);
 }
 
 void LogKVNodeLayout::journal_append_remove(
-  delta_buffer_t *recorder, 
+  delta_buffer_t *recorder,
   ceph::bufferlist bl) {
   recorder->insert_remove(bl);
 }
@@ -300,22 +361,22 @@ void LogKVNodeLayout::journal_append_remove(
 bool LogNode::expect_overflow(const std::string &key,
   size_t vsize, bool can_ow) {
   size_t ksize = key.size();
-  if (can_ow) { 
+  const int64_t eff_free = static_cast<int64_t>(free_space()) - reserved_len;
+  const int64_t eff_size = static_cast<int64_t>(get_size()) + reserved_size;
+  if (can_ow) {
     // Reserve only the additional space required by the overwrite.
     int gap = ow_gap_from_last_entry(ksize, vsize);
-    return gap > 0 &&
-      free_space() < static_cast<size_t>(gap) + reserved_len;
-  } else if (get_size() + reserved_size + 1 > d_bitmap_t::MAX_ENTRY) {
+    return gap > 0 && eff_free < static_cast<int64_t>(gap);
+  } else if (eff_size + 1 > static_cast<int64_t>(d_bitmap_t::MAX_ENTRY)) {
     return true;
   } else if (is_ow_key(key) && !can_ow) {
     // guess there is enough space to store further entry in this node.
     // this makes sure that the last entry of this node is non-ow entry,
     // leading to reducing garbage collection for _fastinfo
-    size_t next_expected_size = get_entry_size(ksize, vsize) + reserved_len;
-    return free_space() < 
-      get_entry_size(ksize, vsize) + reserved_len + next_expected_size;
+    const int64_t entry_sz = static_cast<int64_t>(get_entry_size(ksize, vsize));
+    return eff_free < entry_sz * 2;
   }
-  return free_space() < get_entry_size(ksize, vsize) + reserved_len;
+  return eff_free < static_cast<int64_t>(get_entry_size(ksize, vsize));
 }
 
 int LogNode::ow_gap_from_last_entry(const size_t key, const size_t val) {
@@ -323,7 +384,7 @@ int LogNode::ow_gap_from_last_entry(const size_t key, const size_t val) {
   auto p = maybe_get_delta_buffer();
   if (p) {
     auto ret = p->get_latest_write_delta();
-    if (ret && (*ret).key == get_ow_key()) {
+    if (ret && is_ow_key(ret->key)) {
       auto old_size = get_entry_size((*ret).key.size(), (*ret).val.length());
       auto new_size = get_entry_size(key, val);
       if (new_size > old_size) {
@@ -348,15 +409,17 @@ LogNode::range_t LogNode::has_between(const std::optional<std::string>& start,
   auto in_range = [&](std::string_view k) {
     return k >= s && (!end || k <= std::string_view(*end));
   };
-  
+
+  const d_bitmap_t bitmap = get_live_bitmap();
   // The newest entry is the one the loop below reaches last, so test it up
   // front: trimming the most recent keys is the common case and this answers
   // it without a scan.
-  if (in_range(get_last_key())) {
+  if (!bitmap.is_set(get_size() - 1) && in_range(get_last_key_view())) {
     return range_t::HAS_BETWEEN;
   }
-  for (auto iter = iter_begin(); iter != iter_end(); ++iter) {
-    if (in_range(iter->get_key())) {
+  uint32_t index = 0;
+  for (auto iter = iter_begin(); iter != iter_end(); ++iter, ++index) {
+    if (!bitmap.is_set(index) && in_range(iter->get_key_view())) {
       return range_t::HAS_BETWEEN;
     }
   }

@@ -28,7 +28,8 @@ struct delta_t {
     ADD_PREV,
     ADD_DUP_ADDR,
     INIT,
-    OVERWRITE
+    OVERWRITE,
+    TRUNCATE
   } op;
   std::string key;
   ceph::bufferlist val;
@@ -121,6 +122,24 @@ public:
       });
   }
 
+  void insert_truncate(uint32_t count) {
+    buffer.push_back(
+      delta_t{
+        delta_t::op_t::TRUNCATE,
+        std::string(),
+        bufferlist(),
+        laddr_t::from_raw_uint(count)
+      });
+  }
+
+  const std::vector<delta_t>& get_buffer() const {
+    return buffer;
+  }
+
+  std::vector<delta_t>& get_mutable_buffer() {
+    return buffer;
+  }
+
   void clear() {
     buffer.clear();
   }
@@ -148,22 +167,13 @@ public:
     return l;
   }
 
-  std::optional<bufferlist> get_latest_d_bitmap() {
-    std::optional<bufferlist> ret = std::nullopt;
-    for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
-      if (it->op == delta_t::op_t::REMOVE) {
-	ret = it->val;
-	return ret;
-      }
-    }
-    return ret;
-  }
-
   std::optional<delta_t> get_latest_write_delta() {
     std::optional<delta_t> ret = std::nullopt;
     for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
       if (it->op == delta_t::op_t::APPEND ||
-	it->op == delta_t::op_t::OVERWRITE) {
+	it->op == delta_t::op_t::OVERWRITE ||
+	it->op == delta_t::op_t::TRUNCATE ||
+	it->op == delta_t::op_t::INIT) {
 	ret = *it;
 	return ret;
       }
@@ -258,6 +268,12 @@ struct d_bitmap_t {
     const size_t offset = bit % BITS_PER_WORD;
     assert(word < BITMAP_ARRAY_SIZE);
     bitmap[word] |= (1ULL << offset);
+  }
+  void clear_bitmap(size_t bit) {
+    const size_t word = bit / BITS_PER_WORD;
+    const size_t offset = bit % BITS_PER_WORD;
+    assert(word < BITMAP_ARRAY_SIZE);
+    bitmap[word] &= ~(1ULL << offset);
   }
   void set_bitmap_range(size_t begin, size_t end) {
     assert(begin <= end);
@@ -364,8 +380,8 @@ class LogKVNodeLayout {
   char *buf;
   extent_len_t len = 0;
 
-  uint32_t reserved_len = 0;
-  uint32_t reserved_size = 0;
+  int32_t reserved_len = 0;
+  int32_t reserved_size = 0;
   using L = absl::container_internal::Layout<ceph_le32, laddr_le_t, ceph_le32, d_bitmap_le_t, laddr_le_t, log_key_le_t>;
   static constexpr L layout{1, 1, 1, 1, 1, 1};
 public:
@@ -490,6 +506,15 @@ public:
 
     uint64_t get_chunk_idx() const {
       return get_node_key().chunk_idx;
+    }
+
+    uint16_t get_val_len() const {
+      return get_node_key().val_len;
+    }
+
+    uint32_t get_entry_size() const {
+      auto k = get_node_key();
+      return node->get_entry_size(k.key_len, k.val_len);
     }
   };
   
@@ -636,19 +661,19 @@ public:
     _set_d_bitmap(bitmap);
   }
 
-  void set_reserved_len(const uint32_t len) {
+  void set_reserved_len(const int32_t len) {
     reserved_len = len;
   }
 
-  uint32_t get_reserved_len() const {
+  int32_t get_reserved_len() const {
     return reserved_len;
   }
 
-  void set_reserved_size(const uint32_t size) {
+  void set_reserved_size(const int32_t size) {
     reserved_size = size;
   }
 
-  uint32_t get_reserved_size() const {
+  int32_t get_reserved_size() const {
     return reserved_size;
   }
 
@@ -711,6 +736,33 @@ public:
     iter.set_node_val(key, val);
   }
 
+  void _truncate(uint32_t count) {
+    if (count == 0) {
+      return;
+    }
+    const uint32_t old_size = get_size();
+    assert(count <= old_size);
+    const uint32_t new_size = old_size - count;
+    d_bitmap_t bitmap = get_d_bitmap();
+    for (uint32_t i = new_size; i < old_size; ++i) {
+      bitmap.clear_bitmap(i);
+    }
+    _set_d_bitmap(bitmap);
+    if (new_size == 0) {
+      set_last_pos(0);
+      set_size(0);
+      return;
+    }
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i + 1 < new_size; ++i) {
+      const_iterator iter(this, pos);
+      auto k = iter->get_node_key();
+      pos += get_entry_size(k.key_len, k.val_len);
+    }
+    set_last_pos(pos);
+    set_size(new_size);
+  }
+
   void journal_append(
     const std::string &key,
     const ceph::bufferlist &val,
@@ -735,6 +787,17 @@ public:
   void journal_append_init(
     delta_buffer_t *recorder) {
     recorder->insert_init();
+    reserved_len = -static_cast<int32_t>(used_space());
+    reserved_size = -static_cast<int32_t>(get_size());
+  }
+
+  void journal_append_truncate(
+    uint32_t count,
+    uint32_t freed_bytes,
+    delta_buffer_t *recorder) {
+    recorder->insert_truncate(count);
+    reserved_len -= static_cast<int32_t>(freed_bytes);
+    reserved_size -= static_cast<int32_t>(count);
   }
 
   void journal_append_remove(delta_buffer_t *recorder, ceph::bufferlist bl);
@@ -769,9 +832,13 @@ public:
     
   }
 
-  std::string get_last_key() const {
+  std::string_view get_last_key_view() const {
     const_iterator iter(this, get_last_pos());
-    return iter->get_key();
+    return iter->get_key_view();
+  }
+
+  std::string get_last_key() const {
+    return std::string(get_last_key_view());
   }
 
   int _ow_gap_from_last_entry(const size_t key, const size_t val);
@@ -867,6 +934,8 @@ struct LogNode
   // transaction but not applied yet
   void remove_last_entry();
 
+  void truncate_tail(uint32_t count, uint32_t freed_bytes);
+
   void set_cur_bitmap(uint32_t begin, uint32_t end);
   void set_bitmap(d_bitmap_t map);
 
@@ -874,9 +943,9 @@ struct LogNode
   std::optional<std::string> remove_entries(std::optional<std::string> start,
     std::optional<std::string> end)
   {
+    assert(start);
     std::string_view s(*start);
-    std::string_view e(*end);
-    if (s == e) {
+    if (end && s == *end) {
       if (remove_entry(*start)) {
 	return *start;
       }
@@ -887,22 +956,25 @@ struct LogNode
 
     uint32_t index = 0;
     bool remove = false;
-    std::string last;
+    std::string_view last;
     d_bitmap_t map = get_live_bitmap();
-    while(iter != iter_end()) {
-      auto key = iter->get_key();
-      if (s <= key && key <= e) {
-	map.set_bitmap(index);
-	remove = true;
-	last = key;
+    while (iter != iter_end()) {
+      if (!map.is_set(index)) {
+	auto key = iter->get_key_view();
+	if (s <= key && (!end || key <= std::string_view(*end))) {
+	  map.set_bitmap(index);
+	  remove = true;
+	  last = key;
+	}
       }
       index++;
       iter++;
     };
     if (remove) {
       set_bitmap(map);
+      return std::string(last);
     }
-    return last;
+    return std::nullopt;
   }
 
   bool is_removable();
@@ -989,10 +1061,12 @@ struct LogNode
 
   bool expect_overflow(const std::string &key, size_t vsize, bool can_ow);
   bool expect_overflow(size_t ksize, size_t vsize) const {
-    if (get_size() + reserved_size + 1 > d_bitmap_t::MAX_ENTRY) {
+    const int64_t eff_size = static_cast<int64_t>(get_size()) + reserved_size;
+    if (eff_size + 1 > static_cast<int64_t>(d_bitmap_t::MAX_ENTRY)) {
       return true;
     }
-    return free_space() < get_entry_size(ksize, vsize) + reserved_len;
+    const int64_t eff_free = static_cast<int64_t>(free_space()) - reserved_len;
+    return eff_free < static_cast<int64_t>(get_entry_size(ksize, vsize));
   }
 
   size_t get_max_val_length(size_t ksize) {
