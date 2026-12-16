@@ -696,3 +696,26 @@ class TestNVMeoFClientInit:
         with pytest.raises(DashboardException) as exc_info:
             NVMeoFClient(server_address='10.0.0.99')
         assert exc_info.value.code == 'server_address_not_found'
+
+    def test_client_server_address_in_other_group_raises(self):
+        gateways_config = {
+            'gateways': {
+                **self._GATEWAYS_CONFIG['gateways'],
+                'nvmeof.nvmeof.mygroup2': [
+                    {'service_url': '10.0.0.3:5500', 'group': 'mygroup2',
+                     'daemon_name': 'nvmeof.nvmeof.mygroup2.node3.cccccc'},
+                ],
+            }
+        }
+        with patch('dashboard.services.nvmeof_client.NvmeofGatewaysConfig.get_service_info',
+                   return_value=self._SERVICE_INFO), \
+             patch('dashboard.services.nvmeof_client.NvmeofGatewaysConfig.get_gateways_config',
+                   return_value=gateways_config), \
+             patch('dashboard.services.nvmeof_client.is_mtls_enabled', return_value=False), \
+             patch('dashboard.services.nvmeof_client.grpc'), \
+             patch('dashboard.services.nvmeof_client.pb2_grpc'):
+            with pytest.raises(DashboardException) as exc_info:
+                NVMeoFClient(gw_group='mygroup1', server_address='10.0.0.3')
+            assert exc_info.value.code == 'server_address_not_in_gw_group'
+            assert "not part of gateway group 'mygroup1'" in str(exc_info.value)
+

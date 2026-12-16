@@ -64,11 +64,11 @@ else:
             # address where listener is supposed to be added.
             if server_address:
                 gateways_info = NvmeofGatewaysConfig.get_gateways_config()
+                all_gateways = gateways_info['gateways']
                 matched_gateway = next(
                     (
                         gateway
-                        for gateways in gateways_info['gateways'].values()
-                        for gateway in gateways
+                        for gateway in all_gateways.get(service_name, [])
                         if server_address in gateway['service_url']
                     ),
                     None
@@ -78,9 +78,23 @@ else:
                     self.gateway_addr = matched_gateway.get('service_url')
                     logger.debug("Gateway address set to: %s", self.gateway_addr)
                 else:
+                    in_other_group = any(
+                        server_address in gateway['service_url']
+                        for svc, gateways in all_gateways.items() if svc != service_name
+                        for gateway in gateways
+                    )
+                    if in_other_group:
+                        msg = (f"Gateway {server_address} is not part of "
+                               f"gateway group '{gw_group}'" if gw_group else
+                               f"Gateway {server_address} is not part of "
+                               f"service {service_name}")
+                        code = 'server_address_not_in_gw_group'
+                    else:
+                        msg = f"No gateway found matching server address: {server_address}"
+                        code = 'server_address_not_found'
                     raise DashboardException(
-                        msg=f"No gateway found matching server address: {server_address}",
-                        code='server_address_not_found',
+                        msg=msg,
+                        code=code,
                         component='nvmeof',
                         http_status_code=400
                     )
