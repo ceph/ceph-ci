@@ -456,7 +456,9 @@ ObjectDataHandler::write_ret do_write(
     laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
     overwrite_range.aligned_end.template get_byte_distance<
       extent_len_t>(overwrite_range.aligned_begin),
-    std::move(write_pos)
+    std::move(write_pos),
+    placement_hint_t::HOT,
+    false /* zero_init: entire extent is overwritten immediately below */
   ).si_then([&overwrite_range, &data](auto extents) {
     auto off = overwrite_range.aligned_begin;
     auto left = overwrite_range.aligned_end.template get_byte_distance<
