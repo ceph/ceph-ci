@@ -1470,7 +1470,6 @@ record_t Cache::prepare_record(
       // - it doesn't have prior_instance to replace
 
     assert(i->get_version() > 0);
-    auto final_crc = i->calc_crc32c();
     if (is_root_type(i->get_type())) {
       SUBTRACET(seastore_t, "writing out root delta {}B -- {}",
                 t, delta_length, *i);
@@ -1504,6 +1503,9 @@ record_t Cache::prepare_record(
         }
       }
 
+      // Defer full-block CRC32C until the extent is written out in full
+      // (TRIM_DIRTY / cleaner rewrite); the journal record's own CRC32C
+      // already protects delta_bl on disk.
       record.push_back(
 	delta_info_t{
 	  i->get_type(),
@@ -1511,15 +1513,15 @@ record_t Cache::prepare_record(
 	  (i->is_logical()
 	   ? i->cast<LogicalCachedExtent>()->get_laddr()
 	   : L_ADDR_NULL),
-	  i->last_committed_crc,
-	  final_crc,
+	  CRC_NULL,
+	  CRC_NULL,
 	  i->get_length(),
 	  i->get_version() - 1,
 	  sseq,
 	  stype,
 	  std::move(delta_bl)
 	});
-      i->last_committed_crc = final_crc;
+      i->last_committed_crc = CRC_NULL;
     }
 
     get_by_ext(efforts.delta_bytes_by_ext,
@@ -2369,11 +2371,15 @@ Cache::replay_delta(
 
       if (delta.paddr.is_absolute_segmented() ||
 	  !can_inplace_rewrite(delta.type)) {
-	ceph_assert_always(extent->last_committed_crc == delta.prev_crc);
+	if (delta.prev_crc != CRC_NULL) {
+	  ceph_assert_always(extent->last_committed_crc == delta.prev_crc);
+	}
 	assert(extent->version == delta.pversion);
 	extent->apply_delta_and_adjust_crc(record_base, delta.bl);
 	extent->set_modify_time(modify_time);
-	ceph_assert_always(extent->last_committed_crc == delta.final_crc);
+	if (delta.final_crc != CRC_NULL) {
+	  ceph_assert_always(extent->last_committed_crc == delta.final_crc);
+	}
       } else {
 	assert(delta.paddr.is_absolute_random_block());
 	// see prepare_record(), inplace rewrite might cause version mismatch

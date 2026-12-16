@@ -1001,14 +1001,17 @@ TransactionManager::rewrite_logical_extent(
 
     DEBUGT("rewriting meta -- {} to {}", t, *extent, *nextent);
 
-#ifndef NDEBUG
+    auto crc = extent->get_last_committed_crc();
     if (get_checksum_needed(extent->get_paddr())) {
-      assert(extent->get_last_committed_crc() == extent->calc_crc32c());
+      if (crc == CRC_NULL) {
+        crc = nextent->calc_crc32c();
+      } else {
+        assert(crc == extent->calc_crc32c());
+      }
     } else {
-      assert(extent->get_last_committed_crc() == CRC_NULL);
+      assert(crc == CRC_NULL);
     }
-#endif
-    nextent->set_last_committed_crc(extent->get_last_committed_crc());
+    nextent->set_last_committed_crc(crc);
     /* This update_mapping is, strictly speaking, unnecessary for delayed_alloc
      * extents since we're going to do it again once we either do the ool write
      * or allocate a relative inline addr.  TODO: refactor AsyncCleaner to
