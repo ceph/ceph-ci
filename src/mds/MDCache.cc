@@ -11778,7 +11778,7 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
     if (!in->is_auth()) {
       bool large = s & CInode::STATE_DISTTREELARGE;
       dist_tree_updated = !added &&
-	large != in->state_test(CInode::STATE_DISTTREELARGE);
+	large != in->is_dist_tree_large();
       in->set_dist_tree_large(large);
     }
     s &= CInode::MASK_STATE_REPLICATED;

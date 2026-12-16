@@ -1077,6 +1077,10 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   bool is_dist_tree_fragmented() const;
   // on a replica, take the decision of the auth on the size
   void set_dist_tree_large(bool large);
+  // state_test() gives the bit, which never equals a bool true
+  bool is_dist_tree_large() const {
+    return state_test(STATE_DISTTREELARGE);
+  }
   // whether a dirstat size change from @before to @after may change the
   // decision of the auth on the size
   bool dist_tree_size_crossed(int64_t before, int64_t after) const;

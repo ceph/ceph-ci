@@ -2106,7 +2106,7 @@ void CInode::decode_lock_ifile(bufferlist::const_iterator& p)
   if (!is_auth() && struct_v >= 3) {
     bool large;
     decode(large, p);
-    dist_tree_updated = large != state_test(STATE_DISTTREELARGE);
+    dist_tree_updated = large != is_dist_tree_large();
     set_dist_tree_large(large);
   }
   DECODE_FINISH(p);
@@ -5969,7 +5969,7 @@ bool CInode::is_dist_tree_fragmented() const
    * filelock state and with every fragment it exports.
    */
   if (!is_auth())
-    return state_test(STATE_DISTTREELARGE);
+    return is_dist_tree_large();
   // stay distributed until it shrinks well below the threshold, so that a
   // directory at the threshold does not move back and forth
   if (is_ephemeral_dist())
@@ -5987,7 +5987,7 @@ bool CInode::is_dist_tree_fragmented() const
 
 void CInode::set_dist_tree_large(bool large)
 {
-  if (large == state_test(STATE_DISTTREELARGE))
+  if (large == is_dist_tree_large())
     return;
   dout(10) << __func__ << " " << large << " " << *this << dendl;
   if (large)
@@ -6014,7 +6014,7 @@ bool CInode::is_dist_tree_unshared() const
   if (!is_auth() || !is_replicated() || !is_dir() || dirfragtree.empty() ||
       mdcache->get_ephemeral_dist_tree_min_entries() == 0)
     return false;
-  return is_dist_tree_fragmented() != state_test(STATE_DISTTREELARGE);
+  return is_dist_tree_fragmented() != is_dist_tree_large();
 }
 
 bool CInode::is_dist_tree_gathered() const
