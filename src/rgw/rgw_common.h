@@ -300,6 +300,7 @@ inline constexpr const char* RGW_REST_STS_XMLNS =
 #define ERR_NO_SUCH_BUCKET_ENCRYPTION_CONFIGURATION 2048
 #define ERR_NO_SUCH_PUBLIC_ACCESS_BLOCK_CONFIGURATION 2049
 #define ERR_USER_SUSPENDED       2100
+#define ERR_BUCKET_SUSPENDED     2101
 #define ERR_INTERNAL_ERROR       2200
 #define ERR_NOT_IMPLEMENTED      2201
 #define ERR_SERVICE_UNAVAILABLE  2202
@@ -338,6 +339,8 @@ inline constexpr const char* RGW_REST_STS_XMLNS =
 
 #define ERR_NO_SUCH_TAG_SET 2402
 #define ERR_ACCOUNT_EXISTS 2403
+
+#define ERR_EXPIRED_TOKEN 2501
 
 #ifndef UINT32_MAX
 #define UINT32_MAX (0xffffffffu)
@@ -1077,6 +1080,7 @@ struct RGWBucketInfo {
   bool mfa_enabled() const { return (versioning_status() & BUCKET_MFA_ENABLED) != 0; }
   bool datasync_flag_enabled() const { return (flags & BUCKET_DATASYNC_DISABLED) == 0; }
   bool obj_lock_enabled() const { return (flags & BUCKET_OBJ_LOCK_ENABLED) != 0; }
+  bool bucket_suspended() const { return (flags & BUCKET_SUSPENDED) != 0; }
 
   bool has_swift_versioning() const {
     /* A bucket may be versioned through one mechanism only. */
@@ -2072,7 +2076,7 @@ static inline std::string rgw_bl_str(const ceph::buffer::list& bl)
 }
 
 template <typename T>
-int decode_bl(bufferlist& bl, T& t)
+int decode_bl(const bufferlist& bl, T& t)
 {
   auto iter = bl.cbegin();
   try {

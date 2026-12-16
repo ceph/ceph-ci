@@ -1297,12 +1297,17 @@ int RGWRadosList::process_bucket(
 	// and sorted
 	prev_versioned_key_name = entry.key.name;
 
-	rgw_obj_key uninstanced(entry.key.name);
+	rgw_obj_key uninstanced(entry.key);
+	uninstanced.instance.clear();
 
 	ret = do_stat_key(uninstanced);
 	if (ret < 0) {
 	  return ret;
 	}
+      }
+
+      if (entry.is_delete_marker()) {
+	continue;
       }
 
       ret = do_stat_key(entry.key);

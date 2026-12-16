@@ -1110,12 +1110,13 @@ void RGWRados::finalize()
     reshard->stop_processor();
   }
   delete reshard;
-  delete index_completion_manager;
 
   if (run_notification_thread) {
     rgw::notify::shutdown();
     v1_topic_migration.stop();
   }
+
+  delete index_completion_manager;
 }
 
 /** 
@@ -1232,6 +1233,8 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y)
     return ret;
 
   pools_initialized = true;
+
+  index_completion_manager = new RGWIndexCompletionManager(this);
 
   if (use_gc) {
     gc = new RGWGC();
@@ -3185,10 +3188,11 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   target->manifest = manifest;
   target->state = state;
   RGWObjState* current_state = target->state;
-  if (!target->obj.key.instance.empty()) {
+  RGWObjState no_current_version;
+  if (!target->obj.key.instance.empty() || is_olh) {
     r = target->get_current_version_state(rctx.dpp, current_state, rctx.y);
     if (r == -ENOENT) {
-      current_state = target->state;
+      current_state = &no_current_version;
     } else if (r < 0) {
       return r;
     }
@@ -4542,6 +4546,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     attrs = cb.get_attrs();
   }
 
+  attrs.erase(RGW_ATTR_TAIL_TAG);
+
   if (copy_if_newer) {
     uint64_t pg_ver = 0;
     auto i = attrs.find(RGW_ATTR_PG_VER);
@@ -4897,6 +4903,12 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     }
   }
 
+  // no tail tag means no owner, and an appendable copy would append under the source's prefix
+  if (dest_obj != src_obj && (!astate->tail_tag.length() ||
+                              astate->attrset.count(RGW_ATTR_APPEND_PART_NUM))) {
+    copy_data = true;
+  }
+
   if (petag) {
     const auto iter = attrs.find(RGW_ATTR_ETAG);
     if (iter != attrs.end()) {
@@ -4948,10 +4960,11 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
       manifest.set_tail_placement(tail_placement.placement_rule, src_obj.bucket);
     }
     string ref_tag;
+    const string src_tag = astate->tail_tag.to_str();
     for (; miter != amanifest->obj_end(dpp); ++miter) {
       ObjectWriteOperation op;
       ref_tag = tag + '\0';
-      cls_refcount_get(op, ref_tag, true);
+      cls_refcount_get(op, ref_tag, true, src_tag);
 
       rgw_rados_ref obj;
       ret = rgw_get_rados_ref(dpp, driver->getRados()->get_rados_handle(),
@@ -5448,7 +5461,7 @@ int RGWRados::bucket_suspended(const DoutPrefixProvider *dpp, rgw_bucket& bucket
     return ret;
   }
 
-  *suspended = ((bucket_info.flags & BUCKET_SUSPENDED) != 0);
+  *suspended = bucket_info.bucket_suspended();
   return 0;
 }
 
@@ -5611,10 +5624,6 @@ static int resync_encrypted_multipart(const DoutPrefixProvider* dpp,
   // only overwrite if the tag hasn't changed
   obj_ctx.set_atomic(state.obj, true);
 
-  // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
-  // won't return ERR_NOT_MODIFIED when resyncing the object
-  const auto set_mtime = state.mtime + std::chrono::nanoseconds(1);
-
   // use set_attrs() to update the mtime in a bucket index transaction so the
   // change is recorded in bilog and datalog entries. this will cause any peer
   // zones to resync the object
@@ -5623,7 +5632,7 @@ static int resync_encrypted_multipart(const DoutPrefixProvider* dpp,
   };
 
   return store->set_attrs(dpp, &obj_ctx, bucket_info, state.obj,
-                          add_attrs, nullptr, y, true, set_mtime);
+                          add_attrs, nullptr, y, true);
 }
 
 static void try_resync_encrypted_multipart(const DoutPrefixProvider* dpp,
@@ -6780,8 +6789,7 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
                         map<string, bufferlist>& attrs,
                         map<string, bufferlist>* rmattrs,
                         optional_yield y,
-                        bool log_op,
-                        ceph::real_time set_mtime /* = zero() */)
+                        bool log_op)
 {
   rgw_obj obj = src_obj;
   if (obj.key.instance == "null") {
@@ -6867,8 +6875,10 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
    * set the metadata.
    * Hence do not update mtime for any other attr changes */
   real_time mtime = state->mtime;
-  if (set_mtime != ceph::real_clock::zero()) {
-    mtime = set_mtime;
+  if (log_op) {
+    // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
+    // won't return ERR_NOT_MODIFIED when syncing the modified object
+    mtime += ceph::timespan{std::chrono::nanoseconds{1}};
   }
   struct timespec mtime_ts = real_clock::to_timespec(mtime);
   op.mtime2(&mtime_ts);
@@ -10095,6 +10105,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   for (auto& miter : updates) {
     if (miter.second.length()) {
       ObjectWriteOperation o;
+      o.assert_exists();
+      cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
       cls_rgw_suggest_changes(o, miter.second);
       // we don't care if we lose suggested updates, send them off blindly
       AioCompletion *c =
@@ -10331,6 +10343,8 @@ check_updates:
   for (; miter != updates.end(); ++miter) {
     if (miter->second.length()) {
       ObjectWriteOperation o;
+      o.assert_exists();
+      cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
       cls_rgw_suggest_changes(o, miter->second);
       // we don't care if we lose suggested updates, send them off blindly
       AioCompletion *c = librados::Rados::aio_create_completion(nullptr, nullptr);

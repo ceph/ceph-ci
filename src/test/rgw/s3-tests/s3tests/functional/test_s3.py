@@ -1901,6 +1901,18 @@ def _get_post_url(bucket_name):
     endpoint = get_config_endpoint()
     return '{endpoint}/{bucket_name}'.format(endpoint=endpoint, bucket_name=bucket_name)
 
+@pytest.mark.fails_on_aws
+def test_post_action_malformed_attributes():
+    url = _get_post_url('')
+    client = get_client()
+    for body in ('Action=InvalidAction&Attributes.entry.18446744073709551616.key=x',
+                 'Action=InvalidAction&Attributes.entry.1='):
+        r = requests.post(url, data=body,
+                          headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                          verify=get_config_ssl_verify(), timeout=10)
+        assert r.status_code == 405
+        client.list_buckets()
+
 def test_post_object_anonymous_request():
     bucket_name = get_new_bucket_name()
     client = get_client()
@@ -10218,6 +10230,24 @@ def test_sse_kms_not_declared():
     assert status == 400
 
 @pytest.mark.encryption
+def test_sse_empty_algorithm():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    sse_client_headers = {
+        'x-amz-server-side-encryption': ''
+    }
+    data = 'A'*100
+    key = 'testobj'
+
+    lf = (lambda **kwargs: kwargs['params']['headers'].update(sse_client_headers))
+    client.meta.events.register('before-call.s3.PutObject', lf)
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key=key, Body=data)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+
+@pytest.mark.encryption
 @pytest.mark.fails_on_dbstore
 def test_sse_kms_multipart_upload():
     kms_keyid = get_main_kms_keyid()
@@ -13178,6 +13208,128 @@ def test_delete_bucket_encryption_kms():
 
     assert response_code == 'ServerSideEncryptionConfigurationNotFoundError'
 
+def _put_bucket_blocked_encryption_types(client, bucket_name, types):
+    """
+    block the given encryption types on the bucket. 'NONE' unblocks
+    """
+    server_side_encryption_conf = {
+        'Rules': [
+            {
+                'BlockedEncryptionTypes': {
+                    'EncryptionType': types
+                }
+            },
+        ]
+    }
+    response = client.put_bucket_encryption(Bucket=bucket_name, ServerSideEncryptionConfiguration=server_side_encryption_conf)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+_sse_c_args = {
+    'SSECustomerAlgorithm': 'AES256',
+    'SSECustomerKey': 'pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=',
+    'SSECustomerKeyMD5': 'DWygnHRtgiJ77HCm+1rvHw==',
+}
+
+@pytest.mark.encryption
+@pytest.mark.sse_c_block_by_default
+def test_bucket_blocks_sse_c_by_default():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    response = client.get_bucket_encryption(Bucket=bucket_name)
+    assert response['ServerSideEncryptionConfiguration']['Rules'][0]['BlockedEncryptionTypes']['EncryptionType'] == ['SSE-C']
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name,
+                      Key='blocked', Body='A'*100, **_sse_c_args)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    _put_bucket_blocked_encryption_types(client, bucket_name, ['NONE'])
+    client.put_object(Bucket=bucket_name, Key='unblocked', Body='A'*100,
+                      **_sse_c_args)
+
+@pytest.mark.encryption
+def test_bucket_block_sse_c():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    # sse-c is allowed until the bucket blocks it
+    client.put_object(Bucket=bucket_name, Key='testobj', Body='A'*100, **_sse_c_args)
+
+    _put_bucket_blocked_encryption_types(client, bucket_name, ['SSE-C'])
+
+    response = client.get_bucket_encryption(Bucket=bucket_name)
+    assert response['ServerSideEncryptionConfiguration']['Rules'][0]['BlockedEncryptionTypes']['EncryptionType'] == ['SSE-C']
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name,
+                      Key='blocked', Body='A'*100, **_sse_c_args)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    e = assert_raises(ClientError, client.create_multipart_upload,
+                      Bucket=bucket_name, Key='blocked', **_sse_c_args)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    # writes that don't ask for sse-c are unaffected
+    client.put_object(Bucket=bucket_name, Key='plain', Body='A'*100)
+
+    # objects encrypted before the block are still readable
+    response = client.get_object(Bucket=bucket_name, Key='testobj', **_sse_c_args)
+    assert response['Body'].read() == b'A'*100
+
+@pytest.mark.encryption
+def test_bucket_unblock_sse_c():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    _put_bucket_blocked_encryption_types(client, bucket_name, ['SSE-C'])
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name,
+                      Key='testobj', Body='A'*100, **_sse_c_args)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    _put_bucket_blocked_encryption_types(client, bucket_name, ['NONE'])
+
+    client.put_object(Bucket=bucket_name, Key='testobj', Body='A'*100, **_sse_c_args)
+
+@pytest.mark.encryption
+def test_bucket_block_sse_c_multipart():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    # an sse-c multipart upload started before the block
+    response = client.create_multipart_upload(Bucket=bucket_name, Key='mpobj', **_sse_c_args)
+    upload_id = response['UploadId']
+    response = client.upload_part(Bucket=bucket_name, Key='mpobj', UploadId=upload_id,
+                                  PartNumber=1, Body='A'*100, **_sse_c_args)
+    part_etag = response['ETag']
+
+    _put_bucket_blocked_encryption_types(client, bucket_name, ['SSE-C'])
+
+    # further parts are rejected
+    e = assert_raises(ClientError, client.upload_part, Bucket=bucket_name, Key='mpobj',
+                      UploadId=upload_id, PartNumber=2, Body='A'*100, **_sse_c_args)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    # and so is completing the upload
+    e = assert_raises(ClientError, client.complete_multipart_upload, Bucket=bucket_name,
+                      Key='mpobj', UploadId=upload_id,
+                      MultipartUpload={'Parts': [{'ETag': part_etag, 'PartNumber': 1}]})
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+    # the upload can still be aborted
+    client.abort_multipart_upload(Bucket=bucket_name, Key='mpobj', UploadId=upload_id)
+
 def _test_sse_s3_default_upload(file_size):
     """
     Test enables bucket encryption.
@@ -13673,6 +13825,37 @@ def test_put_object_current_if_match():
     assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
 
     client.put_object(Bucket=bucket, Key=key, IfNoneMatch=etag)
+
+@pytest.mark.conditional_write
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+def test_put_object_suspended_if_match():
+    client = get_client()
+    bucket = get_new_bucket(client)
+    check_configure_versioning_retry(bucket, "Enabled", "Enabled")
+    check_configure_versioning_retry(bucket, "Suspended", "Suspended")
+    key = 'obj'
+
+    etag = client.put_object(Bucket=bucket, Key=key, IfNoneMatch='*')['ETag']
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, IfNoneMatch='*')
+    assert (412, 'PreconditionFailed') == _get_status_and_error_code(e.response)
+
+    client.put_object(Bucket=bucket, Key=key, IfMatch=etag)
+
+    response = client.delete_object(Bucket=bucket, Key=key)
+    assert response['DeleteMarker']
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, IfMatch='*')
+    assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, IfMatch='badetag')
+    assert (404, 'NoSuchKey') == _get_status_and_error_code(e.response)
+
+    response = client.put_object(Bucket=bucket, Key=key, IfNoneMatch='*')
+    assert 200 == response['ResponseMetadata']['HTTPStatusCode']
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, IfNoneMatch='*')
+    assert (412, 'PreconditionFailed') == _get_status_and_error_code(e.response)
 
 @pytest.mark.fails_on_aws # only supported for directory buckets
 @pytest.mark.conditional_write

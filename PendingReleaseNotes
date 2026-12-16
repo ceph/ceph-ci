@@ -1,5 +1,15 @@
 >=19.2.6
 
+* Cephadm: ``ceph orch upgrade start`` and ``ceph orch upgrade check`` now
+  verify that every host's CPU supports the x86-64 microarchitecture level
+  required by the target release (official builds of 21.x and later require
+  ``x86-64-v3``). An upgrade that would deploy binaries a host's CPU cannot
+  execute is refused, or paused with a new ``UPGRADE_INCOMPATIBLE_HOST_CPU``
+  health alert. cephadm now reports the host's detected level as a new
+  ``cpu_isa_level`` host fact (e.g. ``x86-64-v2``). The check can be disabled
+  with ``ceph config set mgr mgr/cephadm/upgrade_cpu_isa_check false``, e.g.
+  when running custom-built images targeting an older CPU generation.
+
 * RBD: It's possible to specify source cluster's ``mon_host`` and ``key`` for
   ``native`` format migration via the migration spec now.  This eliminates the
   dependency on ``<cluster-name>.conf`` file in a known location which is
@@ -15,6 +25,10 @@
   ``rgw_sigv4_insecure`` option to true before you begin to
   upgrade. After all clusters are upgraded, set the option to
   ``false`` again.
+* CephFS: Setting subvolumegroup pins on the default group i.e. ``_nogroup``
+  is now allowed. It can be done by providing ``_nogroup`` as the group name.
+  ``ceph fs subvolumegroup pin <vol_name> _nogroup <pin_type> <pin_setting>``
+
 * CephFS: The ``client_force_lazyio`` configuration option is now correctly marked
   as not supporting runtime updates. Previously, the configuration schema indicated
   this option could be changed at runtime, but changes had no effect on opened file
@@ -46,6 +60,12 @@
   index, so only objects written or restored after this upgrade will populate
   the field. Existing objects are unaffected.
 * RGW: New S3 Control APIs to apply PublicAccessBlock configuration to User Accounts.
+* RGW: PutBucketEncryption and GetBucketEncryption now support the
+  ``BlockedEncryptionTypes`` element. Blocking ``SSE-C`` on a bucket rejects new
+  SSE-C uploads with ``403 AccessDenied`` while leaving existing SSE-C objects
+  readable. Newly created buckets are unchanged by default. Enable the new
+  ``rgw_s3_block_sse_c_by_default`` option to block SSE-C on them instead,
+  matching the AWS behavior for new buckets.
 * ceph-volume: Raw BlueStore OSD preparation now pre-formats NVMe devices and
   skips the slower BlueStore discard phase,reducing mkfs time on
   very large namespaces.
@@ -78,6 +98,10 @@
   both --marker and --object-version options together (e.g., ``--marker=obj1 --object-version=abc123``).
   This enables proper pagination through versioned bucket listings without duplicates or
   infinite loops. For non-versioned buckets, use only --marker as before (backward compatible).
+* RGW: ``radosgw-admin bucket suspend`` and ``bucket unsuspend`` can suspend an
+  individual bucket without suspending its owner. S3 requests against a suspended
+  bucket fail with ``403 BucketSuspended``. The ``suspended`` field is now included
+  in ``radosgw-admin bucket stats`` output.
 * RGW: OpenSSL engine support is deprecated in favor of provider support.
   - Removed the `openssl_engine_opts` configuration option. OpenSSL engine configuration in string format is no longer supported.
   - Added the `openssl_conf` configuration option for loading specified providers as default providers.
@@ -91,6 +115,20 @@
   Benchmarks showed that the lower thread count improves throughput and reduces latency
   on NVMe and HDD based environments. Users with specific workload requirements can
   tune this value; see also ``rgw_max_concurrent_requests``.
+* RGW: New Keystone scope logging options for the ops log. When
+  ``rgw_keystone_scope_enabled`` is true (default false), operations
+  authenticated via Keystone include scope information (project, domain,
+  roles, and, for application-credential auth, the credential metadata)
+  in the ops log. Human-readable names are opt-in via
+  ``rgw_keystone_scope_include_user`` (default false, GDPR-friendly) —
+  opaque IDs are always logged so operators can correlate with Keystone
+  without exposing names. Role names can be omitted via
+  ``rgw_keystone_scope_include_roles`` (default true).
+* RGW: S3 Select is deprecated. The default value of ``rgw_disable_s3select``
+  changed from ``false`` to ``true``.
+* RGW: New CephX profile ``profile rgw`` grants a Ceph Object Gateway the
+  permissions it needs. Create keys with
+  ``mon 'profile rgw' osd 'profile rgw'``.
 
 
 * DASHBOARD: A new Overview landing page provides an at-a-glance cluster summary

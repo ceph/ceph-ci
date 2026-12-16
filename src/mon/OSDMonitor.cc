@@ -8255,12 +8255,10 @@ int OSDMonitor::prepare_new_pool(string& name,
     pi->peering_crush_mandatory_member = CRUSH_ITEM_NONE;
     if (osdmap.degraded_stretch_mode) {
       pi->peering_crush_bucket_count = osdmap.degraded_stretch_mode;
-      pi->peering_crush_bucket_target = osdmap.degraded_stretch_mode;
       // pi->peering_crush_bucket_mandatory_member = CRUSH_ITEM_NONE;
       // TODO: drat, we don't record this ^ anywhere, though given that it
       // necessarily won't exist elsewhere it likely doesn't matter
       pi->min_size = pi->min_size / 2;
-      pi->size = pi->size / 2; // only support 2 zones now
     }
   }
 
@@ -14436,12 +14434,19 @@ bool OSDMonitor::enforce_pool_op_caps(MonOpRequestRef op)
     }
     break;
   default:
-    if (!session->is_capable("osd", MON_CAP_W)) {
-      dout(0) << "got pool op from entity with insufficient privileges. "
-              << "message: " << *m  << std::endl
-              << "caps: " << session->caps << dendl;
-      _pool_op_reply(op, -EPERM, osdmap.get_epoch());
-      return true;
+    {
+      // pool create can also be authorized by an 'osd pool create' command
+      // grant; MPoolOp carries no command name, so supply one here
+      const char *cmd = (m->op == POOL_OP_CREATE) ? "osd pool create" : "";
+      if (!session->caps.is_capable(
+            cct, session->entity_name, "osd", cmd, {},
+            false, true, false, session->get_peer_socket_addr())) {
+        dout(0) << "got pool op from entity with insufficient privileges. "
+                << "message: " << *m  << std::endl
+                << "caps: " << session->caps << dendl;
+        _pool_op_reply(op, -EPERM, osdmap.get_epoch());
+        return true;
+      }
     }
     break;
   }

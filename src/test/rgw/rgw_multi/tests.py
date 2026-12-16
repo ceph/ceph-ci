@@ -1218,6 +1218,37 @@ def test_concurrent_delete_markers_incremental_sync():
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
+def test_suspended_delete_marker_incremental_sync():
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    zone = zonegroup_conns.rw_zones[0]
+
+    # create a versioned bucket
+    bucket = zone.create_bucket(gen_bucket_name())
+    log.debug('created bucket=%s', bucket.name)
+    zone.s3_client.put_bucket_versioning(
+        Bucket=bucket.name,
+        VersioningConfiguration={'Status': 'Enabled'}
+    )
+    zone.s3_client.put_bucket_versioning(
+        Bucket=bucket.name,
+        VersioningConfiguration={'Status': 'Suspended'}
+    )
+
+    zonegroup_meta_checkpoint(zonegroup)
+
+    obj = 'obj'
+
+    # upload a dummy object and wait for sync. this forces each zone to finish
+    # a full sync and switch to incremental
+    zone.s3_client.put_object(Bucket=bucket.name, Key=obj, Body='')
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    # create a delete marker on source zone and let it sync
+    zone.s3_client.delete_object(Bucket=bucket.name, Key=obj)
+
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
 def test_bucket_versioning():
     buckets, zone_bucket = create_bucket_per_zone_in_realm()
     for zone, bucket in zone_bucket:
@@ -2106,6 +2137,41 @@ def test_zap_init_bucket_sync_run():
             secondary.zone.start()
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+    
+def test_list_bucket_key_marker_encoding():
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    primary = zonegroup_conns.rw_zones[0]
+    secondary = zonegroup_conns.rw_zones[1]
+
+    bucket = primary.create_bucket(gen_bucket_name())
+    log.debug('created bucket=%s', bucket.name)
+    zonegroup_meta_checkpoint(zonegroup)
+
+    # test for object names with '%' character.
+    for obj in range(1, 1100):
+        primary.s3_client.put_object(Bucket=bucket.name, Key=f'obj%{obj * 11}', Body='foo')
+
+    # wait for the secondary to catch up
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    cmd = ['bucket', 'sync', 'init'] + secondary.zone.zone_args()
+    cmd += ['--bucket', bucket.name]
+    cmd += ['--source-zone', primary.name]
+    secondary.zone.cluster.admin(cmd)
+
+    cmd = ['bucket', 'sync', 'run'] + secondary.zone.zone_args()
+    cmd += ['--bucket', bucket.name, '--source-zone', primary.name]
+    secondary.zone.cluster.admin(cmd)
+    
+    # write an object during incremental sync.
+    objname = 'test_incremental'
+    primary.s3_client.put_object(Bucket=bucket.name, Key=objname, Body='foo')
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+    
+    # the object uploaded after bucket sync init should be replicated
+    check_object_exists(secondary, bucket.name, objname)
+    
 
 def test_role_sync():
     zonegroup = realm.master_zonegroup()
@@ -3720,7 +3786,106 @@ def test_account_metadata_sync():
             check_groups_eq(source_conn, target_conn)
             check_oidc_providers_eq(source_conn, target_conn)
 
-   
+def get_bucket_read_tracker(zone_conn, bucket_name):
+    """ radosgw-admin runs as its own process"""
+    cmd = ['bucket', 'stats', '--bucket', bucket_name] + zone_conn.zone.zone_args()
+    stats_json, retcode = zone_conn.zone.cluster.admin(cmd, read_only=True)
+    assert(retcode == 0)
+    return json.loads(stats_json)['read_tracker']
+
+def test_secondary_local_write_races_meta_sync():
+    """
+    https://tracker.ceph.com/issues/80389
+
+    In a multisite setup, when user updates metadata in secondary cluster:
+       1. forwards the metadata to master
+       2. increase the version number and applies on its cluster
+       3. receive the master's version from sync and apply the change and set
+          master's versions as its version.(It does not increase)
+
+    When multiple metadata happens in secondary cluster, a race condition between
+    local PUT and sync PUT cause the metadata version to move backward instead of
+    forward.
+    """
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+
+    primary = zonegroup_conns.rw_zones[0]
+    secondary = zonegroup_conns.rw_zones[1]
+
+    cluster = secondary.zone.cluster
+    delay_sec = 60
+    config_delay = 10
+
+    def set_meta_sync_delay(enabled):
+        if enabled:
+            cluster.ceph_admin(['config', 'set', 'client', 'rgw_inject_delay_sec', str(delay_sec)])
+            cluster.ceph_admin(['config', 'set', 'client', 'rgw_inject_delay_pattern', 'delay_meta_sync_bucket_instance_store'])
+        else:
+            cluster.ceph_admin(['config', 'rm', 'client', 'rgw_inject_delay_sec'])
+            cluster.ceph_admin(['config', 'rm', 'client', 'rgw_inject_delay_pattern'])
+        # sleep so that delay config can reach the radosgw
+        time.sleep(config_delay)
+
+    bucket = primary.create_bucket(gen_bucket_name())
+    zonegroup_meta_checkpoint(zonegroup)
+
+    # the ver trace in the comments below is the unfixed run.
+    # master ver=1, secondary ver=1
+    ver_0 = get_bucket_read_tracker(secondary, bucket.name)
+
+    try:
+        # short poll so the sync worker picks up each mdlog entry within a
+        # second or two instead of waiting out the default interval.
+        cluster.ceph_admin(['config', 'set', 'client', 'rgw_meta_sync_poll_interval', '1'])
+        set_meta_sync_delay(True)
+
+        secondary.s3_client.put_bucket_versioning(
+            Bucket=bucket.name,
+            VersioningConfiguration={'Status': 'Enabled'})
+
+        # master ver=2, secondary ver=2. entry #1 is fetched carrying master
+        # ver=2, then held for delay_sec.
+        ver_1 = get_bucket_read_tracker(secondary, bucket.name)
+        assert ver_1 > ver_0, 'local write #1 should advance ver'
+
+        # let the sync worker fetch entry #1 and enter the injected delay.
+        time.sleep(15)
+
+        # drop the delay injection so entry#2 is applied immediately.
+        set_meta_sync_delay(False)
+
+        secondary.s3_client.put_bucket_versioning(
+            Bucket=bucket.name,
+            VersioningConfiguration={'Status': 'Suspended'})
+
+        # master ver=3, secondary ver=3. entry #2 is not delayed and stores
+        # right away; cls_version_set holds it at 3, the fix would increase it.
+        ver_2 = get_bucket_read_tracker(secondary, bucket.name)
+        assert ver_2 > ver_1, 'local write #2 should advance ver further'
+
+        # entry #1 still holds master ver=2 and stores last, so it decides the
+        # final value: without the fix cls_version_set stamps the stale 2.
+        ver_3 = ver_2
+        for _ in range(config.checkpoint_retries):
+            ver_3 = get_bucket_read_tracker(secondary, bucket.name)
+            if ver_3 != ver_2:
+                break
+            time.sleep(config.checkpoint_delay)
+    finally:
+        set_meta_sync_delay(False)
+        cluster.ceph_admin(['config', 'rm', 'client', 'rgw_meta_sync_poll_interval'])
+
+    # if ver did not change, entry #1 was never stored.
+    assert ver_3 != ver_2, \
+        'entry #1 delayed store never landed, delay injection had no effect'
+
+    assert ver_3 > ver_2, \
+        'ver moved backward (%d -> %d): metadata sync applied an older ' \
+        'version on top of a newer local write' % (ver_2, ver_3)
+
+    zonegroup_meta_checkpoint(zonegroup)
+
 @attr('copy_object')
 def test_copy_object_same_bucket():
     zonegroup = realm.master_zonegroup()
@@ -4046,38 +4211,121 @@ def test_bucket_full_sync_when_the_bucket_is_deleted_in_the_meantime():
         raise
 
 def test_object_lock_sync():
-
-    zonegroup = realm.master_zonegroup()
-    zonegroup_conns = ZonegroupConns(zonegroup)
-    primary = zonegroup_conns.rw_zones[0]
-    secondary = zonegroup_conns.rw_zones[1]
-
-    bucket = primary.create_bucket(gen_bucket_name())
-    log.debug('created bucket=%s', bucket.name)
-
-    # enable versioning
-    primary.s3_client.put_bucket_versioning(
-        Bucket=bucket.name,
-        VersioningConfiguration={'Status': 'Enabled'})
-    zonegroup_meta_checkpoint(zonegroup)
-
     lock_config = {
-    'ObjectLockEnabled': 'Enabled',
-    'Rule': {
-        'DefaultRetention': {
-            'Mode': 'COMPLIANCE',
-            'Days': 1
+        'ObjectLockEnabled': 'Enabled',
+        'Rule': {
+            'DefaultRetention': {
+                'Mode': 'COMPLIANCE',
+                'Days': 1
             }
         }
     }
 
-    # enable object lock on bucket
-    primary.s3_client.put_object_lock_configuration(
-        Bucket=bucket.name,
-        ObjectLockConfiguration = lock_config)
+    buckets, zone_bucket = create_bucket_per_zone_in_realm()
+    for zone, bucket in zone_bucket:
+        # enable versioning
+        zone.s3_client.put_bucket_versioning(
+            Bucket=bucket.name,
+            VersioningConfiguration={'Status': 'Enabled'}
+        )
+        zone.s3_client.put_object_lock_configuration(
+            Bucket=bucket.name,
+            ObjectLockConfiguration=lock_config
+        )
+
+    realm_meta_checkpoint(realm)
+
+    for zone, bucket in zone_bucket:
+        # cross-zonegroup redirects don't work, so we only test zones in the bucket's zonegroup
+        for z in zone.zone.zonegroup.zones:
+            conn = z.get_conn(user.credentials)
+            response = conn.s3_client.get_object_lock_configuration(Bucket=bucket.name)
+            assert response['ObjectLockConfiguration'] == lock_config
+
+def test_stale_bucket_owner_after_concurrent_chown():
+    """ Integration test for https://tracker.ceph.com/issues/77731 """
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    if len(zonegroup_conns.rw_zones) < 2:
+        raise SkipTest('test_stale_bucket_owner_after_concurrent_chown requires at least 2 read-write zones')
+
+    master = zonegroup_conns.master_zone
+    secondary = next(z for z in zonegroup_conns.rw_zones if z != master)
+
+    uid_a = run_prefix + '-chown-a'
+    uid_b1 = run_prefix + '-chown-b1'
+    uid_b2 = run_prefix + '-chown-b2'
+    ak_a, sk_a = uid_a + 'AK', uid_a + 'SK'
+    ak_b1, sk_b1 = uid_b1 + 'AK', uid_b1 + 'SK'
+    ak_b2, sk_b2 = uid_b2 + 'AK', uid_b2 + 'SK'
+
+    for uid, ak, sk in ((uid_a, ak_a, sk_a), (uid_b1, ak_b1, sk_b1), (uid_b2, ak_b2, sk_b2)):
+        master.zone.cluster.admin(['user', 'create',
+                                   '--uid', uid, '--display-name', uid,
+                                   '--access-key', ak, '--secret-key', sk])
 
     zonegroup_meta_checkpoint(zonegroup)
-    zone_data_checkpoint(secondary.zone, primary.zone)
+    bucket_name = gen_bucket_name()
 
-    response = secondary.s3_client.get_object_lock_configuration(Bucket=bucket.name)
-    assert(response['ObjectLockConfiguration'] == lock_config)
+    try:
+        region = zonegroup.name
+        owner_a_conn = get_gateway_connection(master.zone.gateways[0], Credentials(ak_a, sk_a), region)
+        owner_a_conn.create_bucket(Bucket=bucket_name)
+        owner_a_conn.head_bucket(Bucket=bucket_name)
+
+        zonegroup_meta_checkpoint(zonegroup)
+
+        instance_list_json, _ = master.zone.cluster.admin(
+            ['metadata', 'list', 'bucket.instance'] + master.zone.zone_args(),
+            read_only=True)
+        instance_key = next(k for k in json.loads(instance_list_json)
+                            if k.startswith(bucket_name + ':'))
+
+        errors = []
+
+        def link_b2():
+            try:
+                master.zone.cluster.admin(['bucket', 'link',
+                                           '--bucket', bucket_name, '--uid', uid_b2,
+                                           '--rgw-inject-delay-sec=1',
+                                           '--rgw-inject-delay-pattern=delay_distribute_cache'])
+            except Exception as e:
+                errors.append(e)
+
+        def link_b1():
+            try:
+                time.sleep(0.2)
+                master.zone.cluster.admin(['bucket', 'link',
+                                           '--bucket', bucket_name, '--uid', uid_b1])
+            except Exception as e:
+                errors.append(e)
+
+        t1 = threading.Thread(target=link_b1)
+        t2 = threading.Thread(target=link_b2)
+        t2.start()
+        t1.start()
+        t1.join()
+        t2.join()
+
+        assert not errors, 'bucket link failed: %s' % errors
+
+        zonegroup_meta_checkpoint(zonegroup)
+
+        def get_owner(zone_conn, key):
+            meta_json, _ = zone_conn.zone.cluster.admin(
+                ['metadata', 'get', 'bucket.instance:' + key] + zone_conn.zone.zone_args(),
+                read_only=True)
+            return json.loads(meta_json)['data']['bucket_info']['owner']
+
+        master_owner = get_owner(master, instance_key)
+        second_owner = get_owner(secondary, instance_key)
+
+        log.info('master owner=%s secondary owner=%s', master_owner, second_owner)
+        assert master_owner == uid_b1, \
+            'master has stale owner %r, expected %r' % (master_owner, uid_b1)
+        assert second_owner == uid_b1, \
+            'secondary has stale owner %r, expected %r' % (second_owner, uid_b1)
+    finally:
+        for uid in (uid_a, uid_b1, uid_b2):
+            master.zone.cluster.admin(['user', 'rm', '--uid', uid, '--purge-data'],
+                                      check_retcode=False)
