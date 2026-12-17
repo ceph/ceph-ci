@@ -3930,6 +3930,76 @@ TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
   }
 }
 
+TEST_F(PeeringStateTest, RollforwardOnlyAppendLogSkipsDirtyInfo)
+{
+  dout(0) << "== RollforwardOnlyAppendLogSkipsDirtyInfo ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+
+  PeeringState *primary = get_ps(acting_primary);
+  MockPeeringListener *listener = get_listener(acting_primary);
+
+  // Flush any peering-time dirty state first.
+  {
+    ObjectStore::Transaction t;
+    primary->write_if_dirty(t);
+  }
+  ASSERT_FALSE(primary->debug_has_dirty_state());
+
+  // Append an entry with transaction_applied=true and roll_forward_to=0
+  // (leaving can_rollback_to behind head).
+  const epoch_t cur_epoch = primary->get_osdmap_epoch();
+  const eversion_t v1(cur_epoch, primary->get_info().last_update.version + 1);
+  {
+    std::vector<pg_log_entry_t> entries;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = hobject_t(object_t("obj1"), "", CEPH_NOSNAP, 1, pool_id, "");
+    e.version = v1;
+    e.prior_version = primary->get_info().last_update;
+    entries.push_back(std::move(e));
+
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = false;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::move(entries),
+      eversion_t(),
+      eversion_t(),
+      v1,
+      t,
+      true,
+      false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_TRUE(listener->last_prepare_write_dirty_info);
+    EXPECT_LT(primary->get_pg_log().get_can_rollback_to(), v1);
+    EXPECT_TRUE(primary->get_pg_log().needs_write());
+  }
+
+  // Rollforward-only append_log (empty logv, advancing roll_forward_to to v1)
+  // must NOT mark info dirty, while still leaving pg_log dirty for writeout.
+  {
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = true;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::vector<pg_log_entry_t>{},
+      eversion_t(),
+      v1,
+      v1,
+      t,
+      true,
+      false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_FALSE(listener->last_prepare_write_dirty_info);
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+    EXPECT_EQ(primary->get_pg_log().get_can_rollback_to(), v1);
+    EXPECT_TRUE(primary->get_pg_log().needs_write());
+  }
+}
+
 // ============================================================================
 // Main
 // ============================================================================
