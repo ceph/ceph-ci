@@ -2301,9 +2301,9 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   --(shard_stats.starting_io_num);
   ++(shard_stats.waiting_throttler_io_num);
 
-  auto t_pre_throttler = seastar::lowres_clock::now();
+  auto t_pre_throttler = std::chrono::steady_clock::now();
   co_await throttler.get(1);
-  auto throttler_wait = seastar::lowres_clock::now() - t_pre_throttler;
+  auto throttler_wait = std::chrono::steady_clock::now() - t_pre_throttler;
 
   assert(shard_stats.waiting_throttler_io_num);
   --(shard_stats.waiting_throttler_io_num);
@@ -2311,17 +2311,17 @@ seastar::future<> SeaStore::Shard::run_one_batch(
 
   // Reserve before taking the writer gate, see writer_gate_t.
   const auto usage = estimate_writer_usage(ctx.ext_transaction);
-  auto t_pre_reserve = seastar::lowres_clock::now();
+  auto t_pre_reserve = std::chrono::steady_clock::now();
   co_await transaction_manager->reserve_writer_usage(usage);
-  auto reserve_wait = seastar::lowres_clock::now() - t_pre_reserve;
+  auto reserve_wait = std::chrono::steady_clock::now() - t_pre_reserve;
   auto release_usage = seastar::defer([this, usage] {
     transaction_manager->release_writer_usage(usage);
   });
 
-  auto t_pre_gate = seastar::lowres_clock::now();
+  auto t_pre_gate = std::chrono::steady_clock::now();
   auto gate_units =
     co_await transaction_manager->get_writer_gate().acquire();
-  auto gate_wait = seastar::lowres_clock::now() - t_pre_gate;
+  auto gate_wait = std::chrono::steady_clock::now() - t_pre_gate;
   transaction_manager->get_writer_gate().set_holder(*ctx.transaction);
 
   co_await with_trans_intr(
@@ -2353,7 +2353,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       const size_t total_ops = ctx.ext_transaction.get_num_ops();
       size_t current_op = 0;
 
-      auto build_start = seastar::lowres_clock::now();
+      auto build_start = std::chrono::steady_clock::now();
       while (ctx.iter.have_op()) {
         current_op++;
 
@@ -2361,13 +2361,13 @@ seastar::future<> SeaStore::Shard::run_one_batch(
 	co_await _do_transaction_step(
 	  ctx, onodes, ctx.iter);
       }
-      ctx.build_time += seastar::lowres_clock::now() - build_start;
+      ctx.build_time += std::chrono::steady_clock::now() - build_start;
 
       DEBUGT("completed all {} ops", t, total_ops);
-      auto submit_start = seastar::lowres_clock::now();
+      auto submit_start = std::chrono::steady_clock::now();
       co_await transaction_manager->submit_transaction(
         *ctx.transaction, &usage);
-      ctx.submit_time += seastar::lowres_clock::now() - submit_start;
+      ctx.submit_time += std::chrono::steady_clock::now() - submit_start;
     })
   ).handle_error(
     crimson::ct_error::all_same_way([FNAME, &ctx](auto e) {
@@ -2380,12 +2380,12 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   DEBUGT("done", *ctx.transaction);
   {
     auto& pd = ctx.transaction->get_phase_durations();
-    auto total = seastar::lowres_clock::now() - ctx.begin_timestamp;
+    auto total = std::chrono::steady_clock::now() - ctx.begin_timestamp;
     auto total_ms = std::chrono::duration_cast<
       std::chrono::duration<double, std::milli>>(total).count();
 
     const std::array<
-      std::pair<txn_stage_t, seastar::lowres_clock::duration>,
+      std::pair<txn_stage_t, std::chrono::steady_clock::duration>,
       STAGE_MAX - 1 /* QUEUE_WAIT is sampled in dispatch_batches() */>
       stage_samples = {{
         {txn_stage_t::THROTTLER_WAIT,        throttler_wait},
@@ -2527,7 +2527,7 @@ SeaStore::Shard::_do_transaction_step(
   }
   if (!onodes[oid_idx]) {
     const ghobject_t& oid = i.get_oid(op->oid);
-    auto t0 = seastar::lowres_clock::now();
+    auto t0 = std::chrono::steady_clock::now();
     if (!create) {
       DEBUGT("op {}, get oid={} ...",
              *ctx.transaction, (uint32_t)op->op, oid);
@@ -2539,7 +2539,7 @@ SeaStore::Shard::_do_transaction_step(
         *ctx.transaction, cid, oid);
     }
     fut = std::move(fut).si_then([&ctx, t0](auto onode) {
-      ctx.get_onode_time += seastar::lowres_clock::now() - t0;
+      ctx.get_onode_time += std::chrono::steady_clock::now() - t0;
       return onode_iertr::make_ready_future<OnodeRef>(std::move(onode));
     });
   }
