@@ -564,10 +564,11 @@ private:
   bool ack_due = false;
   // when ack_left last became non-zero
   seastar::lowres_clock::time_point ack_owed_since;
-  // crimson_msgr_ack_*, read when the connection is created
+  // crimson_msgr_ack_* and send-buffer cap, read when the connection is created
   const std::chrono::milliseconds ack_delay;
   const uint64_t ack_max_pending_msgs;
   const uint64_t ack_max_pending_bytes;
+  const uint64_t max_send_buffers;
 
   bool need_notify_out = false;
 

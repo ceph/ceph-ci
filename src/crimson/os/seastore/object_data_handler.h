@@ -339,6 +339,10 @@ public:
     delta_based_overwrite_max_extent_size(
       crimson::common::get_conf<Option::size_t>("seastore_data_delta_based_overwrite")) {}
 
+  ObjectDataHandler(uint32_t mos, uint64_t delta_overwrite_max)
+    : max_object_size(mos),
+      delta_based_overwrite_max_extent_size(delta_overwrite_max) {}
+
   struct context_t {
     TransactionManager &tm;
     Transaction &t;
