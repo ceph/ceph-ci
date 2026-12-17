@@ -96,11 +96,6 @@ io_usage_t estimate_writer_usage(std::size_t bytes, std::size_t ops)
   usage.cleaner_usage.main_usage = usage_bytes;
   return usage;
 }
-
-io_usage_t estimate_writer_usage(ceph::os::Transaction &t)
-{
-  return estimate_writer_usage(t.get_num_bytes(), t.get_num_ops());
-}
 } // anonymous namespace
 
 using crimson::os::seastore::omap_manager::BtreeOMapManager;
@@ -2300,6 +2295,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   ++(shard_stats.pending_io_num);
   ++(shard_stats.starting_io_num);
 
+  auto begin_timestamp = seastar::lowres_clock::now();
   uint32_t flags = 0;
   std::size_t total_bytes = 0;
   std::size_t total_ops = 0;
@@ -2308,13 +2304,6 @@ seastar::future<> SeaStore::Shard::run_one_batch(
     total_bytes += t.get_num_bytes();
     total_ops += t.get_num_ops();
   }
-  internal_context_t ctx{
-    std::move(_txns),
-    transaction_manager->create_transaction(
-      Transaction::src_t::MUTATE,
-      "do_transaction",
-      flags)
-  };
 
   assert(shard_stats.starting_io_num);
   --(shard_stats.starting_io_num);
@@ -2341,6 +2330,17 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   auto gate_units =
     co_await transaction_manager->get_writer_gate().acquire();
   auto gate_wait = seastar::lowres_clock::now() - t_pre_gate;
+
+  // Create the MUTATE transaction only after acquiring writer_gate so waiting
+  // batches do not overlap with an active writer (e.g. background cleaner).
+  internal_context_t ctx{
+    std::move(_txns),
+    transaction_manager->create_transaction(
+      Transaction::src_t::MUTATE,
+      "do_transaction",
+      flags)
+  };
+  ctx.begin_timestamp = begin_timestamp;
   transaction_manager->get_writer_gate().set_holder(*ctx.transaction);
 
   co_await with_trans_intr(
