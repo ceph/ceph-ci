@@ -9,6 +9,7 @@
 #include "crimson/os/seastore/transaction_manager.h"
 #include "crimson/os/seastore/segment_manager.h"
 #include "crimson/os/seastore/omap_manager.h"
+#include "crimson/os/seastore/omap_manager/btree/omap_btree_node_impl.h"
 #include "crimson/os/seastore/omap_manager/log/log_manager.h"
 
 #include "test/crimson/seastore/test_block.h"
@@ -1545,6 +1546,113 @@ TEST_P(log_manager_trim_test_t, trim_after_log_rewrite_in_merged_txn)
     EXPECT_FALSE(has_key(root, first - 1));
     EXPECT_TRUE(has_key(root, first));
     EXPECT_TRUE(has_key(root, first + 2));
+  });
+}
+
+TEST_P(omap_manager_test_t, zero_cow_abort_concurrent_read_and_crc_replay)
+{
+  run_async([this] {
+    auto restore = seastar::defer([] {
+      crimson::common::local_conf().set_val(
+        "seastore_delta_crc_check", "false").get();
+    });
+    crimson::common::local_conf().set_val(
+      "seastore_delta_crc_check", "true").get();
+    replay();
+
+    omap_root_t omap_root = initialize();
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 6; ++i) {
+        set_key(omap_root, *t, fmt::format("k{:02d}", i), fmt::format("v{:02d}", i));
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+
+    // Verify OMapLeafNode directly borrows prior's buffer (zero-COW) and restores bit-for-bit on abort
+    {
+      auto leaf_addr = omap_root.get_location();
+      std::vector<char> orig_bytes;
+      checksum_t orig_crc = 0;
+      {
+        auto t = create_mutate_transaction();
+        auto ext = with_trans_intr(*t, [&](auto &trans) {
+          return tm->read_extent<omap_manager::OMapLeafNode>(trans, leaf_addr, 0x10000);
+        }).unsafe_get().extent;
+        orig_bytes.assign(ext->get_bptr().c_str(), ext->get_bptr().c_str() + ext->get_length());
+        orig_crc = ext->calc_crc32c();
+        auto mut = cache->duplicate_for_write(*t, ext)->cast<omap_manager::OMapLeafNode>();
+        ASSERT_TRUE(mut->is_borrowed_buffer());
+        ASSERT_EQ(mut->get_bptr().c_str(), ext->get_bptr().c_str());
+
+        bufferlist v_ins, v_upd;
+        v_ins.append("inserted_aborted");
+        v_upd.append("mutated_aborted");
+        mut->journal_leaf_insert(
+          mut->string_lower_bound("k99"), "k99", v_ins,
+          mut->maybe_get_delta_buffer(), mut->maybe_get_undo_buffer());
+        mut->journal_leaf_update(
+          mut->find_string_key("k01"), "k01", v_upd,
+          mut->maybe_get_delta_buffer(), mut->maybe_get_undo_buffer());
+        mut->journal_leaf_remove(
+          mut->find_string_key("k02"),
+          mut->maybe_get_delta_buffer(), mut->maybe_get_undo_buffer());
+        // Drop t without committing -> on_transaction_destruct replays undo onto prior
+      }
+      {
+        auto tr = create_read_transaction();
+        auto ext = with_trans_intr(*tr, [&](auto &trans) {
+          return tm->read_extent<omap_manager::OMapLeafNode>(trans, leaf_addr, 0x10000);
+        }).unsafe_get().extent;
+        ASSERT_EQ(std::memcmp(orig_bytes.data(), ext->get_bptr().c_str(), ext->get_length()), 0);
+        ASSERT_EQ(ext->calc_crc32c(), orig_crc);
+      }
+    }
+
+    // Abort a solo MUTATE transaction via full BtreeOMapManager API
+    {
+      auto t = create_mutate_transaction();
+      auto val_new = bufferlist();
+      val_new.append("mutated_aborted");
+      with_trans_intr(*t, [&](auto &trans) {
+        return omap_manager->omap_set_key(omap_root, trans, "k01", val_new);
+      }).unsafe_get();
+      auto val_ins = bufferlist();
+      val_ins.append("inserted_aborted");
+      with_trans_intr(*t, [&](auto &trans) {
+        return omap_manager->omap_set_key(omap_root, trans, "k99", val_ins);
+      }).unsafe_get();
+      with_trans_intr(*t, [&](auto &trans) {
+        return omap_manager->omap_rm_key(omap_root, trans, "k02");
+      }).unsafe_get();
+      // Drop t without committing
+    }
+    check_mappings(omap_root);
+
+    // Mutate in solo writer, then open a concurrent READ transaction mid-flight
+    {
+      auto tw = create_mutate_transaction();
+      set_key(omap_root, *tw, "k03", "v03_updated");
+      set_key(omap_root, *tw, "k50", "v50_new");
+
+      // Concurrent reader must see pre-mutation values
+      auto tr = create_read_transaction();
+      auto r03 = with_trans_intr(*tr, [&](auto &trans) {
+        return omap_manager->omap_get_value(omap_root, trans, "k03");
+      }).unsafe_get();
+      ASSERT_TRUE(r03.has_value());
+      EXPECT_EQ(std::string(r03->c_str(), r03->length()), "v03");
+      auto r50 = with_trans_intr(*tr, [&](auto &trans) {
+        return omap_manager->omap_get_value(omap_root, trans, "k50");
+      }).unsafe_get();
+      EXPECT_FALSE(r50.has_value());
+      tr.reset();
+
+      submit_transaction(std::move(tw));
+    }
+    replay();
+    check_mappings(omap_root);
   });
 }
 
