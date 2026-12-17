@@ -34,6 +34,7 @@ ceph::ErasureCodeInterfaceRef ECBackend::create_ec_impl(
 }
 
 ECBackend::ECBackend(pg_shard_t whoami,
+                     crimson::osd::PG& pg,
                      ECBackend::CollectionRef coll,
                      crimson::osd::ShardServices& shard_services,
                      store_index_t store_index,
@@ -50,8 +51,26 @@ ECBackend::ECBackend(pg_shard_t whoami,
     fast_read{fast_read},
     allows_ecoverwrites{allows_ecoverwrites},
     read_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this},
-    rmw_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this, shard_services.lookup_ec_extent_cache_lru()}
+    rmw_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this, shard_services.lookup_ec_extent_cache_lru()},
+    roll_forward_timer([this, &pg]() mutable {
+      Ref<crimson::osd::PG> pgref(&pg);
+      std::ignore = interruptor::with_interruption([this] {
+        rmw_pipeline.flush_deferred_roll_forward();
+        return interruptor::now();
+      }, [](std::exception_ptr) {
+        // nothing to do, new interval
+        return seastar::now();
+      }, pgref, pgref->get_osdmap_epoch());
+    })
 {
+  rmw_pipeline.set_roll_forward_scheduler(
+    [this] {
+      roll_forward_timer.rearm(
+        seastar::lowres_clock::now() + ROLL_FORWARD_DELAY);
+    },
+    [this] {
+      roll_forward_timer.cancel();
+    });
 }
 
 ECBackend::ll_read_ierrorator::future<ceph::bufferlist>

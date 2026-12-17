@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <chrono>
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/lowres_clock.hh>
+#include <seastar/core/timer.hh>
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
 #include "include/buffer_fwd.h"
@@ -29,6 +32,7 @@ class ECBackend : public PGBackend,
 
 public:
   ECBackend(pg_shard_t whoami,
+	    crimson::osd::PG& pg,
 	    CollectionRef coll,
 	    crimson::osd::ShardServices& shard_services,
 	    store_index_t store_index,
@@ -38,10 +42,16 @@ public:
 	    bool allows_ecoverwrites,
 	    DoutPrefixProvider &dpp,
 	    ECListener &eclistener);
+  ~ECBackend() override {
+    rmw_pipeline.cancel_deferred_roll_forward();
+  }
   seastar::future<> stop() final {
+    rmw_pipeline.cancel_deferred_roll_forward();
     return seastar::now();
   }
-  void on_actingset_changed(bool same_primary) final {}
+  void on_actingset_changed(bool) final {
+    rmw_pipeline.cancel_deferred_roll_forward();
+  }
 
   write_iertr::future<> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
@@ -123,6 +133,9 @@ private:
 
   ECCommon::ReadPipeline read_pipeline;
   ECCommon::RMWPipeline rmw_pipeline;
+
+  static constexpr std::chrono::milliseconds ROLL_FORWARD_DELAY{50};
+  seastar::timer<seastar::lowres_clock> roll_forward_timer;
 
   bool is_erasure() const override { return true; }
 };
