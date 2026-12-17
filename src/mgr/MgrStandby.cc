@@ -182,18 +182,24 @@ int MgrStandby::asok_command(std::string_view cmd, const cmdmap_t& cmdmap,
   }
 }
 
-static void handle_standby_mgr_signal(int signum)
+// Covers the active Mgr too: re-registering would leak the old handler.
+static void handle_mgr_signal(int signum)
 {
   derr << " *** Got signal " << sig_str(signum) << " ***" << dendl;
-  _exit(0);
+
+  // The python modules don't reliably shut down, so don't even
+  // try. The mon will blocklist us (and all of our rados/cephfs
+  // clients) anyway. Just exit!
+
+  _exit(0);  // exit with 0 result code, as if we had done an orderly shutdown
 }
 
 int MgrStandby::init()
 {
   init_async_signal_handler();
   register_async_signal_handler(SIGHUP, sighup_handler);
-  register_async_signal_handler_oneshot(SIGTERM, handle_standby_mgr_signal);
-  register_async_signal_handler_oneshot(SIGINT, handle_standby_mgr_signal);
+  register_async_signal_handler_oneshot(SIGTERM, handle_mgr_signal);
+  register_async_signal_handler_oneshot(SIGINT, handle_mgr_signal);
   cct->_conf.add_observer(this);
 
   std::lock_guard l(lock);
@@ -535,8 +541,8 @@ int MgrStandby::main(vector<const char *> args)
 
   // Disable signal handlers
   unregister_async_signal_handler(SIGHUP, sighup_handler);
-  unregister_async_signal_handler(SIGTERM, handle_standby_mgr_signal);
-  unregister_async_signal_handler(SIGINT, handle_standby_mgr_signal);
+  unregister_async_signal_handler(SIGTERM, handle_mgr_signal);
+  unregister_async_signal_handler(SIGINT, handle_mgr_signal);
   shutdown_async_signal_handler();
 
   return 0;
