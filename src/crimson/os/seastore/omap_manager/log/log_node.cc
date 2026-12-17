@@ -32,7 +32,7 @@ void delta_t::replay(LogKVNodeLayout &l) {
   } else if (op == op_t::OVERWRITE) {
     l._overwrite(key, val);
   } else if (op == op_t::TRUNCATE) {
-    l._truncate(static_cast<uint32_t>(prev.get_low64()));
+    l._truncate(truncate_count());
   }
 }
 
@@ -154,7 +154,7 @@ d_bitmap_t LogNode::get_live_bitmap() const {
         bitmap.clear_bitmap(cur_sz - 1);
         break;
       case delta_t::op_t::TRUNCATE: {
-        const uint32_t n = static_cast<uint32_t>(d.prev.get_low64());
+        const uint32_t n = d.truncate_count();
         assert(n <= cur_sz);
         for (uint32_t i = cur_sz - n; i < cur_sz; ++i) {
           bitmap.clear_bitmap(i);

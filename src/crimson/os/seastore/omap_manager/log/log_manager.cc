@@ -384,7 +384,7 @@ LogManager::omap_set_keys_ow_tail(
         break;
       }
       case delta_t::op_t::TRUNCATE: {
-        const uint32_t n = static_cast<uint32_t>(d.prev.get_low64());
+        const uint32_t n = d.truncate_count();
         assert(n <= logical.size());
         logical.resize(logical.size() - n);
         break;

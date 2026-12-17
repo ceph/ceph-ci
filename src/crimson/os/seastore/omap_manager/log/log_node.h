@@ -44,6 +44,10 @@ struct delta_t {
     DENC_FINISH(p);
   }
 
+  uint32_t truncate_count() const {
+    return static_cast<uint32_t>(
+      prev.get_byte_distance<uint64_t>(L_ADDR_MIN) >> laddr_t::UNIT_SHIFT);
+  }
   void replay(LogKVNodeLayout &l);
 };
 
@@ -281,7 +285,7 @@ struct d_bitmap_t {
       set_bitmap(i);
     }
   }
-  bool is_set(size_t bit) {
+  bool is_set(size_t bit) const {
     const size_t word = bit / BITS_PER_WORD;
     const size_t offset = bit % BITS_PER_WORD;
     assert(word < BITMAP_ARRAY_SIZE);

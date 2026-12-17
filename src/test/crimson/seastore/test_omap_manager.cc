@@ -1583,7 +1583,7 @@ TEST_P(log_manager_fastinfo_test_t, ec_ow_tail_fast_path_and_replay)
       auto list_res = with_trans_intr(*tr, [&](auto &t) {
         return get_lm().omap_list(root, t, std::nullopt, std::nullopt);
       }).unsafe_get();
-      const auto &kvs = list_res.second;
+      const auto &kvs = std::get<1>(list_res);
       for (uint64_t v = 1; v <= final_ver; ++v) {
         EXPECT_TRUE(kvs.contains(log_key(v))) << "missing log_key " << v;
       }

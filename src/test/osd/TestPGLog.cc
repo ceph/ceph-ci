@@ -4350,6 +4350,7 @@ TEST_F(PGLogTestRebuildMissing, read_log_and_missing_rebuild_zone1_shard) {
 }
 
 TEST_F(PGLogTestRebuildMissing, skip_unchanged_rollback_watermarks) {
+  info.pgid = spg_t(pg_t(1, 1), shard_id_t(0));
   hobject_t log_hoid;
   log_hoid.pool = 1;
   log_hoid.oid = "log";
@@ -4539,6 +4540,8 @@ TEST_F(PGLogTest, indexed_log_flat_maps_and_extra_reqids) {
 
   // Trim moves trimmed entries to dups & dup_index and unindexes extra_caller_ops
   pg_info_t info;
+  info.last_update = eversion_t(1, 3);
+  info.last_complete = eversion_t(1, 3);
   LogHandler h;
   roll_forward_to(eversion_t(1, 3), &info, &h);
   trim(eversion_t(1, 3), info, true, false);

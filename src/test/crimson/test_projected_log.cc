@@ -188,7 +188,7 @@ TEST(ProjectedLogTest, ScanLogAfterAndReverseIteration)
   for (uint64_t i = 1; i <= 5; ++i) {
     log.add(make_entry(
       pg_log_entry_t::MODIFY,
-      make_obj("obj" + std::to_string(i), static_cast<uint32_t>(i * 10)),
+      make_obj("obj" + std::to_string(i), hobject_t::_reverse_bits(static_cast<uint32_t>(i * 10))),
       eversion_t(1, i),
       eversion_t(1, i - 1),
       i,
@@ -223,8 +223,8 @@ TEST(ProjectedLogTest, ScanLogAfterAndReverseIteration)
   EXPECT_TRUE(seen.empty());
 
   // Reverse iteration (scrub range check) skips trimmed prefix
-  const hobject_t begin = make_obj("obj1", 10);
-  const hobject_t end = make_obj("obj3", 25);
+  const hobject_t begin = make_obj("obj1", hobject_t::_reverse_bits(10));
+  const hobject_t end = make_obj("obj3", hobject_t::_reverse_bits(25));
   auto pi = std::find_if(
     log.crbegin(), log.crend(),
     [&](const pg_log_entry_t& e) {
