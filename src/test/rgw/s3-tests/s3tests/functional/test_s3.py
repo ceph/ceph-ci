@@ -5755,7 +5755,7 @@ def generate_random(size, part_size=5*1024*1024):
         if (x == size):
             return
 
-def _multipart_upload(bucket_name, key, size, part_size=5*1024*1024, client=None, content_type=None, metadata=None, resend_parts=[], tagging=None):
+def _multipart_upload(bucket_name, key, size, part_size=5*1024*1024, client=None, content_type=None, metadata=None, resend_parts=[], tagging=None, storage_class=None):
     """
     generate a multi-part upload for a random file of specifed size,
     if requested, generate a list of the parts
@@ -5764,14 +5764,17 @@ def _multipart_upload(bucket_name, key, size, part_size=5*1024*1024, client=None
     if client == None:
         client = get_client()
 
+    kwargs = {}
+    if storage_class is not None:
+        kwargs['StorageClass'] = storage_class
 
     if content_type == None and metadata == None:
       if tagging is not None:
-        response = client.create_multipart_upload(Bucket=bucket_name, Key=key, Tagging=tagging)
+        response = client.create_multipart_upload(Bucket=bucket_name, Key=key, Tagging=tagging, **kwargs)
       else:
-        response = client.create_multipart_upload(Bucket=bucket_name, Key=key)
+        response = client.create_multipart_upload(Bucket=bucket_name, Key=key, **kwargs)
     else:
-        response = client.create_multipart_upload(Bucket=bucket_name, Key=key, Metadata=metadata, ContentType=content_type)
+        response = client.create_multipart_upload(Bucket=bucket_name, Key=key, Metadata=metadata, ContentType=content_type, **kwargs)
 
     upload_id = response['UploadId']
     s = ''
@@ -6513,8 +6516,7 @@ def test_multipart_upload_incorrect_etag():
     assert status == 400
     assert error_code == 'InvalidPart'
 
-@pytest.mark.fails_on_dbstore
-def test_multipart_get_part():
+def _test_multipart_get_part(storage_class=None):
     bucket_name = get_new_bucket()
     client = get_client()
     key = "mymultipart"
@@ -6524,7 +6526,8 @@ def test_multipart_get_part():
     part_count = len(part_sizes)
     total_size = sum(part_sizes)
 
-    (upload_id, data, parts) = _multipart_upload(bucket_name, key, total_size, part_size, resend_parts=[2])
+    (upload_id, data, parts) = _multipart_upload(bucket_name, key, total_size, part_size, resend_parts=[2],
+                                                 storage_class=storage_class)
 
     # request part before complete
     e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=1)
@@ -6534,6 +6537,14 @@ def test_multipart_get_part():
 
     client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts})
     assert len(parts) == part_count
+
+    if storage_class is not None:
+        response = client.head_object(Bucket=bucket_name, Key=key)
+        assert response['StorageClass'] == storage_class
+
+        response = client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=['ObjectParts'])
+        check_parts_count(response['ObjectParts'], part_count)
+        assert [part['Size'] for part in response['ObjectParts']['Parts']] == part_sizes
 
     for part, size in zip(parts, part_sizes):
         response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'])
@@ -6554,6 +6565,19 @@ def test_multipart_get_part():
     status, error_code = _get_status_and_error_code(e.response)
     assert status == 400
     assert error_code == 'InvalidPart'
+
+@pytest.mark.fails_on_dbstore
+def test_multipart_get_part():
+    _test_multipart_get_part()
+
+@pytest.mark.storage_class
+@pytest.mark.fails_on_dbstore
+def test_multipart_get_part_storage_class():
+    sc = configured_storage_classes()
+    if len(sc) < 2:
+        pytest.skip('requires a storage class other than STANDARD')
+
+    _test_multipart_get_part(storage_class=sc[1])
 
 @pytest.mark.encryption
 @pytest.mark.fails_on_dbstore
@@ -15377,7 +15401,7 @@ def test_bucket_logging_bucket_auth_type():
     assert _verify_records(body, src_bucket_name, 'REST.GET.OBJECT', [key], "Standard", 1)
     assert _verify_record_field(body, src_bucket_name, 'REST.GET.OBJECT', key, "Standard", "AuthType", "-")
 
-    #AuthType "QueryString" (presigned)
+    #AuthType "QueryString" (presigned SigV4)
     params = {'Bucket': src_bucket_name, 'Key': key}
     url = client.generate_presigned_url(ClientMethod='get_object', Params=params, ExpiresIn=100000, HttpMethod='GET')
 
@@ -15396,6 +15420,30 @@ def test_bucket_logging_bucket_auth_type():
     body = _get_body(response)
     assert _verify_records(body, src_bucket_name, 'REST.GET.OBJECT', [key], "Standard", 1)
     assert _verify_record_field(body, src_bucket_name, 'REST.GET.OBJECT', key, "Standard", "AuthType", "QueryString")
+
+    assert _verify_record_field(body, src_bucket_name, 'REST.GET.OBJECT', key, "Standard", "SigVersion", "SigV4")
+
+    #AuthType "QueryString" (presigned SigV2)
+    client_v2 = get_v2_client()
+    params = {'Bucket': src_bucket_name, 'Key': key}
+    url = client_v2.generate_presigned_url(ClientMethod='get_object', Params=params, ExpiresIn=100000, HttpMethod='GET')
+
+    res = requests.options(url, verify=get_config_ssl_verify()).__dict__
+    assert res['status_code'] == 400
+
+    res = requests.get(url, verify=get_config_ssl_verify()).__dict__
+    assert res['status_code'] == 200
+
+    _flush_logs(client, src_bucket_name)
+    response = client.list_objects_v2(Bucket=log_bucket_name)
+    log_keys = _get_keys(response)
+
+    log_key = log_keys[-1]
+    response = client.get_object(Bucket=log_bucket_name, Key=log_key)
+    body = _get_body(response)
+    assert _verify_records(body, src_bucket_name, 'REST.GET.OBJECT', [key], "Standard", 1)
+    assert _verify_record_field(body, src_bucket_name, 'REST.GET.OBJECT', key, "Standard", "AuthType", "QueryString")
+    assert _verify_record_field(body, src_bucket_name, 'REST.GET.OBJECT', key, "Standard", "SigVersion", "SigV2")
 
 
 def _bucket_logging_key_filter(log_type):
