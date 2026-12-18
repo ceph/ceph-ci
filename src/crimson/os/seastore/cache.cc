@@ -2222,6 +2222,10 @@ void Cache::complete_commit(
   if (t.lognode_deltas.size() && t.get_src() != Transaction::src_t::TRIM_LOG) {
     for (auto &p : t.lognode_deltas) {
       p.committed_seq = start_seq;
+      if (p.op == lognode_delta_t::op_t::CLEAR) {
+        delete_lognode_delta(p.oid);
+        continue;
+      }
       pending_lognode_deltas_by_seq[start_seq].push_back(p.oid);
       // clear reserved
       clear_lognode_reservation(p.oid);
