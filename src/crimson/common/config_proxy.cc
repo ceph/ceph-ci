@@ -35,11 +35,14 @@ seastar::future<> ConfigProxy::start()
   if (!values) {
     return seastar::make_ready_future<>();
   }
+  // the owner shard's values may have been set in place since the ctor
+  local_values = *values;
   return container().invoke_on_others([this](auto& proxy) {
     return values.copy().then([config=local_config.get(),
 			       &proxy](auto foreign_values) {
       proxy.values.reset();
       proxy.values = std::move(foreign_values);
+      proxy.local_values = *proxy.values;
       proxy.remote_config = config;
       return seastar::make_ready_future<>();
     });

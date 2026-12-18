@@ -36,6 +36,10 @@ class ConfigProxy : public seastar::peering_sharded_service<ConfigProxy>
   md_config_t* remote_config = nullptr;
   std::unique_ptr<md_config_t> local_config;
 
+  // A copy of *values that this shard owns, at the same address for the
+  // life of the shard, see get_local_values(). Updated whenever values is.
+  ConfigValues local_values;
+
   using ConfigObserver = ceph::md_config_obs_impl<ConfigProxy>;
   ObserverMgr<ConfigObserver> obs_mgr;
 
@@ -62,6 +66,7 @@ class ConfigProxy : public seastar::peering_sharded_service<ConfigProxy>
       auto apply_and_propagate = [&owner, new_values]() {
         ObserverMgr<ConfigObserver>::rev_obs_map rev_obs;
         owner.values.reset(new_values);
+        owner.local_values = *owner.values;
         std::map<std::string, bool> changes_present;
         for (const auto& change : owner.values->changed) {
           std::string dummy;
@@ -82,6 +87,7 @@ class ConfigProxy : public seastar::peering_sharded_service<ConfigProxy>
             [foreign_values = seastar::make_foreign(new_values)](ConfigProxy& proxy) mutable {
               proxy.values.reset();
               proxy.values = std::move(foreign_values);
+              proxy.local_values = *proxy.values;
 
               std::map<std::string, bool> changes_present;
               for (const auto& change : proxy.values->changed) {
@@ -124,6 +130,14 @@ public:
   }
   const ConfigValues get_config_values() {
      return *values.get();
+  }
+  // The values of this shard, at an address that stays valid for the life
+  // of the shard. A config change replaces the object behind operator->()
+  // and frees the old one, so code that keeps a reference across a wait
+  // (cls methods run in a seastar::thread and wait for reads) must use this.
+  // A change that lands during the wait updates these values in place.
+  const ConfigValues& get_local_values() const noexcept {
+    return local_values;
   }
   ConfigValues* operator->() noexcept {
     return values.get();
