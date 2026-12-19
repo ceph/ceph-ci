@@ -920,9 +920,10 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
 
   default:
+    // reply with EOPNOTSUPP, as the classic OSD does: an exception here
+    // leaves the request without a reply and the client waits forever
     logger().warn("unknown op {}", ceph_osd_op_name(op.op));
-    throw std::runtime_error(
-      fmt::format("op '{}' not supported", ceph_osd_op_name(op.op)));
+    return crimson::ct_error::operation_not_supported::make();
   }
 }
 
