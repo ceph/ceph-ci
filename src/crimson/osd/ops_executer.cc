@@ -751,6 +751,11 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       return backend.append(os, osd_op, txn, *osd_op_params, delta_stats);
     });
+  case CEPH_OSD_OP_TRIMTRUNC:
+    // a truncate to truncate_size, applied only if truncate_seq is newer
+    // than the object's (the CephFS MDS sends it when it truncates a file)
+    osd_op.op.extent.offset = osd_op.op.extent.truncate_size;
+    [[fallthrough]];
   case CEPH_OSD_OP_TRUNCATE:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       // FIXME: rework needed. Move this out to do_write_op(), introduce
@@ -914,9 +919,10 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
 
   default:
+    // reply with EOPNOTSUPP, as the classic OSD does: an exception here
+    // leaves the request without a reply and the client waits forever
     logger().warn("unknown op {}", ceph_osd_op_name(op.op));
-    throw std::runtime_error(
-      fmt::format("op '{}' not supported", ceph_osd_op_name(op.op)));
+    return crimson::ct_error::operation_not_supported::make();
   }
 }
 
