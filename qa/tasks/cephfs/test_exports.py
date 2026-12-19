@@ -249,6 +249,11 @@ done
 
         self.assertGreater(getlrg(), lrg)
 
+        # back to a major segment every 16: the 10000 mkdirs below take
+        # about 10 segments, and with a major segment every 4 they would
+        # journal two subtree maps
+        self.config_rm('mds', 'mds_log_minor_segments_per_major_segment')
+
         # flush everything out so ESubtreeMap is the only event in the log
         self.fs.rank_asok(["flush", "journal"], rank=0)
 
