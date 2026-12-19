@@ -35,6 +35,15 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+  # crimson does not implement copy-from: an OSD drops the op without a
+  # reply today, so the client waits for ever
+  # (https://tracker.ceph.com/issues/72512). Leave it out of
+  # ceph_test_rados' ops, as the crimson-rados workloads do. rados.py
+  # merges this into each rados task and skips an op of weight 0; a task
+  # without op_weights keeps its default ops.
+  rados:
+    op_weights:
+      copy_from: 0
 # Some of the classic suites' facets exercise features crimson does not
 # have. Such a facet names the feature in its teuthology.requires list, and
 # the lists below drop the crimson variant of its jobs. This fragment is
