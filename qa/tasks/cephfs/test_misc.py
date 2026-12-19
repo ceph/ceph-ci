@@ -1210,3 +1210,59 @@ class TestNewFSCreation(CephFSTestCase):
                 test_fs.destroy()
             if test_fs1 is not None:
                 test_fs1.destroy()
+
+
+class TestMDLogSegmentConf(CephFSTestCase):
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+
+    def setUp(self):
+        super().setUp()
+        self._asok_old = []
+
+    def tearDown(self):
+        # Put the daemon's values back here: the cleanups run only after
+        # CephFSTestCase.tearDown() has removed the file system, when
+        # rank_asok() cannot find the rank any more.
+        for key, old in reversed(self._asok_old):
+            try:
+                self.fs.rank_asok(['config', 'set', key, old])
+            except Exception as e:
+                log.warning(f"cannot restore {key}={old}: {e}")
+        super().tearDown()
+
+    def _mds_log(self):
+        return self.fs.rank_asok(['perf', 'dump', 'mds_log'])['mds_log']
+
+    def _asok_set(self, key, value):
+        old = self.fs.rank_asok(['config', 'get', key])[key]
+        self.fs.rank_asok(['config', 'set', key, str(value)])
+        self._asok_old.append((key, old))
+
+    def test_minor_segments_per_major_segment_at_runtime(self):
+        """
+        That a change of mds_log_minor_segments_per_major_segment at
+        runtime reaches the MDS log: a major segment then starts after that
+        many minor segments.
+        """
+        # Short segments, kept in the journal.  A [mds] value in ceph.conf
+        # wins over the monitor's, so set these in the daemon.
+        self._asok_set('mds_debug_subtrees', 'false')
+        self._asok_set('mds_log_events_per_segment', 32)
+        self._asok_set('mds_log_max_segments', 1000)
+        self.config_set('mds', 'mds_log_minor_segments_per_major_segment', 4)
+        self.addCleanup(self.config_rm, 'mds',
+                        'mds_log_minor_segments_per_major_segment')
+
+        self.mount_a.run_shell(["mkdir", "segconf"])
+        before = self._mds_log()
+        n = 0
+        # 12 segments: with the default, 16, no major segment starts
+        while self._mds_log()['segadd'] < before['segadd'] + 12:
+            self.mount_a.run_shell(
+                ["mkdir"] + ["segconf/%d_%d" % (n, i) for i in range(16)])
+            n += 1
+        after = self._mds_log()
+        log.info(f"segments {before['segadd']} -> {after['segadd']}, "
+                 f"major segments {before['segmjr']} -> {after['segmjr']}")
+        self.assertGreaterEqual(after['segmjr'] - before['segmjr'], 2)
