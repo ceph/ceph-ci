@@ -125,6 +125,71 @@ TEST(LibRadosCWriteOps, Xattrs) {
   ASSERT_EQ(0, destroy_one_pool(pool_name, &cluster));
 }
 
+// The xattr ops of one write op must apply in their order, also when the
+// OSD writes the xattrs of several SETXATTR ops to the store together.
+TEST(LibRadosCWriteOps, XattrsOrderInOneOp) {
+  rados_t cluster;
+  rados_ioctx_t ioctx;
+  std::string pool_name = get_temp_pool_name();
+  ASSERT_EQ("", create_one_pool(pool_name, &cluster));
+  rados_ioctx_create(cluster, pool_name.c_str(), &ioctx);
+  char buf[16];
+
+  // set, remove and set again in one op: the last op on a name wins
+  rados_write_op_t op = rados_create_write_op();
+  ASSERT_TRUE(op);
+  rados_write_op_create(op, LIBRADOS_CREATE_EXCLUSIVE, NULL);
+  rados_write_op_setxattr(op, "a", "1", 1);
+  rados_write_op_setxattr(op, "b", "2", 1);
+  rados_write_op_rmxattr(op, "a");
+  rados_write_op_setxattr(op, "c", "3", 1);
+  rados_write_op_setxattr(op, "b", "4", 1);
+  ASSERT_EQ(0, rados_write_op_operate(op, ioctx, "test", NULL, 0));
+  rados_release_write_op(op);
+  ASSERT_EQ(-ENODATA, rados_getxattr(ioctx, "test", "a", buf, sizeof(buf)));
+  ASSERT_EQ(1, rados_getxattr(ioctx, "test", "b", buf, sizeof(buf)));
+  ASSERT_EQ('4', buf[0]);
+  ASSERT_EQ(1, rados_getxattr(ioctx, "test", "c", buf, sizeof(buf)));
+  ASSERT_EQ('3', buf[0]);
+
+  // remove a name, then set it again in one op
+  op = rados_create_write_op();
+  ASSERT_TRUE(op);
+  rados_write_op_rmxattr(op, "c");
+  rados_write_op_setxattr(op, "c", "5", 1);
+  ASSERT_EQ(0, rados_write_op_operate(op, ioctx, "test", NULL, 0));
+  rados_release_write_op(op);
+  ASSERT_EQ(1, rados_getxattr(ioctx, "test", "c", buf, sizeof(buf)));
+  ASSERT_EQ('5', buf[0]);
+
+  // set, then remove the object in one op: the object is gone
+  op = rados_create_write_op();
+  ASSERT_TRUE(op);
+  rados_write_op_setxattr(op, "d", "6", 1);
+  rados_write_op_remove(op);
+  ASSERT_EQ(0, rados_write_op_operate(op, ioctx, "test", NULL, 0));
+  rados_release_write_op(op);
+  uint64_t size;
+  time_t mtime;
+  ASSERT_EQ(-ENOENT, rados_stat(ioctx, "test", &size, &mtime));
+
+  // SETXATTR alone creates the object
+  op = rados_create_write_op();
+  ASSERT_TRUE(op);
+  rados_write_op_setxattr(op, "e", "7", 1);
+  rados_write_op_setxattr(op, "f", "8", 1);
+  ASSERT_EQ(0, rados_write_op_operate(op, ioctx, "test2", NULL, 0));
+  rados_release_write_op(op);
+  ASSERT_EQ(0, rados_stat(ioctx, "test2", &size, &mtime));
+  ASSERT_EQ(1, rados_getxattr(ioctx, "test2", "e", buf, sizeof(buf)));
+  ASSERT_EQ('7', buf[0]);
+  ASSERT_EQ(1, rados_getxattr(ioctx, "test2", "f", buf, sizeof(buf)));
+  ASSERT_EQ('8', buf[0]);
+
+  rados_ioctx_destroy(ioctx);
+  ASSERT_EQ(0, destroy_one_pool(pool_name, &cluster));
+}
+
 TEST(LibRadosCWriteOps, Write) {
   rados_t cluster;
   rados_ioctx_t ioctx;
