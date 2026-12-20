@@ -1328,11 +1328,11 @@ void MonClient::_send_command(MonCommand *r)
       r->target_session->start(monmap.get_epoch(), entity_name);
       r->last_send_attempt = ceph_clock_now();
 
-      MCommand *m = new MCommand(monmap.fsid);
+      auto m = ceph::make_message<MCommand>(monmap.fsid);
       m->set_tid(r->tid);
       m->cmd = r->cmd;
       m->set_data(r->inbl);
-      r->target_session->queue_command(m);
+      r->target_session->queue_command(std::move(m));
       return;
     }
 

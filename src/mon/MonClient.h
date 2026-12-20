@@ -114,8 +114,8 @@ public:
   bool is_con(Connection *c) const {
     return con.get() == c;
   }
-  void queue_command(Message *m) {
-    pending_tell_command = m;
+  void queue_command(MessageRef m) {
+    pending_tell_command = std::move(m);
   }
 
 private:
