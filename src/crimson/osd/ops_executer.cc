@@ -499,7 +499,23 @@ template <class Func>
 auto OpsExecuter::do_write_op(Func&& f, OpsExecuter::modified_by m) {
   ++num_write;
   check_init_op_params(m);
+  // a write op can read or change the xattrs (rmxattr, delete, rollback),
+  // so the xattrs set before it go to txn first
+  flush_pending_attrs();
   return std::forward<Func>(f)(pg->get_backend(), obc->obs, txn);
+}
+
+template <class Func>
+auto OpsExecuter::do_setxattr_op(Func&& f) {
+  ++num_write;
+  check_init_op_params(modified_by::user);
+  return std::forward<Func>(f)(pg->get_backend(), obc->obs, txn);
+}
+
+void OpsExecuter::flush_pending_attrs()
+{
+  pg->get_backend().set_attrs(
+    obc->obs.oi.soid, std::exchange(pending_attrs, {}), txn);
 }
 OpsExecuter::call_errorator::future<> OpsExecuter::do_assert_ver(
   OSDOp& osd_op,
@@ -766,8 +782,8 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
       return backend.set_allochint(os, osd_op, txn, delta_stats);
     });
   case CEPH_OSD_OP_SETXATTR:
-    return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
-      return backend.setxattr(os, osd_op, txn, delta_stats);
+    return do_setxattr_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
+      return backend.setxattr(os, osd_op, txn, pending_attrs, delta_stats);
     });
   case CEPH_OSD_OP_DELETE:
   {
@@ -926,7 +942,7 @@ OpsExecuter::flush_changes_and_submit(
   SnapMapper& snap_mapper,
   OSDriver& osdriver)
 {
-  const bool want_mutate = !txn.empty();
+  const bool want_mutate = !txn.empty() || !pending_attrs.empty();
   // osd_op_params are instantiated by every wr-like operation.
   assert(osd_op_params || !want_mutate);
   assert(obc);
@@ -1046,12 +1062,17 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
     }
 
     obc->ssc->exists = true;
+    // the xattrs of the SETXATTR ops go in the same OP_SETATTRS as OI and SS
     pg->get_backend().set_metadata(
       obc->obs.oi.soid,
       obc->obs.oi,
       obc->obs.oi.soid.is_head() ? &(obc->ssc->snapset) : nullptr,
-      txn);
+      txn,
+      std::exchange(pending_attrs, {}));
   } else {
+    // SETXATTR creates the object, and the op that removes it flushes
+    // pending_attrs first
+    ceph_assert(pending_attrs.empty());
     // reset cached ObjectState without enforcing eviction
     obc->obs.oi = object_info_t(obc->obs.oi.soid);
   }

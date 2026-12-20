@@ -84,6 +84,9 @@ public:
 					   ECListener &eclistener);
   using attrs_t =
     std::map<std::string, ceph::bufferptr, std::less<>>;
+  /// xattrs to set on one object, with the store's "_" prefix on the names
+  using attr_set_t =
+    std::map<std::string, ceph::bufferlist, std::less<>>;
   using read_errorator = ll_read_errorator::extend<
     crimson::ct_error::object_corrupted>;
   using read_ierrorator =
@@ -271,10 +274,13 @@ public:
     ::crimson::interruptible::interruptible_errorator<
       ::crimson::osd::IOInterruptCondition,
       setxattr_errorator>;
+  /// checks the xattr of osd_op and adds it to pending_attrs; the caller
+  /// writes pending_attrs to trans with set_metadata() or set_attrs()
   setxattr_ierrorator::future<> setxattr(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
+    attr_set_t& pending_attrs,
     object_stat_sum_t& delta_stats);
   using get_attr_errorator = crimson::os::FuturizedStore::Shard::get_attr_errorator;
   using get_attr_ierrorator =
@@ -448,11 +454,18 @@ public:
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
 
-  /// sets oi and (for head) ss attrs in trans
+  /// sets oi, (for head) ss and the attrs in trans, with one OP_SETATTRS
   void set_metadata(
     const hobject_t &obj,
     object_info_t &oi,
     const SnapSet *ss /* non-null iff head */,
+    ceph::os::Transaction& trans,
+    attr_set_t&& attrs = {});
+
+  /// sets attrs of obj in trans with one OP_SETATTRS, if attrs is not empty
+  void set_attrs(
+    const hobject_t &obj,
+    attr_set_t&& attrs,
     ceph::os::Transaction& trans);
 
   /// clone from->to and clear ss attribute on to

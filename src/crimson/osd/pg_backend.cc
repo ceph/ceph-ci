@@ -1212,6 +1212,7 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
+  attr_set_t& pending_attrs,
   object_stat_sum_t& delta_stats)
 {
   if (local_conf()->osd_max_attr_size > 0 &&
@@ -1220,7 +1221,8 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
   }
   return interruptor::make_interruptible(
     setxattr_errorator::future<store_kv_limits_t>(get_store_kv_limits())
-  ).safe_then_interruptible([this, &os, &osd_op, &txn, &delta_stats](
+  ).safe_then_interruptible([this, &os, &osd_op, &txn, &pending_attrs,
+                              &delta_stats](
       store_kv_limits_t limits) -> setxattr_ierrorator::future<> {
     const auto max_name_len = std::min<uint64_t>(
       limits.max_attr_name_len, local_conf()->osd_max_attr_name_len);
@@ -1247,7 +1249,9 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
       bp.copy(osd_op.op.xattr.value_len, val);
     }
     logger().debug("setxattr on obj={} for attr={}", os.oi.soid, name);
-    txn.setattr(coll->get_cid(), ghobject_t{os.oi.soid}, name, val);
+    // The caller writes all the xattrs of the op with one OP_SETATTRS: the
+    // store then updates its xattr tree once, not once for each xattr.
+    pending_attrs.insert_or_assign(std::move(name), std::move(val));
     delta_stats.num_wr++;
     return setxattr_ierrorator::future<>(seastar::now());
   });
@@ -2121,19 +2125,32 @@ void PGBackend::set_metadata(
   const hobject_t &obj,
   object_info_t &oi,
   const SnapSet *ss /* non-null iff head */,
-  ceph::os::Transaction& txn)
+  ceph::os::Transaction& txn,
+  attr_set_t&& attrs)
 {
   ceph_assert((obj.is_head() && ss) || (!obj.is_head() && !ss));
   {
     ceph::bufferlist bv;
     oi.encode(bv, CEPH_FEATURES_ALL);
-    txn.setattr(coll->get_cid(), ghobject_t{obj}, OI_ATTR, bv);
+    attrs.insert_or_assign(OI_ATTR, std::move(bv));
   }
   if (ss) {
     ceph::bufferlist bss;
     encode(*ss, bss);
-    txn.setattr(coll->get_cid(), ghobject_t{obj}, SS_ATTR, bss);
+    attrs.insert_or_assign(SS_ATTR, std::move(bss));
   }
+  set_attrs(obj, std::move(attrs), txn);
+}
+
+void PGBackend::set_attrs(
+  const hobject_t &obj,
+  attr_set_t&& attrs,
+  ceph::os::Transaction& txn)
+{
+  if (attrs.empty()) {
+    return;
+  }
+  txn.setattrs(coll->get_cid(), ghobject_t{obj}, attrs);
 }
 
 void PGBackend::clone_for_write(

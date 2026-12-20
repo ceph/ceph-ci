@@ -171,7 +171,11 @@ public:
   object_stat_sum_t delta_stats;
 
   size_t get_bytes_written() {
-    return txn.get_num_bytes();
+    size_t bytes = txn.get_num_bytes();
+    for (const auto& [name, val] : pending_attrs) {
+      bytes += name.size() + val.length();
+    }
+    return bytes;
   }
 private:
   // with_effect can be used to schedule operations to be performed
@@ -193,6 +197,11 @@ private:
   crimson::net::ConnectionXcoreRef conn;
   std::optional<osd_op_params_t> osd_op_params;
   ceph::os::Transaction txn;
+  /// xattrs that SETXATTR ops set on obc and that are not in txn yet. They go
+  /// to txn as one OP_SETATTRS before the next write op, or with the object
+  /// info in prepare_head_update(), so that the store gets one setattrs op
+  /// for each op of the client in place of one for each xattr.
+  PGBackend::attr_set_t pending_attrs;
 
   size_t num_read = 0;    ///< count read ops
   size_t num_write = 0;   ///< count update ops
@@ -367,6 +376,13 @@ private:
 
   template <class Func>
   auto do_write_op(Func&& f, modified_by m = modified_by::user);
+
+  /// as do_write_op(), but keeps pending_attrs out of txn: for SETXATTR only
+  template <class Func>
+  auto do_setxattr_op(Func&& f);
+
+  /// writes pending_attrs to txn, so that the ops after them keep their order
+  void flush_pending_attrs();
 
   decltype(auto) dont_do_legacy_op() {
     return crimson::ct_error::operation_not_supported::make();
