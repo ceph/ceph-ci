@@ -1302,9 +1302,6 @@ inline namespace v14_2_0 {
     int aio_operate(const std::string& oid, AioCompletion *c, ObjectWriteOperation *op);
     int aio_operate(const std::string& oid, AioCompletion *c, ObjectWriteOperation *op, int flags);
     int aio_operate(const std::string& oid, AioCompletion *c, ObjectWriteOperation *op, int flags, const otel_span_context_t& trace_info);
-    // RGW passes a pointer, not a reference. Overloading to not modify RGW in the same PR, will be removed later
-    int operate(const std::string& oid, ObjectWriteOperation *op, int flags, const otel_span_context_t *trace_info);
-    int aio_operate(const std::string& oid, AioCompletion *c, ObjectWriteOperation *op, int flags, const otel_span_context_t *trace_info);
     /**
      * Schedule an async write operation with explicit snapshot parameters
      *

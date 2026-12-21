@@ -1553,13 +1553,6 @@ int librados::IoCtx::operate(const std::string& oid, librados::ObjectWriteOperat
   return io_ctx_impl->operate(obj, &o->impl->o, (ceph::real_time *)o->impl->prt, translate_flags(flags), otel_trace);
 }
 
-    // RGW passes a pointer, not a reference. Overloading to not modify RGW in the same PR, will be removed later
-int librados::IoCtx::operate(const std::string& oid, librados::ObjectWriteOperation *o, int flags, const otel_span_context_t *otel_trace)
-{
-  static const otel_span_context_t empty{false, false};
-  return operate(oid, o, flags, otel_trace ? *otel_trace : empty);
-}
-
 int librados::IoCtx::operate(const std::string& oid, librados::ObjectReadOperation *o, bufferlist *pbl)
 {
   object_t obj(oid);
@@ -1607,15 +1600,6 @@ int librados::IoCtx::aio_operate(const std::string& oid, AioCompletion *c,
   return io_ctx_impl->aio_operate(obj, &o->impl->o, c->pc,
 				  io_ctx_impl->snapc, o->impl->prt,
 				  translate_flags(flags), otel_trace);
-}
-
-// transitional pointer overload - dropped by the librados commit after rgw migrates
-int librados::IoCtx::aio_operate(const std::string& oid, AioCompletion *c,
-				 ObjectWriteOperation *o, int flags,
-				 const otel_span_context_t *otel_trace)
-{
-  static const otel_span_context_t empty{false, false};
-  return aio_operate(oid, c, o, flags, otel_trace ? *otel_trace : empty);
 }
 
 int librados::IoCtx::aio_operate(const std::string& oid, AioCompletion *c,
