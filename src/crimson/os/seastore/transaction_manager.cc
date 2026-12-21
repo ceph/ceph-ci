@@ -891,6 +891,7 @@ TransactionManager::do_submit_transaction(
     journal->get_trimmer().get_dirty_tail());
   tref.get_phase_durations().prepare_record +=
     std::chrono::steady_clock::now() - prepare_record_start;
+  tref.notify_prepared();
 
   if (tref.get_src() == Transaction::src_t::MUTATE) {
     --(shard_stats.processing_inlock_io_num);

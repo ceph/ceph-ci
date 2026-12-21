@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <chrono>
 #include <iostream>
 #include <memory_resource>
@@ -532,6 +533,23 @@ public:
   // finally committing. do_transaction_no_callbacks() (user MUTATE writes)
   std::size_t get_num_replays() const {
     return num_replays;
+  }
+
+  /**
+   * set_on_prepared
+   *
+   * f runs once, right after Cache::prepare_record() of this transaction.
+   * From then on the transaction cannot conflict any more, and a
+   * transaction that starts later reads its changes (it waits for their
+   * IO). A replay before that point does not run f.
+   */
+  void set_on_prepared(std::function<void()> f) {
+    on_prepared = std::move(f);
+  }
+  void notify_prepared() {
+    if (on_prepared) {
+      std::exchange(on_prepared, nullptr)();
+    }
   }
 
   // Time spent in each sub-phase of submit_transaction, accumulated across retries
@@ -1065,6 +1083,9 @@ private:
   std::size_t num_replays = 0;
 
   phase_durations_t phase_durations;
+
+  // kept by reset_preserve_handle(): it runs once, at the final prepare
+  std::function<void()> on_prepared;
 
   bool has_reset = false;
 
