@@ -204,9 +204,10 @@ public:
     const hobject_t &hoid,
     uint64_t object_size,
     const std::list<std::pair<ec_align_t,
-	       std::pair<ceph::buffer::list*, Context*> > > &to_read,
+        std::pair<ceph::buffer::list*, Context*> > > &to_read,
                Context *on_complete,
-               bool fast_read = false) override;
+               bool fast_read = false,
+               OpRequestRef op = OpRequestRef()) override;
   bool get_ec_supports_crc_encode_decode() const override;
   ECUtil::stripe_info_t ec_get_sinfo() const override;
   bool ec_can_decode(const shard_id_set &available_shards) const override;
@@ -401,6 +402,10 @@ public:
     OpRequestRef op;
     eversion_t v;
     std::map<pg_shard_t, utime_t> cross_zone_write_dispatch_time;
+    // spans held for the op's lifetime so that they end when this op
+    // completes instead of at the end of the statement creating them
+    otel_span_ref issue_span{tracing::noop_span()};
+    std::vector<otel_span_ref> msg_spans;
     bool done() const {
       return waiting_for_commit.empty();
     }

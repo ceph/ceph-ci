@@ -112,7 +112,10 @@ public:
   epoch_t min_epoch = 0;      ///< min epoch needed to handle this msg
 
   bool hitset_inserted;
-  jspan_ptr osd_parent_span;
+  otel_span_ref osd_parent_span = ::tracing::noop_span();
+  // span whose context is pg_trace; held so it covers the op's stay in
+  // the PG, not just the do_request() call that created it
+  otel_span_ref pg_span = ::tracing::noop_span();
 
   template<class T>
   const T* get_req() const { return static_cast<const T*>(request); }

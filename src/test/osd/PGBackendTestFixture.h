@@ -35,6 +35,7 @@
 #include "osd/ReplicatedBackend.h"
 #include "osd/PGBackend.h"
 #include "osd/OSDMap.h"
+#include "osd/osd_tracer.h"
 #include "osd/osd_types.h"
 #include "osd/PGTransaction.h"
 #include "common/ceph_context.h"
@@ -174,6 +175,8 @@ public:
     
     // Enable object tracking for all tests
     enable_object_tracking();
+
+    tracing::osd::tracer.init(cct, "osd-test");
 
     if (pool_type == EC) {
       setup_ec_pool();
