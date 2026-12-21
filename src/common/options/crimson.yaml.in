@@ -342,9 +342,8 @@ options:
   type: uint
   level: advanced
   desc: Maximum number of client transactions merged into one SeaStore batch.
-        A shard commits one batch at a time, so all transactions of a batch
-        wait for the slowest IO of the batch; a smaller limit bounds the tail
-        latency. 0 means unlimited.
+        All transactions of a batch wait for the slowest IO of the batch; a
+        smaller limit bounds the tail latency. 0 means unlimited.
   default: 16
   see_also:
   - seastore_batch_max_bytes
@@ -361,6 +360,18 @@ options:
   see_also:
   - seastore_batch_max_txns
   - seastore_segment_size
+- name: seastore_batch_max_in_flight
+  type: uint
+  level: advanced
+  desc: Maximum number of SeaStore batches of one shard that are committing
+        at the same time. The next batch starts when the previous one has
+        prepared its journal record, so its build and out-of-line writes
+        overlap the journal write of the previous one. The batches still
+        complete in order. 1 commits one batch at a time.
+  default: 4
+  min: 1
+  see_also:
+  - seastore_batch_max_txns
 - name: seastore_max_concurrent_transactions
   type: uint
   level: advanced

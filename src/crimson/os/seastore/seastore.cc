@@ -137,6 +137,9 @@ SeaStore::Shard::Shard(
 {
   batch_max_txns = get_conf<uint64_t>("seastore_batch_max_txns");
   batch_max_bytes = get_conf<Option::size_t>("seastore_batch_max_bytes");
+  batch_max_in_flight = std::max<uint64_t>(
+    1, get_conf<uint64_t>("seastore_batch_max_in_flight"));
+  batch_slots.signal(batch_max_in_flight);
   if (store_active = is_shard_store_active(store_index, store_shard_nums); !store_active) {
     LOG_PREFIX(SeaStore::Shard::Shard);
     INFO("store_index {} is out of range - inactivating this store shard, store_shard_nums {}", store_index, store_shard_nums);
@@ -471,6 +474,13 @@ void SeaStore::Shard::register_metrics(store_index_t store_index)
         },
         sm::description("encoded size (bytes) of each batch committed by "
                         "the shard"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "batch_overlapped",
+        [this] { return stats.batch_overlapped; },
+        sm::description("batches started while an earlier batch of the "
+                        "shard was still committing"),
         {sm::label_instance("shard_store_index", std::to_string(store_index))}
       ),
     }
@@ -869,20 +879,24 @@ base_ertr::future<> SeaStore::Shard::umount()
   if(!store_active) {
     co_return;
   }
-  if (batch_in_flight) {
-    // Wait for the submitted transactions to commit: batch_in_flight is
-    // set as long as any are queued or being committed.
-    // This must precede TransactionManager::close(): it first stops the
-    // background processes, which a pending transaction might wait on
-    // (e.g. for space reservation), and closing the journal with a record
-    // write outstanding asserts in RecordSubmitter::close().
+  // Wait for the submitted transactions to commit: batch_in_flight is
+  // set as long as any are queued, and each committing batch holds a
+  // unit of batch_slots.
+  // This must precede TransactionManager::close(): it first stops the
+  // background processes, which a pending transaction might wait on
+  // (e.g. for space reservation), and closing the journal with a record
+  // write outstanding asserts in RecordSubmitter::close().
+  if (batch_in_flight ||
+      batch_slots.available_units() < (ssize_t)batch_max_in_flight) {
     INFO("waiting for the in-flight transactions ({} still queued)",
          pending_txns.size());
     while (batch_in_flight) {
       co_await seastar::sleep(std::chrono::milliseconds(10));
     }
+    auto all = co_await seastar::get_units(batch_slots, batch_max_in_flight);
     INFO("in-flight transactions committed");
   }
+  co_await std::exchange(last_batch_done, seastar::make_ready_future<>());
   if (transaction_manager) {
     co_await transaction_manager->close();
   }
@@ -2228,29 +2242,79 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
 {
   LOG_PREFIX(SeaStoreS::dispatch_batches);
   while (!pending_txns.empty()) {
+    // Take a free slot without a wait: co_await may yield even on a ready
+    // future, and the batch would then take the transactions queued in
+    // the meantime, which changes how the queue is cut into batches.
+    auto free_slot = seastar::try_get_units(batch_slots, 1);
+    auto slot = free_slot ? std::move(*free_slot)
+                          : co_await seastar::get_units(batch_slots, 1);
+    // Only this loop takes from pending_txns, so it is not empty.
+    assert(!pending_txns.empty());
+    if (batch_slots.available_units() + 1 < (ssize_t)batch_max_in_flight) {
+      ++stats.batch_overlapped;
+    }
     std::vector<seastar::promise<>> pending_txns_promises;
     std::vector<stage_clock_t::time_point> enqueued;
     auto merged = build_next_batch(pending_txns_promises, enqueued);
     DEBUG("draining {} txns, committing batch ({} ops)",
           pending_txns_promises.size(), merged.get_num_ops());
     add_batch_sample(pending_txns_promises.size(), merged.get_num_bytes());
-    co_await run_one_batch(std::move(merged));
-    DEBUG("committed batch of {} txns", pending_txns_promises.size());
-    const auto committed = stage_clock_t::now();
-    for (auto tp : enqueued) {
-      add_stage_latency_sample(
-        stats.stage_lat, txn_stage_t::TXN_TOTAL, committed - tp);
-    }
-    for (auto& p : pending_txns_promises) {
-      p.set_value();
-    }
+    seastar::promise<> prepared;
+    auto prepared_fut = prepared.get_future();
+    last_batch_done = commit_one_batch(
+      std::move(merged),
+      std::move(pending_txns_promises),
+      std::move(enqueued),
+      std::move(prepared),
+      std::exchange(last_batch_done, seastar::make_ready_future<>()),
+      std::move(slot));
+    // Start the next batch only when this one has prepared its record:
+    // it cannot conflict any more, and the next batch reads its changes,
+    // so the batches take effect in the order of pending_txns.
+    co_await std::move(prepared_fut);
   }
   DEBUG("drained, gate open");
   batch_in_flight = false;
 }
 
+seastar::future<> SeaStore::Shard::commit_one_batch(
+  ceph::os::Transaction merged,
+  std::vector<seastar::promise<>> pending_txns_promises,
+  std::vector<stage_clock_t::time_point> enqueued,
+  seastar::promise<> prepared,
+  seastar::future<> prev_batch_done,
+  seastar::semaphore_units<> slot)
+{
+  LOG_PREFIX(SeaStoreS::commit_one_batch);
+  bool is_prepared = false;
+  auto set_prepared = [&prepared, &is_prepared] {
+    if (!is_prepared) {
+      is_prepared = true;
+      prepared.set_value();
+    }
+  };
+  co_await run_one_batch(std::move(merged), set_prepared);
+  // In case the transaction never reached prepare_record()
+  set_prepared();
+  slot.return_all();
+  // The journal commits the records in order, but complete the
+  // transactions in order too: the continuations of two batches are
+  // not ordered.
+  co_await std::move(prev_batch_done);
+  DEBUG("committed batch of {} txns", pending_txns_promises.size());
+  const auto committed = stage_clock_t::now();
+  for (auto tp : enqueued) {
+    add_stage_latency_sample(
+      stats.stage_lat, txn_stage_t::TXN_TOTAL, committed - tp);
+  }
+  for (auto& p : pending_txns_promises) {
+    p.set_value();
+  }
+}
+
 seastar::future<> SeaStore::Shard::run_one_batch(
-  ceph::os::Transaction&& _t)
+  ceph::os::Transaction&& _t,
+  std::function<void()> on_prepared)
 {
   LOG_PREFIX(SeaStoreS::run_one_batch);
   ++(shard_stats.pending_io_num);
@@ -2264,6 +2328,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       "do_transaction",
       flags)
   };
+  ctx.transaction->set_on_prepared(std::move(on_prepared));
 
   assert(shard_stats.starting_io_num);
   --(shard_stats.starting_io_num);

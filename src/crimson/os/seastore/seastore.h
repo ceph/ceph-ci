@@ -14,6 +14,7 @@
 
 #include <seastar/core/future.hh>
 #include <seastar/core/lowres_clock.hh>
+#include <seastar/core/semaphore.hh>
 #include <seastar/core/metrics_types.hh>
 
 #include "include/uuid.h"
@@ -269,6 +270,23 @@ public:
       batch_max_bytes = max_bytes;
     }
 
+    uint64_t get_num_overlapped_batches() const {
+      return stats.batch_overlapped;
+    }
+
+    // Only when no batch is committing
+    void set_batch_max_in_flight(uint64_t n) {
+      ceph_assert(n > 0);
+      ceph_assert(!batch_in_flight &&
+                  batch_slots.available_units() == (ssize_t)batch_max_in_flight);
+      if (n > batch_max_in_flight) {
+        batch_slots.signal(n - batch_max_in_flight);
+      } else {
+        batch_slots.consume(batch_max_in_flight - n);
+      }
+      batch_max_in_flight = n;
+    }
+
     cache_stats_t get_cache_stats(bool report_detail, double seconds) const;
 
     unsigned int get_store_index() const {
@@ -317,16 +335,32 @@ public:
       stage_clock_t::time_point enqueued = stage_clock_t::now();
     };
     std::deque<batch_entry_t> pending_txns;
+    // dispatch_batches() runs: it starts the batches of pending_txns
     bool batch_in_flight = false;
 
     uint64_t batch_max_txns = 0;
     uint64_t batch_max_bytes = 0;
+    // seastore_batch_max_in_flight: one unit per committing batch
+    uint64_t batch_max_in_flight = 1;
+    seastar::semaphore batch_slots{0};
+    // Completes when the last started batch has completed its
+    // transactions; the next batch completes its own after it.
+    seastar::future<> last_batch_done = seastar::make_ready_future<>();
 
     seastar::future<> dispatch_batches();
     ceph::os::Transaction build_next_batch(
       std::vector<seastar::promise<>>& pending_txns_promises,
       std::vector<stage_clock_t::time_point>& enqueued);
-    seastar::future<> run_one_batch(ceph::os::Transaction&& t);
+    seastar::future<> commit_one_batch(
+      ceph::os::Transaction merged,
+      std::vector<seastar::promise<>> pending_txns_promises,
+      std::vector<stage_clock_t::time_point> enqueued,
+      seastar::promise<> prepared,
+      seastar::future<> prev_batch_done,
+      seastar::semaphore_units<> slot);
+    seastar::future<> run_one_batch(
+      ceph::os::Transaction&& t,
+      std::function<void()> on_prepared);
 
     TransactionManager::read_extent_iertr::future<std::optional<unsigned>>
     get_coll_bits(CollectionRef ch, Transaction &t) const;
@@ -590,6 +624,8 @@ public:
       seastar::metrics::histogram xattr_tree_kv_size;
       seastar::metrics::histogram batch_txns;
       seastar::metrics::histogram batch_bytes;
+      // batches started while an earlier batch was still committing
+      uint64_t batch_overlapped = 0;
 
       // same metrics collected two more times for high tail txns.
       std::array<seastar::metrics::histogram, STAGE_MAX> stage_lat_slow;
