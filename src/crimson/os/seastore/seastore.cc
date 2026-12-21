@@ -240,6 +240,8 @@ void SeaStore::Shard::register_metrics(store_index_t store_index)
     {txn_stage_t::SUBMIT_PREPARE_ENTER,  sm::label_instance("stage", "submit_prepare_enter")},
     {txn_stage_t::SUBMIT_PREPARE_RECORD, sm::label_instance("stage", "submit_prepare_record")},
     {txn_stage_t::SUBMIT_JOURNAL,        sm::label_instance("stage", "submit_journal")},
+    {txn_stage_t::QUEUE_WAIT,            sm::label_instance("stage", "queue_wait")},
+    {txn_stage_t::TXN_TOTAL,             sm::label_instance("stage", "txn_total")},
   };
   // Three tiers of the same per-stage histograms
   std::pair<std::array<seastar::metrics::histogram, STAGE_MAX>*, const char*>
@@ -2174,8 +2176,10 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
 }
 
 ceph::os::Transaction SeaStore::Shard::build_next_batch(
-  std::vector<seastar::promise<>>& pending_txns_promises)
+  std::vector<seastar::promise<>>& pending_txns_promises,
+  std::vector<stage_clock_t::time_point>& enqueued)
 {
+  const auto now = stage_clock_t::now();
   ceph::os::Transaction merged;
   bool first = true;
   uint64_t batch_features = 0;
@@ -2209,6 +2213,9 @@ ceph::os::Transaction SeaStore::Shard::build_next_batch(
       merged.append(e.txn);
     }
     pending_txns_promises.push_back(std::move(e.pr));
+    enqueued.push_back(e.enqueued);
+    add_stage_latency_sample(
+      stats.stage_lat, txn_stage_t::QUEUE_WAIT, now - e.enqueued);
     if (no_batch) {
       // no_batch runs solo (never is appended)
       break;
@@ -2222,12 +2229,18 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
   LOG_PREFIX(SeaStoreS::dispatch_batches);
   while (!pending_txns.empty()) {
     std::vector<seastar::promise<>> pending_txns_promises;
-    auto merged = build_next_batch(pending_txns_promises);
+    std::vector<stage_clock_t::time_point> enqueued;
+    auto merged = build_next_batch(pending_txns_promises, enqueued);
     DEBUG("draining {} txns, committing batch ({} ops)",
           pending_txns_promises.size(), merged.get_num_ops());
     add_batch_sample(pending_txns_promises.size(), merged.get_num_bytes());
     co_await run_one_batch(std::move(merged));
     DEBUG("committed batch of {} txns", pending_txns_promises.size());
+    const auto committed = stage_clock_t::now();
+    for (auto tp : enqueued) {
+      add_stage_latency_sample(
+        stats.stage_lat, txn_stage_t::TXN_TOTAL, committed - tp);
+    }
     for (auto& p : pending_txns_promises) {
       p.set_value();
     }
@@ -2256,9 +2269,9 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   --(shard_stats.starting_io_num);
   ++(shard_stats.waiting_throttler_io_num);
 
-  auto t_pre_throttler = seastar::lowres_clock::now();
+  auto t_pre_throttler = stage_clock_t::now();
   co_await throttler.get(1);
-  auto throttler_wait = seastar::lowres_clock::now() - t_pre_throttler;
+  auto throttler_wait = stage_clock_t::now() - t_pre_throttler;
 
   assert(shard_stats.waiting_throttler_io_num);
   --(shard_stats.waiting_throttler_io_num);
@@ -2297,7 +2310,7 @@ seastar::future<> SeaStore::Shard::run_one_batch(
       const size_t total_ops = ctx.ext_transaction.get_num_ops();
       size_t current_op = 0;
 
-      auto build_start = seastar::lowres_clock::now();
+      auto build_start = stage_clock_t::now();
       while (ctx.iter.have_op()) {
         current_op++;
 
@@ -2305,12 +2318,12 @@ seastar::future<> SeaStore::Shard::run_one_batch(
 	co_await _do_transaction_step(
 	  ctx, onodes, ctx.iter);
       }
-      ctx.build_time += seastar::lowres_clock::now() - build_start;
+      ctx.build_time += stage_clock_t::now() - build_start;
 
       DEBUGT("completed all {} ops", t, total_ops);
-      auto submit_start = seastar::lowres_clock::now();
+      auto submit_start = stage_clock_t::now();
       co_await transaction_manager->submit_transaction(*ctx.transaction);
-      ctx.submit_time += seastar::lowres_clock::now() - submit_start;
+      ctx.submit_time += stage_clock_t::now() - submit_start;
     })
   ).handle_error(
     crimson::ct_error::all_same_way([FNAME, &ctx](auto e) {
@@ -2324,12 +2337,12 @@ seastar::future<> SeaStore::Shard::run_one_batch(
   add_conflict_replay_sample(ctx.transaction->get_num_replays());
   {
     auto& pd = ctx.transaction->get_phase_durations();
-    auto total = seastar::lowres_clock::now() - ctx.begin_timestamp;
+    auto total = stage_clock_t::now() - ctx.begin_timestamp;
     auto total_ms = std::chrono::duration_cast<
       std::chrono::duration<double, std::milli>>(total).count();
 
     const std::array<
-      std::pair<txn_stage_t, seastar::lowres_clock::duration>, STAGE_MAX>
+      std::pair<txn_stage_t, stage_clock_t::duration>, txn_stages_per_batch>
       stage_samples = {{
         {txn_stage_t::THROTTLER_WAIT,        throttler_wait},
         {txn_stage_t::BUILD,                 ctx.build_time},
@@ -2468,7 +2481,7 @@ SeaStore::Shard::_do_transaction_step(
   }
   if (!onodes[oid_idx]) {
     const ghobject_t& oid = i.get_oid(op->oid);
-    auto t0 = seastar::lowres_clock::now();
+    auto t0 = stage_clock_t::now();
     if (!create) {
       DEBUGT("op {}, get oid={} ...",
              *ctx.transaction, (uint32_t)op->op, oid);
@@ -2480,7 +2493,7 @@ SeaStore::Shard::_do_transaction_step(
         *ctx.transaction, cid, oid);
     }
     fut = std::move(fut).si_then([&ctx, t0](auto onode) {
-      ctx.get_onode_time += seastar::lowres_clock::now() - t0;
+      ctx.get_onode_time += stage_clock_t::now() - t0;
       return onode_iertr::make_ready_future<OnodeRef>(std::move(onode));
     });
   }

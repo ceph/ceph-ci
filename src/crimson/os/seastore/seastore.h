@@ -62,6 +62,9 @@ enum class txn_stage_t : uint8_t {
     SUBMIT_PREPARE_ENTER,  // enter(prepare) pipeline stage (global OrderedExclusive wait)
     SUBMIT_PREPARE_RECORD, // prepare_record (record encoding)
     SUBMIT_JOURNAL,        // journal->submit_record -- POST-lock (not part of the hold)
+    // Per queued transaction, not per batch:
+    QUEUE_WAIT,        // enqueue in pending_txns until its batch starts
+    TXN_TOTAL,         // enqueue in pending_txns until its batch commits
     MAX
 };
 
@@ -277,6 +280,9 @@ public:
     }
   private:
     void validate_devices();
+    // Clock for the do_transaction stage timers: the stages take
+    // microseconds, below the lowres_clock resolution.
+    using stage_clock_t = std::chrono::steady_clock;
     struct internal_context_t {
       ceph::os::Transaction ext_transaction;
 
@@ -290,11 +296,11 @@ public:
       TransactionRef transaction;
 
       ceph::os::Transaction::iterator iter;
-      seastar::lowres_clock::time_point begin_timestamp = seastar::lowres_clock::now();
+      stage_clock_t::time_point begin_timestamp = stage_clock_t::now();
 
-      seastar::lowres_clock::duration build_time{0};
-      seastar::lowres_clock::duration get_onode_time{0};
-      seastar::lowres_clock::duration submit_time{0};
+      stage_clock_t::duration build_time{0};
+      stage_clock_t::duration get_onode_time{0};
+      stage_clock_t::duration submit_time{0};
 
       void reset_preserve_handle(TransactionManager &tm) {
         tm.reset_transaction_preserve_handle(*transaction);
@@ -308,6 +314,7 @@ public:
       bool batchable = true;
       uint64_t bytes = 0;
       uint64_t journal_bytes = 0;
+      stage_clock_t::time_point enqueued = stage_clock_t::now();
     };
     std::deque<batch_entry_t> pending_txns;
     bool batch_in_flight = false;
@@ -317,7 +324,8 @@ public:
 
     seastar::future<> dispatch_batches();
     ceph::os::Transaction build_next_batch(
-      std::vector<seastar::promise<>>& pending_txns_promises);
+      std::vector<seastar::promise<>>& pending_txns_promises,
+      std::vector<stage_clock_t::time_point>& enqueued);
     seastar::future<> run_one_batch(ceph::os::Transaction&& t);
 
     TransactionManager::read_extent_iertr::future<std::optional<unsigned>>
@@ -518,10 +526,15 @@ public:
     static constexpr std::size_t REPLAY_BUCKETS = 16;
 
     static constexpr auto STAGE_MAX = static_cast<std::size_t>(txn_stage_t::MAX);
+    // The stages sampled once per batch in run_one_batch(); QUEUE_WAIT
+    // and TXN_TOTAL are sampled per queued transaction in dispatch_batches().
+    static constexpr std::size_t txn_stages_per_batch =
+      static_cast<std::size_t>(txn_stage_t::QUEUE_WAIT);
     // Upper bounds (milliseconds) for the per-stage do_transaction latency
-    // histograms. Smallest bucket is 1ms; sub-ms is below lowres_clock
-    // resolution (~task_quota) and cannot be resolved.
-    static constexpr std::array<double, 12> STAGE_LAT_BUCKETS_MS = {
+    // histograms. The stages are timed with stage_clock_t, so the
+    // sub-ms buckets are real.
+    static constexpr std::array<double, 18> STAGE_LAT_BUCKETS_MS = {
+      0.05, 0.1, 0.2, 0.3, 0.5, 0.75,
       1, 1.5, 2, 3, 5, 7.5,
       10, 15, 20, 30, 50, 100
     };
@@ -690,7 +703,7 @@ public:
     void add_stage_latency_sample(
         std::array<seastar::metrics::histogram, STAGE_MAX>& arr,
         txn_stage_t stage,
-        seastar::lowres_clock::duration dur) {
+        stage_clock_t::duration dur) {
       auto& hist = arr[static_cast<std::size_t>(stage)];
       if (hist.buckets.empty()) {
         // register_metrics() did not run (store inactive); nothing to record.
