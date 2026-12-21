@@ -3,10 +3,8 @@
 
 #include "rgw_tracer.h"
 
-namespace tracing {
-namespace rgw {
+namespace TOPNSPC::tracing::rgw {
 
-tracing::Tracer tracer;
+Tracer tracer;
 
-} // namespace rgw
-} // namespace tracing
+} // namespace TOPNSPC::tracing::rgw

@@ -6,8 +6,7 @@
 
 #include "rgw_common.h"
 
-namespace tracing {
-namespace rgw {
+namespace TOPNSPC::tracing::rgw {
 
 
 const auto BUCKET_NAME = "bucket_name";
@@ -21,8 +20,7 @@ const auto HOST_ID = "host_id";
 
 extern tracing::Tracer tracer;
 
-} // namespace rgw
-} // namespace tracing
+} // namespace TOPNSPC::tracing::rgw
 
 static inline void extract_span_context(const rgw::sal::Attrs& attr, jspan_context& span_ctx) {
   auto trace_iter = attr.find(RGW_ATTR_TRACE);

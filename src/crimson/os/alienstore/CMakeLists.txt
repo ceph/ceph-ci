@@ -16,6 +16,7 @@ set(crimson_alien_common_srcs
   ${PROJECT_SOURCE_DIR}/src/common/SubProcess.cc
   ${PROJECT_SOURCE_DIR}/src/common/Throttle.cc
   ${PROJECT_SOURCE_DIR}/src/common/Timer.cc
+  ${PROJECT_SOURCE_DIR}/src/common/tracer.cc
   ${PROJECT_SOURCE_DIR}/src/common/TrackedOp.cc
   ${PROJECT_SOURCE_DIR}/src/common/WorkQueue.cc
   ${PROJECT_SOURCE_DIR}/src/crush/CrushLocation.cc
@@ -81,7 +82,8 @@ target_link_libraries(crimson-alienstore
     heap_profiler
     ${BLKID_LIBRARIES}
     ${UDEV_LIBRARIES}
-    blk)
+    blk
+    $<$<BOOL:${WITH_JAEGER}>:jaeger_base>)
 target_link_libraries(crimson-alienstore
   INTERFACE
     $<LINK_ONLY:crimson-common>)

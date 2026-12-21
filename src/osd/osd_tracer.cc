@@ -3,10 +3,8 @@
 
 #include "osd_tracer.h"
 
-namespace tracing {
-namespace osd {
+namespace TOPNSPC::tracing::osd {
 
-tracing::Tracer tracer;
+Tracer tracer;
 
-} // namespace osd
-} // namespace tracing
+} // namespace TOPNSPC::tracing::osd
