@@ -183,11 +183,6 @@ namespace bluestore {
 
     inline void set_state(state_t s) {
       state = s;
-#ifdef WITH_BLKIN
-      if (trace) {
-	trace.event(get_state_name());
-      }
-#endif
     }
     inline state_t get_state() {
       return state;
@@ -229,10 +224,6 @@ namespace bluestore {
     bool tracing = false;
 #endif
 
-#ifdef WITH_BLKIN
-    ZTracer::Trace trace;
-#endif
-
     ceph::mutex writings_lock = ceph::make_mutex("bluestore::TransContextWritings::lock");
     struct WriteObserverEntry {
       Onode* onode;
@@ -261,11 +252,6 @@ namespace bluestore {
       }
     }
     ~TransContext() {
-#ifdef WITH_BLKIN
-      if (trace) {
-	trace.event("txc destruct");
-      }
-#endif
       delete deferred_txn;
     }
 
@@ -292,6 +278,8 @@ namespace bluestore {
     void aio_finish(BlueStore* store) override {
       store->txc_aio_finish(this);
     }
+
+    otel_span_ref trace = ::tracing::noop_span();
   private:
     state_t state = STATE_PREPARE;
   };

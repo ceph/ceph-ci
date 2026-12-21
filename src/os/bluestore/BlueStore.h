@@ -65,10 +65,8 @@
 #ifdef WITH_CPUTRACE
 struct cpucounter_group;
 #endif
+#include "common/tracer.h"
 
-#ifdef WITH_BLKIN
-#include "common/zipkin_trace.h"
-#endif
 
 class Allocator;
 class FreelistManager;
@@ -1469,9 +1467,6 @@ private:
     }
   } claim_range_stress_thread;
 
-#ifdef WITH_BLKIN
-  ZTracer::Endpoint trace_endpoint {"0.0.0.0", 0, "BlueStore"};
-#endif
 
   // --------------------------------------------------------
   // private methods
@@ -2746,6 +2741,8 @@ private:
   void _fsck_check_objects(FSCKDepth depth,
     FSCK_ObjectCtx& ctx);
 
+  tracing::Tracer tracer{cct, "io.ceph.os.bluestore"};
+  
 public:
   static int create_bdev_labels(CephContext *cct,
                           const std::string& path,
