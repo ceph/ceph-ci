@@ -1546,6 +1546,14 @@ struct CMonRequestProposal : public Context {
     NVMeofGwMap *mon , entity_addrvec_t addr_vector, utime_t until)
     : m(mon), addr_vect(addr_vector), expires (until)  {}
   void finish(int r) {
+    if (r < 0) {
+      // wait was cancelled (election restart/shutdown): the pending map that
+      // requested this blocklist was discarded, so do not blocklist and do
+      // not re-queue
+      dout(10) << "wait cancelled r=" << r << ", drop blocklist request"
+               << dendl;
+      return;
+    }
     dout(10) << "osdmon is  writable? "
 	     << m->mon->osdmon()->is_writeable() << dendl;
     if (m->mon->osdmon()->is_writeable()) {
