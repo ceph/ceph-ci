@@ -25,7 +25,7 @@
 
 class MOSDRepOp final : public MOSDFastDispatchOp {
 private:
-  static constexpr int HEAD_VERSION = 4;
+  static constexpr int HEAD_VERSION = 5;
   static constexpr int COMPAT_VERSION = 1;
 
 public:
@@ -115,7 +115,11 @@ public:
     p = payload.cbegin();
     // split to partial and final
     decode(map_epoch, p);
-    if (header.version >= 2) {
+    if (header.version >= 5) {
+      decode(min_epoch, p);
+      decode_trace(p);
+      decode_otel_trace(p);
+    } else if (header.version >= 2) {
       decode(min_epoch, p);
       decode_trace(p);
     } else {
@@ -158,9 +162,18 @@ public:
     using ceph::encode;
     encode(map_epoch, payload);
     assert(HAVE_FEATURE(features, SERVER_OCTOPUS));
-    header.version = HEAD_VERSION;
+    if (HAVE_FEATURE(features, SERVER_VAMPIRE)) {
+      // v5: blkin trace + otel trace context
+      header.version = HEAD_VERSION;
+    } else {
+      // v4: blkin trace only, layout unchanged
+      header.version = 4;
+    }
     encode(min_epoch, payload);
     encode_trace(payload, features);
+    if (header.version >= 5) {
+      encode_otel_trace(payload, features);
+    }
     encode(reqid, payload);
     encode(pgid, payload);
     encode(poid, payload);

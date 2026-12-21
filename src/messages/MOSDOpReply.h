@@ -38,7 +38,7 @@
 
 class MOSDOpReply final : public Message {
 private:
-  static constexpr int HEAD_VERSION = 9;
+  static constexpr int HEAD_VERSION = 10;
   static constexpr int COMPAT_VERSION = 2;
 
   object_t oid;
@@ -209,7 +209,13 @@ public:
       }
       ceph::encode_nohead(oid.name, payload);
     } else {
-      header.version = HEAD_VERSION;
+      if (HAVE_FEATURE(features, SERVER_VAMPIRE)) {
+	// v10: blkin trace + otel trace context
+	header.version = HEAD_VERSION;
+      } else {
+	// v9: blkin trace only, layout unchanged
+	header.version = 9;
+      }
       encode(oid, payload);
       encode(pgid, payload);
       encode(flags, payload);
@@ -240,6 +246,9 @@ public:
         }
       }
       encode_trace(payload, features);
+      if (header.version >= 10) {
+	encode_otel_trace(payload, features);
+      }
       // optional (a presence flag, then the hint). Appended last, whatever
       // the version: older decoders, including the kernel's, stop before it
       encode(core_hint, payload);
@@ -276,6 +285,7 @@ public:
       if (do_redirect)
 	decode(redirect, p);
       decode_trace(p);
+      decode_otel_trace(p);
       // note: this HEAD_VERSION-only path is not the standard decode
       // convention. Any field added here must also be decoded, gated on
       // its version, in the generic 'else' branch below - which handles
@@ -343,6 +353,9 @@ public:
       }
       if (header.version >= 8) {
         decode_trace(p);
+      }
+      if (header.version >= 10) {
+        decode_otel_trace(p);
       }
       if (header.version >= 9) {
         decode(core_hint, p);

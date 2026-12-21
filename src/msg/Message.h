@@ -305,7 +305,7 @@ public:
   void decode_trace(ceph::buffer::list::const_iterator &p, bool create = false);
 
   // otel tracing
-  jspan_context otel_trace{false, false};
+  otel_span_context_t otel_trace{false, false};
   void encode_otel_trace(ceph::buffer::list &bl, uint64_t features) const;
   void decode_otel_trace(ceph::buffer::list::const_iterator &p, bool create = false);
 

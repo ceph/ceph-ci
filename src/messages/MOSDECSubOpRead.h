@@ -21,7 +21,7 @@
 
 class MOSDECSubOpRead : public MOSDFastDispatchOp {
 private:
-  static constexpr int HEAD_VERSION = 4;
+  static constexpr int HEAD_VERSION = 5;
   static constexpr int COMPAT_VERSION = 1;
 
 public:
@@ -62,7 +62,11 @@ public:
     decode(pgid, p);
     decode(map_epoch, p);
     decode(op, p);
-    if (header.version >= 3) {
+    if (header.version >= 5) {
+      decode(min_epoch, p);
+      decode_trace(p);
+      decode_otel_trace(p);
+    } else if (header.version >= 3) {
       decode(min_epoch, p);
       decode_trace(p);
     } else {
@@ -75,11 +79,21 @@ public:
 
   void encode_payload(uint64_t features) override {
     using ceph::encode;
+    if (HAVE_FEATURE(features, SERVER_VAMPIRE)) {
+      // v5: blkin trace + otel trace context
+      header.version = HEAD_VERSION;
+    } else {
+      // v4: shipped layout, blkin trace only
+      header.version = 4;
+    }
     encode(pgid, payload);
     encode(map_epoch, payload);
     encode(op, payload, features);
     encode(min_epoch, payload);
     encode_trace(payload, features);
+    if (header.version >= 5) {
+      encode_otel_trace(payload, features);
+    }
     if (header.version >= 4) {
       encode(cost, payload);
     }

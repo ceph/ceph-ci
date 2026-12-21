@@ -736,6 +736,14 @@ add_executable(unittest_encoding
 add_ceph_unittest(unittest_encoding)
 target_link_libraries(unittest_encoding ceph-common)
 
+# unittest_mosd_wire
+add_executable(unittest_mosd_wire
+  messages/test_mosd_wire.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mosd_wire)
+target_link_libraries(unittest_mosd_wire os global)
+
 # unittest_addrs
 add_executable(unittest_addrs
   test_addrs.cc
