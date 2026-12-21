@@ -1146,7 +1146,7 @@ class LocalCluster(object):
 class LocalContext(object):
     def __init__(self):
         FSID = remote.run(args=[os.path.join(BIN_PREFIX, 'ceph'), 'fsid'],
-                          stdout=StringIO()).stdout.getvalue()
+                          stdout=StringIO()).stdout.getvalue().strip()
         from teuthology.run import get_summary
 
         cluster_name = 'ceph'
