@@ -43,6 +43,8 @@ int ActivePyModule::load(ActivePyModules *py_modules)
 
   pClassInstance = PyObject_CallObject(py_module->pClass, pArgs);
   Py_DECREF(pModuleName);
+  Py_DECREF(pPyModules);
+  Py_DECREF(pThisPtr);
   Py_DECREF(pArgs);
   if (pClassInstance == nullptr) {
     derr << "Failed to construct class in '" << get_name() << "'" << dendl;
