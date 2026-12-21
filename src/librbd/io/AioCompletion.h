@@ -66,6 +66,11 @@ struct AioCompletion {
 
   Context* image_dispatcher_ctx = nullptr;
 
+  // root span of the API-level IO operation ("io: read" etc). the API entry
+  // point returns as soon as the request is dispatched, so the span ref is
+  // held here to keep the span alive until the operation completes
+  otel_span_ref io_span;
+
   template <typename T, void (T::*MF)(int)>
   static void callback_adapter(completion_t cb, void *arg) {
     AioCompletion *comp = reinterpret_cast<AioCompletion *>(cb);
@@ -163,6 +168,12 @@ struct AioCompletion {
 
   void set_event_notify(bool s) {
     event_notify = s;
+  }
+
+  // takes ownership of the API-level root span so that it is ended when
+  // the operation completes instead of when the initiating call returns
+  void set_io_span(const otel_span_ref &span) {
+    io_span = span;
   }
 
   void *get_arg() {

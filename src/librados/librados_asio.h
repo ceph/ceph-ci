@@ -268,20 +268,21 @@ auto async_write(IoExecutor ex, IoCtx& io, const std::string& oid,
 template <boost::asio::execution::executor IoExecutor, typename CompletionToken>
 auto async_operate(IoExecutor ex, IoCtx& io, const std::string& oid,
                    ObjectReadOperation read_op, int flags,
-                   const jspan_context* trace_ctx, CompletionToken&& token)
+                   const otel_span_context_t& trace_ctx, CompletionToken&& token)
 {
   using Op = detail::AsyncOp<bufferlist>;
   using Signature = typename Op::Signature;
   return boost::asio::async_initiate<CompletionToken, Signature>(
       [] (auto handler, IoExecutor ex, const IoCtx& i, const std::string& oid,
-          ObjectReadOperation read_op, int flags) {
+          ObjectReadOperation read_op, int flags,
+          const otel_span_context_t& trace_ctx) {
         constexpr bool is_read = true;
         auto p = Op::create(ex, is_read, std::move(handler));
         auto& op = p->user_data;
 
         auto& io = const_cast<IoCtx&>(i);
         int ret = io.aio_operate(oid, op.aio_completion.get(), &read_op,
-                                 flags, &op.result);
+                                 flags, &op.result, trace_ctx);
         if (ret < 0) {
           auto ec = boost::system::error_code{-ret, librados::detail::err_category()};
           ceph::async::post(std::move(p), std::move(op.aio_completion),
@@ -289,7 +290,19 @@ auto async_operate(IoExecutor ex, IoCtx& io, const std::string& oid,
         } else {
           p.release(); // release ownership until completion
         }
-      }, token, ex, io, oid, std::move(read_op), flags);
+      }, token, ex, io, oid, std::move(read_op), flags, trace_ctx);
+}
+
+/// transitional pointer overload - dropped by the librados commit after rgw migrates
+template <boost::asio::execution::executor IoExecutor, typename CompletionToken>
+auto async_operate(IoExecutor ex, IoCtx& io, const std::string& oid,
+                   ObjectReadOperation read_op, int flags,
+                   const otel_span_context_t* trace_ctx, CompletionToken&& token)
+{
+  static const otel_span_context_t empty{false, false};
+  return async_operate(std::move(ex), io, oid, std::move(read_op), flags,
+                       trace_ctx ? *trace_ctx : empty,
+                       std::forward<CompletionToken>(token));
 }
 
 /// Calls IoCtx::aio_operate() and arranges for the AioCompletion to call a
@@ -300,14 +313,14 @@ auto async_operate(IoExecutor ex, IoCtx& io, const std::string& oid,
 template <boost::asio::execution::executor IoExecutor, typename CompletionToken>
 auto async_operate(IoExecutor ex, IoCtx& io, const std::string& oid,
                    ObjectWriteOperation write_op, int flags,
-                   const jspan_context* trace_ctx, CompletionToken &&token)
+                   const otel_span_context_t& trace_ctx, CompletionToken &&token)
 {
   using Op = detail::AsyncOp<void>;
   using Signature = typename Op::Signature;
   return boost::asio::async_initiate<CompletionToken, Signature>(
       [] (auto handler, IoExecutor ex, const IoCtx& i, const std::string& oid,
           ObjectWriteOperation write_op, int flags,
-          const jspan_context* trace_ctx) {
+          const otel_span_context_t& trace_ctx) {
         constexpr bool is_read = false;
         auto p = Op::create(ex, is_read, std::move(handler));
         auto& op = p->user_data;
@@ -321,6 +334,18 @@ auto async_operate(IoExecutor ex, IoCtx& io, const std::string& oid,
           p.release(); // release ownership until completion
         }
       }, token, ex, io, oid, std::move(write_op), flags, trace_ctx);
+}
+
+/// transitional pointer overload - dropped by the librados commit after rgw migrates
+template <boost::asio::execution::executor IoExecutor, typename CompletionToken>
+auto async_operate(IoExecutor ex, IoCtx& io, const std::string& oid,
+                   ObjectWriteOperation write_op, int flags,
+                   const otel_span_context_t* trace_ctx, CompletionToken&& token)
+{
+  static const otel_span_context_t empty{false, false};
+  return async_operate(std::move(ex), io, oid, std::move(write_op), flags,
+                       trace_ctx ? *trace_ctx : empty,
+                       std::forward<CompletionToken>(token));
 }
 
 /// Calls IoCtx::aio_watch2() and arranges for the AioCompletion to call a

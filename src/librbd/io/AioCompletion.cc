@@ -259,6 +259,14 @@ void AioCompletion::complete_external_callback() {
 void AioCompletion::mark_complete_and_notify() {
   completed.store(true, std::memory_order_release);
 
+  // the operation has completed: end the API-level root span so that its
+  // duration covers the whole operation rather than just its initiation.
+  // End() is idempotent, so the span dtor at AioCompletion destruction
+  // is a no-op if the span was already ended here.
+  if (io_span) {
+    io_span->End();
+  }
+
   if (ictx != nullptr && event_notify && ictx->event_socket.is_valid()) {
     ictx->event_socket_completions.push(this);
     ictx->event_socket.notify();

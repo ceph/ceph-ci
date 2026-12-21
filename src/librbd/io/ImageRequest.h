@@ -6,7 +6,7 @@
 
 #include "include/int_types.h"
 #include "include/buffer_fwd.h"
-#include "common/zipkin_trace.h"
+#include "common/tracer.h"
 #include "osd/osd_types.h"
 #include "librbd/Utils.h"
 #include "librbd/Types.h"
@@ -27,41 +27,40 @@ class ReadResult;
 template <typename ImageCtxT = ImageCtx>
 class ImageRequest {
 public:
-  virtual ~ImageRequest() {
-    m_trace.event("finish");
-  }
+  // NOTE: the request object only covers the synchronous dispatch of the
+  // IO, so it must not create a span of its own: it would end as soon as
+  // send() returns and report a misleading duration. The async object
+  // requests create their spans from m_trace (the parent span context)
+  // and end them on real completion.
+  virtual ~ImageRequest() = default;
 
   static void aio_read(ImageCtxT *ictx, AioCompletion *c,
                        Extents &&image_extents, ImageArea area,
                        ReadResult &&read_result, IOContext io_context,
                        int op_flags, int read_flags,
-                       const ZTracer::Trace &parent_trace);
+                       const otel_span_context_t &parent_trace);
   static void aio_write(ImageCtxT *ictx, AioCompletion *c,
                         Extents &&image_extents, ImageArea area,
                         bufferlist &&bl, int op_flags,
-			const ZTracer::Trace &parent_trace);
+			const otel_span_context_t &parent_trace);
   static void aio_discard(ImageCtxT *ictx, AioCompletion *c,
                           Extents &&image_extents, ImageArea area,
                           uint32_t discard_granularity_bytes,
-                          const ZTracer::Trace &parent_trace);
+                          const otel_span_context_t &parent_trace);
   static void aio_flush(ImageCtxT *ictx, AioCompletion *c,
                         FlushSource flush_source,
-                        const ZTracer::Trace &parent_trace);
+                        const otel_span_context_t &parent_trace);
   static void aio_writesame(ImageCtxT *ictx, AioCompletion *c,
                             Extents &&image_extents, ImageArea area,
                             bufferlist &&bl, int op_flags,
-                            const ZTracer::Trace &parent_trace);
+                            const otel_span_context_t &parent_trace);
   static void aio_compare_and_write(ImageCtxT *ictx, AioCompletion *c,
                                     Extents &&image_extents, ImageArea area,
                                     bufferlist &&cmp_bl, bufferlist &&bl,
                                     uint64_t *mismatch_offset, int op_flags,
-                                    const ZTracer::Trace &parent_trace);
+                                    const otel_span_context_t &parent_trace);
 
   void send();
-
-  inline const ZTracer::Trace &get_trace() const {
-    return m_trace;
-  }
 
 protected:
   typedef std::list<ObjectDispatchSpec*> ObjectRequests;
@@ -70,15 +69,14 @@ protected:
   AioCompletion *m_aio_comp;
   Extents m_image_extents;
   ImageArea m_image_area;
-  ZTracer::Trace m_trace;
+  otel_span_context_t m_trace;
 
   ImageRequest(ImageCtxT &image_ctx, AioCompletion *aio_comp,
-               Extents &&image_extents, ImageArea area, const char *trace_name,
-               const ZTracer::Trace &parent_trace)
+               Extents &&image_extents, ImageArea area,
+               const otel_span_context_t &parent_trace)
     : m_image_ctx(image_ctx), m_aio_comp(aio_comp),
       m_image_extents(std::move(image_extents)), m_image_area(area),
-      m_trace(librbd::util::create_trace(image_ctx, trace_name, parent_trace)) {
-    m_trace.event("start");
+      m_trace(parent_trace) {
   }
 
   virtual void update_timestamp();
@@ -94,7 +92,7 @@ public:
   ImageReadRequest(ImageCtxT &image_ctx, AioCompletion *aio_comp,
                    Extents &&image_extents, ImageArea area,
                    ReadResult &&read_result, IOContext io_context, int op_flags,
-                   int read_flags, const ZTracer::Trace &parent_trace);
+                   int read_flags, const otel_span_context_t &parent_trace);
 
 protected:
   void send_request() override;
@@ -119,10 +117,9 @@ protected:
 
   AbstractImageWriteRequest(ImageCtxT &image_ctx, AioCompletion *aio_comp,
                             Extents &&image_extents, ImageArea area,
-                            const char *trace_name,
-			    const ZTracer::Trace &parent_trace)
+			    const otel_span_context_t &parent_trace)
     : ImageRequest<ImageCtxT>(image_ctx, aio_comp, std::move(image_extents),
-                              area, trace_name, parent_trace) {
+                              area, parent_trace) {
   }
 
   void send_request() override;
@@ -147,10 +144,9 @@ class ImageWriteRequest : public AbstractImageWriteRequest<ImageCtxT> {
 public:
   ImageWriteRequest(ImageCtxT &image_ctx, AioCompletion *aio_comp,
                     Extents &&image_extents, ImageArea area, bufferlist &&bl,
-                    int op_flags, const ZTracer::Trace &parent_trace)
+                    int op_flags, const otel_span_context_t &parent_trace)
     : AbstractImageWriteRequest<ImageCtxT>(
-        image_ctx, aio_comp, std::move(image_extents), area,
-        "write", parent_trace),
+        image_ctx, aio_comp, std::move(image_extents), area, parent_trace),
       m_bl(std::move(bl)), m_op_flags(op_flags) {
   }
 
@@ -185,10 +181,9 @@ public:
   ImageDiscardRequest(ImageCtxT &image_ctx, AioCompletion *aio_comp,
                       Extents&& image_extents, ImageArea area,
                       uint32_t discard_granularity_bytes,
-                      const ZTracer::Trace &parent_trace)
+                      const otel_span_context_t &parent_trace)
     : AbstractImageWriteRequest<ImageCtxT>(
-        image_ctx, aio_comp, std::move(image_extents), area,
-        "discard", parent_trace),
+        image_ctx, aio_comp, std::move(image_extents), area, parent_trace),
       m_discard_granularity_bytes(discard_granularity_bytes) {
   }
 
@@ -221,10 +216,10 @@ class ImageFlushRequest : public ImageRequest<ImageCtxT> {
 public:
   ImageFlushRequest(ImageCtxT &image_ctx, AioCompletion *aio_comp,
                     FlushSource flush_source,
-                    const ZTracer::Trace &parent_trace)
+                    const otel_span_context_t &parent_trace)
     : ImageRequest<ImageCtxT>(image_ctx, aio_comp, {},
                               ImageArea::DATA /* dummy for {} */,
-                              "flush", parent_trace),
+                              parent_trace),
       m_flush_source(flush_source) {
   }
 
@@ -253,10 +248,9 @@ public:
   ImageWriteSameRequest(ImageCtxT &image_ctx, AioCompletion *aio_comp,
                         Extents&& image_extents, ImageArea area,
                         bufferlist &&bl, int op_flags,
-                        const ZTracer::Trace &parent_trace)
+                        const otel_span_context_t &parent_trace)
     : AbstractImageWriteRequest<ImageCtxT>(
-        image_ctx, aio_comp, std::move(image_extents), area,
-        "writesame", parent_trace),
+        image_ctx, aio_comp, std::move(image_extents), area, parent_trace),
       m_data_bl(std::move(bl)), m_op_flags(op_flags) {
   }
 
@@ -290,10 +284,9 @@ public:
                               Extents &&image_extents, ImageArea area,
                               bufferlist &&cmp_bl, bufferlist &&bl,
                               uint64_t *mismatch_offset, int op_flags,
-                              const ZTracer::Trace &parent_trace)
+                              const otel_span_context_t &parent_trace)
       : AbstractImageWriteRequest<ImageCtxT>(
-          image_ctx, aio_comp, std::move(image_extents), area,
-          "compare_and_write", parent_trace),
+          image_ctx, aio_comp, std::move(image_extents), area, parent_trace),
         m_cmp_bl(std::move(cmp_bl)), m_bl(std::move(bl)),
         m_mismatch_offset(mismatch_offset), m_op_flags(op_flags) {
   }
@@ -333,7 +326,7 @@ public:
       ImageCtxT& image_ctx, AioCompletion* aio_comp,
       Extents&& image_extents, ImageArea area, SnapIds&& snap_ids,
       int list_snaps_flags, SnapshotDelta* snapshot_delta,
-      const ZTracer::Trace& parent_trace);
+      const otel_span_context_t& parent_trace);
 
 protected:
   void update_timestamp() override {}

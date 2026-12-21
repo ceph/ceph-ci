@@ -10,6 +10,7 @@
 #include "common/ceph_json.h"
 #include "common/io_exerciser/IoSequence.h"
 #include "common/json/OSDStructures.h"
+#include "common/tracer.h"
 #include "librados/librados_asio.h"
 
 #include <boost/asio/io_context.hpp>
@@ -150,7 +151,7 @@ void RadosIo::applyIoOp(IoOp& op) {
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
-                              std::move(wop), 0, nullptr, create_cb);
+                              std::move(wop), 0, otel_span_context_t(false, false), create_cb);
       break;
     }
 
@@ -165,7 +166,7 @@ void RadosIo::applyIoOp(IoOp& op) {
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid, std::move(wop), 0,
-                              nullptr, truncate_cb);
+                              otel_span_context_t(false, false), truncate_cb);
       break;
     }
 
@@ -184,7 +185,7 @@ void RadosIo::applyIoOp(IoOp& op) {
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
-                              std::move(wop), 0, nullptr, remove_cb);
+                              std::move(wop), 0, otel_span_context_t(false, false), remove_cb);
       break;
     }
 
@@ -213,7 +214,7 @@ void RadosIo::applyIoOp(IoOp& op) {
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, secondary_oid,
-                              std::move(wop), 0, nullptr, write_cb);
+                              std::move(wop), 0, otel_span_context_t(false, false), write_cb);
       break;
     }
 
@@ -312,7 +313,7 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
       }
     }
     librados::async_operate(asio.get_executor(), io, primary_oid,
-                            std::move(rop), flags, nullptr, read_cb);
+                            std::move(rop), flags, otel_span_context_t(false, false), read_cb);
     num_io++;
   };
 
@@ -332,7 +333,7 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
-                            std::move(wop), 0, nullptr, write_cb);
+                            std::move(wop), 0, otel_span_context_t(false, false), write_cb);
     num_io++;
   };
 
@@ -353,7 +354,7 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
-                            std::move(wop), 0, nullptr, write_cb);
+                            std::move(wop), 0, otel_span_context_t(false, false), write_cb);
     num_io++;
   };
 
@@ -410,7 +411,7 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
         finish_io();
       };
       librados::async_operate(asio.get_executor(), io, primary_oid,
-                              std::move(rop), flags, nullptr, sparse_read_cb);
+                              std::move(rop), flags, otel_span_context_t(false, false), sparse_read_cb);
       num_io++;
       break;
     }
@@ -489,7 +490,7 @@ void RadosIo::applyTruncateWriteOp(IoOp& op) {
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
-                            std::move(wop), 0, nullptr, write_cb);
+                            std::move(wop), 0, otel_span_context_t(false, false), write_cb);
     num_io++;
   };
 
@@ -548,7 +549,7 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
       finish_io();
     };
     librados::async_operate(asio.get_executor(), io, primary_oid,
-                            std::move(wop), 0, nullptr, write_cb);
+                            std::move(wop), 0, otel_span_context_t(false, false), write_cb);
     num_io++;
   };
 

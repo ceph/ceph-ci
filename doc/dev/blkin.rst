@@ -115,7 +115,6 @@ Following options are currently available::
 
   rbd_blkin_trace_all
   osd_blkin_trace_all
-  osdc_blkin_trace_all
 
 Testing Blkin
 =============
