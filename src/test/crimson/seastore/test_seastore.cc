@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <numeric>
 #include <string>
 #include <iostream>
 #include <sstream>
@@ -1826,6 +1827,52 @@ TEST_P(seastore_test_t, batch_limit_keeps_order)
     }
     EXPECT_EQ(submit_concurrently(std::move(txns)), 5u);
     check_contents(make_oid(0), 4096, 'a' + 8);
+  });
+}
+
+// With more than one batch in flight, each batch starts when the one before
+// it has prepared its record. The batches must still take effect, and
+// complete, in the order of submission: one batch per transaction, all of
+// them on the same object (data and OMAP), and on a second object.
+TEST_P(seastore_test_t, batch_pipeline_keeps_order)
+{
+  run_async([this] {
+    auto &obj = get_object(make_oid(0));
+    obj.touch(*sharded_seastore);
+    for (uint64_t in_flight : {1, 4}) {
+      seastore_shard().set_batch_limits(1, 0);
+      seastore_shard().set_batch_max_in_flight(in_flight);
+      const auto overlapped = seastore_shard().get_num_overlapped_batches();
+      constexpr int num_txns = 16;
+      std::vector<int> completed;
+      std::vector<seastar::future<>> futs;
+      for (int i = 0; i < num_txns; ++i) {
+        auto t = make_write_txn(coll_name, make_oid(0), 4096, 'a' + i);
+        bufferlist bl;
+        bl.append(std::to_string(i));
+        obj.set_omaps(t, {{"key", bl}});
+        if (i % 2) {
+          bufferlist data;
+          data.append(std::string(4096, 'A' + i));
+          t.write(coll_name, make_oid(1), 0, data.length(), data);
+        }
+        futs.push_back(
+          sharded_seastore->do_transaction(coll, std::move(t)
+          ).then([&completed, i] {
+            completed.push_back(i);
+          }));
+      }
+      seastar::when_all_succeed(futs.begin(), futs.end()).get();
+      std::vector<int> expected(num_txns);
+      std::iota(expected.begin(), expected.end(), 0);
+      EXPECT_EQ(completed, expected);
+      check_contents(make_oid(0), 4096, 'a' + num_txns - 1);
+      check_contents(make_oid(1), 4096, 'A' + num_txns - 1);
+      obj.check_omap_key(*sharded_seastore, "key");
+      if (in_flight == 1) {
+        EXPECT_EQ(seastore_shard().get_num_overlapped_batches(), overlapped);
+      }
+    }
   });
 }
 
