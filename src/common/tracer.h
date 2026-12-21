@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include "acconfig.h"
 #include "include/common_fwd.h"
 #include "include/buffer.h"
 #include <map>
@@ -18,15 +17,6 @@ using otel_span_t = opentelemetry::trace::Span;
 using otel_span_ref = opentelemetry::nostd::shared_ptr<otel_span_t>;
 using otel_span_context_t = opentelemetry::trace::SpanContext;
 using otel_attribute_t = opentelemetry::common::AttributeValue;
-
-// Transitional aliases for the historical jspan* names, kept so that
-// code that has not yet been migrated keeps compiling. They will be
-// removed once all users adopt the otel_span_* names. Use otel_span_*
-// in new code.
-using jspan = otel_span_t;
-using jspan_ptr = otel_span_ref;
-using jspan_context = otel_span_context_t;
-using jspan_attribute = otel_attribute_t;
 
 namespace TOPNSPC::tracing {
 
@@ -152,12 +142,6 @@ public:
   otel_span_t* get() { return &span; }
   const otel_span_t* get() const { return &span; }
 };
-
-// Transitional aliases for the historical jspan* names (see above).
-using jspan_attribute = otel_attribute_t;
-using jspan_context = otel_span_context_t;
-using jspan = otel_span_t;
-using jspan_ptr = otel_span_ref;
 
 namespace TOPNSPC::tracing {
 const static otel_span_context_t noop_span_ctx{};

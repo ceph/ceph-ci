@@ -3,6 +3,11 @@
 
 #pragma once
 
+#include "common/tracer.h"
+#ifdef HAVE_JAEGER
+#include "opentelemetry/trace/span_context.h"
+#endif // HAVE_JAEGER
+
 #include "cls/rgw/cls_rgw_types.h"
 #include "include/rados/librados_fwd.hpp"
 
@@ -93,17 +98,26 @@ struct cls_rgw_bi_log_related_op {
   RGWModifyOp op{CLS_RGW_OP_UNKNOWN};
 };
 
+// v10 adds bi_trace (OpenTelemetry span context). this op is encoded by RGW
+// and decoded by cls code running inside the OSDs, so a not-yet-upgraded OSD
+// would fail to decode v10. there is no compat gating here on purpose: the
+// documented upgrade ordering upgrades all OSDs before any RGW (cephadm
+// strictly enforces "osd" before "rgw"), so a v10 op never reaches an old
+// OSD, while the struct_v gates in decode() let a new OSD still read ops
+// encoded by an old RGW. this matches how earlier fields (bilog_flags in v8,
+// zones_trace in v9) were added.
 struct rgw_cls_obj_complete_op : cls_rgw_bi_log_related_op
 {
   std::string locator;
   rgw_bucket_entry_ver ver;
   rgw_bucket_dir_entry_meta meta;
   std::list<cls_rgw_obj_key> remove_objs;
+  otel_span_context_t bi_trace{false, false};
 
   rgw_cls_obj_complete_op() { op = CLS_RGW_OP_ADD; }
 
   void encode(ceph::buffer::list &bl) const {
-    ENCODE_START(9, 7, bl);
+    ENCODE_START(10, 7, bl);
     uint8_t c = (uint8_t)op;
     encode(c, bl);
     encode(ver.epoch, bl);
@@ -116,10 +130,11 @@ struct rgw_cls_obj_complete_op : cls_rgw_bi_log_related_op
     encode(key, bl);
     encode(bilog_flags, bl);
     encode(zones_trace, bl);
+    tracing::encode(bi_trace, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator &bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(9, 3, 3, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(10, 3, 3, bl);
     uint8_t c;
     decode(c, bl);
     op = (RGWModifyOp)c;
@@ -161,6 +176,9 @@ struct rgw_cls_obj_complete_op : cls_rgw_bi_log_related_op
     }
     if (struct_v >= 9) {
       decode(zones_trace, bl);
+    }
+    if (struct_v >= 10) {
+      tracing::decode(bi_trace, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -1821,15 +1839,19 @@ WRITE_CLASS_ENCODER(cls_rgw_get_bucket_resharding_ret)
 // base for CLSRGWCompleteModifyOp — holds all bilog fields and issues the
 // cls_rgw_bucket_complete_op() call.
 struct CLSRGWCompleteModifyOpBase : cls_rgw_bi_log_related_op {
+  const otel_span_context_t* bilog_trace{nullptr};
+
   CLSRGWCompleteModifyOpBase(bool log_data, cls_rgw_obj_key key_,
                              std::string tag_, const rgw_zone_set* zones_trace_,
                              uint16_t bilog_flags_,
+                             const otel_span_context_t* bilog_trace_ = nullptr,
                              RGWModifyOp op_ = CLS_RGW_OP_UNKNOWN) {
     log_op = log_data;
     key = std::move(key_);
     op_tag = std::move(tag_);
     if (zones_trace_) zones_trace = *zones_trace_;
     bilog_flags = bilog_flags_;
+    bilog_trace = bilog_trace_;
     op = op_;
   }
   void complete_op(librados::ObjectWriteOperation& o,

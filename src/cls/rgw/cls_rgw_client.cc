@@ -106,7 +106,8 @@ void cls_rgw_bucket_complete_op(ObjectWriteOperation& o, RGWModifyOp op, const s
 				const list<cls_rgw_obj_key> *remove_objs, bool log_op,
                                 uint16_t bilog_flags,
                                 const rgw_zone_set *zones_trace,
-				const std::string& obj_locator)
+				const std::string& obj_locator,
+                                const otel_span_context_t* bilog_trace)
 {
 
   bufferlist in;
@@ -124,6 +125,9 @@ void cls_rgw_bucket_complete_op(ObjectWriteOperation& o, RGWModifyOp op, const s
   if (zones_trace) {
     call.zones_trace = *zones_trace;
   }
+  if (bilog_trace) {
+    call.bi_trace = *bilog_trace;
+  }
   encode(call, in);
   o.exec(method::bucket_complete_op, in);
 }
@@ -135,7 +139,7 @@ void CLSRGWCompleteModifyOpBase::complete_op(librados::ObjectWriteOperation& o,
                                              const std::string& locator) const {
   cls_rgw_bucket_complete_op(o, op, op_tag, ver, key, dir_meta,
                              remove_objs, log_op, bilog_flags,
-                             &zones_trace, locator);
+                             &zones_trace, locator, bilog_trace);
 }
 
 void CLSRGWLinkOLHBase::link_olh(librados::ObjectWriteOperation& o,

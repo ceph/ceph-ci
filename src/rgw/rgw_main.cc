@@ -155,6 +155,14 @@ int main(int argc, char *argv[])
   main.init_heap_release();
   main.init_http_clients();
 
+  // must be set before init_storage() constructs the process-global OTel
+  // provider via the first Tracer (RadosStore -> RadosClient), so that
+  // radosgw spans are exported with service.name "radosgw" instead of the
+  // default "io.ceph". note that Tracer::set_root_service_name() throws if
+  // called more than once, hence the call was moved out of
+  // AppMain::init_tracepoints(), which runs after init_storage()
+  tracing::Tracer::set_root_service_name("radosgw");
+
   r = main.init_storage();
   if (r < 0) {
     mutex.lock();

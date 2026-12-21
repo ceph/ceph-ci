@@ -636,9 +636,12 @@ int rgw::AppMain::init_frontends2(RGWLib* rgwlib)
 
 void rgw::AppMain::init_tracepoints()
 {
+  // the root service name ("radosgw") must already have been set by the
+  // entry points (rgw_main.cc / rgw_lib.cc) before init_storage(), as the
+  // first Tracer construction installs the process-global provider with
+  // that name; Tracer::set_root_service_name() throws if called twice
   TracepointProvider::initialize<rgw_rados_tracepoint_traits>(dpp->get_cct());
   TracepointProvider::initialize<rgw_op_tracepoint_traits>(dpp->get_cct());
-  tracing::Tracer::set_root_service_name("radosgw");
   tracing::rgw::tracer.init(dpp->get_cct(), "rgw");
 } /* init_tracepoints() */
 
