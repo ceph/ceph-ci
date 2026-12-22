@@ -261,9 +261,12 @@ public:
     boost::intrusive_ptr<PrimaryLogPG> pg(watch->pg);
     osd->watch_lock.unlock();
     pg->lock();
-    watch->cb = nullptr;
-    if (!watch->is_discarded() && !canceled)
-      watch->pg->handle_watch_timeout(watch);
+    // if it was canceled, watch->cb is a later callback or none
+    if (!canceled) {
+      watch->cb = nullptr;
+      if (!watch->is_discarded())
+        watch->pg->handle_watch_timeout(watch);
+    }
     delete this; // ~Watch requires pg lock!
     pg->unlock();
     osd->watch_lock.lock();
@@ -282,9 +285,11 @@ public:
     OSDService *osd(watch->osd);
     dout(10) << "HandleWatchTimeoutDelayed" << dendl;
     ceph_assert(watch->pg->is_locked());
-    watch->cb = nullptr;
-    if (!watch->is_discarded() && !canceled)
-      watch->pg->handle_watch_timeout(watch);
+    if (!canceled) {
+      watch->cb = nullptr;
+      if (!watch->is_discarded())
+        watch->pg->handle_watch_timeout(watch);
+    }
   }
 };
 
@@ -377,6 +382,7 @@ void Watch::connect(ConnectionRef con, bool _will_ping)
     return;
   }
   dout(10) << __func__ << " con " << con << dendl;
+  leave_session();
   conn = con;
   will_ping = _will_ping;
   auto priv = con->get_priv();
@@ -405,10 +411,21 @@ void Watch::connect(ConnectionRef con, bool _will_ping)
   }
 }
 
+void Watch::leave_session()
+{
+  if (is_connected()) {
+    if (auto priv = conn->get_priv(); priv) {
+      auto session = static_cast<Session*>(priv.get());
+      session->wstate.removeWatch(self.lock());
+    }
+    conn = ConnectionRef();
+  }
+}
+
 void Watch::disconnect()
 {
   dout(10) << "disconnect (con was " << conn << ")" << dendl;
-  conn = ConnectionRef();
+  leave_session();
   if (!will_ping)
     register_cb();
 }
@@ -432,13 +449,7 @@ void Watch::discard_state()
   in_progress_notifies.clear();
   unregister_cb();
   discarded = true;
-  if (is_connected()) {
-    if (auto priv = conn->get_priv(); priv) {
-      auto session = static_cast<Session*>(priv.get());
-      session->wstate.removeWatch(self.lock());
-    }
-    conn = ConnectionRef();
-  }
+  leave_session();
   obc = ObjectContextRef();
 }
 

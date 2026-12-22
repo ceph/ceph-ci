@@ -182,6 +182,9 @@ class Watch {
   /// send a Notify message when connected for notif
   void send_notify(NotifyRef notif);
 
+  /// Forgets conn, and takes this watch out of the session of conn
+  void leave_session();
+
   /// Cleans up state on discard or remove (including Connection state, obc)
   void discard_state();
 public:
