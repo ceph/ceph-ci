@@ -619,6 +619,10 @@ struct ceph_osd_request_head {
 
     OSDOp::split_osd_op_vector_in_data(ops, data);
 
+    // The sender has the same value in both. get_reqid() counts on that.
+    if (reqid.name == entity_name_t() && reqid.tid == 0)
+      reqid.inc = client_inc;
+
     final_decode_needed = false;
     return true;
   }

@@ -26,6 +26,7 @@
 #include "common/Thread.h"
 #include "include/stringify.h"
 #include "osd/ReplicatedBackend.h"
+#include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 
 #include <iostream> // for std::cout
@@ -3463,6 +3464,54 @@ TEST(MOSDOpReply, v9_read_as_v8)
   EXPECT_EQ(out->get_replay_version(), eversion_t(5, 7));
   EXPECT_EQ(out->get_user_version(), 7u);
   EXPECT_FALSE(out->get_core_hint().has_value());
+}
+
+static ceph::ref_t<MOSDOp> op_roundtrip(int client_inc,
+					const osd_reqid_t& reqid,
+					uint64_t features)
+{
+  hobject_t oid(object_t("foo"), "", CEPH_NOSNAP, 5, 1, "ns");
+  spg_t pgid(pg_t(5, 1));
+  auto in = ceph::make_message<MOSDOp>(client_inc, 42, oid, pgid, 7, 0,
+				       features);
+  in->set_reqid(reqid);
+  in->encode_payload(features);
+
+  auto out = ceph::make_message<MOSDOp>();
+  auto header = in->get_header();
+  out->set_header(header);
+  ceph::buffer::list payload = in->get_payload();
+  out->set_payload(payload);
+  out->decode_payload();
+  return out;
+}
+
+// A message has the incarnation of the client twice: in the reqid, which is
+// decoded first, and by itself
+TEST(MOSDOp, reqid_of_client_inc)
+{
+  const uint64_t v8 = CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_SQUID;
+  for (const uint64_t features : {uint64_t(CEPH_FEATURES_ALL), v8}) {
+    for (const int32_t inc : {0, 3}) {
+      // what a client sends
+      auto same = op_roundtrip(3, osd_reqid_t(entity_name_t(), 3, 0), features);
+      EXPECT_EQ(osd_reqid_t(entity_name_t(), 3, 42), same->get_reqid());
+      ASSERT_TRUE(same->finish_decode());
+      EXPECT_EQ(osd_reqid_t(entity_name_t(), 3, 42), same->get_reqid());
+
+      auto other = op_roundtrip(3, osd_reqid_t(entity_name_t(), inc, 0),
+				features);
+      ASSERT_TRUE(other->finish_decode());
+      EXPECT_EQ(3, other->get_client_inc());
+      EXPECT_EQ(osd_reqid_t(entity_name_t(), 3, 42), other->get_reqid());
+
+      // a reqid that is set stays as it is
+      const osd_reqid_t set(entity_name_t::CLIENT(4), inc, 6);
+      auto with_reqid = op_roundtrip(3, set, features);
+      ASSERT_TRUE(with_reqid->finish_decode());
+      EXPECT_EQ(set, with_reqid->get_reqid());
+    }
+  }
 }
 
 /*
