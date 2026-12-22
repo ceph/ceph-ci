@@ -2997,6 +2997,52 @@ TEST_P(LibRadosMiscECPP, ReadToEnd) {
   check_read_to_end(ioctx);
 }
 
+// A redirect does not need to have a reference to its target
+static void check_clone_of_redirect(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of(std::string(8192, 't'));
+  std::vector<uint64_t> no_snaps;
+  for (const auto& [oid, flag] : std::map<std::string, int>{
+	 {"plain", 0}, {"counted", CEPH_OSD_OP_FLAG_WITH_REFERENCE}}) {
+    SCOPED_TRACE(oid);
+    ASSERT_EQ(0, ioctx.write_full("target", bl));
+    ASSERT_EQ(0, ioctx.create(oid, true));
+    ObjectWriteOperation redirect;
+    redirect.set_redirect("target", ioctx, 0, flag);
+    ASSERT_EQ(0, ioctx.operate(oid, &redirect));
+
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+    std::vector<uint64_t> snaps{snap};
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    ObjectWriteOperation unset;
+    unset.unset_manifest();
+    ASSERT_EQ(0, ioctx.operate(oid, &unset));
+    ioctx.snap_set_read(LIBRADOS_SNAP_DIR);
+    snap_set_t clones;
+    const int r = ioctx.list_snaps(oid, &clones);
+    ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+    ASSERT_EQ(0, r);
+    ASSERT_EQ(2u, clones.clones.size());
+    check_object(ioctx, oid, "");
+
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(0, no_snaps));
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+    ASSERT_EQ(0, ioctx.remove(oid));
+  }
+}
+
+TEST_P(LibRadosMiscPP, CloneOfRedirect) {
+  SKIP_IF_CRIMSON();
+  check_clone_of_redirect(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CloneOfRedirect) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_clone_of_redirect(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

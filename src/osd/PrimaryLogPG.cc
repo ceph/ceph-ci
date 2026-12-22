@@ -9742,8 +9742,8 @@ void PrimaryLogPG::make_writeable(OpContext *ctx)
 	ctx->clone_obc->attr_cache = ctx->obc->attr_cache;
       snap_oi = &ctx->clone_obc->obs.oi;
       if (ctx->obc->obs.oi.has_manifest()) {
-	if ((ctx->obc->obs.oi.flags & object_info_t::FLAG_REDIRECT_HAS_REFERENCE) &&
-	    ctx->obc->obs.oi.manifest.is_redirect()) {
+	// copy_user_bits() copies the flag that says if it has a reference
+	if (ctx->obc->obs.oi.manifest.is_redirect()) {
 	  snap_oi->set_flag(object_info_t::FLAG_MANIFEST);
 	  snap_oi->manifest.type = object_manifest_t::TYPE_REDIRECT;
 	  snap_oi->manifest.redirect_target = ctx->obc->obs.oi.manifest.redirect_target;
