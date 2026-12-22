@@ -926,6 +926,7 @@ void Objecter::_send_linger(LingerOp *info,
     if (!info->is_watch) {
       _set_remaining_notify_timeout(info, opv);
       info->notify_id = 0;
+      c->notify_gen = ++info->notify_gen;
       poutbl = &c->outbl;
     }
     oncommit = [c = std::move(c)](bs::error_code ec) mutable {
@@ -969,7 +970,8 @@ void Objecter::_send_linger(LingerOp *info,
 }
 
 void Objecter::_linger_commit(LingerOp *info, bs::error_code ec,
-			      cb::list& outbl, version_t objver)
+			      cb::list& outbl, version_t objver,
+			      uint32_t notify_gen)
 {
   std::unique_lock wl(info->watch_lock);
   ldout(cct, 10) << "_linger_commit " << info->linger_id << dendl;
@@ -997,7 +999,9 @@ void Objecter::_linger_commit(LingerOp *info, bs::error_code ec,
       std::chrono::seconds(get_notify_timeout(cct, info->ops));
   }
 
-  if (!info->is_watch) {
+  // The notify can have been sent again before we got here. The id that this
+  // reply has is then not the one that the OSD will complete.
+  if (!info->is_watch && notify_gen == info->notify_gen) {
     // make note of the notify_id
     auto p = outbl.cbegin();
     try {

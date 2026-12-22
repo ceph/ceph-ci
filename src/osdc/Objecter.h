@@ -2512,6 +2512,8 @@ public:
     OpComp on_reg_commit;
     OpComp on_notify_finish;
     uint64_t notify_id{0};
+    /// counts how often the notify was sent, to know the reply to the last one
+    uint32_t notify_gen{0};
     /// when its timeout is over; it starts when an OSD first takes the notify
     std::optional<ceph::coarse_mono_time> notify_deadline;
 
@@ -2562,12 +2564,13 @@ public:
     Objecter *objecter;
     boost::intrusive_ptr<LingerOp> info;
     ceph::buffer::list outbl;  // used for notify only
+    uint32_t notify_gen{0};    // used for notify only
     version_t objver{0};       // as in the reply
     CB_Linger_Commit(Objecter *o, LingerOp *l) : objecter(o), info(l) {}
     ~CB_Linger_Commit() = default;
 
     void operator()(boost::system::error_code ec) {
-      objecter->_linger_commit(info.get(), ec, outbl, objver);
+      objecter->_linger_commit(info.get(), ec, outbl, objver, notify_gen);
     }
   };
 
@@ -2795,7 +2798,8 @@ public:
 		    ceph::shunique_lock<ceph::shared_mutex>& sul);
   void _set_remaining_notify_timeout(LingerOp *info, osdc_opvec& ops);
   void _linger_commit(LingerOp *info, boost::system::error_code ec,
-		      ceph::buffer::list& outbl, version_t objver);
+		      ceph::buffer::list& outbl, version_t objver,
+		      uint32_t notify_gen);
   void _linger_reconnect(LingerOp *info, boost::system::error_code ec);
   void _send_linger_ping(LingerOp *info);
   void _linger_ping(LingerOp *info, boost::system::error_code ec,

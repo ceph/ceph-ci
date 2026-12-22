@@ -439,3 +439,25 @@ TEST_F(TestObjecterLinger, VersionInErrorReply)
   EXPECT_EQ(bs::errc::no_such_file_or_directory, *registered);
   EXPECT_EQ(5u, objver);
 }
+
+// What the Objecter does with the reply to a notify waits for a thread of the
+// io_context, and a map that makes it send the notify again can be faster.
+TEST_F(TestObjecterLinger, LateReplyDoesNotHideCompletion)
+{
+  notify(30);
+  send_reply(1);
+  new_interval();
+  ASSERT_EQ(2u, sent().size());
+  ASSERT_TRUE(registered);
+  EXPECT_FALSE(*registered);
+
+  // The end of the second notify overtakes the reply to it.
+  complete(2, 0);
+  ASSERT_TRUE(finished);
+  EXPECT_FALSE(*finished);
+
+  // The caller is gone when that comes.
+  objver = 1234;
+  reply(2);
+  EXPECT_EQ(1234u, objver);
+}
