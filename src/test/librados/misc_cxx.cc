@@ -1440,6 +1440,65 @@ TEST_P(LibRadosMiscECPP, WriteAndRead) {
   check_write_and_read(ioctx);
 }
 
+// A write that returns more than osd_max_write_op_reply_len fails, and nothing
+// of it is seen: not by the next read, and not by the next write either.
+static void check_returnvec_overflow(IoCtx& ioctx)
+{
+  bufferlist big = bl_of(std::string(200, 'B')), bl = bl_of("aaaa");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.setxattr("foo", "big", big));
+
+  for (const bool read_data : {false, true}) {
+    bufferlist old = bl_of(std::string(1000, 'a'));
+    ASSERT_EQ(0, ioctx.write_full("foo", old));
+    RawWriteOperation op;
+    op.setxattr("new", bl_of("value"));
+    op.write_full(bl_of(std::string(5000, 'b')));
+    bufferlist out;
+    int rval = 0;
+    if (read_data) {
+      op.raw().read(0, 200, &out, &rval, nullptr);
+    } else {
+      op.raw().getxattr("big", &out, &rval);
+    }
+    ASSERT_EQ(-EOVERFLOW, ioctx.operate("foo", &op, OPERATION_RETURNVEC));
+    ASSERT_EQ(-EOVERFLOW, rval);
+    ASSERT_EQ(0u, out.length());
+
+    uint64_t size = 0;
+    ASSERT_EQ(0, ioctx.stat("foo", &size, nullptr));
+    ASSERT_EQ(1000u, size);
+    bufferlist data, xattr;
+    ASSERT_EQ(1000, ioctx.read("foo", data, 0, 0));
+    ASSERT_EQ(std::string(1000, 'a'), data.to_str());
+    ASSERT_EQ(-ENODATA, ioctx.getxattr("foo", "new", xattr));
+  }
+
+  // A rollback to what the object is now only changes its object info
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  RawWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  bufferlist out;
+  int rval = 0;
+  rollback.raw().getxattr("big", &out, &rval);
+  ASSERT_EQ(-EOVERFLOW, ioctx.operate("foo", &rollback, OPERATION_RETURNVEC));
+  ASSERT_EQ(-EOVERFLOW, rval);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosMiscPP, ReturnvecOverflow) {
+  SKIP_IF_CRIMSON();
+  check_returnvec_overflow(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReturnvecOverflow) {
+  SKIP_IF_CRIMSON();
+  check_returnvec_overflow(ioctx);
+}
+
 // A read in an op that makes the object, or more of it, gets what was there
 // before. An EC pool starts the read when the other ops have run.
 static void check_extend_and_read(IoCtx& ioctx)
