@@ -274,6 +274,14 @@ struct TestMockIoCopyupRequest : public TestMockFixture {
       .WillOnce(Return(r));
   }
 
+  void expect_assert_exists(MockTestImageCtx& mock_image_ctx,
+                            const std::string& oid, int r) {
+    auto& mock_io_ctx = librados::get_mock_io_ctx(
+      mock_image_ctx.rados_api, *mock_image_ctx.get_data_io_context());
+    EXPECT_CALL(mock_io_ctx, assert_exists(oid, _))
+      .WillOnce(Return(r));
+  }
+
   void expect_create(MockTestImageCtx& mock_image_ctx,
                      const std::string& oid, int r) {
     auto& mock_io_ctx = librados::get_mock_io_ctx(
@@ -492,6 +500,7 @@ TEST_F(TestMockIoCopyupRequest, StandardWithSnaps) {
   expect_add_copyup_ops(mock_write_request);
   expect_sparse_copyup(mock_image_ctx, 0, ictx->get_object_name(0), {{0, 4096}},
                        data, 0);
+  expect_assert_exists(mock_image_ctx, ictx->get_object_name(0), 0);
   expect_write(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0), 0);
 
   auto req = new MockCopyupRequest(&mock_image_ctx, 0, {{0, 4096}},
@@ -1171,7 +1180,8 @@ TEST_F(TestMockIoCopyupRequest, CopyupError) {
   expect_add_copyup_ops(mock_write_request);
   expect_sparse_copyup(mock_image_ctx, 0, ictx->get_object_name(0), {{0, 4096}},
                        data, -EPERM);
-  expect_write(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0), 0);
+  // the write must not create the object without the parent data
+  expect_assert_exists(mock_image_ctx, ictx->get_object_name(0), -ENOENT);
 
   auto req = new MockCopyupRequest(&mock_image_ctx, 0, {{0, 4096}},
                                    ImageArea::DATA, {});
@@ -1336,6 +1346,7 @@ TEST_F(TestMockIoCopyupRequest, ProcessCopyupOverwrite) {
   expect_add_copyup_ops(mock_write_request);
   expect_sparse_copyup(mock_image_ctx, 0, ictx->get_object_name(0),
                        {{0, 1024}, {2048, 1024}}, data.substr(0, 2048), 0);
+  expect_assert_exists(mock_image_ctx, ictx->get_object_name(0), 0);
   expect_write(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0), 0);
 
   auto req = new MockCopyupRequest(&mock_image_ctx, 0, {{0, 4096}},
