@@ -120,5 +120,46 @@ class Seq19 : public EcIoSequence {
   size_t case_idx;
   Stage stage;
 };
+
+// Seq25: the failed write and roll back of Seq19, for the writes of the
+// sequences 20 to 24
+class Seq25 : public EcIoSequence {
+ public:
+  Seq25(std::pair<int, int> obj_size_range, int seed,
+        std::optional<std::pair<int, int>> km,
+        std::optional<std::pair<std::string_view, std::string_view>>
+            mappinglayers,
+        bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+  std::unique_ptr<IoOp> _next() override;
+
+ private:
+  enum class Stage {
+    INJECT_ERROR,
+    FAILED_WRITE,
+    READ_AFTER_FAILURE,
+    CLEAR_INJECT,
+    WRITE,
+    READ_AFTER_SUCCESS,
+    RESET
+  };
+
+  // The same write twice: once to fail and once to succeed
+  struct Case {
+    std::unique_ptr<IoOp> failed_write;
+    std::unique_ptr<IoOp> write;
+  };
+
+  template <typename FailedOp, typename Op, typename... Args>
+  void add_case(Args... args) {
+    cases.push_back({FailedOp::generate(args...), Op::generate(args...)});
+  }
+
+  std::vector<Case> cases;
+  size_t case_idx = 0;
+  Stage stage = Stage::INJECT_ERROR;
+};
 }  // namespace io_exerciser
 }  // namespace ceph
