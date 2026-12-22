@@ -13015,14 +13015,23 @@ ObjectContextRef PrimaryLogPG::get_object_context(
 
     ceph_assert(oi.soid.pool == (int64_t)info.pgid.pool());
 
+    // Get the snapset first: a context without it must not get into the
+    // cache, where it would hide a good copy that recovery brings later.
+    SnapSetContext *ssc = get_snapset_context(
+      soid, true,
+      soid.has_snapset() ? attrs : 0,
+      true, damaged);
+    if (!ssc) {
+      derr << __func__ << ": no snapset for " << soid
+	   << ", not returning context" << dendl;
+      return ObjectContextRef();
+    }
+
     obc = object_contexts.lookup_or_create(oi.soid);
     obc->destructor_callback = new C_PG_ObjectContext(this, obc.get());
     obc->obs.oi = oi;
     obc->obs.exists = true;
-
-    obc->ssc = get_snapset_context(
-      soid, true,
-      soid.has_snapset() ? attrs : 0);
+    obc->ssc = ssc;
 
     if (is_primary() && is_active())
       populate_obc_watchers(obc);
@@ -13446,13 +13455,13 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
       bv = it_ss->second;
     }
     ssc = new SnapSetContext(oid.get_snapdir());
-    _register_snapset_context(ssc);
     if (bv.length()) {
       bufferlist::const_iterator bvp = bv.begin();
       try {
 	ssc->snapset.decode(bvp);
       } catch (const ceph::buffer::error& e) {
         dout(0) << __func__ << " Can't decode snapset: " << e.what() << dendl;
+	delete ssc;
 	if (damaged)
 	  *damaged = true;
 	return NULL;
@@ -13461,6 +13470,7 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
     } else {
       ssc->exists = false;
     }
+    _register_snapset_context(ssc);
   }
   ceph_assert(ssc);
   ssc->ref++;
