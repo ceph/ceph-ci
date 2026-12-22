@@ -711,6 +711,9 @@ public:
     /// Set when a COPY_FROM on an EC pool renames its temp object to the
     /// object: no stripe from this offset on has data of the temp object.
     std::optional<uint64_t> source_end;
+    /// An op of this vector waited for another object by itself, such as
+    /// COPY_FROM, and is done (see check_wait_for_object()).
+    bool waited_for_object = false;
     bool use_replace_op = false;  ///< use REPLACE op type instead of MODIFY/DELETE (set by finish_copyfrom)
     bool pool_migration;  ///< true if this is a pool migration copy — suppresses clone_overlap update in make_writeable
     ObjectCleanRegions clean_regions;
@@ -1662,8 +1665,8 @@ protected:
   snapid_t do_recover_adjacent_clones(ObjectContextRef obc, OpRequestRef op);
   void get_adjacent_clones(ObjectContextRef src_obc, 
 			   ObjectContextRef& _l, ObjectContextRef& _g);
-  bool inc_refcount_by_set(OpContext* ctx, object_manifest_t& tgt,
-			   OSDOp& osd_op);
+  int inc_refcount_by_set(OpContext* ctx, object_manifest_t& tgt,
+			  OSDOp& osd_op);
   int do_cdc(const object_info_t& oi, std::map<uint64_t, chunk_info_t>& chunk_map,
 	     std::map<uint64_t, bufferlist>& chunks);
   int start_dedup(OpRequestRef op, ObjectContextRef obc);

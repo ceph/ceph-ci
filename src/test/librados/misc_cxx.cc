@@ -1836,6 +1836,193 @@ TEST_P(LibRadosMiscECPP, UndoLargeCopyInOneOp) {
   check_undo_large_copy(cluster, ioctx);
 }
 
+// An op that waits for another object by itself, to copy it or to get a
+// reference to it. The number is its position in the vector.
+using WaitForObject =
+  std::pair<std::string, std::function<void(RawWriteOperation&, int)>>;
+
+// A vector with two of them is refused: it does nothing, and the object can be
+// used as before
+static void check_wait_for_two_objects(IoCtx& ioctx, const std::string& oid,
+                                       const WaitForObject& first,
+                                       const WaitForObject& second)
+{
+  SCOPED_TRACE(oid + ": " + first.first + ", " + second.first);
+  bufferlist before;
+  ASSERT_LE(0, ioctx.read(oid, before, 0, 0));
+  RawWriteOperation op;
+  first.second(op, 0);
+  second.second(op, 1);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate(oid, &op));
+  bufferlist now;
+  ASSERT_EQ(static_cast<int>(before.length()), ioctx.read(oid, now, 0, 0));
+  ASSERT_TRUE(before.contents_equal(now));
+  bufferlist value = bl_of("value");
+  ASSERT_EQ(0, ioctx.setxattr(oid, "name", value));
+}
+
+static void check_wait_twice(Rados& cluster, IoCtx& ioctx,
+                             const std::string& ns, bool chunks)
+{
+  std::string max_chunk;
+  ASSERT_EQ(0, cluster.conf_get("osd_copyfrom_max_chunk", max_chunk));
+  bufferlist before = bl_of(std::string(20000, 'b')),
+    small = bl_of(std::string(30000, 's')),
+    large = bl_of(std::string(std::stoull(max_chunk) + 12345, 'l'));
+  ASSERT_EQ(0, ioctx.write_full("small", small));
+  ASSERT_EQ(0, ioctx.write_full("large", large));
+
+  const object_locator_t oloc(ioctx.get_id(), ns);
+  const WaitForObject
+    copy{"copy", [&] (auto& op, int) {
+      op.copy_from("small", ioctx, 0, 0); }},
+    large_copy{"large copy", [&] (auto& op, int) {
+      op.copy_from("large", ioctx, 0, 0); }},
+    redirect{"redirect", [&] (auto& op, int) {
+      op.raw().set_redirect(object_t("small"), CEPH_NOSNAP, oloc, 0,
+                            CEPH_OSD_OP_FLAG_WITH_REFERENCE); }},
+    chunk{"chunk", [&] (auto& op, int i) {
+      op.raw().set_chunk(i * 8192, 8192, oloc, object_t("small"), 0,
+                         CEPH_OSD_OP_FLAG_WITH_REFERENCE); }},
+    promote{"promote", [&] (auto& op, int) {
+      op.raw().tier_promote(); }},
+    flush{"flush", [&] (auto& op, int) {
+      op.raw().tier_flush(); }};
+  std::vector<WaitForObject> waits{copy, large_copy, redirect};
+  if (chunks) {
+    waits.push_back(chunk);
+  }
+  ASSERT_EQ(0, ioctx.write_full("foo", before));
+  for (const auto& first : waits) {
+    for (const auto& second : waits) {
+      ASSERT_NO_FATAL_FAILURE(
+        check_wait_for_two_objects(ioctx, "foo", first, second));
+    }
+  }
+  // The first one has not started, so it did not get a reference
+  bufferlist refs;
+  ASSERT_EQ(-ENODATA, ioctx.getxattr("small", "chunk_refs", refs));
+  for (const auto& first : waits) {
+    // Only as the second one: a flush runs for itself, not as a part of the op
+    ASSERT_NO_FATAL_FAILURE(
+      check_wait_for_two_objects(ioctx, "foo", first, flush));
+  }
+
+  // The object is a redirect first, and has its own copy in the end. Both read
+  // the same.
+  ASSERT_EQ(0, ioctx.write_full("promoted", before));
+  RawWriteOperation make_redirect;
+  make_redirect.raw().set_redirect(object_t("small"), CEPH_NOSNAP, oloc, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("promoted", &make_redirect));
+  ASSERT_NO_FATAL_FAILURE(
+    check_wait_for_two_objects(ioctx, "promoted", copy, promote));
+  ASSERT_NO_FATAL_FAILURE(
+    check_wait_for_two_objects(ioctx, "promoted", promote, copy));
+  // so that the end of the test can remove the object itself
+  RawWriteOperation unset;
+  unset.raw().unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("promoted", &unset));
+
+  if (chunks) {
+    // Only the older of two snapshots has a chunk, so a rollback to it needs a
+    // reference
+    ASSERT_EQ(0, ioctx.write_full("old", before));
+    RawWriteOperation set_chunk;
+    chunk.second(set_chunk, 0);
+    ASSERT_EQ(0, ioctx.operate("old", &set_chunk));
+    std::vector<uint64_t> snaps;
+    for (int i = 0; i < 2; ++i) {
+      uint64_t snap;
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+      snaps.insert(snaps.begin(), snap);
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+      ASSERT_EQ(0, ioctx.write("old", before, before.length(), 0));
+    }
+    const WaitForObject rollback{"rollback", [&] (auto& op, int) {
+      op.selfmanaged_snap_rollback(snaps.back()); }};
+    ASSERT_NO_FATAL_FAILURE(
+      check_wait_for_two_objects(ioctx, "old", copy, rollback));
+    ASSERT_NO_FATAL_FAILURE(
+      check_wait_for_two_objects(ioctx, "old", rollback, copy));
+    for (const uint64_t snap : snaps) {
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, WaitTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_wait_twice(cluster, ioctx, nspace, true);
+}
+
+TEST_P(LibRadosMiscECPP, WaitTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  // an EC pool has no chunks
+  check_wait_twice(cluster, ioctx, nspace, false);
+}
+
+// An op that needs no new reference does not wait, so another op can. This is so
+// when the snapshot next to the object has the same chunk.
+TEST_P(LibRadosMiscPP, WaitOnceWithSharedChunks) {
+  SKIP_IF_CRIMSON();
+  const std::string data = std::string(4096, '1') + std::string(4096, '2') +
+    std::string(4096, '3');
+  bufferlist bl = bl_of(data), newer = bl_of(std::string(12288, 'n'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  auto set_chunk = [&] (RawWriteOperation& op, int i, const std::string& chunk) {
+    op.raw().set_chunk(i * 4096, 4096, object_locator_t(ioctx.get_id(), nspace),
+                       object_t(chunk), 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  };
+  std::map<std::string, bufferlist> refs;
+  for (int i = 0; i < 2; ++i) {
+    const std::string chunk = "shared" + std::to_string(i);
+    bufferlist chunk_bl = bl_of(data.substr(i * 4096, 4096));
+    ASSERT_EQ(0, ioctx.write_full(chunk, chunk_bl));
+    RawWriteOperation op;
+    set_chunk(op, i, chunk);
+    ASSERT_EQ(0, ioctx.operate("foo", &op));
+    ASSERT_LT(0, ioctx.getxattr(chunk, CHUNK_REFCOUNT_ATTR, refs[chunk]));
+  }
+  for (const std::string chunk : {"other1", "other2"}) {
+    bufferlist chunk_bl = bl_of(std::string(4096, 'o'));
+    ASSERT_EQ(0, ioctx.write_full(chunk, chunk_bl));
+  }
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+
+  // From here on only the snapshot has the chunks
+  ASSERT_EQ(0, ioctx.write_full("foo", newer));
+  RawWriteOperation none_waits;
+  set_chunk(none_waits, 0, "shared0");
+  set_chunk(none_waits, 1, "shared1");
+  ASSERT_EQ(0, ioctx.operate("foo", &none_waits));
+
+  ASSERT_EQ(0, ioctx.write_full("foo", newer));
+  RawWriteOperation second_waits;
+  set_chunk(second_waits, 0, "shared0");
+  set_chunk(second_waits, 1, "other1");
+  ASSERT_EQ(0, ioctx.operate("foo", &second_waits));
+
+  ASSERT_EQ(0, ioctx.write_full("foo", newer));
+  RawWriteOperation after_rollback;
+  after_rollback.selfmanaged_snap_rollback(snap);
+  set_chunk(after_rollback, 2, "other2");
+  ASSERT_EQ(0, ioctx.operate("foo", &after_rollback));
+  bufferlist now;
+  ASSERT_EQ(static_cast<int>(bl.length()), ioctx.read("foo", now, 0, 0));
+  ASSERT_TRUE(bl.contents_equal(now));
+
+  for (const auto& [chunk, before] : refs) {
+    bufferlist after;
+    ASSERT_LT(0, ioctx.getxattr(chunk, CHUNK_REFCOUNT_ATTR, after));
+    ASSERT_TRUE(before.contents_equal(after)) << chunk;
+  }
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
 // Every write to an object gets a new version, also when it was deleted
 // while writes to it were in flight. The user version of a PG is larger than
 // its version once it has a copy of an object that was written more often.

@@ -4233,8 +4233,13 @@ void PrimaryLogPG::get_adjacent_clones(ObjectContextRef src_obc,
   }
 }
 
-bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_chunk,
-				       OSDOp& osd_op)
+static int check_wait_for_object(const PrimaryLogPG::OpContext *ctx,
+				 bool is_flush = false);
+
+/// Get the references that a SET_CHUNK or a ROLLBACK needs. Returns -EINPROGRESS
+/// if the op has to wait for them, and 0 if it does not need any.
+int PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_chunk,
+				      OSDOp& osd_op)
 {
   auto finisher = std::make_unique<SetManifestFinisher>(ctx, osd_op);
   object_ref_delta_t refs;
@@ -4244,7 +4249,13 @@ bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_ch
     obc_l ? &(obc_l->obs.oi.manifest) : nullptr,
     obc_g ? &(obc_g->obs.oi.manifest) : nullptr,
     refs);
-  bool need_inc_ref = false;
+  const bool need_inc_ref = std::any_of(
+    refs.begin(), refs.end(), [] (const auto& ref) { return ref.second > 0; });
+  if (need_inc_ref) {
+    if (int r = check_wait_for_object(ctx); r < 0) {
+      return r;
+    }
+  }
   if (!refs.is_empty()) {
     ManifestOpRef mop(std::make_shared<ManifestOp>(ctx->obc, nullptr));
     for (auto c : set_chunk.chunk_map) {
@@ -4275,7 +4286,6 @@ bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_ch
           dout(15) << fmt::format("{}: blocking object on rc: tid:{}", __func__, tid) << dendl;
 	  ctx->obc->start_block();
 	}
-	need_inc_ref = true;
       } else if (inc_ref_count < 0) {
 	hobject_t src = ctx->obs->oi.soid;
 	hobject_t tgt = p->first;
@@ -4295,10 +4305,10 @@ bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_ch
   if (need_inc_ref) {
     // the op goes on when the references are there
     ctx->op_finishers[ctx->current_osd_subop_num] = std::move(finisher);
-  } else {
-    finisher->register_on_commit();
+    return -EINPROGRESS;
   }
-  return need_inc_ref;
+  finisher->register_on_commit();
+  return 0;
 }
 
 void PrimaryLogPG::update_chunk_map_by_dirty(OpContext* ctx) {
@@ -4800,6 +4810,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
   ctx->on_success.clear();
   ctx->on_finish.clear();
   ctx->source_end.reset();
+  ctx->waited_for_object = false;
   OpRequestRef op = ctx->op;
   auto m = op->get_req<MOSDOp>();
   ObjectContextRef obc = ctx->obc;
@@ -6766,10 +6777,40 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   return 0;
 }
 
-/// May an op of the vector start to wait for another object by itself, as
-/// COPY_FROM does?
-static int check_wait_for_object(const PrimaryLogPG::OpContext *ctx)
+/// Does this op copy another object, or get a reference to one?
+static bool uses_other_object(const OSDOp& osd_op)
 {
+  switch (osd_op.op.op) {
+  case CEPH_OSD_OP_COPY_FROM:
+  case CEPH_OSD_OP_COPY_FROM2:
+  case CEPH_OSD_OP_SET_CHUNK:
+    return true;
+  case CEPH_OSD_OP_SET_REDIRECT:
+    return osd_op.op.flags & CEPH_OSD_OP_FLAG_WITH_REFERENCE;
+  default:
+    return false;
+  }
+}
+
+/// May an op of the vector start to wait for another object by itself, as
+/// COPY_FROM does? The vector goes on after that, but begins anew after a flush.
+static int check_wait_for_object(const PrimaryLogPG::OpContext *ctx,
+				 bool is_flush)
+{
+  if (ctx->waited_for_object) {
+    // One has done so already, and this is still a part of its completion: that
+    // is not made for the start of another one. The next run of the vector
+    // would also start the first one again.
+    return -EOPNOTSUPP;
+  }
+  // Do not even start the first one if it is known that there is a second one.
+  // When that fails, the target keeps the reference that the first one got. It
+  // is not known here if a later SET_CHUNK needs one, too.
+  if (!is_flush &&
+      std::any_of(ctx->ops->begin() + ctx->current_osd_subop_num + 1,
+		  ctx->ops->end(), uses_other_object)) {
+    return -EOPNOTSUPP;
+  }
   if (!ctx->pending_async_reads.empty()) {
     // An EC pool, and a read before this op. The vector runs again when that
     // is done. Start only then: each wait would run the vector again.
@@ -7146,6 +7187,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 	hobject_t missing;
 	if (oi.is_dirty()) {
+	  if (result = check_wait_for_object(ctx, true); result < 0) {
+	    break;
+	  }
 	  result = start_flush(ctx->op, ctx->obc, true, &missing, std::nullopt);
 	  if (result == -EINPROGRESS)
 	    result = -EAGAIN;
@@ -8043,6 +8087,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  if (op_finisher) {
 	    result = op_finisher->execute();
 	    ceph_assert(result == 0);
+	    ctx->waited_for_object = true;
 	  }
 
 	  if (!oi.has_manifest() && !oi.manifest.is_redirect())
@@ -8177,17 +8222,16 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	if (op_finisher == nullptr)  {
 	  // start
 	  object_manifest_t set_chunk;
-	  bool need_inc_ref = false;
 	  set_chunk.chunk_map[src_offset] = chunk_info;
-	  need_inc_ref = inc_refcount_by_set(ctx, set_chunk, osd_op);
-	  if (need_inc_ref) {
-	    result = -EINPROGRESS;
+	  result = inc_refcount_by_set(ctx, set_chunk, osd_op);
+	  if (result < 0) {
 	    break;
 	  }
 	}
 	if (op_finisher) {
 	  result = op_finisher->execute();
 	  ceph_assert(result == 0);
+	  ctx->waited_for_object = true;
 	}
 
 	oi.manifest.chunk_map[src_offset] = chunk_info;
@@ -8232,6 +8276,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 
 	if (op_finisher == nullptr) {
+	  if (result = check_wait_for_object(ctx); result < 0) {
+	    break;
+	  }
 	  PromoteManifestCallback *cb;
 	  object_locator_t my_oloc;
 	  hobject_t src_hoid;
@@ -8263,6 +8310,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = op_finisher->execute();
 	  ceph_assert(result == 0);
 	  ctx->op_finishers.erase(ctx->current_osd_subop_num);
+	  ctx->waited_for_object = true;
 	}
       }
 
@@ -8286,6 +8334,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 
 	if (oi.is_dirty() || !obs.oi.has_manifest()) {
+	  if (result = check_wait_for_object(ctx, true); result < 0) {
+	    break;
+	  }
 	  result = start_flush(ctx->op, ctx->obc, true, NULL, std::nullopt, true);
 	  if (result == -EINPROGRESS)
 	    result = -EAGAIN;
@@ -9061,6 +9112,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
           // COPY_FROM cannot be executed multiple times -- it must restart
           ctx->op_finishers.erase(ctx->current_osd_subop_num);
+          ctx->waited_for_object = true;
 	}
       }
       break;
@@ -9409,13 +9461,14 @@ int PrimaryLogPG::_rollback_to(OpContext *ctx, OSDOp& op)
 	  op_finisher = op_finisher_it->second.get();
 	}
 	if (!op_finisher) {
-	  bool need_inc_ref = inc_refcount_by_set(ctx, rollback_to->obs.oi.manifest, op);
-	  if (need_inc_ref) {
-	    return -EINPROGRESS;
+	  int r = inc_refcount_by_set(ctx, rollback_to->obs.oi.manifest, op);
+	  if (r < 0) {
+	    return r;
 	  }
 	} else {
 	  op_finisher->execute();
 	  ctx->op_finishers.erase(ctx->current_osd_subop_num);
+	  ctx->waited_for_object = true;
 	}
       }
       _do_rollback_to(ctx, rollback_to, op);
