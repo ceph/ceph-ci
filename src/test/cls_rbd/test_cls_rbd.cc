@@ -3463,6 +3463,8 @@ TEST_P(TestClsRbd, sparsify)
   inbl.append(std::string(4096, '\0'));
   ASSERT_EQ(0, ioctx.write(oid, inbl, inbl.length(), 0));
 
+  ASSERT_EQ(-EINVAL, sparsify(&ioctx, oid, 0, true));
+
   // try to sparsify with sparse_size too large
 
   ASSERT_EQ(0, sparsify(&ioctx, oid, inbl.length(), true));
@@ -3510,6 +3512,19 @@ TEST_P(TestClsRbd, sparsify)
             ioctx.sparse_read(oid, m, outbl, inbl.length(), 0));
   ASSERT_EQ(m, expected_m);
   ASSERT_TRUE(outbl.contents_equal(expected_outbl));
+
+  // no more than 65536 steps
+
+  inbl.clear();
+  inbl.append(std::string(65537, '1'));
+  ASSERT_EQ(0, ioctx.write_full(oid, inbl));
+  ASSERT_EQ(-EINVAL, sparsify(&ioctx, oid, 1, true));
+  ASSERT_EQ(0, sparsify(&ioctx, oid, 2, true));
+  ASSERT_EQ(0, ioctx.trunc(oid, 65536));
+  ASSERT_EQ(0, sparsify(&ioctx, oid, 1, true));
+  outbl.clear();
+  ASSERT_EQ(65536, ioctx.read(oid, outbl, 65537, 0));
+  ASSERT_EQ(std::string(65536, '1'), outbl.to_str());
 
   ASSERT_EQ(0, ioctx.remove(oid));
 }

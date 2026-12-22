@@ -82,6 +82,11 @@ CLS_NAME(rbd)
 #define RBD_DIR_NAME_KEY_PREFIX "name_"
 #define RBD_METADATA_KEY_PREFIX "metadata_"
 
+// sparsify() may write an extent for every second step through the object.
+// This is about the number of ops that fit into one message of a client.
+// librbd needs 8192 steps at most, for an object of 32 MiB and 4 KiB
+static constexpr uint64_t MAX_SPARSIFY_STEPS = 65536;
+
 namespace {
 
 uint64_t get_encode_features(cls_method_context_t hctx) {
@@ -8222,6 +8227,7 @@ int namespace_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  *
  * Output:
  * @returns -ENOENT if the object does not exist or has been removed
+ * @returns -EINVAL if sparse_size is 0, or too small for the size of the object
  * @returns 0 on success, negative error code on failure
  */
 int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
@@ -8233,6 +8239,10 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     decode(sparse_size, iter);
     decode(remove_empty, iter);
   } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+  if (sparse_size == 0) {
+    CLS_ERR("sparse size must not be 0");
     return -EINVAL;
   }
 
@@ -8268,6 +8278,12 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
       CLS_LOG(20, "skip empty");
     }
     return 0;
+  }
+
+  if (bl.length() / sparse_size > MAX_SPARSIFY_STEPS) {
+    CLS_ERR("sparse size %" PRIu64 " is too small for an object of %u bytes",
+            sparse_size, bl.length());
+    return -EINVAL;
   }
 
   bl.rebuild(ceph::buffer::ptr_node::create(bl.length()));
