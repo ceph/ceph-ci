@@ -1506,7 +1506,9 @@ void Objecter::_scan_requests(
 	(*pool_full_map)[op->target.base_oloc.pool];
     switch (r) {
     case RECALC_OP_TARGET_NO_ACTION:
-      if (!skipped_map && !force_resend_writes)
+      // a notify is a read: the OSD did not drop it, and sending it again
+      // would call all watchers again
+      if (!skipped_map && !(force_resend_writes && op->target.respects_full()))
 	break;
       // -- fall-thru --
     case RECALC_OP_TARGET_NEED_RESEND:

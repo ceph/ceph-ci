@@ -380,3 +380,29 @@ TEST_F(TestObjecterLinger, ShortNotifyTimeoutStartsAgainInNewInterval)
   new_interval();
   EXPECT_EQ((std::vector<uint32_t>{8, 8}), sent_timeouts());
 }
+
+// A notify writes nothing, so an OSD does not drop it because the pool is
+// full; sending it again calls all watchers again.
+TEST_F(TestObjecterLinger, NotifySentOnceToFullPool)
+{
+  notify(30);
+  reply(1);
+  modify_pool([](pg_pool_t& pool) { pool.set_flag(pg_pool_t::FLAG_FULL); });
+  advance_map([](OSDMap::Incremental& inc) {});
+  advance_map([](OSDMap::Incremental& inc) {});
+  EXPECT_EQ(1u, sent().size());
+
+  complete(1, 0);
+  ASSERT_TRUE(finished);
+  EXPECT_FALSE(*finished);
+}
+
+// A watch does write, so it can have been dropped. It waits for free space.
+TEST_F(TestObjecterLinger, WatchSentAgainAfterFullPool)
+{
+  watch();
+  modify_pool([](pg_pool_t& pool) { pool.set_flag(pg_pool_t::FLAG_FULL); });
+  EXPECT_EQ(1u, sent().size());
+  modify_pool([](pg_pool_t& pool) { pool.unset_flag(pg_pool_t::FLAG_FULL); });
+  EXPECT_EQ(2u, sent().size());
+}
