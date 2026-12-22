@@ -4914,7 +4914,8 @@ public:
   /// Submit one op, without waiting for it
   void queue(const std::string& obj, Kind kind,
              std::optional<std::string> header = std::nullopt,
-             const std::map<std::string, std::string>& vals = {})
+             const std::map<std::string, std::string>& vals = {},
+             bool clear_omap = false)
   {
     run_primary_op([=, this](std::shared_ptr<int> result) {
       const hobject_t hoid = make_test_object(obj);
@@ -4949,6 +4950,9 @@ public:
         bufferlist ss_bl;
         encode(SnapSet(), ss_bl);
         pg_t->setattr(hoid, SS_ATTR, ss_bl);
+      }
+      if (clear_omap) {
+        pg_t->omap_clear(hoid);
       }
       if (header) {
         bufferlist bl;
@@ -5090,6 +5094,18 @@ TEST_P(TestECOmapWithPeering, ReplaceThenNewInterval) {
   event_loop->run_until_idle();
   ASSERT_TRUE(all_shards_active());
   check_shards("obj", "", {{"both", "2"}, {"new", "3"}});
+}
+
+// A clear removes the header too, but not one that the same op sets after it
+TEST_P(TestECOmapWithPeering, ClearThenSetHeader) {
+  end_interval_with_pending([&] {
+    queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+    queue("obj", Kind::Update, "new header", {{"both", "2"}}, true);
+    queue("cleared", Kind::Update, "old header", {{"old", "1"}});
+    queue("cleared", Kind::Update, std::nullopt, {}, true);
+  });
+  check_shards("obj", "new header", {{"both", "2"}});
+  check_shards("cleared", "", {});
 }
 
 TEST_P(TestECOmapWithPeering, UpdateBeforeDivergentRemove) {
