@@ -850,6 +850,13 @@ private:
    * too full: only the replicas an export or a reverted import left at the
    * bottom of the LRU. */
   std::pair<bool, uint64_t> trim(uint64_t count=0, bool nonauth_only=false);
+  /*
+   * Whether an auth subtree with nothing in the cache stays here instead
+   * of going back to the auth of its inode: it is not empty and is
+   * pinned to a rank below max_mds: this one, or one the balancer moves
+   * it to.
+   */
+  bool keep_unloaded_pinned_subtree(CDir *dir) const;
 
   bool trim_non_auth_subtree(CDir *directory);
   void standby_trim_segment(LogSegmentRef const& ls);
