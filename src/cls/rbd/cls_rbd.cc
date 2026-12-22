@@ -155,7 +155,29 @@ static int snap_read_header(cls_method_context_t hctx, bufferlist& bl)
     break;
   }
 
+  // The callers take the snapshots and their names from bl without looking at
+  // its length: they must be there, with a NUL behind each name.
+  const uint64_t snaps_len = uint64_t(snap_count) * sizeof(rbd_obj_snap_ondisk);
+  const uint64_t avail = bl.length() - sizeof(*header);
+  if (snaps_len > avail || snap_names_len > avail - snaps_len) {
+    CLS_ERR("header is shorter than its %u snapshots and %" PRIu64
+            " bytes of names", snap_count, snap_names_len);
+    return -EIO;
+  }
+  const char *names = bl.c_str() + sizeof(*header) + snaps_len;
+  if (std::count(names, names + snap_names_len, '\0') != snap_count ||
+      (snap_names_len > 0 && names[snap_names_len - 1] != '\0')) {
+    CLS_ERR("header does not have the names of its %u snapshots", snap_count);
+    return -EIO;
+  }
+
   return 0;
+}
+
+/// The names in the old header end with a NUL, so none can be in a name
+static bool is_valid_old_snap_name(const std::string& name)
+{
+  return name.find('\0') == std::string::npos;
 }
 
 static void key_from_snap_id(snapid_t snap_id, string *out)
@@ -4379,6 +4401,9 @@ int old_snapshot_add(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   } catch (const ceph::buffer::error &err) {
     return -EINVAL;
   }
+  if (!is_valid_old_snap_name(s)) {
+    return -EINVAL;
+  }
   snap_name = s.c_str();
 
   if (header->snap_seq > snap_id)
@@ -4465,6 +4490,9 @@ int old_snapshot_remove(cls_method_context_t hctx, bufferlist *in, bufferlist *o
   try {
     decode(s, iter);
   } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+  if (!is_valid_old_snap_name(s)) {
     return -EINVAL;
   }
   snap_name = s.c_str();
@@ -4559,6 +4587,9 @@ int old_snapshot_rename(cls_method_context_t hctx, bufferlist *in, bufferlist *o
     decode(src_snap_id, iter);
     decode(dst, iter);
   } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+  if (!is_valid_old_snap_name(dst)) {
     return -EINVAL;
   }
   dst_snap_name = dst.c_str();

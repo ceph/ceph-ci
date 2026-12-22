@@ -1137,6 +1137,61 @@ TEST_P(TestClsRbd, snapid_race)
 
 }
 
+TEST_P(TestClsRbd, old_snapshots)
+{
+  string oid = get_temp_image_name();
+  bufferlist header;
+  header.append_zero(sizeof(rbd_obj_header_ondisk));
+  ASSERT_EQ(0, ioctx.write_full(oid, header));
+
+  auto remove = [&](const string& name) {
+    librados::ObjectWriteOperation op;
+    librbd::cls_client::old_snapshot_remove(&op, name);
+    return ioctx.operate(oid, &op);
+  };
+  auto rename = [&](snapid_t id, const string& name) {
+    librados::ObjectWriteOperation op;
+    librbd::cls_client::old_snapshot_rename(&op, id, name);
+    return ioctx.operate(oid, &op);
+  };
+  std::vector<string> names;
+  std::vector<uint64_t> sizes;
+  SnapContext snapc;
+  auto list = [&]() {
+    return old_snapshot_list(&ioctx, oid, &names, &sizes, &snapc);
+  };
+
+  ASSERT_EQ(0, list());
+  ASSERT_TRUE(names.empty());
+  ASSERT_EQ(0, old_snapshot_add(&ioctx, oid, 1, "one"));
+  ASSERT_EQ(0, old_snapshot_add(&ioctx, oid, 2, "two"));
+  ASSERT_EQ(0, old_snapshot_add(&ioctx, oid, 3, "three"));
+  ASSERT_EQ(0, rename(2, "second"));
+  ASSERT_EQ(0, remove("three"));
+  ASSERT_EQ(0, list());
+  ASSERT_EQ((std::vector<string>{"second", "one"}), names);
+  ASSERT_EQ((std::vector<snapid_t>{2, 1}), snapc.snaps);
+
+  // a name ends at the first NUL
+  const string with_nul("on\0e", 4);
+  ASSERT_EQ(-EINVAL, old_snapshot_add(&ioctx, oid, 4, with_nul));
+  ASSERT_EQ(-EINVAL, rename(1, with_nul));
+  ASSERT_EQ(-EINVAL, remove(with_nul));
+  ASSERT_EQ(0, list());
+  ASSERT_EQ((std::vector<string>{"second", "one"}), names);
+
+  // without the end of the last name, and without the names
+  uint64_t size;
+  ASSERT_EQ(0, ioctx.stat(oid, &size, nullptr));
+  for (uint64_t s : {size - 1, uint64_t(sizeof(rbd_obj_header_ondisk) + 1)}) {
+    ASSERT_EQ(0, ioctx.trunc(oid, s));
+    ASSERT_EQ(-EIO, list());
+    ASSERT_EQ(-EIO, old_snapshot_add(&ioctx, oid, 4, "four"));
+    ASSERT_EQ(-EIO, rename(1, "first"));
+    ASSERT_EQ(-EIO, remove("one"));
+  }
+}
+
 TEST_P(TestClsRbd, stripingv2)
 {
   SKIP_IF_OMAP_NOT_SUPPORTED();
