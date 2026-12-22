@@ -1362,6 +1362,67 @@ TEST_P(LibRadosMiscECPP, CopyFrom2ThenExtend) {
   check_copy_from2_then_extend(ioctx, nspace);
 }
 
+// A write that returns more than osd_max_write_op_reply_len fails, and nothing
+// of it is seen: not by the next read, and not by the next write either.
+static void check_returnvec_overflow(
+  IoCtx& ioctx, std::initializer_list<bool> read_data_cases)
+{
+  bufferlist big = bl_of(std::string(200, 'B')), bl = bl_of("aaaa");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.setxattr("foo", "big", big));
+
+  for (const bool read_data : read_data_cases) {
+    bufferlist old = bl_of(std::string(1000, 'a'));
+    ASSERT_EQ(0, ioctx.write_full("foo", old));
+    RawWriteOperation op;
+    op.setxattr("new", bl_of("value"));
+    op.write_full(bl_of(std::string(5000, 'b')));
+    bufferlist out;
+    int rval = 0;
+    if (read_data) {
+      op.raw().read(0, 200, &out, &rval, nullptr);
+    } else {
+      op.raw().getxattr("big", &out, &rval);
+    }
+    ASSERT_EQ(-EOVERFLOW, ioctx.operate("foo", &op, OPERATION_RETURNVEC));
+    ASSERT_EQ(-EOVERFLOW, rval);
+    ASSERT_EQ(0u, out.length());
+
+    uint64_t size = 0;
+    ASSERT_EQ(0, ioctx.stat("foo", &size, nullptr));
+    ASSERT_EQ(1000u, size);
+    bufferlist data, xattr;
+    ASSERT_EQ(1000, ioctx.read("foo", data, 0, 0));
+    ASSERT_EQ(std::string(1000, 'a'), data.to_str());
+    ASSERT_EQ(-ENODATA, ioctx.getxattr("foo", "new", xattr));
+  }
+
+  // A rollback to what the object is now only changes its object info
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  RawWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  bufferlist out;
+  int rval = 0;
+  rollback.raw().getxattr("big", &out, &rval);
+  ASSERT_EQ(-EOVERFLOW, ioctx.operate("foo", &rollback, OPERATION_RETURNVEC));
+  ASSERT_EQ(-EOVERFLOW, rval);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosMiscPP, ReturnvecOverflow) {
+  SKIP_IF_CRIMSON();
+  check_returnvec_overflow(ioctx, {false, true});
+}
+
+TEST_P(LibRadosMiscECPP, ReturnvecOverflow) {
+  SKIP_IF_CRIMSON();
+  // not with a read of data: its output comes after the OSD has checked the size
+  check_returnvec_overflow(ioctx, {false});
+}
+
 // An ordered read that comes after a write sees it, so it must be answered
 // after it: a write that is not committed can still be lost.
 static void check_ordered_read_waits_for_commit(const std::string& pool_name)
