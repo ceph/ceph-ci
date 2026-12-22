@@ -4,3 +4,4 @@ tasks:
       client.0:
         - rgw/run-append.sh
         - rgw/run-metadata-put.sh
+        - rgw/run-notify-upgrade.sh
