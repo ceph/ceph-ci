@@ -3390,6 +3390,65 @@ TEST_P(LibRadosMiscPP, SetChunkRange) {
   }
 }
 
+// Sends a number of equal reads at once, and does not wait for ever
+static void check_reads(IoCtx& ioctx, const std::string& oid, int num,
+			size_t len, uint64_t off, const std::string& expected)
+{
+  struct read_t {
+    std::unique_ptr<AioCompletion> completion{Rados::aio_create_completion()};
+    bufferlist bl;
+  };
+  std::vector<read_t> reads(num);
+  for (auto& read : reads) {
+    ASSERT_EQ(0, ioctx.aio_read(oid, read.completion.get(), &read.bl, len, off));
+  }
+  for (int i = 0; i < 60; ++i) {
+    if (std::all_of(reads.begin(), reads.end(), [] (auto& read) {
+	  return read.completion->is_complete(); })) {
+      break;
+    }
+    sleep(1);
+  }
+  for (auto& read : reads) {
+    if (!read.completion->is_complete()) {
+      ioctx.aio_cancel(read.completion.get());
+    }
+    read.completion->wait_for_complete();
+    EXPECT_EQ(static_cast<int>(expected.size()),
+	      read.completion->get_return_value());
+    EXPECT_EQ(expected, read.bl.to_str());
+  }
+}
+
+// A length of 0 is all of the object from the offset on
+TEST_P(LibRadosMiscPP, ReadAllOfEvictedChunk) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  for (const uint64_t offset : {0, 4096}) {
+    SCOPED_TRACE(offset);
+    const std::string oid = "foo" + std::to_string(offset);
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+    ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+    ObjectReadOperation set_chunk;
+    set_chunk.set_chunk(0, 8192, ioctx, "chunk", 0,
+			CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    ASSERT_EQ(0, ioctx.operate(oid, &set_chunk, nullptr));
+    ObjectReadOperation evict;
+    evict.tier_evict();
+    ASSERT_EQ(0, ioctx.operate(oid, &evict, nullptr));
+    check_reads(ioctx, oid, 1, 0, offset, data.substr(offset));
+  }
+
+  // The same outside of the chunks, which are not evicted here
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ObjectReadOperation set_chunk;
+  set_chunk.set_chunk(0, 4096, ioctx, "chunk", 0,
+		      CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+  check_reads(ioctx, "foo", 1, 0, 4096, data.substr(4096));
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
