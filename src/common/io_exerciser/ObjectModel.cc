@@ -100,8 +100,18 @@ void ObjectModel::applyIoOp(IoOp& op) {
         num_io++;
       };
 
+  // Choose the data that a write sends, without storing it in the model. A
+  // write that should fail leaves it at that: if the object has any of the new
+  // data afterwards, then a read finds out.
+  auto choose_data = [&generate_random, &write_seeds = write_seeds](
+                         uint64_t offset, uint64_t length) {
+    for (uint64_t b = offset; b < offset + length; b++) {
+      write_seeds[b] = generate_random();
+    }
+  };
+
   auto verify_failed_write_and_record =
-      [&primary_contents = primary_contents,
+      [&choose_data, &primary_contents = primary_contents,
        &primary_created = primary_created,
        &num_io = num_io,
        &reads = reads,
@@ -115,6 +125,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
           ceph_assert(!writes.intersects(writeOp.offset[i], writeOp.length[i]));
           writes.union_insert(writeOp.offset[i], writeOp.length[i]);
           ceph_assert(writeOp.offset[i] + writeOp.length[i] <= primary_contents.size());
+          choose_data(writeOp.offset[i], writeOp.length[i]);
         }
         num_io++;
       };
@@ -371,6 +382,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
       ceph_assert(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
       writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
       ceph_assert(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
+      choose_data(writeTruncOp.offset, writeTruncOp.length);
       num_io++;
     } break;
     case OpType::FailedWriteTruncate2: {
@@ -381,6 +393,7 @@ void ObjectModel::applyIoOp(IoOp& op) {
       ceph_assert(!writes.intersects(writeTruncOp.offset, writeTruncOp.length));
       writes.union_insert(writeTruncOp.offset, writeTruncOp.length);
       ceph_assert(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
+      choose_data(writeTruncOp.offset, writeTruncOp.length);
       num_io++;
     } break;
     default:
