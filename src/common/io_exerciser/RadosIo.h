@@ -83,6 +83,9 @@ class RadosIo : public Model {
   void applyReadWriteOp(IoOp& op);
   void applyTruncateWriteOp(IoOp& op);
   void applyWriteTruncateOp(IoOp& op);
+  void applyReadAllOp(IoOp& op);
+  void applyWholeObjectWriteOp(IoOp& op, ceph::bufferlist&& cmp_bl);
+  ceph::bufferlist read_for_compare(uint64_t offset, uint64_t length);
   void applyInjectOp(IoOp& op);
 };
 }  // namespace io_exerciser

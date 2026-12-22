@@ -51,6 +51,7 @@ class ObjectModel : public Model {
               uint64_t block_size, int seed, bool delete_objects = true);
 
   int get_seed(uint64_t offset) const;
+  uint64_t get_size() const { return primary_contents.size(); }
   std::vector<int> get_seed_offsets(int seed) const;
 
   std::string to_string(int mask = -1) const;

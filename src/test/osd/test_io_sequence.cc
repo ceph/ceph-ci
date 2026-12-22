@@ -11,9 +11,11 @@
 #include "common/io_exerciser/EcIoSequence.h"
 #include "common/io_exerciser/IoOp.h"
 #include "common/io_exerciser/IoSequence.h"
+#include "common/io_exerciser/ObjectModel.h"
 
 using ceph::io_exerciser::EcIoSequence;
 using ceph::io_exerciser::IoSequence;
+using ceph::io_exerciser::ObjectModel;
 using ceph::io_exerciser::OpType;
 using ceph::io_exerciser::Seq15;
 using ceph::io_exerciser::Sequence;
@@ -112,6 +114,41 @@ TEST(IoSequence, Seq15IgnoresPriorMemoryContents) {
   EXPECT_EQ(a_ops, b_ops);
 }
 
+// What the OSD does with a zero depends on where the object ends
+TEST(ObjectModel, Zero) {
+  ObjectModel model("primary", "secondary", 4096, 1);
+  auto apply = [&model](std::unique_ptr<ceph::io_exerciser::IoOp> op) {
+    model.applyIoOp(*op);
+    model.applyIoOp(*ceph::io_exerciser::BarrierOp::generate());
+  };
+  apply(ceph::io_exerciser::CreateOp::generate(6));
+  const int first = model.get_seed(0);
+  const int last = model.get_seed(5);
+
+  apply(ceph::io_exerciser::ZeroOp::generate(1, 2));
+  EXPECT_EQ(model.get_size(), 6u);
+  EXPECT_EQ(model.get_seed(0), first);
+  EXPECT_EQ(model.get_seed(1), 0);
+  EXPECT_EQ(model.get_seed(2), 0);
+  EXPECT_NE(model.get_seed(3), 0);
+  EXPECT_EQ(model.get_seed(5), last);
+
+  // Past the end: nothing happens
+  apply(ceph::io_exerciser::ZeroOp::generate(6, 1));
+  EXPECT_EQ(model.get_size(), 6u);
+
+  // Up to the end: a truncate
+  apply(ceph::io_exerciser::ZeroOp::generate(4, 2));
+  EXPECT_EQ(model.get_size(), 4u);
+
+  // The write after the zero starts past the new end: zeros in between
+  apply(ceph::io_exerciser::ZeroWriteOp::generate(1, 9, 3, 1));
+  EXPECT_EQ(model.get_size(), 4u);
+  EXPECT_EQ(model.get_seed(0), first);
+  EXPECT_EQ(model.get_seed(2), 0);
+  EXPECT_NE(model.get_seed(3), 0);
+}
+
 // ObjectModel only stops a read overlapping an in-flight Write, so a
 // sequence must issue a barrier between an op that rewrites a whole object
 // (copy, truncate, create, remove) and the next read of that object.
@@ -144,12 +181,23 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
           case OpType::WriteTruncate2:
           case OpType::FailedWriteTruncate:
           case OpType::FailedWriteTruncate2:
+          case OpType::Zero:
+          case OpType::ZeroWrite:
+          case OpType::WriteSame:
+          case OpType::WriteFull:
+          case OpType::CmpExtWrite:
+          case OpType::FailedZero:
+          case OpType::FailedZeroWrite:
+          case OpType::FailedWriteSame:
+          case OpType::FailedWriteFull:
+          case OpType::FailedCmpExtWrite:
             in_flight[primary] = true;
             break;
           case OpType::Read:
           case OpType::Read2:
           case OpType::Read3:
           case OpType::SparseRead:
+          case OpType::ReadAll:
           case OpType::Consistency:
             EXPECT_FALSE(in_flight[primary])
                 << seq << " seed " << seed << " step " << step;
