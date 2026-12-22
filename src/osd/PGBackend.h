@@ -464,10 +464,16 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    virtual bool remove_ec_omap_journal_entry(const hobject_t &hoid, const ECOmapJournalEntry &entry) {
      return false; // Only EC uses ec_omap_journal
    };
-   virtual std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid) {
-     return {0, false}; // Only EC uses ec_omap_journal
-   };
-   virtual void omap_trim_delete_from_journal(const hobject_t &hoid, const version_t version) {};
+   /**
+    * Which generation of its object the omap updates of a log entry are for:
+    * the one that is kept for a rollback if a later entry of the log removed
+    * or replaced the object, else NO_GEN. Also tells whether that entry was a
+    * LOST_DELETE, so that this shard may not have the object.
+    *
+    * This has to come from the log, not from something in memory that a new
+    * interval or a restart clears.
+    */
+   std::pair<gen_t, bool> omap_get_generation(const pg_log_entry_t &entry) const;
    using OmapIterFunction = std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)>;
    virtual int omap_iterate(
      ObjectStore::CollectionHandle &c_, ///< [in] collection

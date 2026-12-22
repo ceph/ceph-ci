@@ -131,56 +131,36 @@ The ECOmapJournal is maintained on the primary OSD. The journal:
 - Provides a consistent view of omap state during recovery
 - Handles object deletion and recreation
 
-Object State Map
-^^^^^^^^^^^^^^^^
+Updates of an Object That Was Removed
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The journal maintains an ``object_state_map`` to track objects that are in the
-process of being deleted. This map is critical for ensuring that omap updates
-are written to the correct object generation when objects are deleted and
-recreated.
+An object can be removed, and made again, while omap updates of the old one are
+still only in the PG log. Until the log entry that removes it is rolled
+forward, each shard keeps the old object under a generation number, which is
+the version of that entry, so that the removal can be rolled back. The updates
+from before the removal belong to that generation, not to the new object.
 
-The object_state_map:
+``PGBackend::omap_get_generation()`` finds the generation when an update is
+rolled forward. It looks for the first later entry of the PG log that removes
+the object, and returns:
 
-- **Tracks outstanding deletes**: When a delete operation is appended to the
-  journal, the object's version number is added to the map along with a boolean
-  indicating whether it's a lost delete
-- **Manages version lifecycle**: The version number remains in the map until
-  the delete is trimmed from the PG log
-- **Determines generation numbers**: The version number is used to calculate
-  the generation number for any outstanding omap updates, ensuring updates are
-  applied to the correct object generation
-- **Handles object recreation**: If an object is deleted and then recreated
-  before the delete is trimmed, the map ensures omap updates target the
-  appropriate generation
+- The version of that entry, and whether it is a lost delete, in which case
+  this shard may not have the object
+- ``NO_GEN`` if no later entry removes the object
 
-When ``get_generation()`` is called for an object, it returns:
+This finds everything that takes the old object away: a delete, a whiteout, a
+rollback or a copy, and an operation that deletes and creates the object. All
+of them have an ``rmobject`` or ``try_rmobject`` in the entry's
+``ObjectModDesc``.
 
-- The lowest version number from the object_state_map if any deletes are
-  outstanding
-- A boolean indicating whether the delete was lost
-- ``NO_GEN`` if no deletes are outstanding for the object
+The information comes from the log and not from the journal, because the journal
+is only in memory. It is cleared when a new interval starts and is empty after a
+restart, and it is after those that the rest of the log is rolled forward.
 
-This mechanism prevents omap updates from being applied to the wrong generation
-of an object, which could occur if an object is deleted and recreated while
-omap updates are still in flight.
-
-**Operations Using append_delete/trim_delete:**
-
-The object_state_map's ``append_delete`` and ``trim_delete`` sequence is used
-by several operations that involve object deletion and recreation:
-
-- **Explicit deletes**: Direct object deletion operations
-- **REPLACE operations**: ``copy_from`` operations that atomically delete and
-  recreate objects (see below)
-- **Clone operations to non-snapshot objects**: When cloning to a non-snapshot
-  object, the target object is effectively deleted and recreated with the
-  cloned content, requiring the same generation tracking as other
-  delete-and-recreate operations
-
-All of these operations follow the same pattern: a delete is appended to the
-object_state_map when the operation is logged, and the version is trimmed when
-the PG log entry is eventually removed. This ensures consistent generation
-tracking regardless of which operation causes the object lifecycle transition.
+The entry must still be in the log at that time. A shard that comes back can
+have a removal that the others do not have. ``PGLog::merge_log()`` therefore
+rolls the entries before it forward first, and then takes it out of the log and
+rolls it back, which gives the old object, with the updates, its name again.
 
 **Clone Operations and Outstanding Omap Updates:**
 
@@ -192,6 +172,8 @@ performed:
    outstanding omap updates for the source object
 #. These accumulated omap updates are collected from journal entries that have
    not yet been applied to the object store
+#. An entry that removes or replaces the source object makes the visitor drop
+   what it has collected so far, since that was for the old object
 #. All accumulated updates are then applied to the clone transaction, ensuring
    the cloned object receives the complete, up-to-date omap state
 #. This process ensures that the clone includes not just the omap data from the
@@ -232,7 +214,6 @@ TrimmerPostRemove (which skips the ``ec_omap`` step), the system ensures that:
 
 #. PG log entries are properly trimmed after object removal
 #. Omap updates from those entries are not applied to the now-deleted object
-#. The journal's object_state_map is updated appropriately via trim_delete
 #. Normal trimming (using the full Trimmer class) continues to apply omap
    updates for objects that still exist
 
@@ -242,41 +223,12 @@ maintaining proper journal cleanup and state tracking.
 REPLACE Operation Type
 ^^^^^^^^^^^^^^^^^^^^^^
 
-To properly support the object_state_map mechanism, a new ``REPLACE`` operation
-type has been added to ``pg_log_entry_t``. This operation type is used in place
-of the ``MODIFY`` operation type for ``copy_from`` operations where an object
-is deleted and recreated.
-
-**Why REPLACE is Necessary:**
-
-The ``copy_from`` operation atomically deletes an existing object and recreates
-it with new content. Without the REPLACE operation type, this would be logged
-as a simple MODIFY operation, which would not trigger the journal to track the
-deletion in the object_state_map. This creates a critical problem:
-
-- If omap updates are in flight when a ``copy_from`` occurs, they could be
-  applied to the wrong generation of the object
-- The journal would not know that the object was deleted and recreated
-- Outstanding omap updates would target the old generation, causing data
-  corruption or inconsistency
-
-**How REPLACE Works:**
-
-When a REPLACE operation is logged:
-
-#. The journal appends a delete to the object_state_map, recording the version
-   number
-#. This ensures that any outstanding omap updates will use the correct
-   generation number
-#. The object is then recreated with new content
-#. When the delete is eventually trimmed from the PG log, the version is
-   removed from the object_state_map
-
-This approach ensures that ``copy_from`` operations, which are commonly used
-for object cloning and migration, correctly interact with the omap journal's
-generation tracking mechanism. Without REPLACE, the object_state_map would not
-be aware of the implicit delete, leading to potential data corruption when omap
-updates are applied to recreated objects.
+A ``copy_from`` removes the object and makes it again with new content. It is
+logged with the ``REPLACE`` operation type of ``pg_log_entry_t`` instead of
+``MODIFY``, so that the log shows it. The omap code does not depend on the type:
+it looks for an ``rmobject`` in the entry's ``ObjectModDesc``, which other
+operations that replace an object have as well, although they are logged as
+``MODIFY``.
 
 Two-Phase Update Design
 ^^^^^^^^^^^^^^^^^^^^^^^

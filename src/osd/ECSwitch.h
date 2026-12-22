@@ -474,16 +474,6 @@ public:
     return optimized.remove_ec_omap_journal_entry(hoid, entry);
   }
 
-  std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid) override {
-    ceph_assert(is_optimized());
-    return optimized.omap_get_generation(hoid);
-  }
-
-  void omap_trim_delete_from_journal(const hobject_t &hoid, const version_t version) override {
-    ceph_assert(is_optimized());
-    optimized.omap_trim_delete_from_journal(hoid, version);
-  }
-
   int omap_iterate (
     ObjectStore::CollectionHandle &c_, ///< [in] collection
     const ghobject_t &oid, ///< [in] object

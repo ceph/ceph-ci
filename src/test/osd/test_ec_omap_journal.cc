@@ -564,42 +564,10 @@ TEST(ecomapjournal, append_delete_clears_maps)
   ASSERT_EQ(2u, journal.entries_size(test_hoid));
   
   // Delete the object
-  journal.append_delete(test_hoid, 5, false);
+  journal.clear(test_hoid);
   
   // All entries should be cleared
   ASSERT_EQ(0u, journal.entries_size(test_hoid));
-}
-
-TEST(ecomapjournal, append_delete_adds_to_object_state_map)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_delete2", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Delete the object at version 5
-  journal.append_delete(test_hoid, 5, false);
-  
-  // Generation should be the delete version
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen);
-  ASSERT_FALSE(lost);
-}
-
-TEST(ecomapjournal, append_delete_multiple_versions)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_delete3", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Delete the object at multiple versions
-  journal.append_delete(test_hoid, 5, false);
-  journal.append_delete(test_hoid, 8, false);
-  journal.append_delete(test_hoid, 3, false);
-  
-  // Generation should be the lowest delete version
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(3u, gen);
-  ASSERT_FALSE(lost);
 }
 
 TEST(ecomapjournal, append_create_clears_entries)
@@ -617,149 +585,10 @@ TEST(ecomapjournal, append_create_clears_entries)
   ASSERT_EQ(2u, journal.entries_size(test_hoid));
   
   // Create the object
-  journal.append_create(test_hoid);
+  journal.clear(test_hoid);
   
   // All entries should be cleared
   ASSERT_EQ(0u, journal.entries_size(test_hoid));
-}
-
-TEST(ecomapjournal, trim_delete_removes_version)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_trim_delete", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Delete the object at multiple versions
-  journal.append_delete(test_hoid, 5, false);
-  journal.append_delete(test_hoid, 8, false);
-  journal.append_delete(test_hoid, 3, false);
-  
-  auto [gen1, lost1] = journal.get_generation(test_hoid);
-  ASSERT_EQ(3u, gen1);
-  ASSERT_FALSE(lost1);
-  
-  // Trim the lowest version
-  journal.trim_delete(test_hoid, 3);
-  
-  // Generation should now be the next lowest version
-  auto [gen2, lost2] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen2);
-  ASSERT_FALSE(lost2);
-}
-
-TEST(ecomapjournal, trim_delete_last_version)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_trim_last", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Delete the object at one version
-  journal.append_delete(test_hoid, 5, false);
-  
-  // Trim the only version
-  journal.trim_delete(test_hoid, 5);
-  
-  // Generation should be NO_GEN
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(UINT64_MAX, gen);
-  ASSERT_FALSE(lost);
-}
-
-TEST(ecomapjournal, get_generation_no_deletes)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_no_delete", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Generation should be NO_GEN
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(UINT64_MAX, gen);
-  ASSERT_FALSE(lost);
-}
-
-TEST(ecomapjournal, append_delete_with_lost_flag)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_lost", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Delete with lost_delete = true
-  journal.append_delete(test_hoid, 5, true);
-  auto [gen1, lost1] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen1);
-  ASSERT_TRUE(lost1);
-  
-  // Delete with lost_delete = false
-  journal.append_delete(test_hoid, 8, false);
-  auto [gen2, lost2] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen2);
-  ASSERT_TRUE(lost2);
-}
-
-TEST(ecomapjournal, delete_then_create_workflow)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_delete_create", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Add entries
-  journal.add_entry(test_hoid, create_insert_entry(eversion_t(1, 1), 1, 10));
-  ASSERT_EQ(1u, journal.entries_size(test_hoid));
-  
-  // Delete object
-  journal.append_delete(test_hoid, 5, false);
-  ASSERT_EQ(0u, journal.entries_size(test_hoid));
-  
-  // Add more entries after delete
-  journal.add_entry(test_hoid, create_insert_entry(eversion_t(1, 6), 20, 30));
-  ASSERT_EQ(1u, journal.entries_size(test_hoid));
-  
-  // Create object (simulating recreation)
-  journal.append_create(test_hoid);
-  ASSERT_EQ(0u, journal.entries_size(test_hoid));
-  
-  // Object should still have the delete version tracked
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen);
-  ASSERT_FALSE(lost);
-}
-
-TEST(ecomapjournal, multiple_objects_state_tracking)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t hoid1("obj1", CEPH_NOSNAP, 1, 0, "ns");
-  const hobject_t hoid2("obj2", CEPH_NOSNAP, 1, 0, "ns");
-  const hobject_t hoid3("obj3", CEPH_NOSNAP, 1, 0, "ns");
-  
-  // Delete different objects at different versions
-  journal.append_delete(hoid1, 10, false);
-  journal.append_delete(hoid2, 5, false);
-  journal.append_delete(hoid3, 15, false);
-  
-  auto [gen1, lost1] = journal.get_generation(hoid1);
-  ASSERT_EQ(10u, gen1);
-  ASSERT_FALSE(lost1);
-  auto [gen2, lost2] = journal.get_generation(hoid2);
-  ASSERT_EQ(5u, gen2);
-  ASSERT_FALSE(lost2);
-  auto [gen3, lost3] = journal.get_generation(hoid3);
-  ASSERT_EQ(15u, gen3);
-  ASSERT_FALSE(lost3);
-  
-  // Trim one object's delete
-  journal.trim_delete(hoid2, 5);
-  
-  // Only hoid2 should have NO_GEN
-  auto [gen1b, lost1b] = journal.get_generation(hoid1);
-  ASSERT_EQ(10u, gen1b);
-  ASSERT_FALSE(lost1b);
-  auto [gen2b, lost2b] = journal.get_generation(hoid2);
-  ASSERT_EQ(UINT64_MAX, gen2b);
-  ASSERT_FALSE(lost2b);
-  auto [gen3b, lost3b] = journal.get_generation(hoid3);
-  ASSERT_EQ(15u, gen3b);
-  ASSERT_FALSE(lost3b);
 }
 
 TEST(ecomapjournal, append_delete_clears_processed_entries)
@@ -777,34 +606,12 @@ TEST(ecomapjournal, append_delete_clears_processed_entries)
   ASSERT_FALSE(updates.empty());
   
   // Delete the object - should clear processed entries too
-  journal.append_delete(test_hoid, 5, false);
+  journal.clear(test_hoid);
   
   // Get updates again - should be empty
   auto [updates2, ranges2] = journal.get_value_updates(test_hoid);
   ASSERT_TRUE(updates2.empty());
   ASSERT_TRUE(ranges2.empty());
-}
-
-TEST(ecomapjournal, generation_with_whiteout)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_whiteout", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Simulate whiteout by deleting
-  journal.append_delete(test_hoid, 10, false);
-  
-  auto [gen1, lost1] = journal.get_generation(test_hoid);
-  ASSERT_EQ(10u, gen1);
-  ASSERT_FALSE(lost1);
-  
-  // Add another delete (could represent another whiteout)
-  journal.append_delete(test_hoid, 12, false);
-  
-  // Generation should still be the lowest
-  auto [gen2, lost2] = journal.get_generation(test_hoid);
-  ASSERT_EQ(10u, gen2);
-  ASSERT_FALSE(lost2);
 }
 
 TEST(ecomapjournal, append_whiteout_clears_entries)
@@ -822,7 +629,7 @@ TEST(ecomapjournal, append_whiteout_clears_entries)
   ASSERT_EQ(2u, journal.entries_size(test_hoid));
   
   // Whiteout the object
-  journal.append_whiteout(test_hoid);
+  journal.clear(test_hoid);
   
   // All entries should be cleared
   ASSERT_EQ(0u, journal.entries_size(test_hoid));
@@ -843,7 +650,7 @@ TEST(ecomapjournal, append_whiteout_clears_processed_entries)
   ASSERT_FALSE(updates.empty());
   
   // Whiteout the object - should clear processed entries too
-  journal.append_whiteout(test_hoid);
+  journal.clear(test_hoid);
   
   // Get updates again - should be empty
   auto [updates2, ranges2] = journal.get_value_updates(test_hoid);
@@ -869,7 +676,7 @@ TEST(ecomapjournal, append_whiteout_clears_header)
   ASSERT_TRUE(header.has_value());
   
   // Whiteout the object
-  journal.append_whiteout(test_hoid);
+  journal.clear(test_hoid);
   
   // Header should be cleared
   std::optional<ceph::buffer::list> header2 = journal.get_updated_header(test_hoid);
@@ -883,7 +690,7 @@ TEST(ecomapjournal, append_whiteout_on_nonexistent_object)
   const hobject_t test_hoid("test_whiteout_nonexist", CEPH_NOSNAP, 1, 0, "test_namespace");
   
   // Whiteout on non-existent object should not crash
-  journal.append_whiteout(test_hoid);
+  journal.clear(test_hoid);
   
   // Should still be empty
   ASSERT_EQ(0u, journal.entries_size(test_hoid));
@@ -900,7 +707,7 @@ TEST(ecomapjournal, append_whiteout_followed_by_new_entries)
   ASSERT_EQ(1u, journal.entries_size(test_hoid));
   
   // Whiteout
-  journal.append_whiteout(test_hoid);
+  journal.clear(test_hoid);
   ASSERT_EQ(0u, journal.entries_size(test_hoid));
   
   // Add new entries after whiteout
@@ -911,58 +718,6 @@ TEST(ecomapjournal, append_whiteout_followed_by_new_entries)
   auto [updates, ranges] = journal.get_value_updates(test_hoid);
   ASSERT_FALSE(updates.empty());
   ASSERT_TRUE(updates.contains(make_key(20)));
-}
-
-TEST(ecomapjournal, append_whiteout_does_not_affect_generation)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_whiteout_gen", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Delete object to set generation
-  journal.append_delete(test_hoid, 5, false);
-  auto [gen1, lost1] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen1);
-  
-  // Add entries
-  journal.add_entry(test_hoid, create_insert_entry(eversion_t(1, 6), 1, 10));
-  
-  // Whiteout should clear entries but not generation
-  journal.append_whiteout(test_hoid);
-  
-  auto [gen2, lost2] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen2);
-  ASSERT_FALSE(lost2);
-}
-
-TEST(ecomapjournal, whiteout_create_delete_workflow)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_whiteout_workflow", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  // Add entries
-  journal.add_entry(test_hoid, create_insert_entry(eversion_t(1, 1), 1, 10));
-  ASSERT_EQ(1u, journal.entries_size(test_hoid));
-  
-  // Whiteout
-  journal.append_whiteout(test_hoid);
-  ASSERT_EQ(0u, journal.entries_size(test_hoid));
-  
-  // Create
-  journal.append_create(test_hoid);
-  ASSERT_EQ(0u, journal.entries_size(test_hoid));
-  
-  // Add more entries
-  journal.add_entry(test_hoid, create_insert_entry(eversion_t(1, 2), 20, 30));
-  ASSERT_EQ(1u, journal.entries_size(test_hoid));
-  
-  // Delete
-  journal.append_delete(test_hoid, 10, false);
-  ASSERT_EQ(0u, journal.entries_size(test_hoid));
-  
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(10u, gen);
 }
 
 TEST(ecomapvalue, update_value_with_data)
@@ -1193,59 +948,6 @@ TEST(ecomapjournal, entries_with_empty_omap_updates)
   ASSERT_TRUE(ranges.empty());
 }
 
-TEST(ecomapjournal, trim_delete_nonexistent_version)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_trim_nonexist", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  journal.append_delete(test_hoid, 5, false);
-  
-  // Trim non-existent version should not crash
-  journal.trim_delete(test_hoid, 10);
-  
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(5u, gen);
-}
-
-TEST(ecomapjournal, get_generation_after_clear_all)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t test_hoid("test_gen_clear_all", CEPH_NOSNAP, 1, 0, "test_namespace");
-  
-  journal.append_delete(test_hoid, 5, false);
-  journal.clear_all();
-  
-  auto [gen, lost] = journal.get_generation(test_hoid);
-  ASSERT_EQ(UINT64_MAX, gen);
-  ASSERT_FALSE(lost);
-}
-
-TEST(ecomapjournal, multiple_objects_interleaved_operations)
-{
-  MockDoutPrefixProvider dpp;
-  ECOmapJournal journal(dpp);
-  const hobject_t hoid1("obj1", CEPH_NOSNAP, 1, 0, "ns");
-  const hobject_t hoid2("obj2", CEPH_NOSNAP, 1, 0, "ns");
-  const hobject_t hoid3("obj3", CEPH_NOSNAP, 1, 0, "ns");
-  
-  // Interleave operations on multiple objects
-  journal.add_entry(hoid1, create_insert_entry(eversion_t(1, 1), 1, 10));
-  journal.add_entry(hoid2, create_insert_entry(eversion_t(1, 1), 20, 30));
-  journal.append_delete(hoid3, 5, false);
-  journal.add_entry(hoid1, create_insert_entry(eversion_t(1, 2), 11, 20));
-  journal.append_whiteout(hoid2);
-  
-  // Verify each object's state
-  ASSERT_EQ(2u, journal.entries_size(hoid1));
-  ASSERT_EQ(0u, journal.entries_size(hoid2));
-  ASSERT_EQ(0u, journal.entries_size(hoid3));
-  
-  auto [gen3, lost3] = journal.get_generation(hoid3);
-  ASSERT_EQ(5u, gen3);
-}
-
 TEST(ecomapjournal, has_omap_updates_empty_journal)
 {
   MockDoutPrefixProvider dpp;
@@ -1447,7 +1149,7 @@ TEST(ecomapjournal, replace_ordering_delete_before_add_preserves_header)
   header_bl.append(header_str);
 
   // Step 1: append_delete (as delete_first() calls on the acting primary)
-  journal.append_delete(hoid, 5, false);
+  journal.clear(hoid);
 
   // Step 2: add_entry with the new omap header at the same version
   ECOmapJournalEntry entry(eversion_t(1, 5), false, header_bl, {});
@@ -1478,7 +1180,7 @@ TEST(ecomapjournal, replace_preserves_header_after_stale_prior_header)
   new_header_bl.append("new header 73 bytes long padded to fill the buffer here!!!!!!!!!!!!!!!!!!");
   ASSERT_EQ(73u, new_header_bl.length());
 
-  journal.append_delete(hoid, 5, false);
+  journal.clear(hoid);
   ECOmapJournalEntry new_entry(eversion_t(1, 5), false, new_header_bl, {});
   journal.add_entry(hoid, new_entry);
 
