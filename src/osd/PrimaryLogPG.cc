@@ -16228,9 +16228,19 @@ void PrimaryLogPG::scan_range_migration(
       if (r == -ENOENT)
         continue;
 
-      ceph_assert(r >= 0);
-      object_info_t oi(bl);
-      version = oi.version;
+      if (r >= 0) {
+	try {
+	  object_info_t oi(bl);
+	  version = oi.version;
+	} catch (const ceph::buffer::error&) {
+	  r = -EIO;
+	}
+      }
+      if (r < 0) {
+	// Keep it in the list, so that the migration stops at this object.
+	dout(0) << __func__ << ": can't read object_info of " << *p << ": "
+		<< cpp_strerror(r) << dendl;
+      }
     }
 
     dout(20) << __func__ << ": " << *p << " " << version << dendl;
@@ -17163,7 +17173,16 @@ uint64_t PrimaryLogPG::recover_pool_migration(
       soid = soid.get_head();
     }
 
-    ObjectContextRef obc = get_object_context(soid, false);
+    bool damaged = false;
+    ObjectContextRef obc = get_object_context(soid, false, nullptr, &damaged);
+    if (damaged) {
+      // Stop the migration in the same way as if the copy had failed, and
+      // keep the object. The next interval tries again.
+      osd->clog->error() << "pg " << info.pgid << " cannot migrate " << soid
+			 << ", its attributes are missing or cannot be decoded";
+      handle_pool_migration_copy_failure(soid, -EIO);
+      return ops;
+    }
     ceph_assert(obc);
 
     if (!obc->obs.exists) {
