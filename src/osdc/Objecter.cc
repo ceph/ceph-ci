@@ -1613,6 +1613,8 @@ void Objecter::_scan_requests(
   for (auto iter = unregister_lingers.begin();
        iter != unregister_lingers.end();
        ++iter) {
+    // an earlier map of the same message can have put it there
+    need_resend_linger.remove(*iter);
     _linger_cancel(*iter);
     (*iter)->put();
   }
