@@ -2,6 +2,11 @@ overrides:
   ceph:
     log-ignorelist:
       - slow request
+      # quiescing a path can revoke Fb from files a client closed with
+      # dirty data; the client acks after writing it back, which can take
+      # longer than the session timeout
+      - responding to mclientcaps\(revoke\)
+      - MDS_CLIENT_LATE_RELEASE
 tasks:
   - cephfs_test_runner:
       fail_on_skip: false
