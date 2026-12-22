@@ -2226,6 +2226,23 @@ static bool client_resends_when_full(const MOSDOp& m)
   return m.has_flag(CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_RWORDERED);
 }
 
+/// true if a shard that is not the primary can serve the ops of a direct read
+static bool any_shard_can_serve(const vector<OSDOp>& ops)
+{
+  for (const auto& osd_op : ops) {
+    switch (osd_op.op.op) {
+    case CEPH_OSD_OP_READ:
+    case CEPH_OSD_OP_SPARSE_READ:
+    case CEPH_OSD_OP_GET_INTERNAL_VERSIONS:
+    case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
+      break;
+    default:
+      return false;
+    }
+  }
+  return true;
+}
+
 void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
 {
   MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
@@ -2296,6 +2313,13 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
       osd->handle_misdirected_op(this, op);
       return;
     }
+    // A shard has its own part of the data, and does not always have the
+    // attributes of the object.
+    if (!is_primary() && !any_shard_can_serve(m->ops)) {
+      dout(10) << __func__ << " op must be processed by primary, returning EAGAIN" << dendl;
+      osd->reply_op_error(op, -EAGAIN);
+      return;
+    }
   } else if ((m->get_flags() & (CEPH_OSD_FLAG_BALANCE_READS |
                                 CEPH_OSD_FLAG_LOCALIZE_READS)) &&
       op->may_read() &&
@@ -2308,7 +2332,10 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
     // some requests such as watch/notify/notify_ack can only be handled by the primary,
     // fail these with EAGAIN to get the client to retry against the primary.
-    if (!is_primary() && op->is_primary_only()) {
+    // The same goes for every read of an EC pool that is not a direct read: the
+    // primary collects the data from the shards.
+    if (!is_primary() &&
+        (op->is_primary_only() || pool.info.is_erasure())) {
       dout(10) << __func__ << " op must be processed by primary, returning EAGAIN" << dendl;
       osd->reply_op_error(op, -EAGAIN);
       return;

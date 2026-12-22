@@ -159,6 +159,12 @@ add_executable(ceph_test_rados_api_omap_pp
 target_link_libraries(ceph_test_rados_api_omap_pp
         librados ${UNITTEST_LIBS} radostest-cxx json_structures)
 
+add_executable(ceph_test_rados_api_ec_shard_read_pp
+  ec_shard_read_cxx.cc
+  $<TARGET_OBJECTS:unit-main>)
+target_link_libraries(ceph_test_rados_api_ec_shard_read_pp
+  librados osdc global ${UNITTEST_LIBS} radostest-cxx)
+
 install(TARGETS
   ceph_test_rados_api_aio
   ceph_test_rados_api_aio_pp
@@ -168,6 +174,7 @@ install(TARGETS
   ceph_test_rados_api_cmd
   ceph_test_rados_api_cmd_pp
   ceph_test_rados_api_ec_pool_create_pp
+  ceph_test_rados_api_ec_shard_read_pp
   ceph_test_rados_api_io
   ceph_test_rados_api_io_pp
   ceph_test_rados_api_list
