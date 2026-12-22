@@ -6620,13 +6620,19 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
   dout(10) << "do_osd_op " << soid << " " << ops << dendl;
 
-  ctx->current_osd_subop_num = 0;
-  for (auto p = ops.begin(); p != ops.end(); ++p, ctx->current_osd_subop_num++, ctx->processed_subop_count++) {
+  // Class methods and some ops run ops of their own through here. Those are
+  // part of the client's op that is running: its number must not change, as
+  // op_finishers go by it, and none of these is for them.
+  const bool nested = &ops != ctx->ops;
+  if (!nested) {
+    ctx->current_osd_subop_num = 0;
+  }
+  for (auto p = ops.begin(); p != ops.end(); ++p, ctx->current_osd_subop_num += !nested, ctx->processed_subop_count++) {
     OSDOp& osd_op = *p;
     ceph_osd_op& op = osd_op.op;
 
     OpFinisher* op_finisher = nullptr;
-    {
+    if (!nested) {
       auto op_finisher_it = ctx->op_finishers.find(ctx->current_osd_subop_num);
       if (op_finisher_it != ctx->op_finishers.end()) {
         op_finisher = op_finisher_it->second.get();

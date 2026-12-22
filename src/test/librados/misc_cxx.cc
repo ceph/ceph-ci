@@ -1214,6 +1214,50 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
 }
 
+// Reads around the call of a class method that reads too: each gets its own
+// data, also where the reads of the op are done later, as on an EC pool.
+static void check_reads_around_calls(IoCtx& ioctx)
+{
+  std::string data(300000, 0);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = 'a' + (i / 1000 + i) % 26;
+  }
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  const std::vector<std::pair<uint64_t, size_t>> extents{
+    {0, 5000}, {70001, 3000}, {140002, 2000}, {210003, 1000}};
+  std::vector<bufferlist> out(extents.size());
+  std::vector<int> rval(extents.size(), 1);
+  bufferlist in;
+  uint64_t size = 0;
+  ObjectReadOperation read;
+  for (size_t i = 0; i < extents.size(); ++i) {
+    read.read(extents[i].first, extents[i].second, &out[i], &rval[i]);
+    if (i == 0) {
+      read.stat(&size, nullptr, nullptr);
+    } else {
+      read.exec(cls::version::method::read, in, nullptr, nullptr);
+    }
+  }
+  ASSERT_EQ(0, ioctx.operate("foo", &read, nullptr));
+  ASSERT_EQ(data.size(), size);
+  for (size_t i = 0; i < extents.size(); ++i) {
+    ASSERT_EQ(0, rval[i]) << "read " << i;
+    ASSERT_EQ(data.substr(extents[i].first, extents[i].second),
+              out[i].to_str()) << "read " << i;
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadsAroundCalls) {
+  check_reads_around_calls(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReadsAroundCalls) {
+  SKIP_IF_CRIMSON();
+  check_reads_around_calls(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
