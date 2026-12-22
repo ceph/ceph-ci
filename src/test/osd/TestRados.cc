@@ -261,6 +261,15 @@ public:
 
 private:
 
+  template <typename Op>
+  TestOp *new_vector_op(RadosTestContext &context, const char *name)
+  {
+    string oid = *(rand_choose(context.oid_not_in_use));
+    context.cout_prefix() << m_op << ": " << name << " oid " << oid
+	 << " current snap is " << context.current_snap << std::endl;
+    return new Op(m_op, &context, oid, m_stats);
+  }
+
   TestOp *gen_op(RadosTestContext &context, TestOpType type)
   {
     string oid, oid2;
@@ -439,6 +448,30 @@ private:
       context.cout_prefix() << m_op << ": " << "tier_evict oid " << oid << std::endl;
       return new TierEvictOp(m_op, &context, oid, m_stats);
 
+    case TEST_OP_WRITE_MULTI:
+      return new_vector_op<WriteMultiOp>(context, "write_multi");
+
+    case TEST_OP_ZERO:
+      return new_vector_op<ZeroOp>(context, "zero");
+
+    case TEST_OP_TRUNCATE:
+      return new_vector_op<TruncateOp>(context, "truncate");
+
+    case TEST_OP_REPLACE:
+      return new_vector_op<ReplaceOp>(context, "replace");
+
+    case TEST_OP_SETATTRS_OMAP_RANGE:
+      return new_vector_op<SetAttrsOmapRangeOp>(context, "setattrs_omap_range");
+
+    case TEST_OP_GUARD_WRITE:
+      return new_vector_op<GuardWriteOp>(context, "guard_write");
+
+    case TEST_OP_GUARD_FAIL:
+      return new_vector_op<GuardFailOp>(context, "guard_fail");
+
+    case TEST_OP_CMPEXT_WRITE:
+      return new_vector_op<CmpextWriteOp>(context, "cmpext_write");
+
     case TEST_OP_READ_MULTI:
       oid = *(rand_choose(context.oid_not_in_use));
       return new ReadMultiOp(m_op, &context, oid, m_balance_reads,
@@ -477,7 +510,9 @@ void usage(const char *prog)
   cout << "              rollback|setattr|rmattr|watch|copy_from|hit_set_list|is_dirty|" << std::endl;
   cout << "              undirty|cache_flush|cache_try_flush|cache_evict|append|append_excl|" << std::endl;
   cout << "              set_redirect|unset_redirect|chunk_read|tier_promote|tier_flush|" << std::endl;
-  cout << "              set_chunk|tier_evict|read_multi> <weight>" << std::endl;
+  cout << "              set_chunk|tier_evict|write_multi|zero|truncate|replace|" << std::endl;
+  cout << "              setattrs_omap_range|guard_write|guard_fail|cmpext_write|" << std::endl;
+  cout << "              read_multi> <weight>" << std::endl;
   cout << "        [--op <operation_type> <weight> ...]" << std::endl;
   cout << "        [--pool <pool_name>]" << std::endl;
   cout << "        [--max-ops <op_count>]" << std::endl;
@@ -561,6 +596,14 @@ int main(int argc, char **argv)
     { TEST_OP_TIER_FLUSH, "tier_flush", true },
     { TEST_OP_SET_CHUNK, "set_chunk", true },
     { TEST_OP_TIER_EVICT, "tier_evict", true },
+    { TEST_OP_WRITE_MULTI, "write_multi", false },
+    { TEST_OP_ZERO, "zero", false },
+    { TEST_OP_TRUNCATE, "truncate", false },
+    { TEST_OP_REPLACE, "replace", true },
+    { TEST_OP_SETATTRS_OMAP_RANGE, "setattrs_omap_range", true },
+    { TEST_OP_GUARD_WRITE, "guard_write", true },
+    { TEST_OP_GUARD_FAIL, "guard_fail", true },
+    { TEST_OP_CMPEXT_WRITE, "cmpext_write", true },
     { TEST_OP_READ_MULTI, "read_multi", true },
     { TEST_OP_READ /* grr */, NULL },
   };
@@ -736,6 +779,21 @@ int main(int argc, char **argv)
     if (low_tier_pool_name == "") {
       cerr << "low_tier_pool is needed" << std::endl;
       exit(1);
+    }
+  }
+
+  if (set_redirect || set_chunk || enable_dedup) {
+    // these ops do not keep the model of redirects and chunks up to date, and
+    // make objects that are too small for set_chunk
+    for (auto op : {TEST_OP_WRITE_MULTI, TEST_OP_ZERO, TEST_OP_TRUNCATE,
+		    TEST_OP_REPLACE, TEST_OP_GUARD_WRITE, TEST_OP_GUARD_FAIL,
+		    TEST_OP_CMPEXT_WRITE}) {
+      if (op_weights.count(op)) {
+	cerr << "Error: write_multi, zero, truncate, replace, guard_write, "
+	     << "guard_fail and cmpext_write cannot be used with "
+	     << "--set_redirect, --set_chunk or --enable_dedup" << std::endl;
+	exit(1);
+      }
     }
   }
 
