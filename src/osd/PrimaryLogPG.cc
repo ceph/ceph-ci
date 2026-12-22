@@ -60,6 +60,7 @@
 #include "ECInject.h"
 
 #include "BloomHitSet.h"
+#include "ExplicitHashHitSet.h"
 #include "OSD.h"
 #include "OpRequest.h"
 #include "PG.h"
@@ -18556,20 +18557,27 @@ void PrimaryLogPG::agent_load_hit_sets()
 	  break;
 	}
 
-	ObjectContextRef obc = get_object_context(oid, false);
-	if (!obc) {
-	  derr << __func__ << ": could not load hitset " << oid << dendl;
-	  break;
-	}
-
 	bufferlist bl;
-	{
-	  int r = osd->store->read(ch, ghobject_t(oid), 0, 0, bl);
-	  ceph_assert(r >= 0);
-	}
 	HitSetRef hs(new HitSet);
-	bufferlist::const_iterator pbl = bl.begin();
-	decode(*hs, pbl);
+	int r = -ENOENT;
+	if (get_object_context(oid, false)) {
+	  r = osd->store->read(ch, ghobject_t(oid), 0, 0, bl);
+	}
+	if (r >= 0) {
+	  try {
+	    bufferlist::const_iterator pbl = bl.begin();
+	    decode(*hs, pbl);
+	  } catch (const ceph::buffer::error& e) {
+	    dout(5) << __func__ << " " << e.what() << dendl;
+	    hs->impl.reset();
+	  }
+	}
+	if (!hs->impl) {
+	  derr << __func__ << ": could not read hitset " << oid << ": "
+	       << (r < 0 ? cpp_strerror(r) : "bad data") << dendl;
+	  // Go on as if there were no hits, and do not read it again
+	  hs.reset(new HitSet(new ExplicitHashHitSet));
+	}
 	agent_state->add_hit_set(p->begin.sec(), hs);
       }
     }
