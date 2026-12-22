@@ -1683,7 +1683,7 @@ int librados::IoCtxImpl::watch(const object_t& oid, uint64_t *handle,
                                bool internal)
 {
   ::ObjectOperation wr;
-  version_t objver;
+  version_t objver = 0;
   C_SaferCond onfinish;
 
   boost::intrusive_ptr linger_op = objecter->linger_register(oid, oloc,
@@ -1866,7 +1866,7 @@ int librados::IoCtxImpl::notify(const object_t& oid, bufferlist& bl,
 
   // Issue RADOS op
   C_SaferCond onack;
-  version_t objver;
+  version_t objver = 0;
   objecter->linger_notify(linger_op.get(),
 			  rd, snap_seq, inbl, NULL,
 			  &onack, &objver);

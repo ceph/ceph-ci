@@ -38,6 +38,7 @@
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 #include "osdc/Objecter.h"
+#include "osdc/error_code.h"
 #include "test/osd/MockConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
 
@@ -522,4 +523,18 @@ TEST_F(TestObjecterLinger, SessionAfterMissedMaps)
   // and it stays with that session
   new_interval();
   EXPECT_EQ(2u, sent().size());
+}
+
+// The caller cancels a notify or a watch that failed.
+TEST_F(TestObjecterLinger, PoolWithEIO)
+{
+  modify_pool([](pg_pool_t& pool) { pool.set_flag(pg_pool_t::FLAG_EIO); });
+  notify(30);
+  EXPECT_TRUE(sent().empty());
+  ASSERT_TRUE(registered);
+  EXPECT_EQ(make_error_code(osdc_errc::pool_eio), *registered);
+  ASSERT_TRUE(finished);
+  EXPECT_EQ(make_error_code(osdc_errc::pool_eio), *finished);
+  objecter->linger_cancel(linger.get());
+  linger.reset();
 }
