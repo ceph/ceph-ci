@@ -182,6 +182,13 @@ struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::get_object_context;
   using PrimaryLogPG::waiting_for_ondisk;
 
+  // The PG treats its pool as an erasure coded one from now on: a read is
+  // pending until the backend finishes it. Call this before object contexts are
+  // loaded, as these keep the xattrs then.
+  void make_pool_erasure() {
+    const_cast<pg_pool_t&>(pool.info).type = pg_pool_t::TYPE_ERASURE;
+  }
+
   // What do_op() does with an op after its checks. These would stop it, as
   // the PG does not get as far as being active.
   void run(const OpRequestRef &op) {
@@ -530,4 +537,40 @@ TEST_F(PGOpsTest, SnapsetAfterTrim)
   EXPECT_FALSE(head_obc->obs.exists);
   EXPECT_FALSE(head_obc->ssc->exists);
   EXPECT_EQ(snapid_t(0), head_obc->ssc->snapset.seq);
+}
+
+// A vector with a read runs again when the read is done. The ops before the
+// read must not add their output to that of the first run.
+TEST_F(PGOpsTest, OutputBeforeRead)
+{
+  object_info_t oi(hoid("foo"));
+  oi.size = 4096;
+  oi.version = eversion_t(1, 1);
+  put_object(oi, SnapSet(), {{"name", "value"}});
+  OSDOp getxattr(CEPH_OSD_OP_GETXATTR);
+  getxattr.op.xattr.name_len = 4;
+  getxattr.indata.append("name");
+
+  scoped_lock l{*pg};
+  pg->make_pool_erasure();
+  pg->run(request(1, "foo", {OSDOp(CEPH_OSD_OP_STAT), getxattr,
+                             OSDOp(CEPH_OSD_OP_GETXATTRS), read(0, 4096)}));
+  ASSERT_EQ(1u, pg->backend->held_reads.size());
+  EXPECT_TRUE(con->replies.empty());
+  pg->backend->finish_read();
+  EXPECT_TRUE(pg->backend->held_reads.empty());
+
+  ASSERT_EQ(1u, con->replies.size());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+  auto &ops = con->replies[0]->get_ops();
+  ASSERT_EQ(4u, ops.size());
+  // size and mtime
+  EXPECT_EQ(16u, ops[0].outdata.length());
+  EXPECT_EQ("value", ops[1].outdata.to_str());
+  map<string, bufferlist> xattrs;
+  xattrs["name"].append("value");
+  bufferlist encoded;
+  encode(xattrs, encoded);
+  EXPECT_EQ(encoded.to_str(), ops[2].outdata.to_str());
+  EXPECT_EQ(string(4096, 'x'), ops[3].outdata.to_str());
 }
