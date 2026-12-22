@@ -426,28 +426,6 @@ void ECBackend::handle_sub_write(
   dout(30) << __func__ << " missing before " <<
     get_parent()->get_log().get_missing().get_items() << dendl;
 
-  // Update EC omap journal on primary-capable non-acting-primary shards from log entries.
-  if (get_parent()->get_pool().supports_omap() &&
-      !get_parent()->pgb_is_primary() &&
-      !sinfo.is_nonprimary_shard(get_parent()->whoami_shard().shard)) {
-    for (auto &&e: op.log_entries) {
-      if (e.is_delete() || e.is_lost_delete() || e.is_replace() || (e.is_clone() && !e.soid.is_snap())) {
-        if (!op.backfill_or_async_recovery) {
-          ec_omap_journal.append_delete(e.soid, e.version.version, e.is_lost_delete());
-          dout(20) << __func__ << " appending delete to journal: "
-                   << (e.is_clone() ? "clone" : "delete")
-                   << " " << e.soid << " version=" << e.version.version
-                   << " lost_delete=" << e.is_lost_delete() << dendl;
-        } else {
-          dout(20) << __func__ << " skipping journal append_delete during backfill/recovery: "
-                   << (e.is_clone() ? "clone" : "delete")
-                   << " " << e.soid << " version=" << e.version.version
-                   << " lost_delete=" << e.is_lost_delete() << dendl;
-        }
-      }
-    }
-  }
-
   // flag set to true during async recovery
   bool async = false;
   pg_missing_tracker_t pmissing = get_parent()->get_local_missing();
@@ -1645,14 +1623,6 @@ int ECBackend::be_deep_scrub(
 
 bool ECBackend::remove_ec_omap_journal_entry(const hobject_t &hoid, const ECOmapJournalEntry &entry) {
   return ec_omap_journal.remove_entry(hoid, entry);
-}
-
-std::pair<gen_t, bool> ECBackend::omap_get_generation(const hobject_t& hoid) {
-  return ec_omap_journal.get_generation(hoid);
-}
-
-void ECBackend::omap_trim_delete_from_journal(const hobject_t &hoid, const version_t version) {
-  return ec_omap_journal.trim_delete(hoid, version);
 }
 
 int ECBackend::omap_iterate (

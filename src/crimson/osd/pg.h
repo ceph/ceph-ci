@@ -772,13 +772,9 @@ public:
       version_t gen,
       ceph::os::Transaction *t);
     const ECUtil::stripe_info_t &ec_get_sinfo();
-    std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid);
     bool remove_ec_omap_journal_entry(
       const hobject_t &hoid,
       const ECOmapJournalEntry &entry);
-    void omap_trim_delete_from_journal(
-      const hobject_t &hoid,
-      const version_t version);
     bool object_exists(const ghobject_t &oid);
   };
   PGLog::LogEntryHandlerRef get_log_handler(
