@@ -10,12 +10,16 @@
 #include "cls/fifo/cls_fifo_ops.h"
 #include "cls/version/cls_version_ops.h"
 #include "common/json/OSDStructures.h"
+#include "include/scope_guard.h"
+#include "include/stringify.h"
 #include "librados/librados_asio.h"
 
 #include <boost/asio/io_context.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
+#include <list>
 #include <thread>
 #include <chrono>
 
@@ -382,6 +386,62 @@ TEST_P(OmapTest, OmapGetInCreatingOp) {
   ASSERT_EQ(0, vals_rval);
   ASSERT_FALSE(more_vals);
   ASSERT_TRUE(vals.empty());
+}
+
+// List the keys after one that was just written. The list is sent right behind
+// the write, and another object of the PG is written all the time: an EC pool
+// then has the update of the omap still in its journal when the list runs.
+TEST_P(OmapTest, OmapListAfterNewKey) {
+  SKIP_IF_CRIMSON();
+  ioctx.locator_set_key("omap_list_after_new_key");
+  std::atomic<bool> stop = false;
+  std::thread writer([&] {
+    std::list<std::unique_ptr<AioCompletion>> writes;
+    bufferlist bl;
+    bl.append(std::string(20000, 'b'));
+    while (!stop) {
+      writes.emplace_back(Rados::aio_create_completion());
+      ioctx.aio_write_full("busy", writes.back().get(), bl);
+      if (writes.size() >= 6) {
+        writes.front()->wait_for_complete();
+        writes.pop_front();
+      }
+    }
+    for (auto& write : writes) {
+      write->wait_for_complete();
+    }
+  });
+  auto stop_writer = make_scope_guard([&] {
+    stop = true;
+    writer.join();
+  });
+
+  for (int i = 0; i < 100; ++i) {
+    std::map<std::string, bufferlist> new_vals;
+    for (const auto& key : {"a", "b", "c"}) {
+      new_vals[key].append("value" + stringify(i));
+    }
+    ObjectWriteOperation write;
+    write.omap_set(new_vals);
+    std::unique_ptr<AioCompletion> written(Rados::aio_create_completion());
+    ASSERT_EQ(0, ioctx.aio_operate("list", written.get(), &write));
+
+    std::set<std::string> keys;
+    std::map<std::string, bufferlist> vals;
+    bool more_keys, more_vals;
+    int keys_r, vals_r;
+    ObjectReadOperation list;
+    list.omap_get_keys2("a", 1, &keys, &more_keys, &keys_r);
+    list.omap_get_vals2("a", 1, &vals, &more_vals, &vals_r);
+    int r = ioctx.operate("list", &list, nullptr);
+    ASSERT_EQ(0, written->wait_for_complete());
+    ASSERT_EQ(0, written->get_return_value());
+    ASSERT_EQ(0, r);
+    ASSERT_EQ(std::set<std::string>{"b"}, keys) << "round " << i;
+    ASSERT_EQ(1u, vals.size());
+    ASSERT_EQ("b", vals.begin()->first) << "round " << i;
+    ASSERT_TRUE(more_keys && more_vals);
+  }
 }
 
 TEST_P(OmapTest, OmapGetHeader) {
