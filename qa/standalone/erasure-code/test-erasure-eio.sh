@@ -654,6 +654,89 @@ function TEST_ec_backfill_unfound() {
     delete_erasure_coded_pool $poolname
 }
 
+# In an optimized pool a small write leaves out the data shards that it does not
+# change, so these keep an older version. When backfill of such a shard finds
+# that the primary cannot read its own shard, the primary is missing the newest
+# version of the object, not the one of the shard that backfill recovers.
+function TEST_ec_backfill_unfound_partial_write() {
+    local dir=$1
+    local objname=myobject
+    local poolname=pool-jerasure
+
+    # with a short log the new OSD cannot use it
+    ORIG_ARGS=$CEPH_ARGS
+    CEPH_ARGS+=' --osd_min_pg_log_entries=10 --osd_max_pg_log_entries=10'
+    CEPH_ARGS+=' --osd_pg_log_trim_min=1'
+    setup_osds 5 || return 1
+    CEPH_ARGS=$ORIG_ARGS
+
+    create_ec_pool $poolname true \
+        plugin=jerasure k=2 m=2 stripe_unit=4096 || return 1
+    ceph osd pool set $poolname allow_ec_optimizations true || return 1
+    ceph osd pool set $poolname min_size 2 || return 1
+    wait_for_clean || return 1
+
+    local pgid=$(get_pg $poolname $objname)
+    local -a osds=($(get_osds $poolname $objname))
+    local primary=$(get_primary $poolname $objname)
+    test "$primary" = "${osds[0]}" || return 1
+    local spare
+    for spare in 0 1 2 3 4 ; do
+        [[ " ${osds[*]} " == *" $spare "* ]] || break
+    done
+
+    dd if=/dev/urandom of=$dir/ORIGINAL bs=4096 count=4 || return 1
+    dd if=/dev/urandom of=$dir/CHUNK bs=4096 count=1 || return 1
+    rados --pool $poolname put $objname $dir/ORIGINAL || return 1
+    local old=$(ceph pg $pgid query | jq -r '.info.last_update')
+    for i in $(seq 1 40) ; do
+        rados --pool $poolname put obj$i $dir/ORIGINAL || return 1
+    done
+    test "$(ceph pg $pgid query | jq -r '.info.log_tail')" != "0'0" || return 1
+
+    # Shard 3 misses a write to shard 0, which leaves out shard 1. The first
+    # write after a change of the acting set goes to all shards.
+    ceph osd set noout || return 1
+    kill_daemons $dir TERM osd.${osds[3]} >&2 < /dev/null || return 1
+    wait_for_osd down ${osds[3]} || return 1
+    rados --pool $poolname put obj1 $dir/ORIGINAL || return 1
+    rados --pool $poolname put $objname $dir/CHUNK --offset 8192 || return 1
+    dd if=$dir/CHUNK of=$dir/ORIGINAL bs=4096 seek=2 conv=notrunc || return 1
+    local new=$(ceph pg $pgid query | jq -r '.info.last_update')
+
+    # Backfill of shard 1 to another OSD can read only shard 2
+    inject_eio ec data $poolname $objname $dir 0 || return 1
+    kill_daemons $dir TERM osd.${osds[1]} >&2 < /dev/null || return 1
+    wait_for_osd down ${osds[1]} || return 1
+    ceph osd set-require-min-compat-client luminous || return 1
+    ceph osd pg-upmap $pgid ${osds[0]} $spare ${osds[2]} ${osds[3]} || return 1
+    wait_for_string $dir/osd.$primary.log \
+        "primary missing oid .*:$objname:head version" || return 1
+    grep -q "BACKFILL pushing .*:$objname:head with ver $old to peers" \
+        $dir/osd.$primary.log || return 1
+
+    ceph pg $pgid list_unfound > $dir/unfound || return 1
+    cat $dir/unfound
+    test "$(jq '.num_unfound' $dir/unfound)" = "1" || return 1
+    test "$(jq -r '.objects[0].oid.oid' $dir/unfound)" = "$objname" || return 1
+    test "$(jq -r '.objects[0].need' $dir/unfound)" = "$new" || return 1
+
+    # Shard 3 knows from the log which version it is missing. The primary has to
+    # agree with it. The object can be recovered when shard 1 is back.
+    activate_osd $dir ${osds[3]} || return 1
+    activate_osd $dir ${osds[1]} || return 1
+    wait_for_clean || return 1
+    test "$(get_primary $poolname $objname)" = "$primary" || return 1
+    ! grep -q "unexpected need for" $dir/osd.$primary.log || return 1
+
+    rados --pool $poolname get $objname $dir/COPY || return 1
+    cmp $dir/ORIGINAL $dir/COPY || return 1
+
+    ceph osd unset noout || return 1
+    rm -f $dir/ORIGINAL $dir/CHUNK $dir/COPY $dir/unfound
+    delete_erasure_coded_pool $poolname
+}
+
 # Test recovery with unfound object
 function TEST_ec_recovery_unfound() {
     local dir=$1

@@ -13746,8 +13746,14 @@ void PrimaryLogPG::on_failed_pull(
   finish_degraded_object(soid);
 
   if (from.count(pg_whoami)) {
-    dout(0) << " primary missing oid " << soid << " version " << v << dendl;
-    primary_error(soid, v);
+    // When backfill recovers a shard of an optimized EC pool that took no part
+    // in the last writes, v is the older version of that shard. The primary
+    // takes part in all writes, so what it is missing is the newest version.
+    // Unlike what we note about the other shards, this stays in our missing set
+    // in the next interval.
+    eversion_t need = obc ? std::max(v, obc->obs.oi.version) : v;
+    dout(0) << " primary missing oid " << soid << " version " << need << dendl;
+    primary_error(soid, need);
     backfills_in_flight.erase(soid);
   }
 }
