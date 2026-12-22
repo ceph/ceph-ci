@@ -215,6 +215,17 @@ protected:
       datalog->renew_timer->expiry() > std::chrono::steady_clock::now();
   }
 
+  asio::awaitable<bool> head_is_empty(const DoutPrefixProvider* dpp) {
+    auto be = datalog->bes->head();
+    co_return co_await be->is_empty(dpp);
+  }
+
+  asio::awaitable<void> trim_all(const DoutPrefixProvider* dpp) {
+    for (auto i = 0; i < datalog->num_shards; ++i) {
+      co_await datalog->trim_entries(dpp, i, datalog->max_marker());
+    }
+  }
+
   // Make pushes to the shard of an entry fail, before it is used
   asio::awaitable<void> break_shard(const BucketGen& bg) {
     ceph::buffer::list bl;
@@ -483,6 +494,22 @@ CORO_TEST_F(DataLog, RenewPushFails, DataLogTest) {
   EXPECT_TRUE(log_entries.contains(bg));
   sems = co_await read_all_sems_all_shards();
   EXPECT_TRUE(sems.empty());
+  co_return;
+}
+
+// trim_generations() deletes old generations that are empty
+CORO_TEST_F(DataLog, IsEmpty, DataLogTest) {
+  EXPECT_TRUE(co_await head_is_empty(dpp()));
+  co_await add_entry(dpp(), ref[0]);
+  EXPECT_FALSE(co_await head_is_empty(dpp()));
+  co_await trim_all(dpp());
+  EXPECT_TRUE(co_await head_is_empty(dpp()));
+  co_return;
+}
+
+CORO_TEST_F(DataLog, IsEmptyUnreadable, DataLogTest) {
+  co_await break_shard(ref[0]);
+  EXPECT_FALSE(co_await head_is_empty(dpp()));
   co_return;
 }
 

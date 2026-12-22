@@ -275,6 +275,11 @@ public:
       e.code() == ceph::buffer::errc::end_of_buffer) {
 	  continue;
 	}
+	ldpp_dout(dpp, 0) << __PRETTY_FUNCTION__ << ":" << __LINE__
+			  << ": failed to list " << oids[oid]
+			  << ": " << e.what() << dendl;
+	// The generation would be deleted if it counts as empty
+	co_return false;
       }
     }
     co_return true;
@@ -365,13 +370,24 @@ public:
     return std::string_view(max_mark);
   }
   asio::awaitable<bool> is_empty(const DoutPrefixProvider *dpp) override {
-    std::vector<fifo::entry> entrystore;
-    for (auto shard = 0u; shard < fifos.size(); ++shard) {
-      auto [lentries, outmark] =
-	co_await fifos[shard].list(dpp, {}, entrystore);
-      if (!lentries.empty()) {
-	co_return false;
+    // list() returns no more entries than fit in here
+    std::vector<fifo::entry> entrystore(1);
+    try {
+      for (auto shard = 0u; shard < fifos.size(); ++shard) {
+	auto [lentries, outmark] =
+	  co_await fifos[shard].list(dpp, {}, entrystore);
+	if (!lentries.empty()) {
+	  co_return false;
+	}
       }
+    } catch (const sys::system_error& e) {
+      if (e.code() == asio::error::operation_aborted) {
+	throw;
+      }
+      // Keep a generation that can't be read
+      ldpp_dout(dpp, -1) << __PRETTY_FUNCTION__
+			 << ": failed to list: " << e.what() << dendl;
+      co_return false;
     }
     co_return true;
   }
