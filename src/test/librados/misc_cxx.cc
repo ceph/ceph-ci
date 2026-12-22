@@ -23,6 +23,8 @@
 #include "test/librados/testcase_cxx.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
+#include "test/librados/raw_operation.h"
+#include "cls/cas/cls_cas_internal.h"
 #include "cls/version/cls_version_ops.h"
 #include "cls/rbd/cls_rbd_types.h"
 #include "erasure-code/consistency/RadosCommands.h"
@@ -1288,6 +1290,73 @@ TEST_P(LibRadosMiscPP, OutputBeforeRead) {
 TEST_P(LibRadosMiscECPP, OutputBeforeRead) {
   SKIP_IF_CRIMSON();
   check_output_before_read(ioctx);
+}
+
+// A write with a CMPEXT runs twice on an EC pool. The pool's statistics must
+// count what it wrote once.
+TEST_P(LibRadosMiscECPP, AppendAndCmpextStats) {
+  SKIP_IF_CRIMSON();
+  // A pool of its own, as the statistics of the others are never still
+  const std::string pool = get_temp_pool_name("LibRadosMiscECPP_");
+  ASSERT_EQ("", create_ec_pool_pp(pool, cluster, fast_ec));
+  auto destroy = make_scope_guard([&] { destroy_pool_pp(pool, cluster); });
+  IoCtx io;
+  ASSERT_EQ(0, cluster.ioctx_create(pool.c_str(), io));
+
+  bufferlist bl = bl_of(std::string(alignment, 'a'));
+  ASSERT_EQ(0, io.append("foo", bl, bl.length()));
+  ObjectWriteOperation append;
+  append.append(bl);
+  append.cmpext(0, bl, nullptr);
+  ASSERT_EQ(0, io.operate("foo", &append));
+
+  // Not num_bytes: that is the space in use on the OSDs, not what the PG counts
+  uint64_t num_wr = 0;
+  for (int i = 0; i < 120 && num_wr < 2; ++i) {
+    sleep(1);
+    std::list<std::string> pools{pool};
+    std::map<std::string, librados::pool_stat_t> stats;
+    ASSERT_EQ(0, cluster.get_pool_stats(pools, stats));
+    num_wr = stats[pool].num_wr;
+  }
+  ASSERT_EQ(2u, num_wr);
+}
+
+// A SET_CHUNK waits until the chunk has its reference, and then the vector runs
+// again. The references of the old chunks must be dropped only once: here the
+// second time would take the new one, and the chunk is removed with its last.
+TEST_P(LibRadosMiscPP, UnsetAndSetChunkInOneOp) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = bl_of(std::string(8192, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  auto set_chunk = [&] (RawWriteOperation& op) {
+    op.raw().set_chunk(0, 8192, object_locator_t(ioctx.get_id(), nspace),
+                       object_t("chunk"), 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  };
+  RawWriteOperation set;
+  set_chunk(set);
+  ASSERT_EQ(0, ioctx.operate("foo", &set));
+  bufferlist one_reference;
+  ASSERT_LT(0, ioctx.getxattr("chunk", CHUNK_REFCOUNT_ATTR, one_reference));
+
+  RawWriteOperation unset_and_set;
+  unset_and_set.unset_manifest();
+  set_chunk(unset_and_set);
+  ASSERT_EQ(0, ioctx.operate("foo", &unset_and_set));
+
+  // The OSD drops the reference after the reply
+  auto has_one_reference = [&] {
+    bufferlist refs;
+    return ioctx.getxattr("chunk", CHUNK_REFCOUNT_ATTR, refs) > 0 &&
+      refs.contents_equal(one_reference);
+  };
+  for (int i = 0; i < 60 && !has_one_reference(); ++i) {
+    ASSERT_EQ(0, ioctx.stat("chunk", nullptr, nullptr));
+    sleep(1);
+  }
+  sleep(2);
+  ASSERT_TRUE(has_one_reference());
 }
 
 TEST_P(LibRadosMiscPP, MinCompatOSD) {

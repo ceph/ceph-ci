@@ -3899,13 +3899,25 @@ public:
 };
 
 struct SetManifestFinisher : public PrimaryLogPG::OpFinisher {
+  PrimaryLogPG::OpContext *ctx;
   OSDOp& osd_op;
+  /// References to drop when the op commits. execute_ctx() forgets the
+  /// callbacks of the run that found them.
+  std::vector<std::function<void()>> on_commit;
 
-  explicit SetManifestFinisher(OSDOp& osd_op) : osd_op(osd_op) {
+  SetManifestFinisher(PrimaryLogPG::OpContext *ctx, OSDOp& osd_op)
+    : ctx(ctx), osd_op(osd_op) {
   }
 
   int execute() override {
+    register_on_commit();
     return osd_op.rval;
+  }
+
+  void register_on_commit() {
+    for (auto& f : on_commit) {
+      ctx->register_on_commit(f);
+    }
   }
 };
 
@@ -4138,6 +4150,7 @@ void PrimaryLogPG::get_adjacent_clones(ObjectContextRef src_obc,
 bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_chunk,
 				       OSDOp& osd_op)
 {
+  auto finisher = std::make_unique<SetManifestFinisher>(ctx, osd_op);
   object_ref_delta_t refs;
   ObjectContextRef obc_l, obc_g;
   get_adjacent_clones(ctx->obc, obc_l, obc_g);
@@ -4180,7 +4193,7 @@ bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_ch
       } else if (inc_ref_count < 0) {
 	hobject_t src = ctx->obs->oi.soid;
 	hobject_t tgt = p->first;
-	ctx->register_on_commit(
+	finisher->on_commit.emplace_back(
 	    [src, tgt, this](){
 	      refcount_manifest(src, tgt, refcount_t::DECREMENT_REF, NULL, std::nullopt);
 	    });
@@ -4193,6 +4206,12 @@ bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_ch
     }
   }
 
+  if (need_inc_ref) {
+    // the op goes on when the references are there
+    ctx->op_finishers[ctx->current_osd_subop_num] = std::move(finisher);
+  } else {
+    finisher->register_on_commit();
+  }
   return need_inc_ref;
 }
 
@@ -4684,6 +4703,16 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
   dout(10) << __func__ << " " << ctx << dendl;
   ctx->reset_obs(ctx->obc);
   ctx->update_log_only = false; // reset in case finish_copyfrom() is re-running execute_ctx
+  // The ops of the vector run again from the start: do not count what they
+  // change twice, send a notify twice, or drop a reference twice.
+  ctx->delta_stats = object_stat_sum_t();
+  ctx->watch_connects.clear();
+  ctx->watch_disconnects.clear();
+  ctx->notifies.clear();
+  ctx->notify_acks.clear();
+  ctx->on_committed.clear();
+  ctx->on_success.clear();
+  ctx->on_finish.clear();
   OpRequestRef op = ctx->op;
   auto m = op->get_req<MOSDOp>();
   ObjectContextRef obc = ctx->obc;
@@ -6606,6 +6635,17 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   return 0;
 }
 
+/// Count a read that an earlier run of the vector has started. That run counted
+/// it too, but execute_ctx() starts again from zero.
+static void count_finished_read(PrimaryLogPG::OpContext *ctx,
+				const ceph_osd_op& op, int result)
+{
+  if (result >= 0) {
+    ctx->delta_stats.num_rd_kb += shift_round_up(op.extent.length, 10);
+    ctx->delta_stats.num_rd++;
+  }
+}
+
 int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 {
   int result = 0;
@@ -6735,6 +6775,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	result = do_read(ctx, osd_op);
       } else {
 	result = op_finisher->execute();
+	count_finished_read(ctx, op, result);
       }
       break;
 
@@ -6789,6 +6830,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	result = do_sparse_read(ctx, osd_op);
       } else {
 	result = op_finisher->execute();
+	count_finished_read(ctx, op, result);
       }
       break;
 
@@ -7825,7 +7867,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	if (op_finisher == nullptr && need_reference) {
 	  // start
 	  ctx->op_finishers[ctx->current_osd_subop_num].reset(
-	    new SetManifestFinisher(osd_op));
+	    new SetManifestFinisher(ctx, osd_op));
 	  ManifestOpRef mop = std::make_shared<ManifestOp>(ctx->obc, new RefCountCallback(ctx, osd_op));
 	  auto* fin = new C_SetManifestRefCountDone(this, soid, 0);
 	  ceph_tid_t tid = refcount_manifest(soid, target, 
@@ -7974,8 +8016,6 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	chunk_info.length = src_length;
 	if (op_finisher == nullptr)  {
 	  // start
-	  ctx->op_finishers[ctx->current_osd_subop_num].reset(
-	    new SetManifestFinisher(osd_op));
 	  object_manifest_t set_chunk;
 	  bool need_inc_ref = false;
 	  set_chunk.chunk_map[src_offset] = chunk_info;
@@ -9178,9 +9218,6 @@ int PrimaryLogPG::_rollback_to(OpContext *ctx, OSDOp& op)
 	if (!op_finisher) {
 	  bool need_inc_ref = inc_refcount_by_set(ctx, rollback_to->obs.oi.manifest, op);
 	  if (need_inc_ref) {
-	    ceph_assert(op_finisher_it == ctx->op_finishers.end());
-	    ctx->op_finishers[ctx->current_osd_subop_num].reset(
-		new SetManifestFinisher(op));
 	    return -EINPROGRESS;
 	  }
 	} else {
