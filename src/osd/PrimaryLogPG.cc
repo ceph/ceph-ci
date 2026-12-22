@@ -3259,6 +3259,11 @@ PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_manifest_detail(
 
       for (auto& p : obc->obs.oi.manifest.chunk_map) {
 	if (p.second.is_missing()) {
+	  if (obc->is_blocked()) {
+	    // Another read may have started the promote already
+	    wait_for_blocked_object(obc->obs.oi.soid, op);
+	    return cache_result_t::BLOCKED_PROMOTE;
+	  }
 	  auto m = op->get_req<MOSDOp>();
 	  const object_locator_t oloc = m->get_object_locator();
 	  promote_object(obc, obc->obs.oi.soid, oloc, op, NULL);

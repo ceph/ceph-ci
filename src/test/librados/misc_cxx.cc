@@ -3449,6 +3449,36 @@ TEST_P(LibRadosMiscPP, ReadAllOfEvictedChunk) {
   check_reads(ioctx, "foo", 1, 0, 4096, data.substr(4096));
 }
 
+// Reads that need the evicted chunks of a snapshot wait for the same promote
+TEST_P(LibRadosMiscPP, ReadsOfEvictedSnap) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data), part = bl_of("new");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ObjectReadOperation set_chunk;
+  set_chunk.set_chunk(0, 8192, ioctx, "chunk", 0,
+		      CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write("foo", part, part.length(), 0));
+
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  for (const size_t len : {0, 65536}) {
+    SCOPED_TRACE(len);
+    ObjectReadOperation evict;
+    evict.tier_evict();
+    ASSERT_EQ(0, at_snap.operate("foo", &evict, nullptr));
+    check_reads(at_snap, "foo", 4, len, 0, data);
+  }
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
