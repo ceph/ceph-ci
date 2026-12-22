@@ -7439,7 +7439,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 	}
 
-        if (seq && (seq > op.extent.truncate_seq) &&
+	// Objects that were copied by an OSD without the munge for COPY_FROM2
+	// below can have it in their object info that they were never truncated.
+	// No write is too old for these.
+	const bool never_truncated = seq == 1 && oi.truncate_size == (-1ULL);
+
+        if (seq && !never_truncated && (seq > op.extent.truncate_seq) &&
             (op.extent.offset + op.extent.length > oi.size)) {
 	  // old write, arrived after trimtrunc
 	  op.extent.length = (op.extent.offset > oi.size ? 0 : oi.size - op.extent.offset);
@@ -7489,7 +7494,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
 	if (op.extent.length == 0) {
 	  if (op.extent.offset > oi.size) {
-	    if (seq && (seq > op.extent.truncate_seq)) {
+	    if (seq && !never_truncated && (seq > op.extent.truncate_seq)) {
 	      //do nothing
 	      //write arrived after truncate, we should not truncate to offset
 	    } else {
@@ -8825,6 +8830,13 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    decode(truncate_seq, bp);
 	    decode(truncate_size, bp);
 	    have_truncate = true;
+	    // munge -1 truncate to 0 truncate, as for the extent ops: with
+	    // seq 1 in the object info, later writes that were munged would
+	    // look older than a truncate and be cut off
+	    if (truncate_seq == 1 && truncate_size == (-1ULL)) {
+	      truncate_seq = 0;
+	      truncate_size = 0;
+	    }
 	  }
 	}
 	catch (ceph::buffer::error& e) {
