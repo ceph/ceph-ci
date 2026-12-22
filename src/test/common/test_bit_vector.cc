@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 #include <cmath>
+#include <limits>
 #include "common/bit_vector.hpp"
 #include <boost/assign/list_of.hpp>
 
@@ -278,6 +279,99 @@ TYPED_TEST(BitVectorTest, data_crc) {
   data_it = data.begin();
   ASSERT_THROW(bit_vector2.decode_data(data_it, data_byte_offset),
 	       buffer::malformed_input);
+}
+
+TYPED_TEST(BitVectorTest, header_size) {
+  typename TestFixture::bit_vector_t bit_vector;
+  uint64_t elements_per_byte = 8 / bit_vector.BIT_COUNT;
+
+  // what encode_header() writes, for a vector that does not exist
+  auto header = [](uint64_t size) {
+    bufferlist header_bl;
+    ENCODE_START(1, 1, header_bl);
+    encode(size, header_bl);
+    ENCODE_FINISH(header_bl);
+    bufferlist bl;
+    encode(header_bl, bl);
+    return bl;
+  };
+
+  {
+    auto bl = header(123 * elements_per_byte);
+    ASSERT_EQ(bit_vector.get_header_length(), bl.length());
+    auto it = bl.cbegin();
+    ASSERT_NO_THROW(bit_vector.decode_header(it, 123));
+    ASSERT_EQ(123 * elements_per_byte, bit_vector.size());
+    it = bl.cbegin();
+    ASSERT_THROW(bit_vector.decode_header(it, 122), buffer::malformed_input);
+    it = bl.cbegin();
+    ASSERT_NO_THROW(bit_vector.decode_header(it));
+  }
+
+  // more data than a bufferlist can hold, and more than 64 bits can count
+  for (uint64_t size : {uint64_t(1ULL << 32) * elements_per_byte,
+                        std::numeric_limits<uint64_t>::max()}) {
+    bit_vector.clear();
+    auto bl = header(size);
+    auto it = bl.cbegin();
+    ASSERT_THROW(bit_vector.decode_header(it), buffer::malformed_input);
+    ASSERT_EQ(0ULL, bit_vector.size());
+    it = bl.cbegin();
+    ASSERT_THROW(decode(bit_vector, it), buffer::malformed_input);
+  }
+
+  // a header without its data
+  auto bl = header((1ULL << 30) * elements_per_byte);
+  auto it = bl.cbegin();
+  ASSERT_THROW(decode(bit_vector, it), buffer::malformed_input);
+}
+
+TYPED_TEST(BitVectorTest, too_many_data_crcs) {
+  typename TestFixture::bit_vector_t bit_vector;
+  uint64_t elements_per_byte = 8 / bit_vector.BIT_COUNT;
+  uint64_t elements_per_crc = bit_vector.BLOCK_SIZE * elements_per_byte;
+  bit_vector.resize(2 * elements_per_crc);
+
+  bufferlist crcs;
+  for (__u32 i = 0; i < 2; ++i) {
+    encode(i, crcs);
+  }
+  auto it = crcs.cbegin();
+  ASSERT_NO_THROW(bit_vector.decode_data_crcs(it, 0));
+  it = crcs.cbegin();
+  ASSERT_THROW(bit_vector.decode_data_crcs(it, elements_per_crc),
+               buffer::malformed_input);
+  encode(__u32(2), crcs);
+  it = crcs.cbegin();
+  ASSERT_THROW(bit_vector.decode_data_crcs(it, 0), buffer::malformed_input);
+}
+
+TYPED_TEST(BitVectorTest, get_data_crcs_extents) {
+  typename TestFixture::bit_vector_t bit_vector;
+  uint64_t elements_per_byte = 8 / bit_vector.BIT_COUNT;
+  uint64_t elements_per_crc = bit_vector.BLOCK_SIZE * elements_per_byte;
+  bit_vector.resize(2 * elements_per_crc);
+
+  // after the length of the footer, the header CRC and the number of CRCs
+  uint64_t first = bit_vector.get_footer_offset() + 3 * sizeof(__u32);
+  uint64_t byte_offset;
+  uint64_t byte_length;
+  bit_vector.get_data_crcs_extents(0, elements_per_crc, &byte_offset,
+                                   &byte_length);
+  ASSERT_EQ(first, byte_offset);
+  ASSERT_EQ(sizeof(__u32), byte_length);
+  bit_vector.get_data_crcs_extents(elements_per_crc - 1, 2, &byte_offset,
+                                   &byte_length);
+  ASSERT_EQ(first, byte_offset);
+  ASSERT_EQ(2 * sizeof(__u32), byte_length);
+
+  // the last one ends where the encoded vector ends
+  bufferlist bl;
+  encode(bit_vector, bl);
+  bit_vector.get_data_crcs_extents(elements_per_crc, elements_per_crc,
+                                   &byte_offset, &byte_length);
+  ASSERT_EQ(first + sizeof(__u32), byte_offset);
+  ASSERT_EQ(bl.length(), byte_offset + byte_length);
 }
 
 TYPED_TEST(BitVectorTest, iterator) {

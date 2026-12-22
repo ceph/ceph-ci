@@ -3507,8 +3507,10 @@ int object_map_update(cls_method_context_t hctx, bufferlist *in, bufferlist *out
   }
 
   try {
+    // the data follows the header
     auto it = header_bl.cbegin();
-    object_map.decode_header(it);
+    object_map.decode_header(
+      it, size - std::min(size, object_map.get_header_length()));
   } catch (const ceph::buffer::error &err) {
     CLS_ERR("failed to decode object map header: %s", err.what());
     return -EINVAL;
