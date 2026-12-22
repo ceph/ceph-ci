@@ -261,6 +261,22 @@ struct TestMigration : public TestFixture {
               api::Io<>::write(*m_ictx, off, len, std::move(bl), 0));
   }
 
+  void compare_and_write(uint64_t off, uint64_t len, char cmp, char c) {
+    std::cout << "compare_and_write: " << cmp << " " << c << " " << off << "~"
+              << len << std::endl;
+
+    for (auto ictx : {m_ref_ictx, m_ictx}) {
+      bufferlist cmp_bl;
+      cmp_bl.append(std::string(len, cmp));
+      bufferlist bl;
+      bl.append(std::string(len, c));
+      uint64_t mismatch_off;
+      ASSERT_EQ(static_cast<ssize_t>(len),
+                api::Io<>::compare_and_write(*ictx, off, len, std::move(cmp_bl),
+                                             std::move(bl), &mismatch_off, 0));
+    }
+  }
+
   void discard(uint64_t off, uint64_t len) {
     std::cout << "discard: " << off << "~" << len << std::endl;
 
@@ -1121,6 +1137,30 @@ TEST_F(TestMigration, TriggerAssertSnapcSeq)
   resize(size >> 1);
 
   // migrate object => deep copy (second time) => assert_snapc_seq => -ERANGE
+  migration_execute(m_ioctx, m_image_name);
+  migration_commit(m_ioctx, m_image_name);
+}
+
+TEST_F(TestMigration, CompareAndWriteAfterSnap)
+{
+  // the hint would modify the object in the copyup
+  std::string prev_alloc_hint;
+  ASSERT_EQ(0, _rados.conf_get("rbd_enable_alloc_hint", prev_alloc_hint));
+  ASSERT_EQ(0, _rados.conf_set("rbd_enable_alloc_hint", "false"));
+  BOOST_SCOPE_EXIT(&prev_alloc_hint) {
+    _rados.conf_set("rbd_enable_alloc_hint", prev_alloc_hint.c_str());
+  } BOOST_SCOPE_EXIT_END;
+
+  write(0, 1024, 'A');
+  migration_prepare(m_ioctx, m_image_name);
+
+  // copyup => deep copy
+  compare_and_write(0, 512, 'A', 'B');
+
+  // the object is migrated, but doesn't have the new snap context
+  snap_create("snap");
+  compare_and_write(512, 512, 'A', 'C');
+
   migration_execute(m_ioctx, m_image_name);
   migration_commit(m_ioctx, m_image_name);
 }

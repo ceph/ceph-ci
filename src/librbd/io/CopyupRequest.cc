@@ -448,6 +448,13 @@ void CopyupRequest<I>::copyup() {
     cls_client::copyup(op, thick_bl);
   }
   ObjectRequest<I>::add_write_hint(*m_image_ctx, op);
+  if (m_deep_copied) {
+    // if the object was migrated before the last snapshot was created, neither
+    // the deep-copy nor the copyup touches it: make sure that it gets the
+    // current snap context, or a write that is repeated after the copyup
+    // fails the guard for the migration again
+    op->create(false);
+  }
 
   if (!copy_on_read) {
     // merge all pending write ops into this single RADOS op

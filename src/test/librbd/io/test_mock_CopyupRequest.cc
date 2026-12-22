@@ -274,6 +274,14 @@ struct TestMockIoCopyupRequest : public TestMockFixture {
       .WillOnce(Return(r));
   }
 
+  void expect_create(MockTestImageCtx& mock_image_ctx,
+                     const std::string& oid, int r) {
+    auto& mock_io_ctx = librados::get_mock_io_ctx(
+      mock_image_ctx.rados_api, *mock_image_ctx.get_data_io_context());
+    EXPECT_CALL(mock_io_ctx, create(oid, false, mock_image_ctx.snapc))
+      .WillOnce(Return(r));
+  }
+
   void expect_write(MockTestImageCtx& mock_image_ctx, uint64_t snap_id,
                     const std::string& oid, int r) {
     SnapContext snapc;
@@ -616,6 +624,7 @@ TEST_F(TestMockIoCopyupRequest, DeepCopy) {
   expect_add_copyup_ops(mock_write_request);
   expect_sparse_copyup(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0),
                        {}, "", 0);
+  expect_create(mock_image_ctx, ictx->get_object_name(0), 0);
   expect_write(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0), 0);
 
   auto req = new MockCopyupRequest(&mock_image_ctx, 0, {{0, 4096}},
@@ -721,6 +730,7 @@ TEST_F(TestMockIoCopyupRequest, DeepCopyWithPostSnaps) {
   expect_add_copyup_ops(mock_write_request);
   expect_sparse_copyup(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0),
                        {}, "", 0);
+  expect_create(mock_image_ctx, ictx->get_object_name(0), 0);
   expect_write(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0), 0);
 
   auto req = new MockCopyupRequest(&mock_image_ctx, 0, {{0, 4096}},
@@ -793,6 +803,7 @@ TEST_F(TestMockIoCopyupRequest, DeepCopyWithPreAndPostSnaps) {
   expect_add_copyup_ops(mock_write_request);
   expect_sparse_copyup(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0),
                        {}, "", 0);
+  expect_create(mock_image_ctx, ictx->get_object_name(0), 0);
   expect_write(mock_image_ctx, CEPH_NOSNAP, ictx->get_object_name(0), 0);
 
   auto req = new MockCopyupRequest(&mock_image_ctx, 0, {{0, 4096}},
