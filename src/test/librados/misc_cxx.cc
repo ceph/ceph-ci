@@ -2612,6 +2612,70 @@ TEST_P(LibRadosMiscECPP, TruncateToTwoSizes) {
   check_truncate_to_two_sizes(ioctx);
 }
 
+// A write that comes before a truncate to more than an object can have
+static void check_write_before_huge_truncate(IoCtx& ioctx)
+{
+  const std::string data(8192, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  uint32_t seq = 5;
+  for (uint64_t truncate_size : {1ull << 40, 200ull << 20}) {
+    RawWriteOperation write;
+    write.write(0, bl_of(std::string(4096, 'b')));
+    set_truncate(write, seq++, truncate_size);
+    ASSERT_EQ(0, ioctx.operate("foo", &write));
+    check_object(ioctx, "foo", std::string(4096, 'b') + data.substr(0, 4096));
+  }
+
+  // A write from before that is kept as a whole, also behind the end
+  RawWriteOperation older;
+  older.write(6144, bl_of(std::string(4096, 'o')));
+  set_truncate(older, 3, 4096);
+  ASSERT_EQ(0, ioctx.operate("foo", &older));
+  check_object(ioctx, "foo", std::string(4096, 'b') + data.substr(0, 2048) +
+	       std::string(4096, 'o'));
+
+  // One that an object can have still makes the object as large as that
+  RawWriteOperation write;
+  write.write(0, bl_of(std::string(4096, 'c')));
+  set_truncate(write, seq, 12288);
+  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  const std::string now = std::string(4096, 'c') + data.substr(0, 2048) +
+    std::string(4096, 'o') + std::string(2048, '\0');
+  check_object(ioctx, "foo", now);
+  // and then what an older write has behind the end was cut off
+  RawWriteOperation too_old;
+  too_old.write(12288, bl_of(std::string(4096, 'd')));
+  set_truncate(too_old, 3, 4096);
+  ASSERT_EQ(0, ioctx.operate("foo", &too_old));
+  check_object(ioctx, "foo", now);
+
+  // The same if the write with the huge truncate_size makes the object
+  RawWriteOperation create;
+  create.write(0, bl_of(std::string(4096, 'c')));
+  set_truncate(create, 5, 200ull << 20);
+  ASSERT_EQ(0, ioctx.operate("new", &create));
+  check_object(ioctx, "new", std::string(4096, 'c'));
+  RawWriteOperation older_than_create;
+  older_than_create.write(8192, bl_of(std::string(4096, 'o')));
+  set_truncate(older_than_create, 3, 4096);
+  ASSERT_EQ(0, ioctx.operate("new", &older_than_create));
+  check_object(ioctx, "new", std::string(4096, 'c') + std::string(4096, '\0') +
+	       std::string(4096, 'o'));
+}
+
+TEST_P(LibRadosMiscPP, WriteBeforeHugeTruncate) {
+  SKIP_IF_CRIMSON();
+  check_write_before_huge_truncate(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, WriteBeforeHugeTruncate) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_write_before_huge_truncate(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

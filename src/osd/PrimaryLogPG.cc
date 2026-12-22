@@ -7640,10 +7640,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 	}
 
-	// Objects that were copied by an OSD without the munge for COPY_FROM2
-	// below can have it in their object info that they were never truncated.
-	// No write is too old for these.
-	const bool never_truncated = seq == 1 && oi.truncate_size == (-1ULL);
+	// There is nothing to cut off if truncate_size is more than an object can
+	// have
+	const uint64_t max_size =
+	  std::max<uint64_t>(oi.size, *osd->osd_max_object_size);
+	// No write is too old if that is so for the last truncate. Objects that
+	// were copied by an OSD without the munge for COPY_FROM2 below can also
+	// have it in their object info that they were never truncated (-1).
+	const bool never_truncated = oi.truncate_size > max_size;
 
         if (seq && !never_truncated && (seq > op.extent.truncate_seq) &&
             (op.extent.offset + op.extent.length > oi.size)) {
@@ -7657,7 +7661,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
         }
 	if (op.extent.truncate_seq > seq) {
 	  // write arrives before trimtrunc
-	  if (obs.exists && !oi.is_whiteout()) {
+	  // Do not make the object that large either
+	  const bool can_truncate = op.extent.truncate_size <= max_size;
+	  if (obs.exists && !oi.is_whiteout() && can_truncate) {
 	    dout(10) << " truncate_seq " << op.extent.truncate_seq << " > current " << seq
 		     << ", truncating to " << op.extent.truncate_size << dendl;
 	    t->truncate(soid, op.extent.truncate_size);
@@ -7680,7 +7686,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    }
 	  } else {
 	    dout(10) << " truncate_seq " << op.extent.truncate_seq << " > current " << seq
-		     << ", but object is new" << dendl;
+		     << (can_truncate ? ", but object is new" :
+			 ", but truncate_size is too large") << dendl;
 	    oi.truncate_seq = op.extent.truncate_seq;
 	    oi.truncate_size = op.extent.truncate_size;
 	  }
