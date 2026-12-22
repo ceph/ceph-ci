@@ -3610,3 +3610,22 @@ TEST(extends_beyond, basic)
     EXPECT_TRUE(extends_beyond(max, max, end));
   }
 }
+
+TEST(object_copy_cursor_t, is_beyond)
+{
+  object_copy_cursor_t cursor;
+  EXPECT_FALSE(cursor.is_beyond(0));
+  for (const uint64_t offset : {0, 4096, 8192}) {
+    cursor.data_offset = offset;
+    EXPECT_FALSE(cursor.is_beyond(8192));
+  }
+  for (const uint64_t offset : {uint64_t(8193),
+				std::numeric_limits<uint64_t>::max()}) {
+    cursor.data_offset = offset;
+    cursor.data_complete = false;
+    EXPECT_TRUE(cursor.is_beyond(8192));
+    // It does not matter if there is no more data to get
+    cursor.data_complete = true;
+    EXPECT_FALSE(cursor.is_beyond(8192));
+  }
+}

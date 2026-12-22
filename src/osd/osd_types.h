@@ -5463,6 +5463,10 @@ struct object_copy_cursor_t {
   bool is_complete() const {
     return attr_complete && data_complete && omap_complete;
   }
+  /// Does it ask for data that an object of this size cannot have?
+  bool is_beyond(uint64_t size) const {
+    return !data_complete && data_offset > size;
+  }
 
   static std::list<object_copy_cursor_t> generate_test_instances();
   void encode(ceph::buffer::list& bl) const;

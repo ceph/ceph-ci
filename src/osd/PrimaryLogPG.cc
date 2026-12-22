@@ -10392,6 +10392,9 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
     result = -EINVAL;
     return result;
   }
+  if (cursor.is_beyond(oi.size)) {
+    return -EINVAL;
+  }
 
   const MOSDOp *op = reinterpret_cast<const MOSDOp*>(ctx->op->get_req());
   uint64_t features = op->get_features();
