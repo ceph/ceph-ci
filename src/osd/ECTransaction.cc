@@ -391,7 +391,7 @@ void ECTransaction::Generate::delete_first() {
         ghobject_t(oid, entry->version.version, shard));
     }
     if (osdmap->get_pg_pool(pgid.pool())->supports_omap()) {
-      ec_omap_journal.append_delete(plan.hoid, entry->version.version, false);
+      ec_omap_journal.clear(plan.hoid);
     }
   } else {
     for (auto &&[shard, t]: transactions) {
@@ -777,7 +777,7 @@ ECTransaction::Generate::Generate(PGTransaction &t,
   if (op.is_fresh_object() && entry) {
     entry->mod_desc.create();
     if (osdmap->get_pg_pool(pgid.pool())->supports_omap()) {
-      ec_omap_journal.append_create(plan.hoid);
+      ec_omap_journal.clear(plan.hoid);
     }
   }
 
@@ -850,7 +850,7 @@ ECTransaction::Generate::Generate(PGTransaction &t,
   if (create_whiteout) {
     ldpp_dout(dpp, 10) << __func__ << " detecting whiteout creation for " << oid << dendl;
     if (osdmap->get_pg_pool(pgid.pool())->supports_omap()) {
-      ec_omap_journal.append_whiteout(plan.hoid);
+      ec_omap_journal.clear(plan.hoid);
     }
   }
 

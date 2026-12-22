@@ -4841,6 +4841,245 @@ INSTANTIATE_TEST_SUITE_P(
   }
 );
 
+/**
+ * Omap updates of an EC pool stay in the PG log until they are rolled forward.
+ * These tests end the interval, or make a clone, while the log has updates of
+ * an object that was removed or replaced since.
+ */
+class TestECOmapWithPeering : public TestECFailoverWithPeering {
+public:
+  TestECOmapWithPeering() {
+    pool_flags |= pg_pool_t::FLAG_OMAP;
+  }
+
+  enum class Kind {
+    Update,         ///< of the object as it is, or a new one
+    Remove,
+    Replace,        ///< removes the object and makes it again in one op
+  };
+
+  /// Submit one op, without waiting for it
+  void queue(const std::string& obj, Kind kind,
+             std::optional<std::string> header = std::nullopt,
+             const std::map<std::string, std::string>& vals = {})
+  {
+    run_primary_op([=, this](std::shared_ptr<int> result) {
+      const hobject_t hoid = make_test_object(obj);
+      const eversion_t at_version = get_next_version();
+      ObjectContextRef obc = get_object_context(hoid, true);
+      auto pg_t = std::make_unique<PGTransaction>();
+      pg_t->obc_map[hoid] = obc;
+      TestPG* test_pg = get_test_pg();
+      test_pg->outstanding_writes[hoid]++;
+
+      pg_log_entry_t entry;
+      entry.op = kind == Kind::Remove ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY;
+      entry.soid = hoid;
+      entry.version = at_version;
+      entry.prior_version = obc->obs.oi.version;
+
+      if (kind != Kind::Update) {
+        pg_t->remove(hoid);
+      }
+      if (kind == Kind::Replace || !obc->obs.exists) {
+        pg_t->create(hoid);
+      }
+      obc->obs.exists = kind != Kind::Remove;
+      obc->obs.oi.prior_version = obc->obs.oi.version;
+      obc->obs.oi.version = at_version;
+      obc->obs.oi.set_flag(object_info_t::FLAG_OMAP);
+      if (obc->obs.exists) {
+        bufferlist oi_bl;
+        obc->obs.oi.encode(
+          oi_bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+        pg_t->setattr(hoid, OI_ATTR, oi_bl);
+      }
+      if (header) {
+        bufferlist bl;
+        bl.append(*header);
+        pg_t->omap_setheader(hoid, bl);
+      }
+      if (!vals.empty()) {
+        std::map<std::string, bufferlist> bls;
+        for (auto& [key, val] : vals) {
+          bls[key].append(val);
+        }
+        bufferlist bl;
+        encode(bls, bl);
+        pg_t->omap_setkeys(hoid, bl);
+      }
+      do_transaction(
+        hoid, std::move(pg_t), {}, at_version, {entry},
+        make_write_completion(test_pg, hoid, result, nullptr, nullptr));
+    }, false);
+  }
+
+  /// The omap in the store of each shard that has one must be as expected
+  void check_shards(const std::string& obj, const std::string& header,
+                    const std::map<std::string, std::string>& vals)
+  {
+    for (int shard : live_shards()) {
+      TestPG* pg = get_test_pg_by_shard(shard);
+      if (get_pool().is_nonprimary_shard(shard_id_t(shard))) {
+        continue;
+      }
+      auto* store = get_osd_fixture(pg->pg_whoami.osd)->store.get();
+      const ghobject_t oid(make_test_object(obj), ghobject_t::NO_GEN,
+                           pg->pg_whoami.shard);
+      bufferlist bl;
+      std::map<std::string, bufferlist> out;
+      ASSERT_EQ(0, store->omap_get(pg->ch, oid, &bl, &out)) << "shard " << shard;
+      EXPECT_EQ(header, bl.to_str()) << "shard " << shard;
+      std::map<std::string, std::string> got;
+      for (auto& [key, val] : out) {
+        got[key] = val.to_str();
+      }
+      EXPECT_EQ(vals, got) << "shard " << shard;
+    }
+  }
+
+  const pg_pool_t& get_pool() const {
+    return *osdmap->get_pg_pool(pool_id);
+  }
+
+  /**
+   * One shard gets none of the ops, so that they do not complete and nothing
+   * is rolled forward. Its OSD then fails, and the others roll all of them
+   * forward when they activate.
+   */
+  void end_interval_with_pending(std::function<void()> ops)
+  {
+    const int blocked = get_shard(k + m - 1);
+    suspend_primary_to_osd(blocked);
+    ops();
+    event_loop->run_until_idle();
+    mark_osd_down(blocked);
+    unsuspend_primary_to_osd(blocked);
+    event_loop->run_until_idle();
+    ASSERT_TRUE(all_shards_active());
+  }
+
+  /**
+   * All shards have an update, which is not rolled forward, and only the
+   * primary has the op after it. The primary fails, the others go on, and it
+   * has to undo its last op when it is back. The object then has the update.
+   */
+  void last_op_only_on_primary(Kind kind)
+  {
+    const int primary = get_primary_shard_from_osdmap();
+    std::vector<int> others;
+    for (int osd = 0; osd < get_instance_count(); ++osd) {
+      if (osd != primary) {
+        others.push_back(osd);
+        event_loop->suspend_from_to_osd(osd, primary);
+      }
+    }
+    queue("obj", Kind::Update, "header", {{"key", "1"}});
+    event_loop->run_until_idle();
+    for (int osd : others) {
+      event_loop->suspend_from_to_osd(primary, osd);
+    }
+    queue("obj", kind);
+    event_loop->run_until_idle();
+
+    mark_osd_down(primary);
+    for (int osd : others) {
+      event_loop->unsuspend_from_to_osd(osd, primary);
+      event_loop->unsuspend_from_to_osd(primary, osd);
+    }
+    event_loop->run_until_idle();
+    ASSERT_TRUE(all_shards_active());
+    queue("other", Kind::Update, "other header");
+    event_loop->run_until_idle();
+
+    mark_osd_up(primary);
+    event_loop->run_until_idle();
+    ASSERT_TRUE(all_shards_active());
+    check_shards("obj", "header", {{"key", "1"}});
+  }
+};
+
+TEST_P(TestECOmapWithPeering, UpdatesFromBeforeARemove) {
+  end_interval_with_pending([&] {
+    queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+    queue("obj", Kind::Remove);
+    queue("obj", Kind::Update, std::nullopt, {{"both", "2"}, {"new", "2"}});
+  });
+  check_shards("obj", "", {{"both", "2"}, {"new", "2"}});
+}
+
+TEST_P(TestECOmapWithPeering, UpdatesFromBeforeAReplace) {
+  end_interval_with_pending([&] {
+    queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+    queue("obj", Kind::Replace, std::nullopt, {{"both", "2"}});
+    queue("obj", Kind::Update, std::nullopt, {{"new", "3"}});
+  });
+  check_shards("obj", "", {{"both", "2"}, {"new", "3"}});
+}
+
+// All ops complete, and only some of them are rolled forward before activation
+TEST_P(TestECOmapWithPeering, ReplaceThenNewInterval) {
+  queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+  queue("obj", Kind::Replace, std::nullopt, {{"both", "2"}});
+  queue("obj", Kind::Update, std::nullopt, {{"new", "3"}});
+  event_loop->run_until_idle();
+  mark_osd_down(get_shard(k + m - 1));
+  event_loop->run_until_idle();
+  ASSERT_TRUE(all_shards_active());
+  check_shards("obj", "", {{"both", "2"}, {"new", "3"}});
+}
+
+TEST_P(TestECOmapWithPeering, UpdateBeforeDivergentRemove) {
+  last_op_only_on_primary(Kind::Remove);
+}
+
+TEST_P(TestECOmapWithPeering, UpdateBeforeDivergentReplace) {
+  last_op_only_on_primary(Kind::Replace);
+}
+
+// As after an import with ceph-objectstore-tool: the log has the removal, but
+// the store does not have the old object. The update goes to an empty one.
+TEST_P(TestECOmapWithPeering, OldObjectOfUpdateIsGone) {
+  const int blocked = get_shard(k + m - 1);
+  suspend_primary_to_osd(blocked);
+  queue("obj", Kind::Update, "old header", {{"old", "1"}});
+  queue("obj", Kind::Replace);
+  event_loop->run_until_idle();
+
+  TestPG* pg = get_primary_test_pg();
+  const auto& log = pg->get_peering_state()->get_pg_log().get_log().log;
+  ASSERT_EQ(2u, log.size());
+  auto* store = get_osd_fixture(pg->pg_whoami.osd)->store.get();
+  const ghobject_t old(make_test_object("obj"), log.back().version.version,
+                       pg->pg_whoami.shard);
+  struct stat st;
+  ASSERT_EQ(0, store->stat(pg->ch, old, &st));
+  ObjectStore::Transaction t;
+  t.remove(pg->ch->cid, old);
+  ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+
+  t = ObjectStore::Transaction();
+  pg->get_backend()->rollforward(log.front(), &t);
+  ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+  bufferlist header;
+  std::map<std::string, bufferlist> vals;
+  ASSERT_EQ(0, store->omap_get(pg->ch, old, &header, &vals));
+  EXPECT_EQ("old header", header.to_str());
+  EXPECT_EQ(1u, vals.size());
+
+  unsuspend_primary_to_osd(blocked);
+  event_loop->run_until_idle();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECOmapWithPeering,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
 INSTANTIATE_TEST_SUITE_P(
   ECConfigs,
   TestECRollbackPartialWrites,

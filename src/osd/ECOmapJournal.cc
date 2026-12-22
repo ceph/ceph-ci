@@ -140,7 +140,6 @@ void ECOmapJournal::clear(const hobject_t &hoid) {
   key_map.erase(hoid);
   removed_ranges_map.erase(hoid);
   header_map.erase(hoid);
-  object_state_map.erase(hoid);
 }
 
 void ECOmapJournal::clear_all() {
@@ -148,7 +147,6 @@ void ECOmapJournal::clear_all() {
   key_map.clear();
   removed_ranges_map.clear();
   header_map.clear();
-  object_state_map.clear();
 }
 
 std::size_t ECOmapJournal::entries_size(const hobject_t &hoid) const {
@@ -515,81 +513,4 @@ ECOmapJournal::RangeMapType ECOmapJournal::get_removed_ranges(const hobject_t &h
     }
   }
   return merged_ranges;
-}
-
-void ECOmapJournal::append_delete(
-  const hobject_t &hoid,
-  const version_t version,
-  const bool lost_delete) {
-  entries.erase(hoid);
-  key_map.erase(hoid);
-  removed_ranges_map.erase(hoid);
-  header_map.erase(hoid);
-  
-  auto [it, inserted] = object_state_map.try_emplace(hoid, std::map<version_t, bool>{});
-  it->second.insert({version, lost_delete});
-  
-  size_t total_versions = it->second.size();
-  
-  ldpp_dout(&dpp, 20) << __func__ << ": hoid=" << hoid
-                      << " version=" << version
-                      << " whiteout=" << lost_delete
-                      << " total_versions=" << total_versions
-                      << dendl;
-}
-
-void ECOmapJournal::append_create(const hobject_t &hoid) {
-  entries.erase(hoid);
-  key_map.erase(hoid);
-  removed_ranges_map.erase(hoid);
-  header_map.erase(hoid);
-}
-
-void ECOmapJournal::append_whiteout(const hobject_t &hoid) {
-  entries.erase(hoid);
-  key_map.erase(hoid);
-  removed_ranges_map.erase(hoid);
-  header_map.erase(hoid);
-}
-
-void ECOmapJournal::trim_delete(const hobject_t &hoid, const version_t version) {
-  // Capture whiteout value before erasing
-  bool whiteout = false;
-  if (const auto it = object_state_map.find(hoid); it != object_state_map.end()) {
-    if (const auto it2 = it->second.find(version); it2 != it->second.end()) {
-      whiteout = it2->second;
-    }
-  }
-  
-  if (const auto it = object_state_map.find(hoid); it != object_state_map.end()) {
-    std::map<version_t,bool>& versions = it->second;
-    if (const auto it2 = versions.find(version); it2 != versions.end()) {
-      versions.erase(it2);
-    }
-    if (versions.empty()) {
-      object_state_map.erase(it);
-    }
-  }
-  
-  // Get the total number of versions for this object after the operation
-  size_t total_versions = 0;
-  if (const auto it = object_state_map.find(hoid); it != object_state_map.end()) {
-    total_versions = it->second.size();
-  }
-  
-  ldpp_dout(&dpp, 20) << __func__ << ": hoid=" << hoid
-                      << " version=" << version
-                      << " whiteout=" << whiteout
-                      << " total_versions=" << total_versions
-                      << dendl;
-}
-
-std::pair<gen_t, bool> ECOmapJournal::get_generation(const hobject_t &hoid) const {
-  if (const auto it = object_state_map.find(hoid); it != object_state_map.end()) {
-    if (const auto& versions = it->second; !versions.empty()) {
-      const auto& [gen, lost] = *versions.begin();
-      return {gen, lost};
-    }
-  }
-  return {static_cast<gen_t>(ghobject_t::NO_GEN), false};
 }
