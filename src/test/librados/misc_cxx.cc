@@ -2023,6 +2023,75 @@ TEST_P(LibRadosMiscPP, WaitOnceWithSharedChunks) {
   ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
 }
 
+// A copy replaces the chunks of an object like any other data
+TEST_P(LibRadosMiscPP, CopyFromToObjectWithChunk) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = bl_of(std::string(8192, 'a'));
+  bufferlist source = bl_of(std::string(20000, 's'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ASSERT_EQ(0, ioctx.write_full("source", source));
+  RawWriteOperation set_chunk;
+  set_chunk.raw().set_chunk(0, 8192, object_locator_t(ioctx.get_id(), nspace),
+                            object_t("chunk"), 0,
+                            CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk));
+
+  ObjectWriteOperation copy;
+  copy.copy_from("source", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &copy));
+  bufferlist now;
+  ASSERT_EQ(20000, ioctx.read("foo", now, 0, 0));
+  ASSERT_TRUE(source.contents_equal(now));
+
+  // The OSD drops the reference after the reply. It was the only one, which
+  // removes the chunk.
+  int r = 0;
+  for (int i = 0; i < 60 && r == 0; ++i) {
+    r = ioctx.stat("chunk", nullptr, nullptr);
+    if (r == 0) {
+      sleep(1);
+    }
+  }
+  ASSERT_EQ(-ENOENT, r);
+}
+
+// The same after a rollback to a snapshot, both with the chunk of the object
+TEST_P(LibRadosMiscPP, CopyFromAfterRollbackToChunk) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'a'), source(20000, 's');
+  bufferlist bl = bl_of(data), source_bl = bl_of(source),
+    newer = bl_of(std::string(4096, 'n'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ASSERT_EQ(0, ioctx.write_full("source", source_bl));
+  RawWriteOperation set_chunk;
+  set_chunk.raw().set_chunk(0, 4096, object_locator_t(ioctx.get_id(), nspace),
+                            object_t("chunk"), 0,
+                            CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write("foo", newer, newer.length(), 4096));
+
+  ObjectWriteOperation rollback_and_copy;
+  rollback_and_copy.selfmanaged_snap_rollback(snap);
+  rollback_and_copy.copy_from("source", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &rollback_and_copy));
+  bufferlist now;
+  ASSERT_EQ(20000, ioctx.read("foo", now, 0, 0));
+  ASSERT_TRUE(source_bl.contents_equal(now));
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  bufferlist old;
+  ASSERT_EQ(8192, at_snap.read("foo", old, 0, 0));
+  ASSERT_TRUE(bl.contents_equal(old));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
 // A promote writes to the object by itself, so no other op can be with it
 static void check_promote_with_read(IoCtx& ioctx, const std::string& ns,
                                     bool chunks)

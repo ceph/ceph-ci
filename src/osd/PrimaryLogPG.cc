@@ -10595,7 +10595,8 @@ void PrimaryLogPG::start_copy(CopyCallback *cb, ObjectContextRef obc,
   dout(20) << fmt::format("{}: blocking {}", __func__, dest) << dendl;
   obc->start_block();
 
-  if (!obc->obs.oi.has_manifest()) {
+  if (!obc->obs.oi.has_manifest() || src != dest) {
+    // The chunks of an object are only the source when it is promoted
     _copy_some(obc, cop);
   } else {
     if (obc->obs.oi.manifest.is_redirect()) {
