@@ -7457,7 +7457,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
                << " entity=" << oi_iter->first.second << " "
                << oi_iter->second << dendl;
           ceph_assert(oi_iter->first.first == oi_iter->second.cookie);
-          ceph_assert(oi_iter->first.second.is_client());
+          if (!oi_iter->first.second.is_client()) {
+            // The object may have it from before WATCH refused that
+            dout(5) << __func__ << " " << soid << " has a watch by "
+                    << oi_iter->first.second << ", which is no client" << dendl;
+            continue;
+          }
 
           watch_item_t wi(oi_iter->first.second, oi_iter->second.cookie,
 		 oi_iter->second.timeout_seconds, oi_iter->second.addr);
@@ -7979,6 +7984,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  ctx->op->get_req()->get_connection()->get_peer_addr());
 	if (op.watch.op == CEPH_OSD_WATCH_OP_WATCH ||
 	    op.watch.op == CEPH_OSD_WATCH_OP_LEGACY_WATCH) {
+	  if (!entity.is_client()) {
+	    dout(5) << " no watch for " << entity << ", which is no client"
+		    << dendl;
+	    result = -EINVAL;
+	    break;
+	  }
 	  if (oi.watchers.count(make_pair(cookie, entity))) {
 	    dout(10) << " found existing watch " << w << " by " << entity << dendl;
 	  } else {
