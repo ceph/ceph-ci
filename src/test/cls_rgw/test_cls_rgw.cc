@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 
 #include <fmt/format.h>
 
@@ -701,6 +702,50 @@ TEST_P(TestClsRgw, index_list_delimited)
 
   ASSERT_EQ("q-0", id_entry_map.cbegin()->first);
   ASSERT_EQ("u-4", id_entry_map.crbegin()->first);
+}
+
+// A name with a byte 0xff behind the delimiter, which is no UTF-8, sorts behind
+// the key from which a listing goes on after the "subdirectory"
+TEST_P(TestClsRgw, index_list_delimited_not_utf8)
+{
+  string bucket_oid = str_int("bucket", 121);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::None;
+  meta.size = 1024;
+
+  std::set<std::string> expected = { "a/" };
+  std::vector<std::string> objs = { "a/\xff" "1" };
+  for (char c = 'b'; c <= 'k'; c++) {
+    objs.emplace_back(1, c);
+    expected.emplace(1, c);
+  }
+  for (const auto& obj : objs) {
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag", obj, "loc");
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag", 1, obj, meta,
+		   0 /* bi_flags */, false /* log_op */);
+  }
+
+  // all at once, and in pages of one entry
+  for (uint32_t num_entries : { 100, 1 }) {
+    std::set<std::string> found;
+    rgw_cls_list_ret listing;
+    listing.is_truncated = true;
+    for (size_t page = 0; listing.is_truncated; page++) {
+      ASSERT_LE(page, objs.size());
+      const cls_rgw_obj_key start_key = listing.marker;
+      listing = {};
+      list_entries(ioctx, bucket_oid, num_entries, listing, start_key, "/");
+      for (const auto& [name, entry] : listing.dir.m) {
+	found.insert(name);
+      }
+    }
+    ASSERT_EQ(expected, found);
+  }
 }
 
 // link the null version of an object or delete marker
