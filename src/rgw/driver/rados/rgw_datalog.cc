@@ -1378,7 +1378,16 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
   renew_timer.emplace(co_await asio::this_coro::executor);
   std::string_view operation;
   const DoutPrefix dp(cct, dout_subsys, "rgw data changes log: ");
+  auto first = true;
   for (;;) try {
+      // Wait here and not at the end, so that it also happens after an error
+      if (!first) {
+	int interval = cct->_conf->rgw_data_log_window * 3 / 4;
+	renew_timer->expires_after(std::chrono::seconds(interval));
+	co_await renew_timer->async_wait(asio::use_awaitable);
+      }
+      first = false;
+
       ldpp_dout(&dp, 2) << "RGWDataChangesLog::ChangesRenewThread: start"
 			<< dendl;
       operation = "RGWDataChangesLog::renew_entries"sv;
@@ -1388,6 +1397,7 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
 	break;
 
       if (run == runs_per_prune) {
+        run = 0;
 	std::optional<uint64_t> through;
 	ldpp_dout(&dp, 2) << "RGWDataChangesLog::ChangesRenewThread: pruning old generations" << dendl;
 	operation = "trim_generations"sv;
@@ -1402,14 +1412,9 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
 	    << "RGWDataChangesLog::ChangesRenewThread: nothing to prune."
 	    << dendl;
 	}
-        run = 0;
       } else {
 	++run;
       }
-
-      int interval = cct->_conf->rgw_data_log_window * 3 / 4;
-      renew_timer->expires_after(std::chrono::seconds(interval));
-      co_await renew_timer->async_wait(asio::use_awaitable);
     } catch (sys::system_error& e) {
       if (e.code() == asio::error::operation_aborted) {
 	ldpp_dout(&dp, 10)
@@ -1418,8 +1423,8 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
       } else {
 	ldpp_dout(&dp, 0)
 	  << "renew_thread: ERROR: "
-	  << (operation.empty() ? operation : "<unknown"sv)
-	  << "threw exception: " << e.what() << dendl;
+	  << (operation.empty() ? "<unknown>"sv : operation)
+	  << " threw exception: " << e.what() << dendl;
 	continue;
       }
     }

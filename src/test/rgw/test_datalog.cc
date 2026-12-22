@@ -15,9 +15,12 @@
 
 #include "rgw_datalog.h"
 
+#include <algorithm>
+#include <chrono>
 #include <string_view>
 
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <boost/system/errc.hpp>
@@ -179,9 +182,37 @@ protected:
     datalog->cur_cycle.insert(bg);
   }
 
+  void add_to_semaphores(const BucketGen& bg, RGWDataChangesLog& log) {
+    std::unique_lock l(log.lock);
+    log.semaphores[log.choose_oid(bg.shard)].insert(bg.get_key());
+  }
+
   void add_to_semaphores(const BucketGen& bg) {
+    add_to_semaphores(bg, *datalog);
+  }
+
+  bool has_semaphores() {
     std::unique_lock l(datalog->lock);
-    datalog->semaphores[datalog->choose_oid(bg.shard)].insert(bg.get_key());
+    return std::ranges::any_of(datalog->semaphores,
+                               [](const auto& s) { return !s.empty(); });
+  }
+
+  // Make every access to the semaphore of an entry fail
+  asio::awaitable<void> break_semaphore(const BucketGen& bg,
+                                        RGWDataChangesLog& log) {
+    ceph::buffer::list bl;
+    bl.append("not a semaphore");
+    bc::flat_map<std::string, ceph::buffer::list> kv;
+    kv.emplace("CLS_SEM_SET_" + bg.get_key(), std::move(bl));
+    co_await rados().execute(log.get_sem_set_oid(log.choose_oid(bg.shard)),
+                             pool(), WriteOp{}.set_omap(kv),
+                             asio::use_awaitable);
+  }
+
+  // The renewal waits for its next cycle
+  bool renewal_waits() {
+    return datalog->renew_timer &&
+      datalog->renew_timer->expiry() > std::chrono::steady_clock::now();
   }
 
 public:
@@ -239,6 +270,20 @@ private:
 };
 
 
+
+// The renewal starts with a semaphore that it can't decrement
+class DataLogRenew : public DataLogTestBase {
+private:
+  asio::awaitable<std::unique_ptr<RGWDataChangesLog>> create_datalog() override {
+    auto datalog = std::make_unique<RGWDataChangesLog>(rados().cct(), true,
+						       rados());
+    const BucketGen bg{{{"fred", "foo"}, 32}, 3};
+    co_await break_semaphore(bg, *datalog);
+    add_to_semaphores(bg, *datalog);
+    co_await datalog->start(dpp(), rgw_pool(pool_name()), false, true, true);
+    co_return std::move(datalog);
+  }
+};
 
 const std::vector<BucketGen> ref{
   {{{"fred", "foo"}, 32}, 3},
@@ -477,5 +522,17 @@ CORO_TEST_F(DataLogBulky, BulkySemaphoresRecovery, DataLogBulky) {
   for (const auto& bg : bulky) {
     EXPECT_TRUE(log_entries.contains(bg));
   }
+  co_return;
+}
+
+// It must not try again and again without a pause
+CORO_TEST_F(DataLogRenew, WaitsAfterError, DataLogRenew) {
+  asio::steady_timer timer{co_await asio::this_coro::executor};
+  for (auto i = 0; i < 100 && !renewal_waits(); ++i) {
+    timer.expires_after(std::chrono::milliseconds(100));
+    co_await timer.async_wait(asio::use_awaitable);
+  }
+  EXPECT_TRUE(renewal_waits());
+  EXPECT_TRUE(has_semaphores());
   co_return;
 }
