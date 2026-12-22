@@ -2415,7 +2415,7 @@ int MetadataDriver::find_or_create_dirfrag(
     object_t frag_oid = InodeStore::get_object_name(ino, fragment, "");
     op.omap_set_header(fnode_bl);
     r = metadata_io.operate(frag_oid.name, &op);
-    if (r == -EOVERFLOW || r == -EEXIST) {
+    if (r == -ERANGE || r == -EEXIST) {
       // Someone else wrote it (see case A above)
       dout(10) << "Dirfrag creation race: " << ino << "." << fragment << dendl;
       *created = false;
