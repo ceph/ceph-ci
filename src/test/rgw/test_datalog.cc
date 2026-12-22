@@ -215,6 +215,19 @@ protected:
       datalog->renew_timer->expiry() > std::chrono::steady_clock::now();
   }
 
+  // Make pushes to the shard of an entry fail, before it is used
+  asio::awaitable<void> break_shard(const BucketGen& bg) {
+    ceph::buffer::list bl;
+    bl.append("not a fifo");
+    co_await rados().execute(oid(bg), loc(), WriteOp{}.write_full(std::move(bl)),
+                             asio::use_awaitable);
+  }
+
+  asio::awaitable<void> repair_shard(const BucketGen& bg) {
+    co_await rados().execute(oid(bg), loc(), WriteOp{}.remove(),
+                             asio::use_awaitable);
+  }
+
 public:
 
   /// \brief Create RADOS handle and pool for the test
@@ -404,6 +417,75 @@ CORO_TEST_F(DataLog, SemaphoresRecovery, DataLogTest) {
   co_return;
 }
 
+// A push that fails is not reported, so the entry has to get into the log later
+CORO_TEST_F(DataLog, AddEntryPushFails, DataLogTest) {
+  const auto& bg = ref[0];
+  co_await break_shard(bg);
+  co_await add_entry(dpp(), bg);
+  // in case this process dies
+  auto sems = co_await read_all_sems_all_shards();
+  EXPECT_TRUE(sems.contains(bg.get_key()));
+  co_await repair_shard(bg);
+
+  co_await renew_entries(dpp());
+  const auto log_entries = co_await read_all_log(dpp());
+  EXPECT_TRUE(log_entries.contains(bg));
+  sems = co_await read_all_sems_all_shards();
+  EXPECT_TRUE(sems.empty());
+  co_return;
+}
+
+// The object is written by then, so this must not become an error of the write
+CORO_TEST_F(DataLog, AddEntryPushAndSemaphoreFail, DataLogTest) {
+  const auto& bg = ref[0];
+  co_await break_shard(bg);
+  co_await break_semaphore(bg, *datalog);
+  co_await add_entry(dpp(), bg);
+  co_await repair_shard(bg);
+  co_await rados().execute(sem_set_oid(bg), loc(), WriteOp{}.remove(),
+			   asio::use_awaitable);
+
+  co_await renew_entries(dpp());
+  const auto log_entries = co_await read_all_log(dpp());
+  EXPECT_TRUE(log_entries.contains(bg));
+  co_return;
+}
+
+CORO_TEST_F(DataLog, SemaphoreFailsWithinWindow, DataLogTest) {
+  const auto& bg = ref[0];
+  co_await add_entry(dpp(), bg);
+  co_await break_semaphore(bg, *datalog);
+  co_await add_entry(dpp(), bg);
+  co_await rados().execute(sem_set_oid(bg), loc(), WriteOp{}.remove(),
+			   asio::use_awaitable);
+
+  co_await renew_entries(dpp());
+  const auto log_entries = co_await read_all_log(dpp());
+  EXPECT_EQ(2, log_entries.at(bg));
+  co_return;
+}
+
+CORO_TEST_F(DataLog, RenewPushFails, DataLogTest) {
+  const auto& bg = ref[0];
+  co_await rados().execute(sem_set_oid(bg), loc(),
+			   WriteOp{}.exec(ss::increment(bg.get_key())),
+			   asio::use_awaitable);
+  add_to_cur_cycle(bg);
+  co_await break_shard(bg);
+  co_await renew_entries(dpp());
+  auto sems = co_await read_all_sems_all_shards();
+  EXPECT_TRUE(sems.contains(bg.get_key()));
+  co_await repair_shard(bg);
+
+  // The semaphore must not go before the entry is in the log
+  co_await renew_entries(dpp());
+  const auto log_entries = co_await read_all_log(dpp());
+  EXPECT_TRUE(log_entries.contains(bg));
+  sems = co_await read_all_sems_all_shards();
+  EXPECT_TRUE(sems.empty());
+  co_return;
+}
+
 CORO_TEST_F(DataLogWatchless, NotWatching, DataLogWatchless) {
   for (const auto& bg : ref) {
     co_await add_entry(dpp(), bg);
@@ -416,6 +498,22 @@ CORO_TEST_F(DataLogWatchless, NotWatching, DataLogWatchless) {
   for (const auto& bg : ref) {
     EXPECT_EQ(2, log_entries.at(bg));
   }
+  co_return;
+}
+
+CORO_TEST_F(DataLogWatchless, AddEntryPushFails, DataLogWatchless) {
+  const auto& bg = ref[0];
+  co_await break_shard(bg);
+  co_await add_entry(dpp(), bg);
+  auto sems = co_await read_all_sems_all_shards();
+  EXPECT_TRUE(sems.contains(bg.get_key()));
+  co_await repair_shard(bg);
+
+  co_await renew_entries(dpp());
+  const auto log_entries = co_await read_all_log(dpp());
+  EXPECT_TRUE(log_entries.contains(bg));
+  sems = co_await read_all_sems_all_shards();
+  EXPECT_TRUE(sems.empty());
   co_return;
 }
 
