@@ -3975,6 +3975,44 @@ TYPED_TEST(EncryptedFlattenTest, ZeroOverlap)
 
 #endif // HAVE_LIBCRYPTSETUP
 
+TEST_F(TestLibRBD, CompareAndWriteFullObjectMismatch)
+{
+  REQUIRE(!is_feature_enabled(RBD_FEATURE_STRIPINGV2));
+
+  librados::IoCtx ioctx;
+  ASSERT_EQ(0, _rados.ioctx_create(m_pool_name.c_str(), ioctx));
+
+  librbd::RBD rbd;
+  auto name = get_temp_image_name();
+  int order = 16;
+  size_t object_size = 1 << order;
+  ASSERT_EQ(0, create_image_pp(rbd, ioctx, name.c_str(), 2 * object_size,
+                               &order));
+  librbd::Image image;
+  ASSERT_EQ(0, rbd.open(ioctx, image, name.c_str(), nullptr));
+
+  ceph::bufferlist a_bl, b_bl, cmp_bl;
+  a_bl.append(std::string(object_size, 'a'));
+  b_bl.append(std::string(object_size, 'b'));
+  cmp_bl.append(std::string(100, 'a'));
+  cmp_bl.append(std::string(object_size - 100, 'x'));
+
+  for (uint64_t off : {size_t{0}, object_size}) {
+    ASSERT_EQ(static_cast<ssize_t>(object_size),
+              image.write(off, object_size, a_bl));
+
+    uint64_t mismatch_off = 0;
+    ASSERT_EQ(-EILSEQ, image.compare_and_write(off, object_size, cmp_bl, b_bl,
+                                               &mismatch_off, 0));
+    ASSERT_EQ(off + 100, mismatch_off);
+
+    ceph::bufferlist read_bl;
+    ASSERT_EQ(static_cast<ssize_t>(object_size),
+              image.read(off, object_size, read_bl));
+    ASSERT_TRUE(a_bl.contents_equal(read_bl));
+  }
+}
+
 TEST_F(TestLibRBD, TestIOWithIOHint)
 {
   rados_ioctx_t ioctx;
