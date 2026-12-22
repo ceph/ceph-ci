@@ -4787,6 +4787,11 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
   }
 
   bool pending_async_reads = !ctx->pending_async_reads.empty();
+  if (result < 0 || pending_async_reads) {
+    // the transaction is dropped
+    remove_copy_temp_object(ctx);
+  }
+
   if (result == -EINPROGRESS || pending_async_reads) {
     // come back later.
     if (pending_async_reads) {
@@ -4920,6 +4925,24 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
   issue_repop(repop, ctx);
   eval_repop(repop);
   repop->put();
+}
+
+/// If the transaction would have renamed the temp object of a large copy to the
+/// object, remove the temp object: nothing else knows it any more, and a
+/// COPY_FROM that runs again begins with a new one.
+void PrimaryLogPG::remove_copy_temp_object(OpContext *ctx)
+{
+  hobject_t temp_oid;
+  auto i = ctx->op_t->op_map.find(ctx->obs->oi.soid);
+  if (i == ctx->op_t->op_map.end() || !i->second.is_rename() ||
+      !i->second.has_source(&temp_oid)) {
+    return;
+  }
+  dout(10) << __func__ << " " << temp_oid << dendl;
+  ObjectContextRef tempobc = get_object_context(temp_oid, true);
+  OpContextUPtr temp_ctx = simple_opc_create(tempobc);
+  temp_ctx->op_t->remove(temp_oid);
+  simple_opc_submit(std::move(temp_ctx));
 }
 
 void PrimaryLogPG::close_op_ctx(OpContext *ctx) {

@@ -968,6 +968,8 @@ protected:
    */
   bool get_rw_locks(bool write_ordered, OpContext *ctx);
 
+  void remove_copy_temp_object(OpContext *ctx);
+
   /**
    * Cleans up OpContext
    *
