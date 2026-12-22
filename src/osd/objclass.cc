@@ -728,6 +728,10 @@ int cls_cxx_gather(cls_method_context_t hctx, const std::set<std::string> &src_o
 		   const char *cls, const char *method, bufferlist& inbl)
 {
   PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext**)hctx;
+  if (!(*pctx)->pending_async_reads.empty()) {
+    // the method runs again when the reads before it are done
+    return -EINPROGRESS;
+  }
   int subop_num = (*pctx)->current_osd_subop_num;
   OSDOp *osd_op = &(*(*pctx)->ops)[subop_num];
   auto [iter, inserted] = (*pctx)->op_finishers.emplace(std::make_pair(subop_num, std::make_unique<GatherFinisher>(osd_op)));

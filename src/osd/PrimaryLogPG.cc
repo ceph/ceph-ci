@@ -6765,6 +6765,18 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   return 0;
 }
 
+/// May an op of the vector start to wait for another object by itself, as
+/// COPY_FROM does?
+static int check_wait_for_object(const PrimaryLogPG::OpContext *ctx)
+{
+  if (!ctx->pending_async_reads.empty()) {
+    // An EC pool, and a read before this op. The vector runs again when that
+    // is done. Start only then: each wait would run the vector again.
+    return -EINPROGRESS;
+  }
+  return 0;
+}
+
 /// Count a read that an earlier run of the vector has started. That run counted
 /// it too, but execute_ctx() starts again from zero.
 static void count_finished_read(PrimaryLogPG::OpContext *ctx,
@@ -8001,6 +8013,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 	if (op_finisher == nullptr && need_reference) {
 	  // start
+	  if (result = check_wait_for_object(ctx); result < 0) {
+	    break;
+	  }
 	  ctx->op_finishers[ctx->current_osd_subop_num].reset(
 	    new SetManifestFinisher(ctx, osd_op));
 	  ManifestOpRef mop = std::make_shared<ManifestOp>(ctx->obc, new RefCountCallback(ctx, osd_op));
@@ -9004,6 +9019,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  if (src == soid) {
 	    dout(20) << " copy from self is invalid" << dendl;
 	    result = -EINVAL;
+	    break;
+	  }
+	  if (result = check_wait_for_object(ctx); result < 0) {
 	    break;
 	  }
 	  dout(20) << __func__ << " COPY_FROM operation starting on OSD "

@@ -1479,6 +1479,129 @@ TEST_P(LibRadosMiscECPP, WriteAndRead) {
   check_write_and_read(ioctx);
 }
 
+// A read and then an op that waits for another object. On an EC pool the read
+// waits too; both waits must not run at the same time.
+static void check_read_and_wait_for_object(IoCtx& ioctx, const std::string& ns)
+{
+  const std::string before(20000, 'a'), source(30000, 's');
+  bufferlist before_bl = bl_of(before), source_bl = bl_of(source);
+
+  // a write may return no more than osd_max_write_op_reply_len
+  bufferlist out;
+  std::map<uint64_t, uint64_t> extents;
+  const bufferlist compare = bl_of(before.substr(0, 50));
+  bufferlist crc;
+  encode(static_cast<uint32_t>(-1), crc);
+  const std::vector<std::pair<std::string,
+                              std::function<void(RawWriteOperation&, int*)>>>
+    reads{
+      {"read", [&] (auto& op, int* rval) {
+        op.raw().read(0, 50, &out, rval, nullptr); }},
+      {"sparse_read", [&] (auto& op, int* rval) {
+        op.raw().sparse_read(0, 20, &extents, &out, rval); }},
+      {"cmpext", [&] (auto& op, int* rval) {
+        op.cmpext(0, compare, rval); }},
+      {"checksum", [&] (auto& op, int* rval) {
+        op.raw().checksum(CEPH_OSD_CHECKSUM_OP_TYPE_CRC32C, crc, 0, 4096, 0,
+                          &out, rval, nullptr); }}};
+  for (const auto& [name, add_read] : reads) {
+    for (const bool copy : {true, false}) {
+      const std::string oid = name + (copy ? "_copy" : "_redirect");
+      const std::string other = oid + "_source";
+      SCOPED_TRACE(oid);
+      ASSERT_EQ(0, ioctx.write_full(other, source_bl));
+      ASSERT_EQ(0, ioctx.write_full(oid, before_bl));
+      RawWriteOperation op;
+      int rval = 1;
+      out.clear();
+      add_read(op, &rval);
+      if (copy) {
+        op.copy_from(other, ioctx, 0, 0);
+      } else {
+        op.raw().set_redirect(object_t(other), CEPH_NOSNAP,
+                              object_locator_t(ioctx.get_id(), ns), 0,
+                              CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+      }
+      ASSERT_EQ(0, ioctx.operate(oid, &op, OPERATION_RETURNVEC));
+      ASSERT_EQ(0, rval);
+      if (name == "read") {
+        ASSERT_EQ(before.substr(0, 50), out.to_str());
+      } else if (name == "sparse_read") {
+        ASSERT_EQ(before.substr(0, 20), out.to_str());
+      }
+      bufferlist now;
+      ASSERT_EQ(30000, ioctx.read(oid, now, 0, 0));
+      ASSERT_EQ(source, now.to_str());
+      if (!copy) {
+        // so that the end of the test can remove the object itself
+        RawWriteOperation unset;
+        unset.raw().unset_manifest();
+        ASSERT_EQ(0, ioctx.operate(oid, &unset));
+      }
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadAndWaitForObject) {
+  SKIP_IF_CRIMSON();
+  check_read_and_wait_for_object(ioctx, nspace);
+}
+
+TEST_P(LibRadosMiscECPP, ReadAndWaitForObject) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_read_and_wait_for_object(ioctx, nspace);
+}
+
+// A read after a copy gets what was there before the op, as after any write
+static void check_copy_from_and_read(IoCtx& ioctx)
+{
+  bufferlist source = bl_of(std::string(30000, 's'));
+  ASSERT_EQ(0, ioctx.write_full("source", source));
+  const std::string before(30, 'a');
+  for (const bool exists : {false, true}) {
+    for (const bool sparse : {false, true}) {
+      const std::string oid = std::string(exists ? "shorter" : "new") +
+        (sparse ? "_sparse" : "");
+      SCOPED_TRACE(oid);
+      if (exists) {
+        bufferlist bl = bl_of(before);
+        ASSERT_EQ(0, ioctx.write_full(oid, bl));
+      }
+      RawWriteOperation op;
+      op.copy_from("source", ioctx, 0, 0);
+      bufferlist out;
+      std::map<uint64_t, uint64_t> extents;
+      int rval = 1;
+      if (sparse) {
+        op.raw().sparse_read(0, 20000, &extents, &out, &rval);
+      } else {
+        op.raw().read(0, 20000, &out, &rval, nullptr);
+      }
+      const int expected = exists ? 0 : -ENOENT;
+      ASSERT_EQ(expected, ioctx.operate(oid, &op, OPERATION_RETURNVEC));
+      uint64_t size = 0;
+      ASSERT_EQ(expected, ioctx.stat(oid, &size, nullptr));
+      if (exists) {
+        ASSERT_EQ(0, rval);
+        ASSERT_EQ(before, out.to_str());
+        ASSERT_EQ(30000u, size);
+      }
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, CopyFromAndRead) {
+  SKIP_IF_CRIMSON();
+  check_copy_from_and_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFromAndRead) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from_and_read(ioctx);
+}
+
 // What a CephFS client does for copy_file_range() and a write after it. It
 // sends (1, -1) as (truncate_seq, truncate_size) if the file was never
 // truncated.
