@@ -4147,6 +4147,59 @@ TEST_F(PGLogTest, merge_log_divergent_partial_write_zone1_shard) {
   }
 }
 
+// merge_log() rolls the entries that both logs have forward while the divergent
+// ones are still there. An EC shard has to see that a divergent entry took the
+// object away: the omap update that it rolls forward belongs to the old object.
+TEST_F(PGLogTest, merge_log_rolls_forward_before_rewind) {
+  struct Handler : public LogHandler {
+    const IndexedLog &log;
+    std::vector<std::pair<eversion_t, eversion_t>> forward;
+    explicit Handler(const IndexedLog &log) : log(log) {}
+    void rollforward(const pg_log_entry_t &entry) override {
+      forward.emplace_back(entry.version, log.log.back().version);
+      EXPECT_TRUE(rolledback.empty());
+    }
+  };
+
+  clear();
+  hobject_t a = mk_obj(1);
+  hobject_t b = mk_obj(2);
+  pg_info_t info;
+  info.last_backfill = hobject_t::get_max();
+  log.tail = eversion_t(1, 0);
+  log.add(mk_ple_mod_rb(a, eversion_t(1, 1), eversion_t(1, 0)));
+  log.add(mk_ple_mod_rb(a, eversion_t(1, 2), eversion_t(1, 1)));
+  log.add(mk_ple_dt_rb(a, eversion_t(1, 3), eversion_t(1, 2)));
+  info.last_update = info.last_complete = log.head;
+  LogHandler before;
+  roll_forward_to(eversion_t(1, 1), &info, &before);
+
+  pg_log_t olog;
+  olog.tail = eversion_t(1, 0);
+  olog.log.push_back(mk_ple_mod_rb(a, eversion_t(1, 1), eversion_t(1, 0)));
+  olog.log.push_back(mk_ple_mod_rb(a, eversion_t(1, 2), eversion_t(1, 1)));
+  olog.log.push_back(mk_ple_mod_rb(b, eversion_t(2, 3), eversion_t(1, 0)));
+  olog.head = eversion_t(2, 3);
+  pg_info_t oinfo;
+  oinfo.last_update = olog.head;
+  oinfo.last_backfill = hobject_t::get_max();
+
+  Handler h(log);
+  bool dirty_info = false;
+  bool dirty_big_info = false;
+  merge_log(oinfo, std::move(olog), pg_shard_t(1, shard_id_t(0)), info,
+            pg_pool_t(), pg_shard_t(), &h, dirty_info, dirty_big_info, true);
+
+  const std::vector<std::pair<eversion_t, eversion_t>> expected{
+    {eversion_t(1, 2), eversion_t(1, 3)}};
+  EXPECT_EQ(expected, h.forward);
+  ASSERT_EQ(1u, h.rolledback.size());
+  EXPECT_EQ(eversion_t(1, 3), h.rolledback.front().version);
+  EXPECT_FALSE(missing.is_missing(a));
+  EXPECT_TRUE(missing.is_missing(b));
+  EXPECT_EQ(eversion_t(2, 3), info.last_update);
+}
+
 // rewind_divergent_log on a zone-1 shard matches written_shards by relative id.
 TEST_F(PGLogTest, rewind_divergent_log_partial_write_zone1_shard) {
   const pg_pool_t pool = mk_stretch_pool(3, 2);
