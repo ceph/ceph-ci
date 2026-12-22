@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include "common/Cond.h"
+#include "common/Finisher.h"
 #include "global/global_context.h"
 #include "include/Context.h"
 #include "messages/MOSDOp.h"
@@ -31,6 +32,7 @@
 #include "osd/OSD.h"
 #include "osd/PrimaryLogPG.h"
 #include "osd/ReplicatedBackend.h"
+#include "osdc/Objecter.h"
 #include "test/osd/MockConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
 
@@ -199,6 +201,30 @@ struct TestPG : public PrimaryLogPG {
     bool locked = get_rw_locks(op->rwordered(), ctx);
     ceph_assert(locked);
     execute_ctx(ctx);
+  }
+
+  // Ends the copy that an op waits for, as if its first read of the source had
+  // got all of an object with this data
+  void finish_copy(const hobject_t &oid, const string &data) {
+    auto cop = copy_ops.at(oid);
+    const ceph_tid_t tid = cop->objecter_tid;
+    cop->data.append(data);
+    cop->cursor.data_offset = data.size();
+    cop->cursor.attr_complete = true;
+    cop->cursor.data_complete = true;
+    cop->cursor.omap_complete = true;
+    cop->results.object_size = data.size();
+    cop->results.user_version = 1;
+    cop->rval = 0;
+    process_copy_chunk(oid, tid, 0);
+
+    // The read itself never gets anywhere. It has a reference to the PG, which
+    // it drops in a thread that is not running, as the OSD was not init()ed.
+    auto *finisher = osd->get_objecter_finisher(get_pg_shard());
+    finisher->start();
+    osd->objecter->op_cancel(tid, -ECANCELED);
+    finisher->wait_for_empty();
+    finisher->stop();
   }
 
   struct Dup {
@@ -573,4 +599,62 @@ TEST_F(PGOpsTest, OutputBeforeRead)
   encode(xattrs, encoded);
   EXPECT_EQ(encoded.to_str(), ops[2].outdata.to_str());
   EXPECT_EQ(string(4096, 'x'), ops[3].outdata.to_str());
+}
+
+// What CephFS clients send for a file that was never truncated
+constexpr uint32_t untruncated_seq = 1;
+constexpr uint64_t untruncated_size = -1;
+
+// OSDs once stored this pair for a copied object. A write to it must not be
+// taken for one from before a truncate, and be cut off.
+TEST_F(PGOpsTest, WriteToUntruncatedCopy)
+{
+  object_info_t oi(hoid("foo"));
+  oi.size = 4096;
+  oi.version = eversion_t(1, 1);
+  oi.truncate_seq = untruncated_seq;
+  oi.truncate_size = untruncated_size;
+  put_object(oi);
+  auto op = write(4096, string(4096, 'y'));
+  op.op.extent.truncate_seq = untruncated_seq;
+  op.op.extent.truncate_size = untruncated_size;
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {op}));
+    auto obc = pg->get_object_context(hoid("foo"), false);
+    ASSERT_TRUE(obc);
+    EXPECT_EQ(8192u, obc->obs.oi.size);
+  }
+  wait_for_commits();
+  ASSERT_EQ(1u, con->replies.size());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+}
+
+// COPY_FROM2 must not store the pair
+TEST_F(PGOpsTest, CopyOfUntruncated)
+{
+  // The Objecter has no map, and there is no mon that it could ask for one. Let
+  // it think that it has done so.
+  monc->sub_want("osdmap", 0, CEPH_SUBSCRIBE_ONETIME);
+  OSDOp op(CEPH_OSD_OP_COPY_FROM2);
+  op.op.copy_from.snapid = CEPH_NOSNAP;
+  op.op.copy_from.flags = CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ;
+  encode(object_t("source"), op.indata);
+  encode(object_locator_t(pool_id), op.indata);
+  encode(untruncated_seq, op.indata);
+  encode(untruncated_size, op.indata);
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {op}));
+    pg->finish_copy(hoid("foo"), "data");
+    auto obc = pg->get_object_context(hoid("foo"), false);
+    ASSERT_TRUE(obc);
+    EXPECT_TRUE(obc->obs.exists);
+    EXPECT_EQ(4u, obc->obs.oi.size);
+    EXPECT_EQ(0u, obc->obs.oi.truncate_seq);
+    EXPECT_EQ(0u, obc->obs.oi.truncate_size);
+  }
+  wait_for_commits();
+  ASSERT_EQ(1u, con->replies.size());
+  EXPECT_EQ(0, con->replies[0]->get_result());
 }
