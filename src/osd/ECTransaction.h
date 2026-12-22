@@ -151,7 +151,13 @@ public:
     bool clear_omap,
     std::optional<ceph::buffer::list> header,
     std::vector<std::pair<OmapUpdateType, ceph::buffer::list>> &updates) override;
-  
+
+  /**
+   * The object was deleted, or replaced: what was to be done to the omap of
+   * the old one is not for the clone of the new one
+   */
+  void rmobject(version_t old_version) override;
+
   /**
    * Apply accumulated omap updates to the clone transaction
    * This should be called after visiting all relevant log entries
