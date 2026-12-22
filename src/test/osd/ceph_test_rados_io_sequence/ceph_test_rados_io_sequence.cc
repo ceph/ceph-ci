@@ -833,7 +833,7 @@ ceph::io_sequence::tester::SelectErasureProfile::selectExistingProfile(
   profile.name = profile_name;
   profile.plugin = reply.plugin;
   profile.km = {reply.k, reply.m};
-  profile.technique = reply.technique->c_str();
+  profile.technique = reply.technique;
   profile.packet_size = reply.packetsize;
   profile.c = reply.c;
   profile.w = reply.w;
