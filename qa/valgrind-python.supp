@@ -1,0 +1,55 @@
+# CPython allocations that Py_FinalizeEx() leaves behind (objects made while
+# the interpreter starts and imports modules). Load this file in addition to
+# valgrind.supp for python3 processes that shut the interpreter down, such as
+# python tests run under valgrind.
+#
+# Not for ceph-mgr: it never finalizes python, so these blocks stay reachable
+# there, and the rules would hide python objects leaked by the mgr C++ code.
+
+{
+  Python marshal unicode allocations - direct
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  ...
+  fun:_PyUnicode_FromUCS1.part.0
+  ...
+}
+
+{
+  Python marshal unicode allocations - via r_object
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  ...
+  fun:r_object
+  ...
+}
+
+{
+  Python marshal loads
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  ...
+  fun:marshal_loads
+  ...
+}
+
+{
+  Python obmalloc allocations
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  obj:*/libpython*.so*
+  ...
+}
+
+{
+  CPython-owned allocations
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:*alloc
+  obj:*/libpython*.so*
+  ...
+}
