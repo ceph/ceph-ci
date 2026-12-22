@@ -443,6 +443,8 @@ class SelectErasurePool : public ProgramOptionReader<std::string> {
                          bool allow_pool_ec_overwrites,
                          bool test_recovery);
 
+  void waitForErrorInjection();
+
  void setApplication(const std::string& pool_name);
 };
 
