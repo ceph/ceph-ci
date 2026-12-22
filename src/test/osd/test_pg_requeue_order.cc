@@ -48,7 +48,10 @@ struct TestOSD : public OSD {
 struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::PrimaryLogPG;
   using PG::OpWaitingList;
+  using PG::objects_blocked_on_unreadable_snap;
   using PG::waiting_for_degraded_object;
+  using PG::waiting_for_unreadable_object;
+  using PrimaryLogPG::kick_unreadable_object_waiters;
 
   // stands in for the waiters of the ObjectContexts
   map<hobject_t, list<OpRequestRef>> waiting_for_lock;
@@ -80,6 +83,13 @@ struct TestPG : public PrimaryLogPG {
   void release_all_degraded() {
     requeue_object_waiters(waiting_for_degraded_object,
                            OpWaitingList::DEGRADED_OBJECT);
+  }
+
+  // the primary has not got the object; somebody recovers it already
+  void lose(const hobject_t &oid) {
+    recovery_state.force_object_missing(recovery_state.get_primary(), oid,
+                                        eversion_t());
+    recovering[oid] = nullptr;
   }
 
   void wait_for_map(const OpRequestRef &op) {
@@ -353,4 +363,23 @@ TEST_F(RequeueOrderTest, UnrelatedWaiters)
   pg->waiters(List::SCRUB, foo).push_back(write(5, foo));
   pg->release(List::OBJECT_LOCK, foo);
   EXPECT_EQ(Tids({4}), osd->drain());
+}
+
+// The ops that wait for a clone go on when the primary can read it, and the
+// clone does not hold the head back any more. Those that wait for an object
+// that is still missing stay where they are.
+TEST_F(RequeueOrderTest, UnreadableWaiters)
+{
+  pg->objects_blocked_on_unreadable_snap[foo] = foo_clone.snap;
+  pg->waiters(List::UNREADABLE_OBJECT, foo_clone).push_back(write(1, foo));
+  pg->waiters(List::UNREADABLE_OBJECT, foo_clone).push_back(write(2, foo));
+  pg->lose(bar);
+  pg->waiters(List::UNREADABLE_OBJECT, bar).push_back(write(3, bar));
+
+  pg->kick_unreadable_object_waiters(foo_clone);
+  pg->kick_unreadable_object_waiters(bar);
+  EXPECT_EQ(Tids({1, 2}), osd->drain());
+  EXPECT_TRUE(pg->objects_blocked_on_unreadable_snap.empty());
+  EXPECT_FALSE(pg->waiting_for_unreadable_object.contains(foo_clone));
+  EXPECT_EQ(1u, pg->waiting_for_unreadable_object[bar].size());
 }

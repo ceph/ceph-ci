@@ -2065,6 +2065,8 @@ public:
   }
   void maybe_kick_recovery(const hobject_t &soid);
   void wait_for_unreadable_object(const hobject_t& oid, OpRequestRef op);
+  /// requeue the ops that wait for oid, if the primary can read it now
+  void kick_unreadable_object_waiters(const hobject_t& oid);
   void finish_unreadable_object(const hobject_t oid);
 
   int get_manifest_ref_count(ObjectContextRef obc, std::string& fp_oid, OpRequestRef op);

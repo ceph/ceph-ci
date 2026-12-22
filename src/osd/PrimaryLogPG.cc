@@ -482,17 +482,7 @@ void PrimaryLogPG::on_local_recover(
     t->register_on_applied(new C_OSD_AppliedRecoveredObject(this, obc));
 
     publish_stats_to_osd();
-    release_backoffs(hoid);
-    if (!is_unreadable_object(hoid)) {
-      auto unreadable_object_entry = waiting_for_unreadable_object.find(hoid);
-      if (unreadable_object_entry != waiting_for_unreadable_object.end()) {
-	dout(20) << " kicking unreadable waiters on " << hoid << dendl;
-	requeue_ops(unreadable_object_entry->second,
-		    OpWaitingList::UNREADABLE_OBJECT);
-	finish_unreadable_object(unreadable_object_entry->first);
-	waiting_for_unreadable_object.erase(unreadable_object_entry);
-      }
-    }
+    kick_unreadable_object_waiters(hoid);
   } else {
     t->register_on_applied(
       new C_OSD_AppliedRecoveredObjectReplica(this));
@@ -13517,6 +13507,21 @@ void PrimaryLogPG::finish_degraded_object(const hobject_t oid)
     objects_blocked_on_degraded_snap.erase(i);
 }
 
+void PrimaryLogPG::kick_unreadable_object_waiters(const hobject_t& oid)
+{
+  release_backoffs(oid);
+  if (is_unreadable_object(oid)) {
+    return;
+  }
+  auto p = waiting_for_unreadable_object.find(oid);
+  if (p != waiting_for_unreadable_object.end()) {
+    dout(20) << " kicking unreadable waiters on " << oid << dendl;
+    requeue_ops(p->second, OpWaitingList::UNREADABLE_OBJECT);
+    finish_unreadable_object(oid);
+    waiting_for_unreadable_object.erase(p);
+  }
+}
+
 void PrimaryLogPG::finish_unreadable_object(const hobject_t oid)
 {
   dout(10) << __func__ << " " << oid << dendl;
@@ -14910,6 +14915,9 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
 				     get_osdmap_epoch(),
 				     info.last_complete));
 	      osd->store->queue_transaction(ch, std::move(t));
+	      // The object can be read from now on. on_global_recover() comes
+	      // only after the push to the replicas.
+	      kick_unreadable_object_waiters(soid);
 	      continue;
 	    }
 	  } else {
