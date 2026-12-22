@@ -15,6 +15,7 @@
 #include "test/librados/test_pool_types.h"
 
 #include <errno.h>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -306,6 +307,61 @@ static int count_bits(unsigned long n)
         return 0;
     else
         return 1 + count_bits(n & (n - 1));
+}
+
+TEST(chunk_refs_t, hash_bits)
+{
+  for (uint32_t bits : {1, 8, 9, 31, 32}) {
+    chunk_refs_by_hash_t r;
+    r.hash_bits = bits;
+    r.get(hobject_t(sobject_t("foo", CEPH_NOSNAP)));
+    bufferlist bl;
+    encode(r, bl);
+    chunk_refs_by_hash_t d;
+    auto p = bl.cbegin();
+    ASSERT_NO_THROW(decode(d, p));
+    ASSERT_EQ(bits, d.hash_bits);
+    ASSERT_EQ(r.by_hash, d.by_hash);
+  }
+  for (uint32_t bits : {0, 33, 64}) {
+    chunk_refs_by_hash_t r;  // encode() works without entries
+    r.hash_bits = bits;
+    bufferlist bl;
+    encode(r, bl);
+    chunk_refs_by_hash_t d;
+    auto p = bl.cbegin();
+    ASSERT_THROW(decode(d, p), ceph::buffer::malformed_input);
+  }
+}
+
+template <typename T>
+static void check_bound(const T& t)
+{
+  size_t bound = 0;
+  t.bound_encode(bound);
+  bufferlist bl;
+  encode(t, bl);
+  ASSERT_LE(bl.length(), bound);
+}
+
+TEST(chunk_refs_t, bound_encode)
+{
+  // the largest encoding of each field
+  constexpr auto max = std::numeric_limits<uint64_t>::max();
+  constexpr auto min_pool = std::numeric_limits<int64_t>::min();
+
+  chunk_refs_by_hash_t h;
+  h.total = max;
+  chunk_refs_by_pool_t p;
+  p.total = max;
+  check_bound(h);
+  check_bound(p);
+  for (uint32_t i = 0; i < 1000; ++i) {
+    h.by_hash[{min_pool + i, 0xffffffff}] = max;
+    p.by_pool[min_pool + i] = max;
+  }
+  check_bound(h);
+  check_bound(p);
 }
 
 TEST(chunk_refs_t, size)

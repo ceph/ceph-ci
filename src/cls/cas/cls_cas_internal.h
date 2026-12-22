@@ -223,7 +223,9 @@ struct chunk_refs_by_hash_t : public chunk_refs_t::refs_t {
   }
   DENC_HELPERS
   void bound_encode(size_t& p) const {
-    p += 6 + sizeof(uint64_t) + by_hash.size() * (10 + 10);
+    // a varint of 64 bits can take 10 bytes, one of 32 bits 5
+    p += 6 + 10 + 5 + 10 +
+      by_hash.size() * (10 + sizeof(ceph_le32) + 10);
   }
   void encode(::ceph::buffer::list::contiguous_appender& p) const {
     DENC_START(1, 1, p);
@@ -243,6 +245,9 @@ struct chunk_refs_by_hash_t : public chunk_refs_t::refs_t {
     DENC_START(1, 1, p);
     denc_varint(total, p);
     denc_varint(hash_bits, p);
+    if (hash_bits < 1 || hash_bits > 32) {
+      throw ceph::buffer::malformed_input("invalid number of hash bits");
+    }
     uint64_t n;
     denc_varint(n, p);
     int hash_bytes = (hash_bits + 7) / 8;
@@ -312,7 +317,8 @@ struct chunk_refs_by_pool_t : public chunk_refs_t::refs_t {
     return true;
   }
   void bound_encode(size_t& p) const {
-    p += 6 + sizeof(uint64_t) + by_pool.size() * (9 + 9);
+    // a varint of 64 bits can take 10 bytes
+    p += 6 + 10 + 10 + by_pool.size() * (10 + 10);
   }
   DENC_HELPERS
   void encode(::ceph::buffer::list::contiguous_appender& p) const {
