@@ -1830,6 +1830,12 @@ int librados::IoCtxImpl::aio_unwatch(uint64_t cookie, AioCompletionImpl *c)
   return 0;
 }
 
+// The OSD takes the timeout in seconds, and 0 as "not given", which is 30 s.
+static uint32_t round_up_to_secs(uint64_t ms)
+{
+  return ms / 1000 + (ms % 1000 ? 1 : 0);
+}
+
 int librados::IoCtxImpl::notify(const object_t& oid, bufferlist& bl,
 				uint64_t timeout_ms,
 				bufferlist *preply_bl,
@@ -1850,7 +1856,7 @@ int librados::IoCtxImpl::notify(const object_t& oid, bufferlist& bl,
                        preply_buf, preply_buf_len));
   uint32_t timeout = notify_timeout;
   if (timeout_ms)
-    timeout = timeout_ms / 1000;
+    timeout = round_up_to_secs(timeout_ms);
 
   // Construct RADOS op
   ::ObjectOperation rd;
@@ -1912,7 +1918,7 @@ int librados::IoCtxImpl::aio_notify(const object_t& oid, AioCompletionImpl *c,
 
   uint32_t timeout = notify_timeout;
   if (timeout_ms)
-    timeout = timeout_ms / 1000;
+    timeout = round_up_to_secs(timeout_ms);
 
   // Construct RADOS op
   ::ObjectOperation rd;

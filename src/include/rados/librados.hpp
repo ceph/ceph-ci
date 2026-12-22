@@ -1376,12 +1376,12 @@ inline namespace v14_2_0 {
      */
     int notify2(const std::string& o,   ///< object
 		bufferlist& bl,         ///< optional broadcast payload
-		uint64_t timeout_ms,    ///< timeout (in ms)
+		uint64_t timeout_ms,    ///< timeout (in ms), rounded up to seconds
 		bufferlist *pbl);       ///< reply buffer
     int aio_notify(const std::string& o,   ///< object
                    AioCompletion *c,       ///< completion when notify completes
                    bufferlist& bl,         ///< optional broadcast payload
-                   uint64_t timeout_ms,    ///< timeout (in ms)
+                   uint64_t timeout_ms,    ///< timeout (in ms), rounded up to seconds
                    bufferlist *pbl);       ///< reply buffer
    /*
     * Decode a notify response into acks and timeout vectors.

@@ -361,6 +361,33 @@ TEST_P(LibRadosWatchNotifyPP, WatchNotify2Timeout) {
   comp->release();
 }
 
+// The OSD takes whole seconds, and 0 as its default of 30 s. With that, the
+// watcher below would answer in time.
+TEST_P(LibRadosWatchNotifyPP, WatchNotify2TimeoutBelowSecond) {
+  notify_oid = "foo";
+  notify_ioctx = &ioctx;
+  notify_sleep = 5;
+  notify_cookies.clear();
+  bufferlist bl1;
+  bl1.append("data");
+  ASSERT_EQ(0, ioctx.write_full(notify_oid, bl1));
+  uint64_t handle;
+  WatchNotifyTestCtx2TimeOut ctx(this);
+  ASSERT_EQ(0, ioctx.watch2(notify_oid, &handle, &ctx));
+  bufferlist bl2, bl_reply;
+  EXPECT_EQ(-ETIMEDOUT, ioctx.notify2(notify_oid, bl2, 500, &bl_reply));
+  auto comp = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  bl_reply.clear();
+  EXPECT_EQ(0, ioctx.aio_notify(notify_oid, comp.get(), bl2, 1, &bl_reply));
+  EXPECT_EQ(0, comp->wait_for_complete());
+  EXPECT_EQ(-ETIMEDOUT, comp->get_return_value());
+  ioctx.unwatch2(handle);
+  cluster.watch_flush();
+  notify_sleep = 0;
+}
+
+// --
+
 TEST_P(LibRadosWatchNotifyPP, WatchNotify3) {
   notify_oid = "foo";
   notify_ioctx = &ioctx;

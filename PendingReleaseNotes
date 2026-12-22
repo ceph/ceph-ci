@@ -258,6 +258,13 @@
   default) sorts on rotational devices only, and ``on`` or ``off`` force it
   for every device.
 
+* librados: The timeout of ``rados_notify2()``, ``rados_aio_notify()`` and
+  their C++ and Python counterparts, given in milliseconds, is now rounded up
+  to whole seconds. It used to be rounded down, so that with less than 1000 ms
+  the OSD used its default of 30 seconds (``osd_default_notify_timeout``). Such
+  a call now fails with ``ETIMEDOUT`` after 1 second if a watcher does not
+  answer.
+
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
   ``--namespace-isolated`` option. When a subvolume group is created with this flag,
