@@ -261,9 +261,12 @@ public:
     boost::intrusive_ptr<PrimaryLogPG> pg(watch->pg);
     osd->watch_lock.unlock();
     pg->lock();
-    watch->cb = nullptr;
-    if (!watch->is_discarded() && !canceled)
-      watch->pg->handle_watch_timeout(watch);
+    // if it was canceled, watch->cb is a later callback or none
+    if (!canceled) {
+      watch->cb = nullptr;
+      if (!watch->is_discarded())
+        watch->pg->handle_watch_timeout(watch);
+    }
     delete this; // ~Watch requires pg lock!
     pg->unlock();
     osd->watch_lock.lock();
@@ -282,9 +285,11 @@ public:
     OSDService *osd(watch->osd);
     dout(10) << "HandleWatchTimeoutDelayed" << dendl;
     ceph_assert(watch->pg->is_locked());
-    watch->cb = nullptr;
-    if (!watch->is_discarded() && !canceled)
-      watch->pg->handle_watch_timeout(watch);
+    if (!canceled) {
+      watch->cb = nullptr;
+      if (!watch->is_discarded())
+        watch->pg->handle_watch_timeout(watch);
+    }
   }
 };
 
