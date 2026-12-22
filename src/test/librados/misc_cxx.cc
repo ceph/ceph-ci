@@ -1393,6 +1393,108 @@ TEST_P(LibRadosMiscPP, WriteFullAndRead) {
   check_write_full_and_read(ioctx);
 }
 
+TEST_P(LibRadosMiscECPP, WriteFullAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_full_and_read(ioctx);
+}
+
+// A vector that writes and reads. The read returns what was there before; on
+// an EC pool the vector waits for it and then runs again.
+static void check_write_and_read(IoCtx& ioctx)
+{
+  const std::string before(20000, 'a'), after(20000, 'b');
+  bufferlist before_bl = bl_of(before), value = bl_of("value");
+  ASSERT_EQ(0, ioctx.write_full("foo", before_bl));
+
+  for (const bool write_data : {false, true}) {
+    RawWriteOperation op;
+    if (write_data) {
+      op.write_full(bl_of(after));
+    } else {
+      op.setxattr("name", value);
+    }
+    bufferlist out;
+    int rval = 1;
+    // a write may return no more than osd_max_write_op_reply_len
+    op.raw().read(0, 50, &out, &rval, nullptr);
+    ASSERT_EQ(0, ioctx.operate("foo", &op, OPERATION_RETURNVEC));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(before.substr(0, 50), out.to_str());
+
+    // the log of the PG goes on as usual
+    ASSERT_EQ(0, ioctx.setxattr("foo", "another", value));
+  }
+  bufferlist now, name;
+  ASSERT_EQ(20000, ioctx.read("foo", now, 0, 0));
+  ASSERT_EQ(after, now.to_str());
+  ASSERT_EQ(5, ioctx.getxattr("foo", "name", name));
+}
+
+TEST_P(LibRadosMiscPP, WriteAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_and_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, WriteAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_and_read(ioctx);
+}
+
+// A read in an op that makes the object, or more of it, gets what was there
+// before. An EC pool starts the read when the other ops have run.
+static void check_extend_and_read(IoCtx& ioctx)
+{
+  const std::string before(30, 'a');
+  struct {
+    const char *name;
+    bool exists;
+    uint64_t offset, length;
+    int result;
+    std::string expected;
+  } const cases[] = {
+    {"new object", false, 0, 50, -ENOENT, ""},
+    {"behind the old end", true, 65536, 50, 0, ""},
+    {"over the old end", true, 0, 50000, 0, before}};
+  for (const auto& c : cases) {
+    for (const bool sparse : {false, true}) {
+      const std::string oid = std::string(c.name) + (sparse ? " sparse" : "");
+      SCOPED_TRACE(oid);
+      if (c.exists) {
+        bufferlist bl = bl_of(before);
+        ASSERT_EQ(0, ioctx.write_full(oid, bl));
+      }
+      RawWriteOperation op;
+      op.write_full(bl_of(std::string(100000, 'b')));
+      bufferlist out;
+      std::map<uint64_t, uint64_t> extents;
+      int rval = 1;
+      if (sparse) {
+        op.raw().sparse_read(c.offset, c.length, &extents, &out, &rval);
+      } else {
+        op.raw().read(c.offset, c.length, &out, &rval, nullptr);
+      }
+      ASSERT_EQ(c.result, ioctx.operate(oid, &op, OPERATION_RETURNVEC));
+      uint64_t size = 0;
+      ASSERT_EQ(c.result, ioctx.stat(oid, &size, nullptr));
+      if (c.result == 0) {
+        ASSERT_EQ(0, rval);
+        ASSERT_EQ(c.expected, out.to_str());
+        ASSERT_EQ(100000u, size);
+      }
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ExtendAndRead) {
+  SKIP_IF_CRIMSON();
+  check_extend_and_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ExtendAndRead) {
+  SKIP_IF_CRIMSON();
+  check_extend_and_read(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

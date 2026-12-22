@@ -6403,6 +6403,19 @@ int PrimaryLogPG::finish_extent_cmp(OSDOp& osd_op, const bufferlist &read_bl)
   return 0;
 }
 
+/// The part of a read that is on disk. An op before it in the vector may have
+/// made the object, or made it larger, but a read does not see that.
+/// @return the length, or -ENOENT if there is no object
+static int64_t length_on_disk(const PrimaryLogPG::OpContext *ctx,
+			      uint64_t offset, uint64_t length)
+{
+  if (!ctx->obs->exists) {
+    return -ENOENT;
+  }
+  const uint64_t size = ctx->obs->oi.size;
+  return offset < size ? std::min(length, size - offset) : 0;
+}
+
 int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
   dout(20) << __func__ << dendl;
   auto& op = osd_op.op;
@@ -6445,16 +6458,6 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     // a read operation of 0 bytes does *not* do nothing, this is why
     // the trimmed_read boolean is needed
   } else if (pool.info.is_erasure()) {
-    // The initialisation below is required to silence a false positive
-    // -Wmaybe-uninitialized warning
-    std::optional<uint32_t> maybe_crc;
-    // If there is a data digest and it is possible we are reading
-    // entire object, pass the digest.  FillInVerifyExtent will
-    // will check the oi.size again.
-    if (oi.is_data_digest() && op.extent.offset == 0 &&
-        op.extent.length >= oi.size)
-      maybe_crc = oi.data_digest;
-
     if (ctx->op->ec_direct_read()) {
       int r = pgbackend->objects_read_local(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
@@ -6476,14 +6479,32 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
         oi.size, ctx->op->coro_handles);
       dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
+    } else if (const int64_t length = length_on_disk(ctx, op.extent.offset,
+						     op.extent.length);
+	       length <= 0) {
+      result = length;
+      op.extent.length = 0;
     } else {
+      // The initialisation below is required to silence a false positive
+      // -Wmaybe-uninitialized warning
+      std::optional<uint32_t> maybe_crc;
+      // If there is a data digest and it is possible we are reading
+      // entire object, pass the digest.  FillInVerifyExtent will
+      // will check the size again.
+      const object_info_t& disk_oi = ctx->obs->oi;
+      if (disk_oi.is_data_digest() && op.extent.offset == 0 &&
+	  op.extent.length >= disk_oi.size)
+	maybe_crc = disk_oi.data_digest;
+
+      op.extent.length = length;
       ctx->pending_async_reads.push_back(
         make_pair(
           boost::make_tuple(op.extent.offset, op.extent.length, op.flags),
           make_pair(&osd_op.outdata,
 		    new FillInVerifyExtent(&op.extent.length, &osd_op.rval,
-					   &osd_op.outdata, maybe_crc, oi.size,
-					   osd, soid, op.flags))));
+					   &osd_op.outdata, maybe_crc,
+					   disk_oi.size, osd, soid,
+					   op.flags))));
       dout(10) << " async_read noted for " << soid << dendl;
 
       ctx->op_finishers[ctx->current_osd_subop_num].reset(
@@ -6558,6 +6579,13 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   if (pool.info.is_erasure() && !ctx->op->ec_direct_read()) {
     // translate sparse read to a normal one if not supported
 
+    if (length > 0) {
+      const int64_t r = length_on_disk(ctx, offset, length);
+      if (r < 0) {
+	return r;
+      }
+      length = r;
+    }
     if (length > 0) {
       ctx->pending_async_reads.push_back(
         make_pair(
@@ -9709,10 +9737,15 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     return result;
   }
 
+  if (!ctx->pending_async_reads.empty()) {
+    // The op runs again from the start when the reads are done. Only that run
+    // may finish the transaction.
+    return -EINPROGRESS;
+  }
+
   // read-op?  write-op noop? done?
   if (ctx->op_t->empty() && !ctx->modify) {
-    if (ctx->pending_async_reads.empty())
-      unstable_stats.add(ctx->delta_stats);
+    unstable_stats.add(ctx->delta_stats);
     if (ctx->op->may_write() &&
 	get_osdmap()->require_osd_release >= ceph_release_t::kraken) {
       ctx->update_log_only = true;
