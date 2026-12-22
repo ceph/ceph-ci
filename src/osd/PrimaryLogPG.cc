@@ -14024,6 +14024,14 @@ void PrimaryLogPG::on_shutdown()
   context_registry_on_change();
   object_contexts.clear();
 
+  // A timed out watch may wait here for its object to be recovered. The
+  // watches are discarded by now, so the callbacks only drop their refs.
+  for (auto i = callbacks_for_degraded_object.begin();
+       i != callbacks_for_degraded_object.end();
+    ) {
+    finish_degraded_object((i++)->first);
+  }
+
   clear_async_reads();
 
   osd->remote_reserver.cancel_reservation(info.pgid);
