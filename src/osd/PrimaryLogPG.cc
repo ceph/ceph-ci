@@ -6276,7 +6276,7 @@ int PrimaryLogPG::do_checksum(OpContext *ctx, OSDOp& osd_op,
     // read size was trimmed to zero, do nothing
     // see PrimaryLogPG::do_read
     return 0;
-  } else if (op.extent.offset + op.extent.length > oi.size) {
+  } else if (extends_beyond(op.extent.offset, op.extent.length, oi.size)) {
     op.extent.length = oi.size - op.extent.offset;
     if (op.checksum.chunk_size > 0 &&
         op.checksum.length % op.checksum.chunk_size != 0) {
@@ -6486,13 +6486,14 @@ int PrimaryLogPG::do_extent_cmp(OpContext *ctx, OSDOp& osd_op)
   auto& oi = ctx->new_obs.oi;
   uint64_t size = oi.size;
   if ((oi.truncate_seq < op.extent.truncate_seq) &&
-      (op.extent.offset + op.extent.length > op.extent.truncate_size)) {
+      extends_beyond(op.extent.offset, op.extent.length,
+		     op.extent.truncate_size)) {
     size = op.extent.truncate_size;
   }
 
   if (op.extent.offset >= size) {
     op.extent.length = 0;
-  } else if (op.extent.offset + op.extent.length > size) {
+  } else if (extends_beyond(op.extent.offset, op.extent.length, size)) {
     op.extent.length = size - op.extent.offset;
   }
 
@@ -6591,7 +6592,8 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
 
   // are we beyond truncate_size?
   if ( (seq < op.extent.truncate_seq) &&
-       (op.extent.offset + op.extent.length > op.extent.truncate_size) &&
+       extends_beyond(op.extent.offset, op.extent.length,
+		      op.extent.truncate_size) &&
        (size > op.extent.truncate_size) )
     size = op.extent.truncate_size;
 
@@ -6601,7 +6603,7 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
   if (op.extent.offset >= size) {
     op.extent.length = 0;
     trimmed_read = true;
-  } else if (op.extent.offset + op.extent.length > size) {
+  } else if (extends_beyond(op.extent.offset, op.extent.length, size)) {
     op.extent.length = size - op.extent.offset;
     trimmed_read = true;
   }
@@ -6723,14 +6725,15 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
 
   // are we beyond truncate_size?
   if ((oi.truncate_seq < op.extent.truncate_seq) &&
-       (op.extent.offset + op.extent.length > op.extent.truncate_size) &&
+       extends_beyond(op.extent.offset, op.extent.length,
+		      op.extent.truncate_size) &&
        (size > op.extent.truncate_size)) {
     size = op.extent.truncate_size;
   }
 
   if (offset > size) {
     length = 0;
-  } else if (offset + length > size) {
+  } else if (extends_beyond(offset, length, size)) {
     length = size - offset;
   }
 

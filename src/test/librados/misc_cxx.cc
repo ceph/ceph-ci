@@ -2932,6 +2932,71 @@ TEST_P(LibRadosMiscECPP, EmptyOp) {
   check_empty_op(ioctx);
 }
 
+// Reads of all that comes after an offset
+static void check_read_to_end(IoCtx& ioctx)
+{
+  const std::string tail(4096, 'b');
+  bufferlist bl = bl_of(std::string(4096, 'a') + tail);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  bufferlist crc_init;
+  encode(static_cast<uint32_t>(-1), crc_init);
+
+  for (const uint64_t len : {~0ull, ~0ull - 4095}) {
+    SCOPED_TRACE(len);
+    bufferlist out;
+    int rval = 1;
+    ObjectReadOperation read;
+    read.read(4096, len, &out, &rval);
+    ASSERT_EQ(0, ioctx.operate("foo", &read, nullptr));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(tail, out.to_str());
+
+    // There is nothing at the end of the object, or after it
+    for (const uint64_t off : {8192, 8193}) {
+      ObjectReadOperation read_nothing;
+      read_nothing.read(off, len, &out, &rval);
+      ASSERT_EQ(0, ioctx.operate("foo", &read_nothing, nullptr));
+      ASSERT_EQ(0u, out.length());
+    }
+
+    std::map<uint64_t, uint64_t> extents;
+    ObjectReadOperation sparse_read;
+    sparse_read.sparse_read(4096, len, &extents, &out, &rval);
+    ASSERT_EQ(0, ioctx.operate("foo", &sparse_read, nullptr));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(tail, out.to_str());
+
+    // The client knows about a truncate that the OSD has not seen
+    ObjectReadOperation truncated;
+    truncated.sparse_read(4096, len, &extents, &out, &rval, 5000, 1);
+    ASSERT_EQ(0, ioctx.operate("foo", &truncated, nullptr));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(tail.substr(0, 5000 - 4096), out.to_str());
+
+    ObjectReadOperation checksum;
+    checksum.checksum(LIBRADOS_CHECKSUM_TYPE_CRC32C, crc_init, 4096, len, 0,
+		      &out, &rval);
+    ASSERT_EQ(0, ioctx.operate("foo", &checksum, nullptr));
+    ASSERT_EQ(0, rval);
+    auto p = out.cbegin();
+    uint32_t count, crc;
+    decode(count, p);
+    decode(crc, p);
+    ASSERT_EQ(1u, count);
+    ASSERT_EQ(bl_of(tail).crc32c(-1), crc);
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadToEnd) {
+  SKIP_IF_CRIMSON();
+  check_read_to_end(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReadToEnd) {
+  SKIP_IF_CRIMSON();
+  check_read_to_end(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

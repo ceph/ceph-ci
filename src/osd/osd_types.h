@@ -5471,6 +5471,12 @@ struct object_copy_cursor_t {
 };
 WRITE_CLASS_ENCODER(object_copy_cursor_t)
 
+/// Is offset + length more than end? The sum can be too large for 64 bits.
+inline bool extends_beyond(uint64_t offset, uint64_t length, uint64_t end)
+{
+  return length > end || offset > end - length;
+}
+
 /**
  * object_copy_data_t
  *

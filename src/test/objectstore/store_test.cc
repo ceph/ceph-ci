@@ -934,6 +934,40 @@ TEST_P(StoreTest, FiemapEmpty) {
   }
 }
 
+// The end of the range does not fit in 64 bits
+TEST_P(StoreTest, ReadToEnd) {
+  if (string(GetParam()) != "bluestore") {
+    GTEST_SKIP() << "only for bluestore";
+  }
+  coll_t cid;
+  ghobject_t oid(hobject_t(sobject_t("read_to_end", CEPH_NOSNAP)));
+  auto ch = store->create_new_collection(cid);
+  const string tail(4096, 'b');
+  {
+    bufferlist bl;
+    bl.append(string(4096, 'a') + tail);
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    t.write(cid, oid, 0, bl.length(), bl);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  for (const uint64_t len : {~0ull, ~0ull - 4095}) {
+    bufferlist bl;
+    EXPECT_EQ(4096, store->read(ch, oid, 4096, len, bl));
+    EXPECT_EQ(tail, bl.to_str());
+    map<uint64_t, uint64_t> m;
+    EXPECT_EQ(0, store->fiemap(ch, oid, 4096, len, m));
+    const map<uint64_t, uint64_t> expected{{4096, 4096}};
+    EXPECT_EQ(expected, m);
+  }
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, oid);
+    t.remove_collection(cid);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+}
+
 TEST_P(StoreTest, FiemapHoles) {
   const uint64_t MAX_EXTENTS = 4000;
   const uint64_t SKIP_STEP = 65536;

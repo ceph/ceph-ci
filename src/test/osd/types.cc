@@ -30,6 +30,7 @@
 #include "messages/MOSDOpReply.h"
 
 #include <iostream> // for std::cout
+#include <limits>
 #include <sstream>
 
 using namespace std;
@@ -3584,4 +3585,28 @@ TEST(OSDOp, clear_data_keeps_names)
   EXPECT_EQ("setxattr name (5) in=4b", stringify(ops[0]));
   EXPECT_EQ("call " + name + "." + name + " in=400b", stringify(ops[1]));
   EXPECT_EQ("call", stringify(ops[2]));
+}
+
+TEST(extends_beyond, basic)
+{
+  constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+  EXPECT_FALSE(extends_beyond(0, 0, 0));
+  EXPECT_FALSE(extends_beyond(0, 8192, 8192));
+  EXPECT_FALSE(extends_beyond(4096, 4096, 8192));
+  EXPECT_FALSE(extends_beyond(8192, 0, 8192));
+  EXPECT_FALSE(extends_beyond(0, max, max));
+  EXPECT_FALSE(extends_beyond(max, 0, max));
+  EXPECT_TRUE(extends_beyond(0, 1, 0));
+  EXPECT_TRUE(extends_beyond(1, 0, 0));
+  EXPECT_TRUE(extends_beyond(0, 8193, 8192));
+  EXPECT_TRUE(extends_beyond(4096, 4097, 8192));
+  EXPECT_TRUE(extends_beyond(8193, 0, 8192));
+
+  // the end does not fit in 64 bits
+  for (const uint64_t end : {uint64_t(0), uint64_t(8192), max}) {
+    EXPECT_TRUE(extends_beyond(4096, max, end));
+    EXPECT_TRUE(extends_beyond(4096, max - 4095, end));
+    EXPECT_TRUE(extends_beyond(max - 4095, 8192, end));
+    EXPECT_TRUE(extends_beyond(max, max, end));
+  }
 }

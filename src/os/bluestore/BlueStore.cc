@@ -9601,7 +9601,7 @@ int BlueStore::_do_read(
     buffered = true;
   }
 
-  if (offset + length > o->onode.size) {
+  if (length > o->onode.size - offset) {
     length = o->onode.size - offset;
   }
 
@@ -9861,7 +9861,7 @@ int BlueStore::_fiemap(
     if (offset >= o->onode.size)
       goto out;
 
-    if (offset + length > o->onode.size) {
+    if (length > o->onode.size - offset) {
       length = o->onode.size - offset;
     }
 
