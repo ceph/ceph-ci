@@ -11,6 +11,7 @@
 #include "include/rados/librados_fwd.hpp"
 
 #include <boost/optional.hpp>
+#include <boost/system/error_code.hpp>
 
 class Context;
 namespace ceph { template <uint8_t> class BitVector; }
@@ -662,7 +663,8 @@ int namespace_list(librados::IoCtx *ioctx,
 // operations on data objects
 void assert_snapc_seq(neorados::WriteOp* op,
                       uint64_t snapc_seq,
-                      cls::rbd::AssertSnapcSeqState state);
+                      cls::rbd::AssertSnapcSeqState state,
+                      boost::system::error_code* ec = nullptr);
 void assert_snapc_seq(librados::ObjectWriteOperation *op,
                       uint64_t snapc_seq,
                       cls::rbd::AssertSnapcSeqState state);

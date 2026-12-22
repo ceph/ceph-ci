@@ -247,6 +247,7 @@ private:
   bool m_object_may_exist = false;
   bool m_copyup_in_progress = false;
   bool m_guarding_migration_write = false;
+  boost::system::error_code m_migration_guard_ec;
 
   void compute_parent_info();
 
@@ -300,6 +301,8 @@ protected:
   int get_post_copyup_guard_result() const override {
     if ((m_write_flags & OBJECT_WRITE_FLAG_CREATE_EXCLUSIVE) != 0) {
       return -EEXIST;
+    } else if (m_assert_version.has_value()) {
+      return -ERANGE;
     }
     return 0;
   }

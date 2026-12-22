@@ -498,8 +498,10 @@ void AbstractObjectWriteRequest<I>::write_object() {
       ldout(image_ctx->cct, 20) << "guarding write: snap_seq=" << snap_seq
                                 << dendl;
 
+      m_migration_guard_ec = {};
       cls_client::assert_snapc_seq(
-        &write_op, snap_seq, cls::rbd::ASSERT_SNAPC_SEQ_LE_SNAPSET_SEQ);
+        &write_op, snap_seq, cls::rbd::ASSERT_SNAPC_SEQ_LE_SNAPSET_SEQ,
+        &m_migration_guard_ec);
     } else {
       ldout(image_ctx->cct, 20) << "guarding write" << dendl;
       write_op.assert_exists();
@@ -529,7 +531,11 @@ void AbstractObjectWriteRequest<I>::handle_write_object(int r) {
       copyup();
       return;
     }
-  } else if (r == -ERANGE && m_guarding_migration_write) {
+  } else if (r == -ERANGE && m_guarding_migration_write &&
+             (m_migration_guard_ec ||
+              get_post_copyup_guard_result() != -ERANGE)) {
+    // not migrated yet -- with an assert version, -ERANGE can also mean that
+    // the object has changed: a copyup would only disturb other writes then
     image_ctx->image_lock.lock_shared();
     m_guarding_migration_write = !image_ctx->migration_info.empty();
     image_ctx->image_lock.unlock_shared();

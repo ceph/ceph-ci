@@ -3311,6 +3311,70 @@ TEST_F(TestLibRBD, EncryptedCloneParallelUnalignedWrites)
   ASSERT_PASSED(validate_object_map, clone);
 }
 
+TEST_F(TestLibRBD, EncryptedMigrationParallelUnalignedWrites)
+{
+  REQUIRE_FORMAT_V2();
+  REQUIRE(!is_feature_enabled(RBD_FEATURE_STRIPINGV2));
+  REQUIRE(!is_feature_enabled(RBD_FEATURE_JOURNALING));
+
+  librados::IoCtx ioctx;
+  ASSERT_EQ(0, _rados.ioctx_create(m_pool_name.c_str(), ioctx));
+
+  librbd::RBD rbd;
+  auto src_name = get_temp_image_name();
+  auto dst_name = get_temp_image_name();
+  uint64_t luks2_meta_size = 16 << 20;
+  uint64_t object_size = 4 << 20;
+  uint64_t data_size = 4 * object_size;
+  std::string passphrase = "some passphrase";
+
+  {
+    // only the first object exists
+    int order = 22;
+    ASSERT_EQ(0, create_image_pp(rbd, ioctx, src_name.c_str(),
+                                 luks2_meta_size + data_size, &order));
+    librbd::Image src;
+    ASSERT_EQ(0, rbd.open(ioctx, src, src_name.c_str(), nullptr));
+    librbd::encryption_luks2_format_options_t opts = {
+        RBD_ENCRYPTION_ALGORITHM_AES256, passphrase};
+    ASSERT_EQ(0, src.encryption_format(RBD_ENCRYPTION_FORMAT_LUKS2, &opts,
+                                       sizeof(opts)));
+    ceph::bufferlist bl;
+    bl.append(std::string(8192, 's'));
+    ASSERT_EQ(static_cast<ssize_t>(bl.length()),
+              src.write(0, bl.length(), bl));
+  }
+
+  librbd::ImageOptions image_opts;
+  ASSERT_EQ(0, rbd.migration_prepare(ioctx, src_name.c_str(), ioctx,
+                                     dst_name.c_str(), image_opts));
+  {
+    librbd::Image dst;
+    ASSERT_EQ(0, rbd.open(ioctx, dst, dst_name.c_str(), nullptr));
+    librbd::encryption_luks_format_options_t opts = {passphrase};
+    ASSERT_EQ(0, dst.encryption_load(RBD_ENCRYPTION_FORMAT_LUKS, &opts,
+                                     sizeof(opts)));
+    uint64_t size;
+    ASSERT_EQ(0, dst.size(&size));
+    ASSERT_EQ(data_size, size);
+    for (int i = 0; i < 100; i++) {
+      if (i == 50) {
+        // the first write after it finds the objects not migrated again
+        ASSERT_EQ(0, dst.snap_create("snap"));
+      }
+      for (uint64_t off = 0; off < data_size; off += object_size) {
+        ASSERT_PASSED(write_sectors_in_parallel, dst, off, 'a' + i % 16);
+      }
+    }
+    ceph::bufferlist read_bl;
+    ASSERT_EQ(4096, dst.read(4096, 4096, read_bl));
+    ASSERT_EQ(std::string(4096, 's'), read_bl.to_str());
+    ASSERT_PASSED(validate_object_map, dst);
+  }
+  ASSERT_EQ(0, rbd.migration_execute(ioctx, dst_name.c_str()));
+  ASSERT_EQ(0, rbd.migration_commit(ioctx, dst_name.c_str()));
+}
+
 TEST_F(TestLibRBD, EncryptedFlattenSmallData)
 {
   REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
