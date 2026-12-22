@@ -820,6 +820,43 @@ TEST_P(LibRadosMiscPP, WriteSamePP) {
 	    ioctx.writesame("ws", bl, sizeof(buf), 0));
 }
 
+// The data to repeat is a single byte
+TEST_P(LibRadosMiscPP, WriteSameByte) {
+  bufferlist bl;
+  bl.append('x');
+  for (uint64_t len : {1ull << 40, 1ull << 63}) {
+    ObjectWriteOperation op;
+    op.writesame(0, len, bl);
+    ASSERT_EQ(-EFBIG, ioctx.operate("ws", &op));
+  }
+  ASSERT_EQ(-ENOENT, ioctx.stat("ws", nullptr, nullptr));
+
+  const size_t len = 1 << 20;
+  ASSERT_EQ(0, ioctx.writesame("ws", bl, len, 1));
+  bufferlist out;
+  ASSERT_EQ((int)len + 1, ioctx.read("ws", out, 0, 0));
+  ASSERT_EQ(std::string(1, '\0') + std::string(len, 'x'), out.to_str());
+
+  // SeaStore has a lower limit for the size of an object than
+  // osd_max_object_size, and the OSD has to look at that one
+  bufferlist page;
+  page.append(std::string(4096, 'y'));
+  const size_t max = 16 << 20;
+  for (auto [length, offset] :
+	 {std::pair{max + page.length(), size_t{0}}, {page.length(), max}}) {
+    const int r = ioctx.writesame("ws", page, length, offset);
+    if (is_crimson_cluster() && r == -EFBIG) {
+      continue;
+    }
+    ASSERT_EQ(0, r);
+    out.clear();
+    ASSERT_EQ((int)page.length(),
+	      ioctx.read("ws", out, page.length(), offset + length - page.length()));
+    ASSERT_TRUE(out.contents_equal(page));
+  }
+  ASSERT_EQ(0, ioctx.stat("ws", nullptr, nullptr));
+}
+
 template <typename T>
 class LibRadosChecksum : public RadosTestPPNS {
 public:

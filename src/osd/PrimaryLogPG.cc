@@ -5739,6 +5739,21 @@ int PrimaryLogPG::do_xattr_cmp_str(int op, string& v1s, bufferlist& xattr)
   return do_cmp_xattr(op, v1s, v2s);
 }
 
+static int check_offset_and_length(uint64_t offset, uint64_t length,
+  uint64_t max, DoutPrefixProvider *dpp)
+{
+  if (offset >= max ||
+      length > max ||
+      offset + length > max) {
+    ldpp_dout(dpp, 10) << __func__ << " "
+      << "osd_max_object_size: " << max
+      << "; Hard limit of object size is 4GB." << dendl;
+    return -EFBIG;
+  }
+
+  return 0;
+}
+
 int PrimaryLogPG::do_writesame(OpContext *ctx, OSDOp& osd_op)
 {
   ceph_osd_op& op = osd_op.op;
@@ -5758,10 +5773,25 @@ int PrimaryLogPG::do_writesame(OpContext *ctx, OSDOp& osd_op)
     return -EINVAL;
   }
 
-  while (write_length) {
-    write_op.indata.append(osd_op.indata);
-    write_length -= op.writesame.data_length;
+  // The client sends only the data to repeat, so check the length before there
+  // is a buffer for all of it.
+  result = check_offset_and_length(op.writesame.offset, write_length,
+				   *osd->osd_max_object_size, get_dpp());
+  if (result < 0)
+    return result;
+
+  // The data can be a single byte. To refer to it again and again would take
+  // much more memory than to copy it.
+  bufferptr buf = ceph::buffer::create_small_page_aligned(write_length);
+  char *p = buf.c_str();
+  uint64_t done = op.writesame.data_length;
+  osd_op.indata.begin().copy(done, p);
+  while (done < write_length) {
+    const uint64_t len = std::min(done, write_length - done);
+    memcpy(p + done, p, len);
+    done += len;
   }
+  write_op.indata.push_back(std::move(buf));
 
   write_op.op.op = CEPH_OSD_OP_WRITE;
   write_op.op.extent.offset = op.writesame.offset;
@@ -6055,21 +6085,6 @@ int PrimaryLogPG::do_tmapup(OpContext *ctx, bufferlist::const_iterator& bp, OSDO
     }
   }
   return result;
-}
-
-static int check_offset_and_length(uint64_t offset, uint64_t length,
-  uint64_t max, DoutPrefixProvider *dpp)
-{
-  if (offset >= max ||
-      length > max ||
-      offset + length > max) {
-    ldpp_dout(dpp, 10) << __func__ << " "
-      << "osd_max_object_size: " << max
-      << "; Hard limit of object size is 4GB." << dendl;
-    return -EFBIG;
-  }
-
-  return 0;
 }
 
 struct FillInVerifyExtent : public Context {
