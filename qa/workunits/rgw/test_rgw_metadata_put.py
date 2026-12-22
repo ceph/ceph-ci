@@ -78,6 +78,24 @@ def test_bucket_instance(connection):
     assert metadata_put(instance, value) == 0
     assert keys == [o.key for o in bucket.objects.all()]
 
+def test_otp():
+    log.debug('TEST: a put removes the MFA devices that it does not have\n')
+    key = f'otp:{USER}'
+    for serial in ('first', 'second'):
+        exec_cmd(f'radosgw-admin mfa create --uid {USER} --totp-serial {serial} '
+                 '--totp-seed 23456723 --totp-seed-type base32')
+    value = metadata_get(key)
+    devices = value['data']['devices']
+    assert ['first', 'second'] == sorted(d['id'] for d in devices)
+
+    value['data']['devices'] = [d for d in devices if d['id'] == 'first']
+    assert metadata_put(key, value) == 0
+    assert ['first'] == [d['id'] for d in metadata_get(key)['data']['devices']]
+
+    value['data']['devices'] = []
+    assert metadata_put(key, value) == 0
+    assert [] == json.loads(exec_cmd(f'radosgw-admin mfa list --uid {USER}'))['entries']
+
 def main():
     create_user(USER, DISPLAY_NAME, ACCESS_KEY, SECRET_KEY)
 
@@ -93,6 +111,8 @@ def main():
     test_bucket_instance(connection)
     bucket.objects.all().delete()
     bucket.delete()
+
+    test_otp()
 
 if __name__ == '__main__':
     main()
