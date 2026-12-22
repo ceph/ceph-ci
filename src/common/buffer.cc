@@ -1586,7 +1586,8 @@ static ceph::spinlock debug_lock;
 
   void buffer::list::substr_of(const list& other, unsigned off, unsigned len)
   {
-    if (off + len > other.length())
+    // off + len can be more than 32 bits hold
+    if (off > other.length() || len > other.length() - off)
       throw end_of_buffer();
 
     clear();
@@ -1629,7 +1630,7 @@ static ceph::spinlock debug_lock;
     if (len == 0)
       return;
 
-    if (off >= length())
+    if (off >= length() || len > length() - off)
       throw end_of_buffer();
 
     ceph_assert(len > 0);
