@@ -30,6 +30,7 @@
 #include "common/version.h"
 #include "mgr/Types.h"
 
+#include "PyObjectRef.h"
 #include "PyUtil.h"
 #include "BaseMgrModule.h"
 #include "Gil.h"
@@ -265,7 +266,8 @@ ceph_set_health_checks(BaseMgrModule *self, PyObject *args)
     derr << __func__ << " arg not a dict" << dendl;
     Py_RETURN_NONE;
   }
-  PyObject *checksls = PyDict_Items(checks);
+  auto checksls_ref = PyObjectRef::adopt_new_reference(PyDict_Items(checks));
+  PyObject *checksls = checksls_ref.get();
   health_check_map_t out_checks;
   for (int i = 0; i < PyList_Size(checksls); ++i) {
     PyObject *kv = PyList_GET_ITEM(checksls, i);
@@ -285,7 +287,8 @@ ceph_set_health_checks(BaseMgrModule *self, PyObject *args)
     string summary;
     list<string> detail;
     int64_t count = 0;
-    PyObject *infols = PyDict_Items(check_info);
+    auto infols_ref = PyObjectRef::adopt_new_reference(PyDict_Items(check_info));
+    PyObject *infols = infols_ref.get();
     for (int j = 0; j < PyList_Size(infols); ++j) {
       PyObject *pair = PyList_GET_ITEM(infols, j);
       if (!PyTuple_Check(pair)) {
@@ -996,7 +999,8 @@ ceph_add_osd_perf_query(BaseMgrModule *self, PyObject *args)
     Py_RETURN_NONE;
   }
 
-  PyObject *query_params = PyDict_Items(py_query);
+  auto query_params_ref = PyObjectRef::adopt_new_reference(PyDict_Items(py_query));
+  PyObject *query_params = query_params_ref.get();
   OSDPerfMetricQuery query;
   std::optional<OSDPerfMetricLimit> limit;
 
@@ -1032,7 +1036,8 @@ ceph_add_osd_perf_query(BaseMgrModule *self, PyObject *args)
           Py_RETURN_NONE;
         }
         OSDPerfMetricSubKeyDescriptor d;
-        PyObject *sub_key_params = PyDict_Items(sub_key);
+        auto sub_key_params_ref = PyObjectRef::adopt_new_reference(PyDict_Items(sub_key));
+        PyObject *sub_key_params = sub_key_params_ref.get();
         for (int k = 0; k < PyList_Size(sub_key_params); ++k) {
           PyObject *pair = PyList_GET_ITEM(sub_key_params, k);
           if (!PyTuple_Check(pair)) {
@@ -1124,7 +1129,8 @@ ceph_add_osd_perf_query(BaseMgrModule *self, PyObject *args)
       }
 
       limit = OSDPerfMetricLimit();
-      PyObject *limit_params = PyDict_Items(query_param_val);
+      auto limit_params_ref = PyObjectRef::adopt_new_reference(PyDict_Items(query_param_val));
+      PyObject *limit_params = limit_params_ref.get();
 
       for (int j = 0; j < PyList_Size(limit_params); ++j) {
         PyObject *kv = PyList_GET_ITEM(limit_params, j);
@@ -1270,7 +1276,8 @@ ceph_add_mds_perf_query(BaseMgrModule *self, PyObject *args)
     Py_RETURN_NONE;
   }
 
-  PyObject *query_params = PyDict_Items(py_query);
+  auto query_params_ref = PyObjectRef::adopt_new_reference(PyDict_Items(py_query));
+  PyObject *query_params = query_params_ref.get();
   MDSPerfMetricQuery query;
   std::optional<MDSPerfMetricLimit> limit;
 
@@ -1306,7 +1313,8 @@ ceph_add_mds_perf_query(BaseMgrModule *self, PyObject *args)
           Py_RETURN_NONE;
         }
         MDSPerfMetricSubKeyDescriptor d;
-        PyObject *sub_key_params = PyDict_Items(sub_key);
+        auto sub_key_params_ref = PyObjectRef::adopt_new_reference(PyDict_Items(sub_key));
+        PyObject *sub_key_params = sub_key_params_ref.get();
         for (int k = 0; k < PyList_Size(sub_key_params); ++k) {
           PyObject *pair = PyList_GET_ITEM(sub_key_params, k);
           if (!PyTuple_Check(pair)) {
@@ -1398,7 +1406,8 @@ ceph_add_mds_perf_query(BaseMgrModule *self, PyObject *args)
       }
 
       limit = MDSPerfMetricLimit();
-      PyObject *limit_params = PyDict_Items(query_param_val);
+      auto limit_params_ref = PyObjectRef::adopt_new_reference(PyDict_Items(query_param_val));
+      PyObject *limit_params = limit_params_ref.get();
 
       for (int j = 0; j < PyList_Size(limit_params); ++j) {
         PyObject *kv = PyList_GET_ITEM(limit_params, j);
@@ -1509,7 +1518,8 @@ ceph_is_authorized(BaseMgrModule *self, PyObject *args)
 
   std::map<std::string, std::string> arguments;
 
-  PyObject *args_list = PyDict_Items(args_dict);
+  auto args_list_ref = PyObjectRef::adopt_new_reference(PyDict_Items(args_dict));
+  PyObject *args_list = args_list_ref.get();
   for (int i = 0; i < PyList_Size(args_list); ++i) {
     PyObject *kv = PyList_GET_ITEM(args_list, i);
 
