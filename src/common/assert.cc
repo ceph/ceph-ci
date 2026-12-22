@@ -46,7 +46,7 @@ namespace ceph {
     ceph_assert(!g_assert_context);
     g_assert_context = cct;
     const auto supressions = get_str_list(
-      g_assert_context->_conf.get_val<std::string>("ceph_assert_supresssions"));
+      g_assert_context->_conf->ceph_assert_supresssions);
     if (!supressions.empty()) {
       lderr(g_assert_context) << "WARNING: supressions for ceph_assert present: "
 			      << supressions << dendl;
@@ -89,9 +89,10 @@ namespace ceph {
 	g_assert_context->_log->dump_recent();
       }
 
-      // bypass the abort?
+      // bypass the abort? get_val() would wait for ever if this thread holds
+      // the lock of the config
       const auto supressions = get_str_list(
-	g_assert_context->_conf.get_val<std::string>("ceph_assert_supresssions"));
+	g_assert_context->_conf->ceph_assert_supresssions);
       should_abort = std::none_of(
 	std::begin(supressions), std::end(supressions),
 	[file, line](const auto& supression) {
@@ -186,7 +187,7 @@ namespace ceph {
 
       // bypass the abort?
       const auto supressions = get_str_list(
-	g_assert_context->_conf.get_val<std::string>("ceph_assert_supresssions"));
+	g_assert_context->_conf->ceph_assert_supresssions);
       should_abort = std::none_of(
 	std::begin(supressions), std::end(supressions),
 	[file, line](const auto& supression) {
