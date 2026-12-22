@@ -221,9 +221,13 @@ bool HeaderedSeededRandomGenerator::validate(bufferlist& bufferlist, uint64_t of
 
   for (uint64_t block_offset = offset; block_offset < offset + length;
        block_offset++) {
-    bool valid_block = validate_block(
-        block_offset, (bufferlist.c_str() +
-                       ((block_offset - offset) * m_model.get_block_size())));
+    const uint64_t buffer_offset =
+        (block_offset - offset) * m_model.get_block_size();
+    // A read that returned too little is an error too: do not look at what is
+    // in memory after the buffer
+    bool valid_block =
+        buffer_offset + m_model.get_block_size() <= bufferlist.length() &&
+        validate_block(block_offset, bufferlist.c_str() + buffer_offset);
     if (!valid_block) {
       invalid_block_offsets.push_back(block_offset);
     }
@@ -258,6 +262,10 @@ bool HeaderedSeededRandomGenerator::validate_block(uint64_t block_offset,
 const HeaderedSeededRandomGenerator::ErrorType
 HeaderedSeededRandomGenerator::getErrorTypeForBlock(
     uint64_t read_offset, uint64_t block_offset, const bufferlist& bufferlist) {
+  if ((block_offset - read_offset + 1) * m_model.get_block_size() >
+      bufferlist.length()) {
+    return ErrorType::DATA_NOT_FOUND;
+  }
   try {
     UniqueIdBytes read_unique_run_id =
         readUniqueRunId(block_offset - read_offset, bufferlist);

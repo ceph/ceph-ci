@@ -8,6 +8,7 @@
 #include <new>
 #include <vector>
 
+#include "common/io_exerciser/DataGenerator.h"
 #include "common/io_exerciser/EcIoSequence.h"
 #include "common/io_exerciser/IoOp.h"
 #include "common/io_exerciser/IoSequence.h"
@@ -171,4 +172,32 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
       }
     }
   }
+}
+
+// A read that returns less than was asked for must fail the check. The memory
+// after the buffer can hold just what the model expects, above all zeros.
+TEST(DataGenerator, ShortReadIsAMiscompare) {
+  using namespace ceph::io_exerciser;
+  constexpr unsigned block_size = 4096;
+  ObjectModel model("primary", "secondary", block_size, 1);
+  model.applyIoOp(*CreateOp::generate(4));
+  model.applyIoOp(*BarrierOp::generate());
+  // Adds two blocks of zeros
+  model.applyIoOp(*TruncateOp::generate(6));
+  auto generator = data_generation::DataGenerator::create_generator(
+      data_generation::GenerationType::HeaderedSeededRandom, model);
+
+  const std::string data = generator->generate_data(0, 6).to_str();
+  ASSERT_EQ(data.size(), 6 * block_size);
+  const ceph::bufferptr object(data.data(), data.size());
+  auto check_read_of = [&](unsigned length) {
+    ceph::bufferlist bl;
+    bl.append(ceph::bufferptr(object, 0, length));
+    return generator->validate(bl, 0, 6, "pool", Sequence::SEQUENCE_END, -1);
+  };
+  EXPECT_TRUE(check_read_of(6 * block_size));
+  EXPECT_FALSE(check_read_of(5 * block_size));
+  EXPECT_FALSE(check_read_of(4 * block_size + 100));
+  EXPECT_FALSE(check_read_of(4 * block_size - 100));
+  EXPECT_FALSE(check_read_of(0));
 }
