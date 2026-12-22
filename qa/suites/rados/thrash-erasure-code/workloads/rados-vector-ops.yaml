@@ -1,0 +1,44 @@
+# Several ops in one request, as RGW, RBD and CephFS send them, mixed with the
+# requests of the other workloads on the same objects. A snap op waits for the
+# monitors and holds up the others, so there are few of them.
+# An object has several stripes with most of the profiles.
+#
+# Needs copy_from and the version of the object in the reply to an op that
+# fails, which crimson does not have (see qa/config/crimson_osd_type.yaml).
+teuthology:
+  requires:
+    - client-ops
+overrides:
+  thrashosds:
+    disable_objectstore_tool_tests: true
+tasks:
+  - rados:
+      use-pool-config: true
+      clients: [client.0]
+      ops: 400000
+      max_seconds: 600
+      max_in_flight: 64
+      objects: 1024
+      object_size: 65536
+      erasure_code_use_overwrites: true
+      op_weights:
+        read: 100
+        write: 100
+        append: 50
+        delete: 50
+        snap_create: 10
+        snap_remove: 10
+        rollback: 50
+        copy_from: 50
+        setattr: 25
+        rmattr: 25
+        write_multi: 50
+        zero: 50
+        truncate: 50
+        replace: 50
+        setattrs_omap_range: 50
+        guard_write: 50
+        guard_fail: 50
+        cmpext_write: 50
+        read_multi: 100
+  - print: "**** done rados ec vector ops task"
