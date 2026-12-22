@@ -370,6 +370,64 @@ function TEST_cache_flush_with_eio() {
     test "$COUNT" = "1" || return 1
 }
 
+# A dedup flush reads the object to cut it into chunks
+function TEST_tier_flush_with_eio() {
+    local dir=$1
+    # as in TEST_cache_flush_with_eio
+    local -x CEPH_ARGS="$CEPH_ARGS --osd_pool_default_read_lease_ratio=5"
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_pool chunks 8 8 || return 1
+    create_pool $poolname 1 1 || return 1
+    ceph osd pool set $poolname fingerprint_algorithm sha1 || return 1
+    ceph osd pool set $poolname dedup_chunk_algorithm fastcdc || return 1
+    ceph osd pool set $poolname dedup_cdc_chunk_size 4096 || return 1
+    ceph osd pool set $poolname dedup_tier chunks || return 1
+    wait_for_clean || return 1
+
+    local objname=obj-flush-$$
+    local pgid=$(get_pg $poolname $objname-1)
+    local object_osds=($(get_osds $poolname $objname-1))
+    local primary=${object_osds[0]}
+    local replica=${object_osds[1]}
+    local stopped=${object_osds[2]}
+
+    rados_put $dir $poolname $objname-1 || return 1
+    inject_eio rep data $poolname $objname-1 $dir 0 || return 1
+    timeout 60 rados --pool $poolname tier-flush $objname-1 || return 1
+    test -n "$(rados --pool chunks ls)" || return 1
+    rados_get $dir $poolname $objname-1 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+
+    # The flush shares the write lock with a write that is not committed yet.
+    # The repair has to wait for that.
+    rados_put $dir $poolname $objname-2 || return 1
+    inject_eio rep data $poolname $objname-2 $dir 0 || return 1
+    # a repair would be done before the stopped OSD commits the write
+    set_config osd $primary osd_debug_feed_pullee $replica || return 1
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$stopped.pid) || return 1
+    timeout 120 rados --pool $poolname setxattr $objname-2 key value &
+    local write_pid=$!
+    wait_for_op_event $primary $objname-2 "waiting for subops" || return 1
+    timeout 60 rados --pool $poolname tier-flush $objname-2 &
+    local flush_pid=$!
+    wait_for_op_event $primary $objname-2 "waiting for rw locks" || return 1
+    kill -CONT $(cat $dir/osd.$stopped.pid) || return 1
+    wait $write_pid || return 1
+    wait $flush_pid || return 1
+    ceph osd unset nodown || return 1
+    grep -q "rep_repair_primary_object .*$objname-2.* is in use" $dir/osd.$primary.log || return 1
+    rados_get $dir $poolname $objname-2 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "2" || return 1
+}
+
 function TEST_rados_repair_warning() {
     local dir=$1
     local OBJS=$(expr $warnings + 1)

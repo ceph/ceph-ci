@@ -8237,6 +8237,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = start_flush(ctx->op, ctx->obc, true, NULL, std::nullopt, true);
 	  if (result == -EINPROGRESS)
 	    result = -EAGAIN;
+	  else if (result == -EIO && !pool.info.is_erasure() &&
+		   (is_clean() || !is_primary()))
+	    // do_cdc() could not read the object.  Do not wait here for a PG
+	    // that is not clean: it is not clean either when the op runs again
+	    // after a repair, and if that did not help, the next one will not.
+	    result = rep_repair_primary_object(soid, ctx);
 	} else {
 	  result = 0;
 	}
@@ -11878,7 +11884,8 @@ int PrimaryLogPG::do_cdc(const object_info_t& oi,
   if (bl.length() != oi.size) {
     dout(0) << __func__ << " bl.length: " << bl.length() << " != oi.size: "
 	    << oi.size << " during chunking " << dendl;
-    return -EIO;
+    // not EIO: a repair may not help, and the op would then run without end
+    return -EINVAL;
   }
 
   dout(10) << __func__ << " oid: " << oi.soid << " len: " << bl.length() 
