@@ -511,6 +511,32 @@ TEST_P(OmapTest, OmapClear) {
   ASSERT_TRUE(returned_keys.empty());
 }
 
+// A clear removes the header too, but not one that the same op sets after it.
+// An EC pool applies both later, when the log entry is rolled forward.
+TEST_P(OmapTest, OmapClearThenSetHeader) {
+  SKIP_IF_CRIMSON();
+  const std::string oid = "test_omap_clear_then_set_header";
+  bufferlist old_header_bl, new_header_bl;
+  encode(std::string("old_header"), old_header_bl);
+  encode(std::string("new_header"), new_header_bl);
+  create_test_object_with_omap(oid, get_test_omap_data(), old_header_bl);
+
+  const std::map<std::string, bufferlist> new_omap{
+    {"new_key", get_test_omap_data().begin()->second}};
+  ObjectWriteOperation write_op;
+  write_op.omap_clear();
+  write_op.omap_set_header(new_header_bl);
+  write_op.omap_set(new_omap);
+  ASSERT_EQ(0, ioctx.operate(oid, &write_op));
+  verify_omap_state(oid, "new_header", new_omap);
+
+  // More writes, so that the entry of the one above is rolled forward
+  for (int i = 0; i < 5; ++i) {
+    trigger_clone(oid);
+  }
+  verify_omap_state(oid, "new_header", new_omap);
+}
+
 TEST_P(OmapTest, OmapPreservedAfterTruncateToZero) {
   SKIP_IF_CRIMSON();
   const std::string oid = "test_omap_truncate_to_zero";
