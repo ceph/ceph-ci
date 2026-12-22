@@ -3,6 +3,7 @@ import re
 import subprocess
 import os
 import json
+import tempfile
 import time
 import random
 import string
@@ -135,6 +136,47 @@ def find_temp_log_objects(bucket_id, pool='default.rgw.buckets.data'):
             log.debug(f"Found temp object: {line}")
 
     return temp_objects, True
+
+
+DATA_POOL = 'default.rgw.buckets.data'
+LOGGING_POOL = ['--pool', 'default.rgw.log', '--namespace', 'logging']
+
+
+def is_ec_data_pool():
+    _, ret = ceph(['osd', 'pool', 'get', DATA_POOL, 'erasure_code_profile'])
+    return ret == 0
+
+
+def get_pending_log_object(log_bucket, prefix):
+    """Returns the name of the log that records are now added to, and that of the
+    rados object they are in until it is committed."""
+    bucket_id = get_bucket_id(log_bucket)
+    name, ret = rados(['--pool', DATA_POOL, 'get', f'logging..bucket.{bucket_id}/{prefix}', '-'])
+    assert ret == 0 and name, f"no name of a pending log object for {log_bucket}"
+    return name, f'{bucket_id}__shadow_{name}0'
+
+
+def get_roll_time(source_bucket):
+    """Returns the number of seconds after which a new log is started."""
+    output, ret = admin(['bucket', 'logging', 'info', '--bucket', source_bucket])
+    assert ret == 0, f"bucket logging info failed with return code {ret}"
+    return int(parse_logging_config(output)['objectRollTime'])
+
+
+def wait_for_commit(s3_client, log_bucket, commit_list, key, timeout=60):
+    """Wait until a log is in its bucket, and not in the list of logs to commit.
+    Returns its content."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1)
+        keys, ret = rados(LOGGING_POOL + ['listomapkeys', commit_list])
+        if ret != 0 or key in keys:
+            continue
+        try:
+            return s3_client.get_object(Bucket=log_bucket, Key=key)['Body'].read()
+        except ClientError as e:
+            assert e.response['Error']['Code'] == 'NoSuchKey', f"cannot read log '{key}': {e}"
+    assert False, f"log '{key}' was not committed in {timeout} seconds"
 
 
 def parse_logging_sources(output):
@@ -452,6 +494,16 @@ def delayed_delete_record():
     ceph(['config', 'rm', 'client', 'rgw_inject_delay_pattern'])
 
 
+@pytest.fixture
+def short_roll_time():
+    """For logging that is set up after this, start a new log every few seconds.
+    A value in ceph.conf has priority: use get_roll_time() for the one in effect."""
+    ceph(['config', 'set', 'client', 'rgw_bucket_logging_obj_roll_time', '3'])
+    time.sleep(1)
+    yield
+    ceph(['config', 'rm', 'client', 'rgw_bucket_logging_obj_roll_time'])
+
+
 #####################
 # bucket logging tests
 #####################
@@ -561,6 +613,116 @@ def test_bucket_logging_flush(s3_client, logging_type):
         log_object_keys = [obj['Key'] for obj in response['Contents']]
         assert flushed_obj_name in log_object_keys, f"Flushed object '{flushed_obj_name}' not in log bucket: {log_object_keys}"
         verify_log_object_content(s3_client, log_bucket, flushed_obj_name, source_bucket)
+
+    finally:
+        cleanup_bucket(s3_client, source_bucket)
+        cleanup_bucket(s3_client, log_bucket)
+
+
+@pytest.mark.basic_test
+def test_repeated_commit(s3_client, logging_type, short_roll_time):
+    """Test that a log survives a second commit. This happens when radosgw stops
+    before it removes the log from the list, or another radosgw takes over."""
+    source_bucket = gen_bucket_name("source")
+    log_bucket = gen_bucket_name("log")
+    prefix = f'{source_bucket}/'
+
+    try:
+        assert create_bucket_with_logging(s3_client, source_bucket, log_bucket, logging_type)
+        roll_time = get_roll_time(source_bucket)
+        if roll_time > 30:
+            pytest.skip(f'a new log is only started after {roll_time} seconds')
+        log_bucket_id = get_bucket_id(log_bucket)
+        commit_list = f'/{log_bucket}/{log_bucket_id}/{prefix}'
+
+        upload_test_objects(s3_client, source_bucket)
+        key, temp_obj_name = get_pending_log_object(log_bucket, prefix)
+        time.sleep(roll_time + 2)
+        # this record goes to a new log, and the first one is to be committed
+        upload_test_objects(s3_client, source_bucket, 1)
+        content = wait_for_commit(s3_client, log_bucket, commit_list, key)
+        assert source_bucket in content.decode('utf-8')
+
+        if is_ec_data_pool():
+            # as if radosgw stopped before it removed the source of the copy
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(content[:-1])
+                f.flush()
+                _, ret = rados(LOGGING_POOL + ['put', temp_obj_name, f.name])
+                assert ret == 0
+        _, ret = rados(LOGGING_POOL + ['setomapval', commit_list, key, temp_obj_name])
+        assert ret == 0
+        assert wait_for_commit(s3_client, log_bucket, commit_list, key) == content
+        _, ret = admin(['gc', 'process', '--include-all'])
+        assert ret == 0
+        response = s3_client.get_object(Bucket=log_bucket, Key=key)
+        assert response['Body'].read() == content
+        temp_objects, ok = find_temp_log_objects(log_bucket_id)
+        assert ok
+        assert len([o for o in temp_objects if key in o]) == 1, "the second commit left a copy"
+
+    finally:
+        cleanup_bucket(s3_client, source_bucket)
+        cleanup_bucket(s3_client, log_bucket)
+
+
+@pytest.mark.basic_test
+def test_commit_after_interrupted_copy(s3_client, logging_type):
+    """Test that a log is committed if an earlier try stopped while it copied the
+    records from the log pool to an EC data pool."""
+    if not is_ec_data_pool():
+        pytest.skip('records are only copied to an EC data pool')
+    source_bucket = gen_bucket_name("source")
+    log_bucket = gen_bucket_name("log")
+
+    try:
+        assert create_bucket_with_logging(s3_client, source_bucket, log_bucket, logging_type)
+        upload_test_objects(s3_client, source_bucket)
+        key, temp_obj_name = get_pending_log_object(log_bucket, f'{source_bucket}/')
+        # an older radosgw makes the copy under this name
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b'part of the records')
+            f.flush()
+            _, ret = rados(['--pool', DATA_POOL, 'put', temp_obj_name, f.name])
+            assert ret == 0
+
+        output, ret = admin(['bucket', 'logging', 'flush', '--bucket', source_bucket])
+        assert ret == 0, f"bucket logging flush failed with return code {ret}"
+        assert parse_flush_output(output) == key
+        verify_log_object_content(s3_client, log_bucket, key, source_bucket)
+        _, ret = rados(LOGGING_POOL + ['stat', temp_obj_name])
+        assert ret != 0, "the temporary object should be gone after the commit"
+        rados(['--pool', DATA_POOL, 'rm', temp_obj_name])
+
+    finally:
+        cleanup_bucket(s3_client, source_bucket)
+        cleanup_bucket(s3_client, log_bucket)
+
+
+@pytest.mark.basic_test
+def test_large_log_commit(s3_client, logging_type):
+    """Test that a log larger than osd_max_write_size (90 MiB) is committed."""
+    if not is_ec_data_pool():
+        pytest.skip('records are only copied to an EC data pool')
+    source_bucket = gen_bucket_name("source")
+    log_bucket = gen_bucket_name("log")
+
+    try:
+        assert create_bucket_with_logging(s3_client, source_bucket, log_bucket, logging_type)
+        upload_test_objects(s3_client, source_bucket)
+        _, temp_obj_name = get_pending_log_object(log_bucket, f'{source_bucket}/')
+        line = b'x' * 1023 + b'\n'
+        records = line * (100 << 10)
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(records)
+            f.flush()
+            _, ret = rados(LOGGING_POOL + ['append', temp_obj_name, f.name])
+            assert ret == 0
+
+        output, ret = admin(['bucket', 'logging', 'flush', '--bucket', source_bucket])
+        assert ret == 0, f"bucket logging flush failed with return code {ret}"
+        response = s3_client.get_object(Bucket=log_bucket, Key=parse_flush_output(output))
+        assert response['Body'].read().endswith(records)
 
     finally:
         cleanup_bucket(s3_client, source_bucket)
