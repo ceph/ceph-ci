@@ -18048,14 +18048,17 @@ void PrimaryLogPG::hit_set_remove_all()
       return;
   }
 
-  if (!info.hit_set.history.empty()) {
-    auto p = info.hit_set.history.rbegin();
-    ceph_assert(p != info.hit_set.history.rend());
+  // The newest one that is still there
+  ObjectContextRef obc;
+  for (auto p = info.hit_set.history.rbegin();
+       p != info.hit_set.history.rend() && !(obc && obc->obs.exists);
+       ++p) {
     hobject_t oid = get_hit_set_archive_object(p->begin, p->end, p->using_gmt);
     ceph_assert(!is_degraded_or_backfilling_object(oid));
-    ObjectContextRef obc = get_object_context(oid, false);
-    ceph_assert(obc);
+    obc = get_object_context(oid, false);
+  }
 
+  if (obc && obc->obs.exists) {
     OpContextUPtr ctx = simple_opc_create(obc);
     ctx->at_version = get_next_version();
     ctx->updated_hset_history = info.hit_set;
@@ -18291,6 +18294,14 @@ void PrimaryLogPG::hit_set_trim(OpContextUPtr &ctx, unsigned max)
 
     ceph_assert(!is_degraded_or_backfilling_object(oid));
 
+    ObjectContextRef obc = get_object_context(oid, false);
+    if (!obc || !obc->obs.exists) {
+      // It may be gone already
+      dout(5) << __func__ << " " << oid << " is not there" << dendl;
+      updated_hit_set_hist.history.pop_front();
+      continue;
+    }
+
     dout(20) << __func__ << " removing " << oid << dendl;
     ++ctx->at_version.version;
     ctx->log.push_back(
@@ -18306,8 +18317,6 @@ void PrimaryLogPG::hit_set_trim(OpContextUPtr &ctx, unsigned max)
     ctx->op_t->remove(oid);
     updated_hit_set_hist.history.pop_front();
 
-    ObjectContextRef obc = get_object_context(oid, false);
-    ceph_assert(obc);
     --ctx->delta_stats.num_objects;
     --ctx->delta_stats.num_objects_hit_set_archive;
     ctx->delta_stats.num_bytes -= obc->obs.oi.size;
