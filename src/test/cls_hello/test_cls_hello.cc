@@ -21,6 +21,7 @@
 #include "cls/hello/cls_hello_ops.h"
 #include "include/rados/librados.hpp"
 #include "include/encoding.h"
+#include "test/librados/crimson_utils.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
 #include "gtest/gtest.h"
@@ -242,6 +243,111 @@ TEST_P(TestClsHello, BadMethods) {
   write_operation.exec(method::bad_reader, in, &out, &rval);
   ASSERT_EQ(-EIO, ioctx.operate("myobject", &write_operation));
   ASSERT_EQ(-EIO, ioctx.exec("myobject", method::bad_writer, in, out));
+}
+
+TEST_P(TestClsHello, BadMethodsFailOK) {
+  SKIP_IF_CRIMSON();
+
+  bufferlist in, out, data;
+  data.append("data");
+  ASSERT_EQ(0, ioctx.write_full("myobject", data));
+
+  // Nothing was written: FAILOK applies, and the next op is done
+  {
+    bufferlist attr;
+    attr.append("value");
+    int rval = 0;
+    ObjectWriteOperation op;
+    op.exec(method::bad_reader, in, &out, &rval);
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    op.setxattr("attr", attr);
+    ASSERT_EQ(0, ioctx.operate("myobject", &op));
+    ASSERT_EQ(5, ioctx.getxattr("myobject", "attr", out));
+  }
+
+  // A write that the flags of the method do not allow is an error even with
+  // FAILOK, and the object does not change
+  {
+    in.append("other data");
+    int rval = 0;
+    ObjectReadOperation op;
+    op.exec(method::bad_writer, in, &out, &rval);
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    bufferlist reply;
+    ASSERT_EQ(-EIO, ioctx.operate("myobject", &op, &reply));
+    bufferlist got;
+    ASSERT_EQ(int(data.length()), ioctx.read("myobject", got, 100, 0));
+    ASSERT_TRUE(got.contents_equal(data));
+  }
+
+  // The same behind another write, which is not done either
+  {
+    bufferlist attr;
+    attr.append("value");
+    int rval = 0;
+    ObjectWriteOperation op;
+    op.setxattr("other", attr);
+    op.exec(method::bad_writer, in, &out, &rval);
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    ASSERT_EQ(-EIO, ioctx.operate("myobject", &op));
+    bufferlist got;
+    ASSERT_EQ(-ENODATA, ioctx.getxattr("myobject", "other", got));
+    ASSERT_EQ(int(data.length()), ioctx.read("myobject", got, 100, 0));
+    ASSERT_TRUE(got.contents_equal(data));
+  }
+}
+
+// The op of a method that throws fails with EIO, what the method has changed is
+// dropped, and the OSD goes on. The error in the cluster log is expected (see
+// log-ignorelist in rados_cls_all.yaml).
+TEST_P(TestClsHello, BadMethodThrows) {
+  SKIP_IF_CRIMSON();
+
+  bufferlist data, attr;
+  data.append("data");
+  attr.append("value");
+  ASSERT_EQ(0, ioctx.write_full("myobject", data));
+
+  for (const bool changed : {false, true}) {
+    for (const bool failok : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "changed " << changed
+                   << " failok " << failok);
+      bufferlist in, out;
+      if (changed) {
+        in = attr;
+      }
+      int rval = 0;
+      ObjectWriteOperation op;
+      op.exec(method::bad_decoder, in, &out, &rval);
+      if (failok) {
+        op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+      }
+      op.setxattr("next_op", attr);
+
+      // FAILOK applies only if there is nothing to drop
+      const bool ok = failok && !changed;
+      bufferlist value, got;
+      ASSERT_EQ(ok ? 0 : -EIO, ioctx.operate("myobject", &op));
+      ASSERT_EQ(ok ? int(attr.length()) : -ENODATA,
+                ioctx.getxattr("myobject", "next_op", value));
+      if (ok) {
+        ASSERT_EQ(0, ioctx.rmxattr("myobject", "next_op"));
+      }
+      ASSERT_EQ(-ENODATA, ioctx.getxattr("myobject", "bad_decoder", got));
+      ASSERT_EQ(int(data.length()), ioctx.read("myobject", got, 100, 0));
+      ASSERT_TRUE(got.contents_equal(data));
+    }
+  }
+
+  // the same method, with an object that it can decode
+  data.clear();
+  encode("data", data);
+  ASSERT_EQ(0, ioctx.write_full("myobject", data));
+  ObjectWriteOperation op;
+  op.exec(method::bad_decoder, attr);
+  ASSERT_EQ(0, ioctx.operate("myobject", &op));
+  bufferlist value;
+  ASSERT_EQ(int(attr.length()), ioctx.getxattr("myobject", "bad_decoder", value));
 }
 
 TEST_P(TestClsHello, Filter) {

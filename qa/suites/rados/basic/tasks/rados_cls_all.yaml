@@ -7,6 +7,7 @@ overrides:
     - POOL_APP_NOT_ENABLED
     - application not enabled
     - or freeform for custom applications
+    - class method hello.bad_decoder on .* threw an exception
     conf:
       osd:
         osd_class_load_list: "*"

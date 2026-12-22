@@ -6633,6 +6633,10 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       }
     }
 
+    // The op failed, and what it added to the transaction must not be
+    // committed: FAILOK does not apply.
+    bool must_fail = false;
+
     // TODO: check endianness (ceph_le32 vs uint32_t, etc.)
     // The fields in ceph_osd_op are little-endian (according to the definition in rados.h),
     // but the code in this function seems to treat them as native-endian.  What should the
@@ -6824,16 +6828,35 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	dout(10) << "call method " << cname << "." << mname << dendl;
 	int prev_rd = ctx->num_read;
 	int prev_wr = ctx->num_write;
-	result = method->exec((cls_method_context_t)&ctx, indata, outdata);
+	try {
+	  result = method->exec((cls_method_context_t)&ctx, indata, outdata);
+	} catch (const std::exception& e) {
+	  // The method did not expect its input or the data of the object. That
+	  // is a bug of the class: fail the op, not the OSD, and tell the
+	  // cluster log, because nothing else shows it. An error there is also
+	  // written to the log of the OSD.
+	  //
+	  // This must not become catch (...): an op with a class method on a
+	  // pool with EC optimizations runs in a coroutine, and boost unwinds
+	  // it with an exception that is no std::exception.
+	  osd->clog->error() << info.pgid << " class method " << cname << "."
+			     << mname << " on " << soid << " (" << ctx->reqid
+			     << ") threw an exception: " << e.what();
+	  result = -EIO;
+	  must_fail = ctx->num_write > prev_wr;
+	  break;
+	}
 
 	if (ctx->num_read > prev_rd && !(flags & CLS_METHOD_RD)) {
 	  derr << "method " << cname << "." << mname << " tried to read object but is not marked RD" << dendl;
 	  result = -EIO;
+	  must_fail = ctx->num_write > prev_wr;
 	  break;
 	}
 	if (ctx->num_write > prev_wr && !(flags & CLS_METHOD_WR)) {
 	  derr << "method " << cname << "." << mname << " tried to update object but is not marked WR" << dendl;
 	  result = -EIO;
+	  must_fail = true;
 	  break;
 	}
 
@@ -8847,7 +8870,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
   fail:
     osd_op.rval = result;
     tracepoint(osd, do_osd_op_post, soid.oid.name.c_str(), soid.snap.val, op.op, ceph_osd_op_name(op.op), op.flags, result);
-    if (result < 0 && (op.flags & CEPH_OSD_OP_FLAG_FAILOK) &&
+    if (result < 0 && !must_fail && (op.flags & CEPH_OSD_OP_FLAG_FAILOK) &&
         result != -EAGAIN && result != -EINPROGRESS)
       result = 0;
 

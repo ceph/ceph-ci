@@ -28,5 +28,6 @@ constexpr auto replay = ClsMethod<RdTag, ClassId>("replay");
 constexpr auto turn_it_to_11 = ClsMethod<RdWrPromoteTag, ClassId>("turn_it_to_11");
 constexpr auto bad_reader = ClsMethod<WrTag, ClassId>("bad_reader");
 constexpr auto bad_writer = ClsMethod<RdTag, ClassId>("bad_writer");
+constexpr auto bad_decoder = ClsMethod<RdWrTag, ClassId>("bad_decoder");
 }
 }
