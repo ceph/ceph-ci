@@ -189,19 +189,15 @@ public:
 
   void expect_object_discard(MockImageCtx &mock_image_ctx,
                              io::MockObjectDispatch& mock_io_object_dispatch,
-                             uint64_t offset, uint64_t length,
-                             bool update_object_map, int r) {
+                             uint64_t offset, uint64_t length, int flags,
+                             int r) {
     EXPECT_CALL(*mock_image_ctx.io_object_dispatcher, send(_))
-      .WillOnce(Invoke([&mock_image_ctx, offset, length, update_object_map, r]
+      .WillOnce(Invoke([&mock_image_ctx, offset, length, flags, r]
                        (io::ObjectDispatchSpec* spec) {
                   auto discard = std::visit(io::DiscardVisitor(), spec->request);
                   ASSERT_TRUE(discard != nullptr);
                   ASSERT_EQ(offset, discard->object_off);
                   ASSERT_EQ(length, discard->object_len);
-                  int flags = 0;
-                  if (!update_object_map) {
-                    flags = io::OBJECT_DISCARD_FLAG_DISABLE_OBJECT_MAP_UPDATE;
-                  }
                   ASSERT_EQ(flags, discard->discard_flags);
 
                   spec->dispatch_result = io::DISPATCH_RESULT_COMPLETE;
@@ -295,7 +291,9 @@ TEST_F(TestMockOperationTrimRequest, SuccessCopyUp) {
   expect_reduce_parent_overlap(mock_image_ctx, ictx->get_object_size());
   expect_get_object_name(mock_image_ctx, 0, "object0");
   expect_object_discard(mock_image_ctx, mock_io_object_dispatch, 0,
-                        ictx->get_object_size(), false, 0);
+                        ictx->get_object_size(),
+                        io::OBJECT_DISCARD_FLAG_DISABLE_OBJECT_MAP_UPDATE |
+                          io::OBJECT_DISCARD_FLAG_TRIM, 0);
 
   // remove
   expect_object_may_exist(mock_image_ctx, 1, true);
@@ -337,12 +335,51 @@ TEST_F(TestMockOperationTrimRequest, SuccessBoundary) {
   // boundary
   io::MockObjectDispatch mock_io_object_dispatch;
   expect_object_discard(mock_image_ctx, mock_io_object_dispatch, 1,
-                        ictx->get_object_size() - 1, true, 0);
+                        ictx->get_object_size() - 1, 0, 0);
 
   C_SaferCond cond_ctx;
   librbd::NoOpProgressContext progress_ctx;
   MockTrimRequest *req = new MockTrimRequest(
     mock_image_ctx, &cond_ctx, ictx->get_object_size(), 1, progress_ctx);
+  {
+    std::shared_lock owner_locker{mock_image_ctx.owner_lock};
+    req->send();
+  }
+  ASSERT_EQ(0, cond_ctx.wait());
+}
+
+TEST_F(TestMockOperationTrimRequest, SuccessBoundaryStriped) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  uint64_t object_size = ictx->get_object_size();
+  ictx->layout.stripe_unit = object_size / 2;
+  ictx->layout.stripe_count = 2;
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  MockExclusiveLock mock_exclusive_lock;
+  MockJournal mock_journal;
+  MockObjectMap mock_object_map;
+  initialize_features(ictx, mock_image_ctx, mock_exclusive_lock, mock_journal,
+                      mock_object_map);
+  expect_op_work_queue(mock_image_ctx);
+  expect_is_lock_owner(mock_image_ctx);
+
+  InSequence seq;
+  EXPECT_CALL(mock_image_ctx, get_stripe_period()).WillOnce(Return(2 * object_size));
+  EXPECT_CALL(mock_image_ctx, get_stripe_count()).WillOnce(Return(2));
+
+  // boundary: one object is cut off, the other one has to go
+  io::MockObjectDispatch mock_io_object_dispatch;
+  expect_object_discard(mock_image_ctx, mock_io_object_dispatch, 1,
+                        object_size - 1, 0, 0);
+  expect_object_discard(mock_image_ctx, mock_io_object_dispatch, 0,
+                        object_size, io::OBJECT_DISCARD_FLAG_TRIM, 0);
+
+  C_SaferCond cond_ctx;
+  librbd::NoOpProgressContext progress_ctx;
+  MockTrimRequest *req = new MockTrimRequest(
+    mock_image_ctx, &cond_ctx, 2 * object_size, 1, progress_ctx);
   {
     std::shared_lock owner_locker{mock_image_ctx.owner_lock};
     req->send();
@@ -443,7 +480,9 @@ TEST_F(TestMockOperationTrimRequest, CopyUpError) {
   expect_reduce_parent_overlap(mock_image_ctx, ictx->get_object_size());
   expect_get_object_name(mock_image_ctx, 0, "object0");
   expect_object_discard(mock_image_ctx, mock_io_object_dispatch, 0,
-                        ictx->get_object_size(), false, -EINVAL);
+                        ictx->get_object_size(),
+                        io::OBJECT_DISCARD_FLAG_DISABLE_OBJECT_MAP_UPDATE |
+                          io::OBJECT_DISCARD_FLAG_TRIM, -EINVAL);
 
   C_SaferCond cond_ctx;
   librbd::NoOpProgressContext progress_ctx;
@@ -476,7 +515,7 @@ TEST_F(TestMockOperationTrimRequest, BoundaryError) {
   // boundary
   io::MockObjectDispatch mock_io_object_dispatch;
   expect_object_discard(mock_image_ctx, mock_io_object_dispatch, 1,
-                        ictx->get_object_size() - 1, true, -EINVAL);
+                        ictx->get_object_size() - 1, 0, -EINVAL);
 
   C_SaferCond cond_ctx;
   librbd::NoOpProgressContext progress_ctx;

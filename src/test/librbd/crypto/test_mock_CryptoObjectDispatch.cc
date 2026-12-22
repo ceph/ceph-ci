@@ -281,6 +281,16 @@ TEST_F(TestMockCryptoCryptoObjectDispatch, Discard) {
   ASSERT_EQ(0, dispatched_cond.wait());
 }
 
+TEST_F(TestMockCryptoCryptoObjectDispatch, DiscardTrim) {
+  // the object has to be removed, not filled with encrypted zeros
+  ASSERT_FALSE(mock_crypto_object_dispatch->discard(
+          11, 0, mock_image_ctx->layout.object_size,
+          mock_image_ctx->get_data_io_context(),
+          io::OBJECT_DISCARD_FLAG_TRIM, {}, &object_dispatch_flags, nullptr,
+          &dispatch_result, &on_finish, on_dispatched));
+  ASSERT_EQ(on_finish, &finished_cond);
+}
+
 TEST_F(TestMockCryptoCryptoObjectDispatch, AlignedReadFail) {
   io::ReadExtents extents = {{0, 4096}};
   expect_object_read(&extents);

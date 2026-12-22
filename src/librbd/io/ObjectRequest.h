@@ -193,6 +193,12 @@ protected:
     return false;
   }
 
+  // result of a write that was left out of the copyup because it is
+  // guarded and its guard can't hold after the copyup, otherwise 0
+  virtual int get_post_copyup_guard_result() const {
+    return 0;
+  }
+
   virtual void add_write_hint(neorados::WriteOp *wr);
   virtual void add_write_ops(neorados::WriteOp *wr) = 0;
 
@@ -241,6 +247,7 @@ private:
   bool m_object_may_exist = false;
   bool m_copyup_in_progress = false;
   bool m_guarding_migration_write = false;
+  boost::system::error_code m_migration_guard_ec;
 
   void compute_parent_info();
 
@@ -280,9 +287,32 @@ public:
     return "write";
   }
 
+  void add_copyup_ops(neorados::WriteOp *wr) override {
+    // merging a guarded write into the copyup would drop the guard
+    if (get_post_copyup_guard_result() == 0) {
+      this->add_write_ops(wr);
+    }
+  }
+
 protected:
   void add_write_ops(neorados::WriteOp *wr) override;
   void add_write_hint(neorados::WriteOp *wr) override;
+
+  int get_post_copyup_guard_result() const override {
+    if ((m_write_flags & OBJECT_WRITE_FLAG_CREATE_EXCLUSIVE) != 0) {
+      return -EEXIST;
+    } else if (m_assert_version.has_value()) {
+      return -ERANGE;
+    }
+    return 0;
+  }
+
+  Extents get_copyup_overwrite_extents() const override {
+    if (get_post_copyup_guard_result() != 0) {
+      return {};
+    }
+    return AbstractObjectWriteRequest<ImageCtxT>::get_copyup_overwrite_extents();
+  }
 
 private:
   ceph::bufferlist m_write_data;
@@ -413,6 +443,10 @@ public:
                                            completion),
     m_cmp_bl(std::move(cmp_bl)), m_write_bl(std::move(write_bl)),
     m_mismatch_offset(mismatch_offset), m_op_flags(op_flags) {
+    // the base class constructor can't see that this class overrides
+    // is_post_copyup_write_required(): the compare needs the parent data
+    // even if the whole object is about to be replaced
+    this->m_copyup_enabled = this->has_parent();
   }
 
   const char *get_op_type() const override {
@@ -424,7 +458,7 @@ public:
   }
 
 protected:
-  virtual bool is_post_copyup_write_required() const {
+  bool is_post_copyup_write_required() const override {
     return true;
   }
 

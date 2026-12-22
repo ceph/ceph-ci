@@ -448,15 +448,34 @@ void CopyupRequest<I>::copyup() {
     cls_client::copyup(op, thick_bl);
   }
   ObjectRequest<I>::add_write_hint(*m_image_ctx, op);
+  if (m_deep_copied) {
+    // if the object was migrated before the last snapshot was created, neither
+    // the deep-copy nor the copyup touches it: make sure that it gets the
+    // current snap context, or a write that is repeated after the copyup
+    // fails the guard for the migration again
+    op->create(false);
+  }
 
+  bool write_ops_merged = false;
+  bool write_op_required = false;
   if (!copy_on_read) {
+    if (deep_copyup) {
+      // if the copyup fails, the write-ops must not create the object: it
+      // would hide the parent data
+      write_op.assert_exists();
+    }
+
     // merge all pending write ops into this single RADOS op
+    auto op_count = write_op.size();
     for (auto req : m_pending_requests) {
       ldout(cct, 20) << "add_copyup_ops " << req << dendl;
       req->add_copyup_ops(&write_op);
     }
+    write_ops_merged = (write_op.size() > op_count);
 
-    if (write_op.size() > 0) {
+    // unless it has its own request, the copyup-op is in there, too
+    write_op_required = (!deep_copyup || write_ops_merged);
+    if (write_op_required) {
       ++m_pending_copyups;
     }
   }
@@ -481,12 +500,12 @@ void CopyupRequest<I>::copyup() {
         (this->m_trace.valid() ? this->m_trace.get_info() : nullptr));
   }
 
-  if (write_op.size() > 0) {
+  if (write_op_required) {
     // compare-and-write doesn't add any write ops (copyup+cmpext+write
     // can't be executed in the same RADOS op because, unless the object
     // was already present in the clone, cmpext wouldn't see it)
-    ldout(cct, 20) << (!deep_copyup && write_op.size() > 2 ?
-                        "copyup + ops" : !deep_copyup ? "copyup" : "ops")
+    ldout(cct, 20) << (deep_copyup ? "ops" :
+                       write_ops_merged ? "copyup + ops" : "copyup")
                    << " with current snapshot context" << dendl;
 
     m_image_ctx->rados_api.execute(
@@ -501,16 +520,16 @@ template <typename I>
 void CopyupRequest<I>::handle_copyup(int r) {
   auto cct = m_image_ctx->cct;
   unsigned pending_copyups;
-  int copyup_ret_val = r;
+  int copyup_ret_val;
   {
     std::lock_guard locker{m_lock};
     ceph_assert(m_pending_copyups > 0);
     pending_copyups = --m_pending_copyups;
-    if (m_copyup_ret_val < 0) {
-      copyup_ret_val = m_copyup_ret_val;
-    } else if (r < 0) {
+    // don't let -ENOENT from the write-ops hide why the copyup failed
+    if (r < 0 && (m_copyup_ret_val == 0 || m_copyup_ret_val == -ENOENT)) {
       m_copyup_ret_val = r;
     }
+    copyup_ret_val = m_copyup_ret_val;
   }
 
   ldout(cct, 20) << "r=" << r << ", "

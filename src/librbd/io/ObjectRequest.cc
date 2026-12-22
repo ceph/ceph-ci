@@ -498,8 +498,10 @@ void AbstractObjectWriteRequest<I>::write_object() {
       ldout(image_ctx->cct, 20) << "guarding write: snap_seq=" << snap_seq
                                 << dendl;
 
+      m_migration_guard_ec = {};
       cls_client::assert_snapc_seq(
-        &write_op, snap_seq, cls::rbd::ASSERT_SNAPC_SEQ_LE_SNAPSET_SEQ);
+        &write_op, snap_seq, cls::rbd::ASSERT_SNAPC_SEQ_LE_SNAPSET_SEQ,
+        &m_migration_guard_ec);
     } else {
       ldout(image_ctx->cct, 20) << "guarding write" << dendl;
       write_op.assert_exists();
@@ -529,7 +531,11 @@ void AbstractObjectWriteRequest<I>::handle_write_object(int r) {
       copyup();
       return;
     }
-  } else if (r == -ERANGE && m_guarding_migration_write) {
+  } else if (r == -ERANGE && m_guarding_migration_write &&
+             (m_migration_guard_ec ||
+              get_post_copyup_guard_result() != -ERANGE)) {
+    // not migrated yet -- with an assert version, -ERANGE can also mean that
+    // the object has changed: a copyup would only disturb other writes then
     image_ctx->image_lock.lock_shared();
     m_guarding_migration_write = !image_ctx->migration_info.empty();
     image_ctx->image_lock.unlock_shared();
@@ -601,6 +607,14 @@ void AbstractObjectWriteRequest<I>::handle_copyup(int r) {
 
   if (r == -ERESTART || is_post_copyup_write_required()) {
     write_object();
+    return;
+  }
+
+  r = get_post_copyup_guard_result();
+  if (r < 0) {
+    ldout(image_ctx->cct, 10) << "guarded write skipped by copyup: "
+                              << cpp_strerror(r) << dendl;
+    this->finish(r);
     return;
   }
 
@@ -715,15 +729,18 @@ int ObjectCompareAndWriteRequest<I>::filter_write_result(int r) const {
   // Error code value for cmpext mismatch. Works for both neorados and
   // mock image, which seems to be short-circuiting on nonexistence.
   if (r == -MAX_ERRNO) {
-    I *image_ctx = this->m_ictx;
-
-    // object extent compare mismatch
-    auto [image_extents, _] = io::util::object_to_area_extents(
-        image_ctx, this->m_object_no, {{m_mismatch_object_offset, this->m_object_len}});
-    ceph_assert(image_extents.size() == 1);
-
     if (m_mismatch_offset) {
-      *m_mismatch_offset = image_extents[0].first;
+      // This is relative to the start of the compare. As there is only one
+      // object extent, it is the offset in the buffer of the caller, too.
+      *m_mismatch_offset = m_mismatch_object_offset;
+
+      // If the request was resent, an old OSD doesn't return the results of
+      // the individual ops, and there is no valid offset. It is the first
+      // byte then: the overall result would be less than -MAX_ERRNO
+      // otherwise.
+      if (m_mismatch_object_offset >= this->m_object_len) {
+        *m_mismatch_offset = 0;
+      }
     }
     r = -EILSEQ;
   }
