@@ -162,7 +162,8 @@ constexpr std::string_view usage[] = {
     "\t Replicated/EC configuration",
     "",
     "ceph_test_rados_io_sequence --listsequence",
-    "\t Display list of supported I/O sequences",
+    "\t Display list of supported I/O sequences. Sequences 20 and up only",
+    "\t run if --sequence asks for them",
     "",
     "ceph_test_rados_io_sequence --dryrun --sequence <n>",
     "\t Show I/O that will be generated for a sequence, validate",
@@ -359,7 +360,7 @@ ceph::io_sequence::tester::SelectSeqRange::select() {
     return *force_value;
   } else {
     return std::make_pair(ceph::io_exerciser::Sequence::SEQUENCE_BEGIN,
-                          ceph::io_exerciser::Sequence::SEQUENCE_END);
+                          ceph::io_exerciser::Sequence::SEQUENCE_DEFAULT_END);
   }
 }
 
