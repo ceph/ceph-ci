@@ -47,6 +47,40 @@ struct TestOSD : public OSD {
 
 struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::PrimaryLogPG;
+  using PG::OpWaitingList;
+  using PG::waiting_for_degraded_object;
+
+  // stands in for the waiters of the ObjectContexts
+  map<hobject_t, list<OpRequestRef>> waiting_for_lock;
+
+  list<OpRequestRef> &waiters(OpWaitingList l, const hobject_t &oid) {
+    switch (l) {
+    case OpWaitingList::UNREADABLE_OBJECT:
+      return waiting_for_unreadable_object[oid];
+    case OpWaitingList::DEGRADED_OBJECT:
+      return waiting_for_degraded_object[oid];
+    case OpWaitingList::SCRUB:
+      return waiting_for_scrub;
+    case OpWaitingList::CACHE_NOT_FULL:
+      return waiting_for_cache_not_full;
+    case OpWaitingList::POOL_MIGRATION_COMMIT:
+      return waiting_for_pool_migration_commit;
+    case OpWaitingList::BLOCKED_OBJECT:
+      return waiting_for_blocked_object[oid];
+    case OpWaitingList::OBJECT_LOCK:
+      return waiting_for_lock[oid];
+    default:
+      ceph_abort();
+    }
+  }
+  void release(OpWaitingList l, const hobject_t &oid) {
+    requeue_ops(waiters(l, oid), l);
+  }
+  // as on_change() does
+  void release_all_degraded() {
+    requeue_object_waiters(waiting_for_degraded_object,
+                           OpWaitingList::DEGRADED_OBJECT);
+  }
 
   void wait_for_map(const OpRequestRef &op) {
     waiting_for_map[op->get_source()].push_back(op);
@@ -124,6 +158,32 @@ protected:
     m->set_src(entity_name_t::CLIENT(client));
     return tracker->create_request<OpRequest, Message*>(m);
   }
+
+  using List = TestPG::OpWaitingList;
+  const hobject_t foo = object("foo"), bar = object("bar");
+  const hobject_t foo_clone = object("foo", 4);
+
+  static hobject_t object(const string &name, snapid_t snap = CEPH_NOSNAP) {
+    return hobject_t(object_t(name), "", snap, 0x1234, pool_id, "");
+  }
+
+  // an op that do_op() has seen
+  OpRequestRef object_op(ceph_tid_t tid, const hobject_t &oid, int code,
+                         int from = client) {
+    spg_t pgid(pg_t(0, pool_id));
+    auto *m = new MOSDOp(0, tid, oid, pgid, 1, 0, 0);
+    m->set_src(entity_name_t::CLIENT(from));
+    m->add_simple_op(code, 0, 1);
+    auto op = tracker->create_request<OpRequest, Message*>(m);
+    ceph_assert(op->maybe_init_op_info(*pg->get_osdmap()) == 0);
+    return op;
+  }
+  OpRequestRef write(ceph_tid_t tid, const hobject_t &oid, int from = client) {
+    return object_op(tid, oid, CEPH_OSD_OP_WRITE, from);
+  }
+  OpRequestRef read(ceph_tid_t tid, const hobject_t &oid) {
+    return object_op(tid, oid, CEPH_OSD_OP_READ);
+  }
 };
 
 // Writes 1 and 2 wait for the recovery of their object. Newer ops wait for a
@@ -192,4 +252,105 @@ TEST_F(RequeueOrderTest, ActiveAndReadableWaiters)
   pg->became_active({op(3), op(4)});
   pg->became_readable();
   EXPECT_EQ(Tids({1, 2, 3, 4}), osd->drain());
+}
+
+// The lists of an object, in the order in which do_op() checks them. Write 1
+// waits in a later one than writes 2 and 3 and is released first, as happens
+// when the earlier list starts to block again: a scrub, backfill or migration
+// gets to the object, or a read error makes it unreadable.
+TEST_F(RequeueOrderTest, ObjectWaiters)
+{
+  const vector<pair<List, string>> lists = {
+    {List::UNREADABLE_OBJECT, "waiting for missing object"},
+    {List::DEGRADED_OBJECT, "waiting for degraded object"},
+    {List::SCRUB, "waiting for scrub"},
+    {List::CACHE_NOT_FULL, "waiting for cache not full"},
+    {List::POOL_MIGRATION_COMMIT,
+     "waiting for pool migration delete to commit"},
+    {List::BLOCKED_OBJECT, "waiting for blocked object"},
+    {List::OBJECT_LOCK, "waiting for rw locks"}
+  };
+  for (size_t late = 1; late < lists.size(); ++late) {
+    for (size_t early = 0; early < late; ++early) {
+      auto oldest = write(1, foo);
+      pg->waiters(lists[late].first, foo).push_back(oldest);
+      pg->waiters(lists[early].first, foo).push_back(write(2, foo));
+      pg->waiters(lists[early].first, foo).push_back(write(3, foo));
+
+      pg->release(lists[late].first, foo);
+      // what dump_ops_in_flight shows
+      EXPECT_EQ(lists[early].second, oldest->state_string());
+      pg->release(lists[early].first, foo);
+      EXPECT_EQ(Tids({1, 2, 3}), osd->drain())
+        << "older op " << lists[late].second
+        << ", newer ops " << lists[early].second;
+    }
+  }
+}
+
+// Newer ops wait in an object's list, for a coroutine op and for a map
+TEST_F(RequeueOrderTest, ObjectCoroAndMapWaiters)
+{
+  pg->waiters(List::OBJECT_LOCK, foo).push_back(write(1, foo));
+  pg->waiters(List::SCRUB, foo).push_back(write(2, foo));
+  pg->wait_for_coro_op(write(3, foo));
+  pg->wait_for_map(write(4, foo));
+
+  pg->release(List::OBJECT_LOCK, foo);
+  pg->release(List::SCRUB, foo);
+  pg->map_arrived();
+  pg->on_coroutine_complete();
+  EXPECT_EQ(Tids({1, 2, 3, 4}), osd->drain());
+}
+
+// Write 1 rolls foo back and waits for the clone to be backfilled. Then the
+// backfill gets to the head, for which write 2 waits.
+TEST_F(RequeueOrderTest, CloneAndHeadWaiters)
+{
+  pg->waiters(List::DEGRADED_OBJECT, foo_clone).push_back(write(1, foo));
+  pg->waiters(List::DEGRADED_OBJECT, foo).push_back(write(2, foo));
+
+  pg->release(List::DEGRADED_OBJECT, foo_clone);
+  pg->release(List::DEGRADED_OBJECT, foo);
+  EXPECT_EQ(Tids({1, 2}), osd->drain());
+}
+
+TEST_F(RequeueOrderTest, CloneAndHeadWaitersNewInterval)
+{
+  pg->waiters(List::DEGRADED_OBJECT, foo_clone).push_back(write(1, foo));
+  pg->waiters(List::DEGRADED_OBJECT, foo).push_back(write(2, foo));
+
+  pg->release_all_degraded();
+  EXPECT_EQ(Tids({1, 2}), osd->drain());
+}
+
+// Write 1 had the lock when it hit a read error; write 2 waited for the lock
+// and is newer than the op in the earlier list.
+TEST_F(RequeueOrderTest, OlderOpWentBack)
+{
+  pg->waiters(List::OBJECT_LOCK, foo).push_back(write(2, foo));
+  pg->waiters(List::UNREADABLE_OBJECT, foo).push_back(write(1, foo));
+
+  pg->release(List::OBJECT_LOCK, foo);
+  // do_op() puts it at the back of the list
+  EXPECT_EQ(Tids({2}), osd->drain());
+  pg->release(List::UNREADABLE_OBJECT, foo);
+  EXPECT_EQ(Tids({1}), osd->drain());
+}
+
+// Only newer ops of the same client on the same object matter, and only for
+// writes
+TEST_F(RequeueOrderTest, UnrelatedWaiters)
+{
+  pg->waiters(List::OBJECT_LOCK, foo).push_back(write(1, foo));
+  pg->waiters(List::SCRUB, foo).push_back(write(2, bar));
+  pg->waiters(List::DEGRADED_OBJECT, foo).push_back(
+    write(3, foo, client + 1));
+  pg->release(List::OBJECT_LOCK, foo);
+  EXPECT_EQ(Tids({1}), osd->drain());
+
+  pg->waiters(List::OBJECT_LOCK, foo).push_back(read(4, foo));
+  pg->waiters(List::SCRUB, foo).push_back(write(5, foo));
+  pg->release(List::OBJECT_LOCK, foo);
+  EXPECT_EQ(Tids({4}), osd->drain());
 }

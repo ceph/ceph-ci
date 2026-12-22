@@ -1218,8 +1218,6 @@ protected:
   /// they commit the advance can be rolled back by peering, so do_op must not
   /// redirect ops for objects at or above the oldest entry.
   std::map<eversion_t, hobject_t> pool_migration_uncommitted_watermarks;
-  /// ops waiting for an entry in pool_migration_uncommitted_watermarks to commit
-  std::list<OpRequestRef> waiting_for_pool_migration_commit;
   /// count of snaps being migrated per head object
   std::map<hobject_t,int> pool_migration_clones_in_flight;
   /// Heads with a live C_Migrate callback. Distinct from a head whose own copy
