@@ -596,7 +596,7 @@ void PrimaryLogPG::clear_repop_obc(
     object_contexts.clear_range(
       e.soid.get_object_boundary(), e.soid.get_head());
     ceph_assert(
-      snapset_contexts.find(e.soid.get_head()) ==
+      snapset_contexts.find(e.soid.get_snapdir()) ==
       snapset_contexts.end());
   }
 }
