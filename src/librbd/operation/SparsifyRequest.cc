@@ -404,8 +404,11 @@ public:
     ldout(m_cct, 20) << "r=" << r << dendl;
 
     if (r <= -MAX_ERRNO) {
-      m_finish_op_ctx->complete(0);
-      m_finish_op_ctx = nullptr;
+      // only set if the object map was updated before the trim
+      if (m_finish_op_ctx != nullptr) {
+        m_finish_op_ctx->complete(0);
+        m_finish_op_ctx = nullptr;
+      }
       send_read();
       return;
     }
