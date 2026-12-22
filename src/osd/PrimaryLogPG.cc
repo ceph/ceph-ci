@@ -14394,6 +14394,7 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   } else {
     waiting_for_unreadable_object.clear();
   }
+  objects_blocked_on_unreadable_snap.clear();
   for (map<hobject_t,list<OpRequestRef>>::iterator p = waiting_for_degraded_object.begin();
        p != waiting_for_degraded_object.end();
        waiting_for_degraded_object.erase(p++)) {
