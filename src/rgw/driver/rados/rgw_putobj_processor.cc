@@ -843,13 +843,18 @@ int AppendObjectProcessor::complete(
     }
     return r;
   }
-  if (!obj_op.meta.canceled) {
-    // on success, clear the set of objects for deletion
-    writer.clear_written();
-  }
   if (pcanceled) {
     *pcanceled = obj_op.meta.canceled;
   }
+  if (obj_op.meta.canceled) {
+    // the head changed after prepare() read it, so this part is not in the
+    // object. a plain put that loses such a race counts as overwritten, but an
+    // append does not overwrite anything
+    ldpp_dout(dpp, 5) << "ERROR: The object was changed during the append" << dendl;
+    return -ERR_CONCURRENT_MODIFICATION;
+  }
+  // on success, clear the set of objects for deletion
+  writer.clear_written();
   *cur_accounted_size += accounted_size;
 
   return 0;
