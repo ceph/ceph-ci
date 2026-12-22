@@ -3493,7 +3493,6 @@ struct C_ProxyChunkRead : public Context {
   ObjectOperation *obj_op;
   int op_index = 0;
   uint64_t req_offset = 0;
-  ObjectContextRef obc;
   uint64_t req_total_len = 0;
   C_ProxyChunkRead(PrimaryLogPG *p, hobject_t o, epoch_t lpr,
 		   const PrimaryLogPG::ProxyReadOpRef& prd)
@@ -4371,7 +4370,6 @@ void PrimaryLogPG::do_proxy_chunked_read(OpRequestRef op, ObjectContextRef obc, 
   fin->obj_op = pobj_op;
   fin->op_index = op_index;
   fin->req_offset = req_offset;
-  fin->obc = obc;
   fin->req_total_len = req_total_len;
 
   ceph_tid_t tid = osd->objecter->read(
