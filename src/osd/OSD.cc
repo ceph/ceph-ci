@@ -4810,6 +4810,14 @@ int OSD::shutdown()
   // from racing with on_shutdown and potentially entering the pg after.
   op_shardedwq.drain();
 
+  // PGs that wait to be merged into another one are in no shard any more, so
+  // _get_pgs() does not find them
+  decltype(merge_waiters) merging;
+  {
+    std::lock_guard l(merge_lock);
+    merging.swap(merge_waiters);
+  }
+
   // Shutdown PGs
   {
     vector<PGRef> pgs;
@@ -4827,6 +4835,16 @@ int OSD::shutdown()
     for (auto pg : pgs) {
       if (wait_for_commit(pg->ch)) {
 	dout(10) << "waited for the last commits of " << pg->pg_id << dendl;
+      }
+    }
+    // the PGs that wait to be merged have been shut down already
+    for (auto& [epoch, targets] : merging) {
+      for (auto& [target, sources] : targets) {
+	for (auto& [pgid, pg] : sources) {
+	  dout(10) << pgid << " waits to be merged into " << target
+		   << " in epoch " << epoch << dendl;
+	  wait_for_commit(pg->ch);
+	}
       }
     }
   }
@@ -4902,6 +4920,15 @@ int OSD::shutdown()
   while (true) {
     vector<PGRef> pgs;
     _get_pgs(&pgs, true);
+    for (auto& [epoch, targets] : merging) {
+      for (auto& [target, sources] : targets) {
+	for (auto& [pgid, pg] : sources) {
+	  // move it, a second ref would look like a leak below
+	  pgs.push_back(std::move(pg));
+	}
+      }
+    }
+    merging.clear();
     if (pgs.empty()) {
       break;
     }
