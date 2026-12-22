@@ -8116,6 +8116,13 @@ void OSD::_dispatch(Message *m)
   case MSG_COMMAND:
     handle_command(static_cast<MCommand*>(m));
     return;
+
+  default:
+    // Log only the type and the source
+    dout(1) << __func__ << " dropping unexpected message of type "
+	    << m->get_type() << " (" << m->get_type_name() << ") from "
+	    << m->get_source_inst() << dendl;
+    m->put();
   }
 }
 
