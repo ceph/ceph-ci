@@ -381,6 +381,12 @@ int ECCommonL::ReadPipeline::get_remaining_shards(
       shards_left.insert(p.first);
     }
   }
+  if (shards_left.empty()) {
+    // The read would wait for ever if nothing is sent
+    dout(0) << __func__ << " no shards left to try for " << hoid
+	    << " read result was " << result << dendl;
+    return -EIO;
+  }
 
   vector<pair<int, int>> subchunks;
   subchunks.push_back(make_pair(0, ec_impl->get_sub_chunk_count()));
@@ -745,11 +751,15 @@ int ECCommonL::ReadPipeline::send_all_remaining_reads(
   const hobject_t &hoid,
   ReadOp &rop)
 {
+  // Not those with an error: another OSD may have a copy of the same shard
   set<int> already_read;
   const set<pg_shard_t>& ots = rop.obj_to_source[hoid];
-  for (set<pg_shard_t>::iterator i = ots.begin(); i != ots.end(); ++i)
-    already_read.insert(static_cast<int>(i->shard));
-  dout(10) << __func__ << " have/error shards=" << already_read << dendl;
+  const map<pg_shard_t, int>& errors = rop.complete[hoid].errors;
+  for (set<pg_shard_t>::iterator i = ots.begin(); i != ots.end(); ++i) {
+    if (!errors.count(*i))
+      already_read.insert(static_cast<int>(i->shard));
+  }
+  dout(10) << __func__ << " have shards=" << already_read << dendl;
   map<pg_shard_t, vector<pair<int, int>>> shards;
   int r = get_remaining_shards(hoid, already_read, rop.want_to_read[hoid],
 			       rop.complete[hoid], &shards, rop.for_recovery);
