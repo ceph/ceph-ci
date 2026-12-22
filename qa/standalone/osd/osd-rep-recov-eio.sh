@@ -297,6 +297,36 @@ function TEST_rados_eio_failsafe_full() {
     wait_for_clean || return 1
 }
 
+# The copy on the primary can be read, but it is not what was written
+function TEST_rados_copy_with_bad_digest() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    local objname=obj-digest-$$
+    local pgid=$(get_pg $poolname $objname)
+    local primary=$(get_primary $poolname $objname)
+
+    rados_put $dir $poolname $objname || return 1
+    printf "%*s" $(stat -c %s $dir/ORIGINAL) BAD > $dir/CORRUPT
+    objectstore_tool $dir $primary $objname set-bytes $dir/CORRUPT || return 1
+    test "$(get_primary $poolname $objname)" = "$primary" || return 1
+
+    timeout 60 rados --pool $poolname cp $objname $objname-1 || return 1
+    grep -q "full-object read crc .* on .*$objname" $dir/osd.$primary.log || return 1
+    rados_get $dir $poolname $objname-1 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+    rados_get $dir $poolname $objname || return 1
+
+    delete_pool $poolname
+}
+
 # Wait until an op on the object has an event with this text
 function wait_for_op_event() {
     local osd=$1

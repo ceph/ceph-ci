@@ -10270,6 +10270,18 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
  result = pgbackend->objects_read_sync(
    oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl,
    oi.size, ctx->op->coro_handles);
+	// whole object?  can we verify the checksum?
+	if (result >= 0 && cursor.data_offset == 0 &&
+	    (uint64_t)result == oi.size && oi.is_data_digest()) {
+	  uint32_t crc = bl.crc32c(-1);
+	  if (oi.data_digest != crc) {
+	    osd->clog->error() << info.pgid << std::hex
+			       << " full-object read crc 0x" << crc
+			       << " != expected 0x" << oi.data_digest
+			       << std::dec << " on " << soid;
+	    result = -EIO;
+	  }
+	}
 	if (result == -EIO &&
 	    (!is_primary() ||
 	     (is_clean() && !osd->check_failsafe_full(get_dpp())))) {
