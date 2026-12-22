@@ -936,6 +936,15 @@ protected:
     get_ps(osd)->recover_got(soid, v, false, t);
   }
 
+  // Helper - mark a copy as missing, as a repair does with a bad one
+  void test_force_object_missing(int osd, int shard, eversion_t v)
+  {
+    dout(0) << "= test_force_object_missing " << osd << "(" << shard << ") " << v << " =" << dendl;
+    object_t oid("foo");
+    hobject_t soid(oid, oid.name, 0, 1234, pool_id, "");
+    get_ps(acting_primary)->force_object_missing(pg_shard_t(osd, shard_id_t(shard)), soid, v);
+  }
+
   // Helper - call object_recovered
   void test_object_recovered()
   {
@@ -2063,6 +2072,62 @@ TEST_F(PeeringStateTest, SyncRecovery) {
   test_on_peer_recover(9, 1, expected);
   test_recover_got(9, expected);
   test_object_recovered();
+  test_event_all_replicas_recovered();
+  // Verify that we got to active+clean and that log entry was kept
+  verify_all_active_clean(expected, eversion_t());
+}
+
+// As SyncRecovery, but whenever the last object has been recovered, a repair
+// ends and marks a bad copy as missing before AllReplicasRecovered is handled.
+TEST_F(PeeringStateTest, SyncRecoveryThenRepair) {
+  dout(0) << "== SyncRecoveryThenRepair ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  // Append 1 log entries to all shards
+  eversion_t previous;
+  eversion_t expected = test_append_log_entry();
+  // Full peering cycle
+  test_peering();
+  // Swap out OSD 1 for OSD 9
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  // Full peering cycle
+  test_peering();
+  // Verify that we got to active+recovering
+  verify_all_active_recovering(expected, expected, previous, 9, eversion_t());
+  // Now recover the object
+  test_begin_peer_recover(9, 1);
+  test_on_peer_recover(9, 1, expected);
+  test_recover_got(9, expected);
+  test_object_recovered();
+
+  // PrimaryLogPG::start_recovery_ops() does this and queues AllReplicasRecovered
+  get_ps(acting_primary)->state_clear(PG_STATE_RECOVERING);
+  // The bad copy is on the primary
+  get_listener(acting_primary)->recovery_reserved = false;
+  test_force_object_missing(acting_primary, 0, expected);
+  test_event_all_replicas_recovered();
+  verify_primary_active_recovering(acting_primary);
+  EXPECT_TRUE(get_listener(acting_primary)->recovery_reserved);
+  test_recover_got(acting_primary, expected);
+  test_object_recovered();
+
+  get_ps(acting_primary)->state_clear(PG_STATE_RECOVERING);
+  // The bad copy is on another OSD
+  get_listener(acting_primary)->recovery_reserved = false;
+  test_force_object_missing(9, 1, expected);
+  test_event_all_replicas_recovered();
+  verify_primary_active_recovering(acting_primary);
+  EXPECT_TRUE(get_listener(acting_primary)->recovery_reserved);
+  test_begin_peer_recover(9, 1);
+  test_on_peer_recover(9, 1, expected);
+  test_object_recovered();
+
+  get_ps(acting_primary)->state_clear(PG_STATE_RECOVERING);
   test_event_all_replicas_recovered();
   // Verify that we got to active+clean and that log entry was kept
   verify_all_active_clean(expected, eversion_t());
