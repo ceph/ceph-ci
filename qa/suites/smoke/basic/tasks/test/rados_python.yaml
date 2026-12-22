@@ -13,6 +13,10 @@ tasks:
     - \(OSD_
     - \(OBJECT_
     - \(POOL_APP_NOT_ENABLED\)
+    - reached quota
+    - running out of quota
+    - POOL_FULL
+    - pool\(s\) full
 - ceph-fuse:
 - workunit:
     timeout: 1h

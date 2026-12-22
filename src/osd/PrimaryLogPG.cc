@@ -2211,6 +2211,14 @@ bool PrimaryLogPG::should_use_coroutine(MOSDOp* m)
   return false;
 }
 
+/// Does the client resend an op that is dropped because the pool is full? It
+/// goes by the flags of the op, and these may not say that it writes:
+/// rados_exec() sends any class method as a read.
+static bool client_resends_when_full(const MOSDOp& m)
+{
+  return m.has_flag(CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_RWORDERED);
+}
+
 void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
 {
   MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
@@ -2382,9 +2390,10 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
   // bypass all full checks anyway.  If this op isn't write or
   // read-ordered, we skip.
   // FIXME: we exclude mds writes for now.
-  if (discard_when_full && !(m->get_source().is_mds() ||
-			     m->has_flag(CEPH_OSD_FLAG_FULL_TRY) ||
-			     m->has_flag(CEPH_OSD_FLAG_FULL_FORCE)) &&
+  if (discard_when_full && client_resends_when_full(*m) &&
+      !(m->get_source().is_mds() ||
+	m->has_flag(CEPH_OSD_FLAG_FULL_TRY) ||
+	m->has_flag(CEPH_OSD_FLAG_FULL_FORCE)) &&
       info.history.last_epoch_marked_full > m->get_map_epoch()) {
     dout(10) << __func__ << " discarding op sent before full " << m << " "
 	     << *m << dendl;
@@ -2395,6 +2404,11 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
   // could be writing as part of file removals.
   if (discard_when_full && osd->check_failsafe_full(get_dpp()) &&
       !m->has_flag(CEPH_OSD_FLAG_FULL_TRY)) {
+    if (!client_resends_when_full(*m)) {
+      dout(10) << __func__ << " fail-safe full check failed" << dendl;
+      osd->reply_op_error(op, -ENOSPC);
+      return;
+    }
     dout(10) << __func__ << " fail-safe full check failed, dropping request." << dendl;
     return;
   }
@@ -9865,9 +9879,10 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
 	m->has_flag(CEPH_OSD_FLAG_FULL_FORCE)) {
       dout(20) << __func__ << " full, but proceeding due to FULL_FORCE or MDS"
 	       << dendl;
-    } else if (m->has_flag(CEPH_OSD_FLAG_FULL_TRY)) {
+    } else if (m->has_flag(CEPH_OSD_FLAG_FULL_TRY) ||
+	       !client_resends_when_full(*m)) {
       // they tried, they failed.
-      dout(20) << __func__ << " full, replying to FULL_TRY op" << dendl;
+      dout(20) << __func__ << " full, replying with an error" << dendl;
       return pool.info.has_flag(pg_pool_t::FLAG_FULL_QUOTA) ? -EDQUOT : -ENOSPC;
     } else {
       // drop request

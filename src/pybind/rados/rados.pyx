@@ -2569,6 +2569,9 @@ cdef class Ioctx(object):
         """
         Asynchronously execute an OSD class method on an object.
 
+        This is for methods that only read. Use :meth:`WriteOp.execute` for
+        methods that write.
+
         oncomplete and onsafe will be called with the data returned from
         the plugin as well as the completion:
 
@@ -2955,6 +2958,9 @@ returned %d, but should return zero on success." % (self.name, ret))
     def execute(self, key: str, cls: str, method: str, data: bytes, length: int = 8192) -> Tuple[int, object]:
         """
         Execute an OSD class method on an object.
+
+        This is for methods that only read. Use :meth:`WriteOp.execute` for
+        methods that write.
 
         :param key: name of the object
         :param cls: name of the object class
