@@ -73,6 +73,24 @@ std::ostream& ceph::io_exerciser::operator<<(std::ostream& os,
     case Sequence::SEQUENCE_SEQ19:
       os << "SEQUENCE_SEQ19";
       break;
+    case Sequence::SEQUENCE_SEQ20:
+      os << "SEQUENCE_SEQ20";
+      break;
+    case Sequence::SEQUENCE_SEQ21:
+      os << "SEQUENCE_SEQ21";
+      break;
+    case Sequence::SEQUENCE_SEQ22:
+      os << "SEQUENCE_SEQ22";
+      break;
+    case Sequence::SEQUENCE_SEQ23:
+      os << "SEQUENCE_SEQ23";
+      break;
+    case Sequence::SEQUENCE_SEQ24:
+      os << "SEQUENCE_SEQ24";
+      break;
+    case Sequence::SEQUENCE_SEQ25:
+      os << "SEQUENCE_SEQ25";
+      break;
     case Sequence::SEQUENCE_END:
       os << "SEQUENCE_END";
       break;
@@ -82,7 +100,8 @@ std::ostream& ceph::io_exerciser::operator<<(std::ostream& os,
 
 bool IoSequence::is_supported(Sequence sequence) const {
   return sequence != Sequence::SEQUENCE_SEQ10 &&
-         sequence != Sequence::SEQUENCE_SEQ19;
+         sequence != Sequence::SEQUENCE_SEQ19 &&
+         sequence != Sequence::SEQUENCE_SEQ25;
 }
 
 std::unique_ptr<IoSequence> IoSequence::generate_sequence(
@@ -131,7 +150,22 @@ std::unique_ptr<IoSequence> IoSequence::generate_sequence(
       return std::make_unique<Seq18>(obj_size_range, seed, check_consistency);
     case Sequence::SEQUENCE_SEQ19:
       ceph_abort_msg(
-          "Sequence 18 only supported for erasure coded pools "
+          "Sequence 19 only supported for erasure coded pools "
+          "through the EcIoSequence interface");
+      return nullptr;
+    case Sequence::SEQUENCE_SEQ20:
+      return std::make_unique<Seq20>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ21:
+      return std::make_unique<Seq21>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ22:
+      return std::make_unique<Seq22>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ23:
+      return std::make_unique<Seq23>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ24:
+      return std::make_unique<Seq24>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ25:
+      ceph_abort_msg(
+          "Sequence 25 only supported for erasure coded pools "
           "through the EcIoSequence interface");
       return nullptr;
     default:
@@ -1123,5 +1157,232 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq18::_next() {
         create = true;
       }
       return BarrierOp::generate();
+  }
+}
+
+ceph::io_exerciser::CheckedWriteSequence::CheckedWriteSequence(
+    std::pair<int, int> obj_size_range, int seed, bool check_consistency,
+    bool all_sizes)
+    : IoSequence(obj_size_range, seed, check_consistency),
+      all_sizes(all_sizes) {
+  if (!all_sizes) {
+    select_random_object_size();
+  }
+}
+
+void ceph::io_exerciser::CheckedWriteSequence::add_write(
+    std::unique_ptr<IoOp> op, bool leaves_empty) {
+  // There is no parity to check in an empty object
+  writes.push_back({std::move(op), true, check_consistency && !leaves_empty});
+}
+
+void ceph::io_exerciser::CheckedWriteSequence::add_restore() {
+  writes.push_back({WriteFullOp::generate(obj_size), false, false});
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp>
+ceph::io_exerciser::CheckedWriteSequence::_next() {
+  barrier = true;
+  if (!doneread) {
+    doneread = true;
+    return ReadAllOp::generate();
+  }
+  if (write_index == writes.size()) {
+    writes.clear();
+    write_index = 0;
+    if (all_sizes) {
+      std::unique_ptr<IoOp> r = increment_object_size();
+      if (!done) {
+        setup_writes();
+      }
+      return r;
+    }
+    done = true;
+    remove = true;
+    return BarrierOp::generate();
+  }
+  Write& write = writes[write_index++];
+  doneread = !write.check_data;
+  consistency = write.check_parity;
+  return std::move(write.op);
+}
+
+ceph::io_exerciser::Seq20::Seq20(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : CheckedWriteSequence(obj_size_range, seed, check_consistency, true) {
+  setup_writes();
+}
+
+Sequence ceph::io_exerciser::Seq20::get_id() const {
+  return Sequence::SEQUENCE_SEQ20;
+}
+
+std::string ceph::io_exerciser::Seq20::get_name() const {
+  return "Permutations of offset and length zero I/O";
+}
+
+void ceph::io_exerciser::Seq20::setup_writes() {
+  for (uint64_t offset = 0; offset <= obj_size; offset++) {
+    for (uint64_t end = offset + 1; end <= obj_size + 1; end++) {
+      add_write(ZeroOp::generate(offset, end - offset),
+                offset == 0 && end >= obj_size);
+      // Zeros on top of zeros would show little
+      add_restore();
+    }
+  }
+}
+
+ceph::io_exerciser::Seq21::Seq21(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : CheckedWriteSequence(obj_size_range, seed, check_consistency, false) {
+  setup_writes();
+}
+
+Sequence ceph::io_exerciser::Seq21::get_id() const {
+  return Sequence::SEQUENCE_SEQ21;
+}
+
+std::string ceph::io_exerciser::Seq21::get_name() const {
+  return "Permutations of old and new object size writefull I/O";
+}
+
+void ceph::io_exerciser::Seq21::setup_writes() {
+  // Go a bit past the largest size, for ranges of a single size
+  const uint64_t largest = max_obj_size + 2;
+  for (uint64_t size1 = min_obj_size; size1 <= largest; size1++) {
+    add_write(WriteFullOp::generate(size1));
+    add_write(WriteFullOp::generate(0), true);
+    add_write(WriteFullOp::generate(size1));
+    for (uint64_t size2 = size1 + 1; size2 <= largest; size2++) {
+      add_write(WriteFullOp::generate(size2));
+      add_write(WriteFullOp::generate(size1));
+    }
+  }
+}
+
+ceph::io_exerciser::Seq22::Seq22(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : CheckedWriteSequence(obj_size_range, seed, check_consistency, false) {
+  setup_writes();
+}
+
+Sequence ceph::io_exerciser::Seq22::get_id() const {
+  return Sequence::SEQUENCE_SEQ22;
+}
+
+std::string ceph::io_exerciser::Seq22::get_name() const {
+  return "Permutations of offset, length and pattern length writesame I/O on "
+         "an object of size " +
+         std::to_string(obj_size);
+}
+
+void ceph::io_exerciser::Seq22::setup_writes() {
+  for (uint64_t pattern_length = 1; pattern_length <= 3; pattern_length++) {
+    for (uint64_t offset = 0; offset <= obj_size + 1; offset++) {
+      for (uint64_t end = offset + pattern_length; end <= obj_size + 2;
+           end += pattern_length) {
+        add_write(
+            WriteSameOp::generate(offset, end - offset, pattern_length));
+        if (end > obj_size) {
+          add_restore();
+        }
+      }
+    }
+  }
+}
+
+ceph::io_exerciser::Seq23::Seq23(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : CheckedWriteSequence(obj_size_range, seed, check_consistency, false) {
+  setup_writes();
+}
+
+Sequence ceph::io_exerciser::Seq23::get_id() const {
+  return Sequence::SEQUENCE_SEQ23;
+}
+
+std::string ceph::io_exerciser::Seq23::get_name() const {
+  return "Permutations of offset and length compare and write I/O, not "
+         "matching and matching, on an object of size " +
+         std::to_string(obj_size);
+}
+
+void ceph::io_exerciser::Seq23::setup_writes() {
+  uint64_t count = 0;
+  for (uint64_t offset = 0; offset < obj_size; offset++) {
+    // Ends 1 to 3 blocks on, at the end of the object and past it
+    std::set<uint64_t> ends;
+    for (uint64_t end : {offset + 1, offset + 2, offset + 3, obj_size,
+                         obj_size + 1}) {
+      ends.insert(std::min(end, obj_size + 1));
+    }
+    for (uint64_t end : ends) {
+      const uint64_t length = end - offset;
+      // Compare the blocks that are written, or the whole object
+      for (auto [cmp_offset, cmp_length] :
+           {std::make_pair(offset, length),
+            std::make_pair(uint64_t(0), obj_size)}) {
+        add_write(FailedCmpExtWriteOp::generate(
+            cmp_offset, cmp_length, offset, length, count++ % cmp_length));
+        add_write(
+            CmpExtWriteOp::generate(cmp_offset, cmp_length, offset, length));
+        if (end > obj_size) {
+          add_restore();
+        }
+      }
+    }
+  }
+}
+
+ceph::io_exerciser::Seq24::Seq24(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : CheckedWriteSequence(obj_size_range, seed, check_consistency, false) {
+  setup_writes();
+}
+
+Sequence ceph::io_exerciser::Seq24::get_id() const {
+  return Sequence::SEQUENCE_SEQ24;
+}
+
+std::string ceph::io_exerciser::Seq24::get_name() const {
+  return "Permutations of zero offset and length and write position in a "
+         "ZeroWrite op on an object of size " +
+         std::to_string(obj_size);
+}
+
+void ceph::io_exerciser::Seq24::setup_writes() {
+  for (uint64_t zero_offset = 0; zero_offset <= obj_size; zero_offset++) {
+    const std::set<uint64_t> zero_ends{zero_offset + 1, zero_offset + 3,
+                                       obj_size - 1, obj_size, obj_size + 1};
+    for (uint64_t zero_end : zero_ends) {
+      if (zero_end <= zero_offset) {
+        continue;
+      }
+      // Writes as [offset, end) next to, across, inside, equal to and around
+      // the zeroed range, at the start and the end of the object, and past it
+      std::set<std::pair<uint64_t, uint64_t>> extents{
+          {zero_offset, zero_offset + 1},
+          {zero_offset, zero_end},
+          {zero_end - 1, zero_end},
+          {zero_end - 1, zero_end + 1},
+          {zero_end, zero_end + 1},
+          {0, 1},
+          {obj_size - 1, obj_size},
+          {obj_size, obj_size + 2},
+          {obj_size + 1, obj_size + 2}};
+      if (zero_offset > 0) {
+        extents.emplace(zero_offset - 1, zero_offset);
+        extents.emplace(zero_offset - 1, zero_offset + 1);
+        extents.emplace(zero_offset - 1, zero_end + 1);
+      }
+      if (zero_end - zero_offset > 2) {
+        extents.emplace(zero_offset + 1, zero_end - 1);
+      }
+      for (auto [offset, end] : extents) {
+        add_write(ZeroWriteOp::generate(zero_offset, zero_end - zero_offset,
+                                        offset, end - offset));
+        add_restore();
+      }
+    }
   }
 }
