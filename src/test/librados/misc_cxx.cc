@@ -1889,6 +1889,25 @@ TEST_P(LibRadosMiscECPP, CopyErrorOfOp) {
   check_copy_error_of_op(ioctx);
 }
 
+// The same goes for an op that waits for a reference count to change
+TEST_P(LibRadosMiscPP, ReferenceErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  const std::string data = "hi there";
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  bufferlist bad = bl_of("not a reference count");
+  ASSERT_EQ(0, ioctx.setxattr("target", CHUNK_REFCOUNT_ATTR, bad));
+
+  RawWriteOperation op;
+  op.set_redirect("target", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  int rval = 1;
+  op.raw().out_rval[0] = &rval;
+  ASSERT_EQ(-EIO, ioctx.operate("foo", &op));
+  ASSERT_EQ(-EIO, rval);
+  check_object(ioctx, "foo", data);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
