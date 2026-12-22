@@ -235,7 +235,7 @@ po::options_description get_options_description() {
       "object_copy", po::value<std::string>()->default_value("test_copy"), "secondary object name")(
       "plugin", po::value<PluginString>(), "EC plugin")(
       "chunksize,c", po::value<Size>(), "chunk size (default 4096)")(
-      "km", po::value<Pair>(), "k,m EC pool profile (default 2,2)")(
+      "km", po::value<Pair>(), "k,m EC pool profile (default 2,1)")(
       "technique", po::value<std::string>(), "EC profile technique")(
       "packetsize", po::value<uint64_t>(), "Jerasure EC profile packetsize")(
       "w", po::value<uint64_t>(), "Jerasure EC profile w value")(
