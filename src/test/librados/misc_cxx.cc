@@ -1747,6 +1747,39 @@ TEST_P(LibRadosMiscECPP, ExtendAndRead) {
   check_extend_and_read(ioctx);
 }
 
+// An update of a tmap: add key with this value
+static bufferlist tmap_set(const std::string& key, const std::string& val)
+{
+  bufferlist bl;
+  encode((__u8)CEPH_OSD_TMAP_SET, bl);
+  encode(key, bl);
+  encode(bl_of(val), bl);
+  return bl;
+}
+
+// The write of the changed tmap fails
+TEST_P(LibRadosMiscPP, TmapUpdateTooLarge) {
+  SKIP_IF_CRIMSON();
+  std::string max;
+  ASSERT_EQ(0, cluster.conf_get("osd_max_object_size", max));
+  const size_t len = std::stoull(max) * 5 / 8;
+  bufferlist set = tmap_set("a", std::string(len, '1'));
+  ASSERT_EQ(0, ioctx.tmap_update("foo", set));
+  uint64_t size;
+  ASSERT_EQ(0, ioctx.stat("foo", &size, nullptr));
+  ASSERT_LT(len, size);
+
+  set = tmap_set("b", std::string(len, '2'));
+  ASSERT_EQ(-EFBIG, ioctx.tmap_update("foo", set));
+  // Keys out of order take another way through the code
+  set = tmap_set("c", std::string(len, '3'));
+  set.append(tmap_set("b", "4"));
+  ASSERT_EQ(-EFBIG, ioctx.tmap_update("foo", set));
+  uint64_t size_after;
+  ASSERT_EQ(0, ioctx.stat("foo", &size_after, nullptr));
+  ASSERT_EQ(size, size_after);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

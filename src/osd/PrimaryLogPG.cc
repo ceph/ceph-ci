@@ -5781,8 +5781,7 @@ int PrimaryLogPG::do_tmapup_slow(OpContext *ctx, bufferlist::const_iterator& bp,
   newop.op.extent.offset = 0;
   newop.op.extent.length = obl.length();
   newop.indata = obl;
-  do_osd_ops(ctx, nops);
-  return 0;
+  return do_osd_ops(ctx, nops);
 }
 
 int PrimaryLogPG::do_tmapup(OpContext *ctx, bufferlist::const_iterator& bp, OSDOp& osd_op)
@@ -5968,7 +5967,7 @@ int PrimaryLogPG::do_tmapup(OpContext *ctx, bufferlist::const_iterator& bp, OSDO
       newop.op.extent.offset = 0;
       newop.op.extent.length = obl.length();
       newop.indata = obl;
-      do_osd_ops(ctx, nops);
+      result = do_osd_ops(ctx, nops);
     }
   }
   return result;
