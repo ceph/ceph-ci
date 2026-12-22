@@ -406,3 +406,39 @@ TEST_F(TestObjecterLinger, WatchSentAgainAfterFullPool)
   modify_pool([](pg_pool_t& pool) { pool.unset_flag(pg_pool_t::FLAG_FULL); });
   EXPECT_EQ(2u, sent().size());
 }
+
+// The client was away for so long that the monitors no longer have all the
+// maps it missed. The PG is where it was, but its primary has restarted.
+TEST_F(TestObjecterLinger, SessionAfterMissedMaps)
+{
+  notify(30);
+  reply(1);
+
+  OSDMap map;
+  get_map(&map);
+  OSDMap::Incremental inc(map.get_epoch() + 1);
+  inc.fsid = map.get_fsid();
+  entity_addrvec_t addrs;
+  addrs.parse("v2:127.0.0.1:1/1");
+  inc.new_up_client[primary] = addrs;
+  inc.new_hb_back_up[primary] = addrs;
+  inc.new_hb_front_up[primary] = addrs;
+  ceph_assert(map.apply_incremental(inc) == 0);
+  map.set_epoch(map.get_epoch() + 100);
+
+  auto m = ceph::make_message<MOSDMap>(monc.get_fsid(),
+                                       CEPH_FEATURES_SUPPORTED_DEFAULT);
+  map.encode(m->maps[map.get_epoch()],
+             CEPH_FEATURES_SUPPORTED_DEFAULT | CEPH_FEATURE_RESERVED);
+  m->cluster_osdmap_trim_lower_bound = map.get_epoch();
+  deliver(m.get(), map.get_epoch());
+
+  ASSERT_EQ(1u, msgr.connected.size());
+  EXPECT_EQ(addrs, msgr.connected.back()->get_peer_addrs());
+  cons[primary] = msgr.connected.back();
+  EXPECT_EQ(1u, sent().size());
+
+  // and it stays with that session
+  new_interval();
+  EXPECT_EQ(2u, sent().size());
+}
