@@ -2664,7 +2664,7 @@ CEPH_RADOS_API int rados_notify(rados_ioctx_t io, const char *o, uint64_t ver,
  * @param o the name of the object
  * @param buf data to send to watchers
  * @param buf_len length of buf in bytes
- * @param timeout_ms notify timeout (in ms)
+ * @param timeout_ms notify timeout (in ms), rounded up to whole seconds
  * @param reply_buffer pointer to reply buffer pointer (free with rados_buffer_free)
  * @param reply_buffer_len pointer to size of reply buffer
  * @returns 0 on success, negative error code on failure
