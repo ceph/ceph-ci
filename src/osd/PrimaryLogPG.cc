@@ -5170,7 +5170,7 @@ void PrimaryLogPG::do_backfill_remove(OpRequestRef op)
                                pg_whoami.shard) , &st);
       if (r == 0) {
         sub_local_num_bytes(st.st_size);
-        int64_t usersize;
+        int64_t usersize = 0;
         if (pool.info.is_erasure()) {
           bufferlist bv;
 	  int r = osd->store->getattr(
@@ -5179,12 +5179,16 @@ void PrimaryLogPG::do_backfill_remove(OpRequestRef op)
 	      OI_ATTR,
 	      bv);
 	  if (r >= 0) {
-	    object_info_t oi(bv);
-            usersize = oi.size * pgbackend->get_ec_data_chunk_count();
-          } else {
+	    try {
+	      object_info_t oi(bv);
+	      usersize = oi.size * pgbackend->get_ec_data_chunk_count();
+	    } catch (const ceph::buffer::error&) {
+	      r = -EIO;
+	    }
+          }
+	  if (r < 0) {
             dout(0) << __func__ << " " << ghobject_t(p.first, ghobject_t::NO_GEN, pg_whoami.shard)
                     << " can't get object info" << dendl;
-            usersize = 0;
           }
         } else {
           usersize = st.st_size;
@@ -16175,10 +16179,22 @@ void PrimaryLogPG::scan_range_replica(
     if (r == -ENOENT)
       continue;
 
-    ceph_assert(r >= 0);
-    object_info_t oi(bl);
-    bi->objects[*p] = oi.version;
-    dout(20) << "  " << *p << " " << oi.version << dendl;
+    eversion_t version;
+    if (r >= 0) {
+      try {
+	object_info_t oi(bl);
+	version = oi.version;
+      } catch (const ceph::buffer::error&) {
+	r = -EIO;
+      }
+    }
+    if (r < 0) {
+      // No object has the version 0'0, so the primary will push this one.
+      dout(0) << __func__ << ": can't read object_info of " << *p << ": "
+	      << cpp_strerror(r) << dendl;
+    }
+    bi->objects[*p] = version;
+    dout(20) << "  " << *p << " " << version << dendl;
   }
 }
 
