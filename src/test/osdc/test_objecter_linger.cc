@@ -442,3 +442,17 @@ TEST_F(TestObjecterLinger, SessionAfterMissedMaps)
   new_interval();
   EXPECT_EQ(2u, sent().size());
 }
+
+// The caller cancels a notify or a watch that failed.
+TEST_F(TestObjecterLinger, PoolWithEIO)
+{
+  modify_pool([](pg_pool_t& pool) { pool.set_flag(pg_pool_t::FLAG_EIO); });
+  notify(30);
+  EXPECT_TRUE(sent().empty());
+  ASSERT_TRUE(registered);
+  EXPECT_TRUE(*registered);
+  ASSERT_TRUE(finished);
+  EXPECT_TRUE(*finished);
+  objecter->linger_cancel(linger.get());
+  linger.reset();
+}

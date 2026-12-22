@@ -1146,10 +1146,11 @@ void Objecter::_linger_cancel(LingerOp *info)
   // rwlock is locked unique
   ldout(cct, 20) << __func__ << " linger_id=" << info->linger_id << dendl;
   if (!info->canceled) {
-    OSDSession *s = info->session;
-    std::unique_lock sl(s->lock);
-    _session_linger_op_remove(s, info);
-    sl.unlock();
+    // there is no session if the pool had the eio flag, see _linger_submit()
+    if (OSDSession *s = info->session; s) {
+      std::unique_lock sl(s->lock);
+      _session_linger_op_remove(s, info);
+    }
 
     linger_ops.erase(info->linger_id);
     linger_ops_set.erase(info);
