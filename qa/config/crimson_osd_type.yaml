@@ -79,3 +79,6 @@ teuthology:
     - ec-scrub-repair
     # omap on EC pools
     - ec-omap
+    # ceph_test_rados_client_ops: copy-from and trimtrunc ("op not supported"),
+    # and its thrashers use the 'injectecreaderr' admin socket command
+    - client-ops
