@@ -8274,11 +8274,15 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = 0;
 	  break;
 	}
+	if (ctx->ops->size() > 1) {
+	  // The promote writes with a transaction and a write lock of its own. It
+	  // does not get the lock when a read in this vector has the object
+	  // locked exclusively, and later ops would not see what it changed.
+	  result = -EOPNOTSUPP;
+	  break;
+	}
 
 	if (op_finisher == nullptr) {
-	  if (result = check_wait_for_object(ctx); result < 0) {
-	    break;
-	  }
 	  PromoteManifestCallback *cb;
 	  object_locator_t my_oloc;
 	  hobject_t src_hoid;
@@ -8310,7 +8314,6 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = op_finisher->execute();
 	  ceph_assert(result == 0);
 	  ctx->op_finishers.erase(ctx->current_osd_subop_num);
-	  ctx->waited_for_object = true;
 	}
       }
 

@@ -2023,6 +2023,67 @@ TEST_P(LibRadosMiscPP, WaitOnceWithSharedChunks) {
   ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
 }
 
+// A promote writes to the object by itself, so no other op can be with it
+static void check_promote_with_read(IoCtx& ioctx, const std::string& ns,
+                                    bool chunks)
+{
+  bufferlist bl = bl_of(std::string(8192, 's'));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  const object_locator_t oloc(ioctx.get_id(), ns);
+  std::vector<std::pair<std::string,
+                        std::function<void(RawWriteOperation&)>>> manifests{
+    {"redirect", [&] (auto& op) {
+      op.raw().set_redirect(object_t("target"), CEPH_NOSNAP, oloc, 0, 0); }}};
+  if (chunks) {
+    manifests.emplace_back("chunk", [&] (auto& op) {
+      op.raw().set_chunk(0, 8192, oloc, object_t("target"), 0,
+                         CEPH_OSD_OP_FLAG_WITH_REFERENCE); });
+  }
+  bufferlist out;
+  const std::vector<std::pair<const char*,
+                              std::function<void(RawWriteOperation&)>>> reads{
+    {"read", [&] (auto& op) { op.raw().read(0, 10, &out, nullptr, nullptr); }},
+    {"cmpxattr", [&] (auto& op) {
+      op.cmpxattr("name", LIBRADOS_CMPXATTR_OP_EQ, bufferlist()); }}};
+  for (const auto& [oid, make_manifest] : manifests) {
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+    RawWriteOperation make;
+    make_manifest(make);
+    ASSERT_EQ(0, ioctx.operate(oid, &make));
+    for (const auto& [name, add_read] : reads) {
+      SCOPED_TRACE(oid + ": " + name);
+      RawWriteOperation op;
+      add_read(op);
+      op.tier_promote();
+      ASSERT_EQ(-EOPNOTSUPP, ioctx.operate(oid, &op));
+    }
+    SCOPED_TRACE(oid);
+    ObjectWriteOperation promote;
+    promote.tier_promote();
+    ASSERT_EQ(0, ioctx.operate(oid, &promote));
+    bufferlist now;
+    ASSERT_EQ(8192, ioctx.read(oid, now, 0, 0));
+    ASSERT_TRUE(bl.contents_equal(now));
+    // so that the end of the test can remove the object itself. The promote of a
+    // redirect has made an ordinary object of it already.
+    ObjectWriteOperation unset;
+    unset.unset_manifest();
+    ASSERT_EQ(oid == "redirect" ? -EOPNOTSUPP : 0, ioctx.operate(oid, &unset));
+  }
+}
+
+TEST_P(LibRadosMiscPP, PromoteWithRead) {
+  SKIP_IF_CRIMSON();
+  check_promote_with_read(ioctx, nspace, true);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteWithRead) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  // an EC pool has no chunks
+  check_promote_with_read(ioctx, nspace, false);
+}
+
 // Every write to an object gets a new version, also when it was deleted
 // while writes to it were in flight. The user version of a PG is larger than
 // its version once it has a copy of an object that was written more often.
