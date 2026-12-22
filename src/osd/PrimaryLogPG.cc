@@ -6778,6 +6778,15 @@ static int check_wait_for_object(const PrimaryLogPG::OpContext *ctx)
   return 0;
 }
 
+/// Does the transaction rename a temp object to this one? That is so after a
+/// COPY_FROM that took more than one read of the source. The rename cannot be
+/// undone in the same transaction.
+static bool is_renamed_copy(const PGTransaction& t, const hobject_t& soid)
+{
+  auto i = t.op_map.find(soid);
+  return i != t.op_map.end() && i->second.is_rename();
+}
+
 /// Count a read that an earlier run of the vector has started. That run counted
 /// it too, but execute_ctx() starts again from zero.
 static void count_finished_read(PrimaryLogPG::OpContext *ctx,
@@ -9172,6 +9181,11 @@ inline int PrimaryLogPG::_delete_oid(
   if (!obs.exists || (obs.oi.is_whiteout() && whiteout))
     return -ENOENT;
 
+  if (is_renamed_copy(*t, soid)) {
+    dout(10) << __func__ << " " << soid << " after a large copy" << dendl;
+    return -EOPNOTSUPP;
+  }
+
   t->remove(soid);
 
   if (oi.size > 0) {
@@ -9246,6 +9260,11 @@ int PrimaryLogPG::_rollback_to(OpContext *ctx, OSDOp& op)
   hobject_t missing_oid;
 
   dout(10) << "_rollback_to " << soid << " snapid " << snapid << dendl;
+
+  if (is_renamed_copy(*ctx->op_t, soid)) {
+    dout(10) << __func__ << " " << soid << " after a large copy" << dendl;
+    return -EOPNOTSUPP;
+  }
 
   ObjectContextRef rollback_to;
 

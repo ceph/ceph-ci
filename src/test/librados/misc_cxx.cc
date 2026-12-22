@@ -1790,6 +1790,52 @@ TEST_P(LibRadosMiscECPP, CopyFromInParts) {
   ASSERT_NO_FATAL_FAILURE(check(data + std::string(100, 'C')));
 }
 
+// The rename of the temporary object that a large copy uses cannot be undone
+// by a later op of the same operation
+static void check_undo_large_copy(Rados& cluster, IoCtx& ioctx)
+{
+  std::string chunk;
+  ASSERT_EQ(0, cluster.conf_get("osd_copyfrom_max_chunk", chunk));
+  bufferlist bl = bl_of(std::string(std::stoull(chunk) + 12345, 'l'));
+  ASSERT_EQ(0, ioctx.write_full("large", bl));
+  bufferlist before = bl_of("before"), after = bl_of("after");
+  ASSERT_EQ(0, ioctx.write_full("foo", before));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write_full("foo", after));
+
+  const std::vector<std::pair<const char*,
+                              std::function<void(ObjectWriteOperation&)>>>
+    undos{
+      {"remove", [&] (auto& op) { op.remove(); }},
+      {"rollback", [&] (auto& op) { op.selfmanaged_snap_rollback(snap); }}};
+  for (const std::string oid : {"foo", "new"}) {
+    for (const auto& [name, add_undo] : undos) {
+      ObjectWriteOperation op;
+      op.copy_from("large", ioctx, 0, 0);
+      add_undo(op);
+      ASSERT_EQ(-EOPNOTSUPP, ioctx.operate(oid, &op)) << oid << " " << name;
+    }
+  }
+  bufferlist now;
+  ASSERT_EQ(5, ioctx.read("foo", now, 0, 0));
+  ASSERT_EQ("after", now.to_str());
+  ASSERT_EQ(-ENOENT, ioctx.stat("new", nullptr, nullptr));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosMiscPP, UndoLargeCopyInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_undo_large_copy(cluster, ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, UndoLargeCopyInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_undo_large_copy(cluster, ioctx);
+}
+
 // Every write to an object gets a new version, also when it was deleted
 // while writes to it were in flight. The user version of a PG is larger than
 // its version once it has a copy of an object that was written more often.
