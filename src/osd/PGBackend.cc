@@ -423,17 +423,18 @@ struct Trimmer : TrimmerPostRemove {
       }
 
       if (should_update) {
+        // a clear removes the header as well, so it goes first
+        if (clear_omap) {
+          t->omap_clear(
+            coll_t(spg),
+            ghobject_t(soid, gen, shard));
+        }
+
         if (omap_header) {
           t->omap_setheader(
             coll_t(spg),
             ghobject_t(soid, gen, shard),
             *(omap_header));
-        }
-
-        if (clear_omap) {
-          t->omap_clear(
-            coll_t(spg),
-            ghobject_t(soid, gen, shard));
         }
 
         for (auto &&up: omap_updates) {
