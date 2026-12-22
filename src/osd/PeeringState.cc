@@ -4370,6 +4370,10 @@ void PeeringState::merge_from(
     // pull up last_update
     info.last_update = std::max(info.last_update, source->info.last_update);
 
+    // objects of the source may have larger user versions than the target has
+    info.last_user_version =
+      std::max(info.last_user_version, source->info.last_user_version);
+
     // adopt source's PastIntervals if target has none.  we can do this since
     // pgp_num has been reduced prior to the merge, so the OSD mappings for
     // the PGs are identical.
