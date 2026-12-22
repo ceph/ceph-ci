@@ -661,6 +661,25 @@ int MultipartObjectProcessor::complete(
 int AppendObjectProcessor::process_first_chunk(bufferlist &&data, rgw::sal::DataProcessor **processor)
 {
   int r = writer.write_exclusive(data);
+  if (r == -EEXIST) {
+    // an append that did not get to its head left this tail object, or another
+    // append writes it now. randomize the oid prefix of this part, as for a
+    // multipart upload. only one append gets to change the head
+    manifest.set_prefix(head_obj.key.name + "." +
+                        gen_rand_alphanumeric(store->ctx(), 32) + "_");
+
+    r = manifest_gen.create_begin(store->ctx(), &manifest, bucket_info.placement_rule,
+                                  &tail_placement_rule, head_obj.bucket, head_obj);
+    if (r < 0) {
+      return r;
+    }
+    r = writer.set_stripe_obj(manifest_gen.get_cur_obj(store));
+    if (r < 0) {
+      return r;
+    }
+    // resubmit the write op on the new tail object
+    r = writer.write_exclusive(data);
+  }
   if (r < 0) {
     return r;
   }

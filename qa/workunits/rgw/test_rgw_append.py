@@ -140,6 +140,27 @@ def test_append_delete(t):
     except t.client.exceptions.NoSuchKey:
         pass
 
+def test_append_after_crash(t):
+    log.debug('TEST: an append after one that left its data without a head\n')
+    # more than one stripe
+    first = b'1' * (9 << 20)
+    second = b'2' * (9 << 20)
+    third = b'3' * (9 << 20)
+    size = len(first)
+    expect(t.append('crash', 0, first), (200, size))
+
+    out = exec_cmd(f'radosgw-admin object manifest --bucket={BUCKET_NAME} --object=crash')
+    tail = next(o['raw_obj'] for o in json.loads(out)['objects']
+                if '__multipart_' in o['raw_obj']['oid'])
+    assert tail['oid'].endswith('.1') or tail['oid'].endswith('_1'), tail
+    orphan = tail['oid'][:-1] + '2'
+    exec_cmd(f"echo orphan | rados -p {tail['pool']} put '{orphan}' -")
+
+    expect(t.append('crash', size, second), (200, 2 * size))
+    expect(t.append('crash', 2 * size, third), (200, 3 * size))
+    assert t.get('crash') == first + second + third
+    exec_cmd(f"rados -p {tail['pool']} rm '{orphan}'")
+
 def check_leaks():
     log.debug('TEST: no data is left behind\n')
     exec_cmd('radosgw-admin gc process --include-all')
@@ -172,6 +193,7 @@ def main():
     test_second_appends(t)
     test_append_tagging(t)
     test_append_delete(t)
+    test_append_after_crash(t)
     check_leaks()
 
     bucket.objects.all().delete()
