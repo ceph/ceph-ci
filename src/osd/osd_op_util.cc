@@ -125,6 +125,18 @@ static bool has_names_and_values(const OSDOp& osd_op)
   return len <= osd_op.indata.length();
 }
 
+/// Does an op change an xattr with a NUL in its name?
+static bool changes_xattr_with_nul(const OSDOp& osd_op)
+{
+  if (osd_op.op.op != CEPH_OSD_OP_SETXATTR &&
+      osd_op.op.op != CEPH_OSD_OP_RMXATTR) {
+    return false;
+  }
+  std::string name;
+  osd_op.indata.cbegin().copy(osd_op.op.xattr.name_len, name);
+  return name.find('\0') != std::string::npos;
+}
+
 int OpInfo::set_from_op(
   const MOSDOp *m,
   const OSDMap &osdmap)
@@ -155,6 +167,9 @@ int OpInfo::set_from_op(
   // set bits based on op codes, called methods.
   for (iter = ops.begin(); iter != ops.end(); ++iter) {
     if (!has_names_and_values(*iter)) {
+      return -EINVAL;
+    }
+    if (changes_xattr_with_nul(*iter)) {
       return -EINVAL;
     }
     if ((iter->op.op == CEPH_OSD_OP_WATCH &&

@@ -25,6 +25,7 @@
 #include "include/coredumpctl.h"
 #include "common/Thread.h"
 #include "include/stringify.h"
+#include "osd/osd_op_util.h"
 #include "osd/ReplicatedBackend.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
@@ -3627,5 +3628,40 @@ TEST(object_copy_cursor_t, is_beyond)
     // It does not matter if there is no more data to get
     cursor.data_complete = true;
     EXPECT_FALSE(cursor.is_beyond(8192));
+  }
+}
+
+TEST(OpInfo, xattr_name_with_nul)
+{
+  using namespace std::string_literals;
+  auto xattr_op = [] (int code, const std::string& name) {
+    OSDOp osd_op;
+    osd_op.op.op = code;
+    osd_op.op.xattr.name_len = name.size();
+    osd_op.indata.append(name);
+    if (code != CEPH_OSD_OP_RMXATTR) {
+      osd_op.op.xattr.value_len = 5;
+      osd_op.indata.append("a\0lue"s);
+    }
+    return osd_op;
+  };
+  OSDOp first_op;
+  first_op.op.op = CEPH_OSD_OP_DELETE;
+  const OSDMap osdmap;
+  auto set_from_ops = [&] (const std::vector<OSDOp>& ops) {
+    return OpInfo().set_from_op(ops, pg_t(0, 1), osdmap);
+  };
+
+  for (const int code : {CEPH_OSD_OP_SETXATTR, CEPH_OSD_OP_RMXATTR}) {
+    SCOPED_TRACE(ceph_osd_op_name(code));
+    for (const auto& name : {"\0"s, "\0x"s, "name\0"s, "name\0x"s}) {
+      EXPECT_EQ(-EINVAL, set_from_ops({xattr_op(code, name)}));
+      // also if it is not the first op
+      EXPECT_EQ(-EINVAL, set_from_ops({first_op, xattr_op(code, name)}));
+    }
+    // Other bytes that cannot be printed are fine, and a NUL in the value
+    for (const auto& name : {"name"s, "\x01\n\xff"s, ""s}) {
+      EXPECT_EQ(0, set_from_ops({xattr_op(code, name)}));
+    }
   }
 }

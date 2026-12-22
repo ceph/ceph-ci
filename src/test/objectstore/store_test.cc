@@ -3415,6 +3415,56 @@ TEST_P(StoreTest, ZeroLengthZero) {
   ASSERT_EQ(0, r);
 }
 
+// A NUL does not end the name of an attribute
+TEST_P(StoreTest, AttrNameWithNul) {
+  if (string(GetParam()) != "bluestore") {
+    GTEST_SKIP() << "only for bluestore";
+  }
+  coll_t cid;
+  ghobject_t oid(hobject_t(sobject_t("attr_name_with_nul", CEPH_NOSNAP)));
+  auto ch = store->create_new_collection(cid);
+  auto value = [](const char *s) {
+    bufferlist bl;
+    bl.append(s);
+    return bl;
+  };
+  const string one("name\0x", 6), other("name\0y", 6);
+  {
+    bufferlist first = value("first"), second = value("second");
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    t.touch(cid, oid);
+    t.setattr(cid, oid, "name", first);
+    t.setattr(cid, oid, one, second);
+    // more than one at a time
+    map<string, bufferptr, less<>> aset{
+      {other, bufferptr("third", 5)}, {"x", bufferptr("fourth", 6)}};
+    t.setattrs(cid, oid, aset);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  map<string, bufferptr, less<>> attrs;
+  ASSERT_EQ(0, store->getattrs(ch, oid, attrs));
+  EXPECT_EQ(4u, attrs.size());
+  EXPECT_EQ("first", string(attrs["name"].c_str(), attrs["name"].length()));
+  EXPECT_EQ("second", string(attrs[one].c_str(), attrs[one].length()));
+  EXPECT_EQ("third", string(attrs[other].c_str(), attrs[other].length()));
+  {
+    ObjectStore::Transaction t;
+    t.rmattr(cid, oid, one);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  ASSERT_EQ(0, store->getattrs(ch, oid, attrs));
+  EXPECT_EQ(3u, attrs.size());
+  EXPECT_EQ(1u, attrs.count("name"));
+  EXPECT_EQ(0u, attrs.count(one));
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, oid);
+    t.remove_collection(cid);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+}
+
 TEST_P(StoreTest, SimpleAttrTest) {
   int r;
   coll_t cid;
