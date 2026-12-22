@@ -1232,40 +1232,24 @@ void PG::requeue_object_waiters(
 
 void PG::requeue_op(OpRequestRef op, OpWaitingList prev_queue)
 {
-  // The map is checked first, so its waiters are the newest ops. Newer ops
-  // that wait at a gate between the map and prev_queue are older than those,
-  // and this op must go in front of them.
-  const bool newer_ops_past_map =
-    (!waiting_for_readable.empty() && prev_queue >= OpWaitingList::READABLE) ||
-    (coro_op_in_flight && prev_queue >= OpWaitingList::CORO);
-
-  auto p = waiting_for_map.find(op->get_source());
-  if (p != waiting_for_map.end() && !newer_ops_past_map) {
-    dout(20) << __func__ << " " << *op->get_req()
-             << " (waiting_for_map " << p->first << ")"
-             << dendl;
-    if (prev_queue < OpWaitingList::MAP) {
-      p->second.push_back(op);
-    } else {
-      p->second.push_front(op);
-    }
-  } else if (!waiting_for_readable.empty()) {
+  // Newer ops may wait at each gate that this op has passed; the nearest one
+  // holds the oldest of them, and this op must go in front of those. An op
+  // that has not passed a gate yet gets there through the op queue.
+  if (!waiting_for_readable.empty() && prev_queue >= OpWaitingList::READABLE) {
     dout(20) << __func__ << " " << *op->get_req()
              << " (waiting_for_readable)" << dendl;
     op->mark_delayed("waiting for readable");
-    if (prev_queue < OpWaitingList::READABLE) {
-      waiting_for_readable.push_back(op);
-    } else {
-      waiting_for_readable.push_front(op);
-    }
-  } else if (coro_op_in_flight) {
+    waiting_for_readable.push_front(op);
+  } else if (coro_op_in_flight && prev_queue >= OpWaitingList::CORO) {
     dout(20) << __func__ << " " << *op->get_req()
              << " (waiting_for_coro_op)" << dendl;
-    if (prev_queue < OpWaitingList::CORO) {
-      waiting_for_coro_op.push_back(op);
-    } else {
-      waiting_for_coro_op.push_front(op);
-    }
+    waiting_for_coro_op.push_front(op);
+  } else if (auto p = waiting_for_map.find(op->get_source());
+             p != waiting_for_map.end()) {
+    dout(20) << __func__ << " " << *op->get_req()
+             << " (waiting_for_map " << p->first << ")"
+             << dendl;
+    p->second.push_front(op);
   } else {
     dout(20) << __func__ << " " << *op->get_req() << dendl;
     osd->enqueue_front(

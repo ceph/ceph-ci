@@ -1043,22 +1043,30 @@ protected:
    *  - waiting_for_active
    *    - !is_active()
    *    - only starts blocking on interval change; never restarts
-   *  - waiting_for_readable
-   *    - now > readable_until
-   *    - unblocks when we get fresh(er) osd_pings
    *  - waiting_for_coro_op
    *    - coro_op_in_flight
    *    - may start or stop blocking at any time
+   *  - waiting_for_readable
+   *    - now > readable_until
+   *    - unblocks when we get fresh(er) osd_pings
+   *  - waiting_for_unreadable_object[head]
+   *    - never restarts once object is readable (* except for EIO?)
+   *  - waiting_for_degraded_object[head]
+   *    - never restarts once object is writeable (* except for EIO?)
    *  - waiting_for_scrub
    *    - starts and stops blocking for varying intervals during scrub
-   *  - waiting_for_unreadable_object
-   *    - never restarts once object is readable (* except for EIO?)
-   *  - waiting_for_degraded_object
-   *    - never restarts once object is writeable (* except for EIO?)
+   *  - waiting_for_unreadable_object[clone], waiting_for_degraded_object[clone]
+   *    - writes that wait for a clone that an op on the head needs
+   *  - waiting_for_cache_not_full
+   *    - objects_blocked_on_cache_full
+   *  - waiting_for_pool_migration_commit
+   *    - pool_migration_uncommitted_watermarks
    *  - waiting_for_blocked_object
    *    - starts and stops based on proxied op activity
    *  - obc rwlocks
    *    - starts and stops based on read/write activity
+   *  - waiting_for_clean_to_primary_repair
+   *    - only ops that hit a read error while the PG was not clean
    *
    * Notes:
    *
@@ -1069,8 +1077,11 @@ protected:
    *     queues because we assume they cannot apply at that time (this is
    *     probably mostly true).
    *
-   *  3. The requeue_ops helper puts ops onto waiting_for_map if it is non-empty,
-   *     unless newer ops wait for readable or for a coroutine op.
+   *  3. The ops that wait in a list are newer than those that wait in a later
+   *     list.  An op that comes back from a later list must therefore go in
+   *     front of the nearest earlier list that holds ops, and not in front of
+   *     one that is checked before it: requeue_op looks at waiting_for_readable,
+   *     then waiting_for_coro_op, then waiting_for_map.
    *
    * These three behaviors are generally sufficient to maintain ordering, with
    * the possible exception of cases where we make an object degraded or
@@ -1079,23 +1090,23 @@ protected:
    */
 
   /**
-   * Waiting lists along the request processing pipeline, in pipeline order.
-   * Used by requeue_op/requeue_ops to decide whether a requeued op should
-   * be pushed to the front or back of a waiting list to maintain op ordering.
+   * Waiting lists along the request processing pipeline, in the order in which
+   * an op meets them (see above).  Tells requeue_op/requeue_ops which lists an
+   * op has passed already: newer ops may wait there.
    */
   enum class OpWaitingList : uint8_t {
     MAP, // First waiting list
     PEERED,
     FLUSH,
     ACTIVE,
-    READABLE,
     CORO,
-    SCRUB,
+    READABLE,
     UNREADABLE_OBJECT,
     DEGRADED_OBJECT,
-    BLOCKED_OBJECT,
-    POOL_MIGRATION_COMMIT,
+    SCRUB,
     CACHE_NOT_FULL,
+    POOL_MIGRATION_COMMIT,
+    BLOCKED_OBJECT,
     OBJECT_LOCK,
     PRIMARY_REPAIR, // Last waiting list
     IN_PROGRESS, // Not on a waiting list. Op was being processed

@@ -14371,8 +14371,8 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   requeue_ops(waiting_for_peered, OpWaitingList::PEERED);
   requeue_ops(waiting_for_flush, OpWaitingList::FLUSH);
   requeue_ops(waiting_for_active, OpWaitingList::ACTIVE);
-  requeue_ops(waiting_for_readable, OpWaitingList::READABLE);
   requeue_ops(waiting_for_coro_op, OpWaitingList::CORO);
+  requeue_ops(waiting_for_readable, OpWaitingList::READABLE);
   requeue_ops(waiting_for_pool_migration_commit,
               OpWaitingList::POOL_MIGRATION_COMMIT);
 

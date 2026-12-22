@@ -59,6 +59,9 @@ struct TestPG : public PrimaryLogPG {
     waiting_for_coro_op.push_back(op);
   }
 
+  void became_active(list<OpRequestRef> ops) {
+    requeue_ops(ops, OpWaitingList::ACTIVE);
+  }
   void object_recovered(list<OpRequestRef> ops) {
     requeue_ops(ops, OpWaitingList::DEGRADED_OBJECT);
   }
@@ -178,4 +181,15 @@ TEST_F(RequeueOrderTest, MapWaiters)
   pg->object_recovered({op(1), op(2)});
   pg->map_arrived();
   EXPECT_EQ(Tids({1, 2, 3}), osd->drain());
+}
+
+// Ops that never got as far as the readable check do not join its waiters
+TEST_F(RequeueOrderTest, ActiveAndReadableWaiters)
+{
+  pg->wait_for_readable(op(1));
+  pg->wait_for_readable(op(2));
+
+  pg->became_active({op(3), op(4)});
+  pg->became_readable();
+  EXPECT_EQ(Tids({1, 2, 3, 4}), osd->drain());
 }
