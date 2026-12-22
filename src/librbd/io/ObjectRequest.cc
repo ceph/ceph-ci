@@ -604,6 +604,14 @@ void AbstractObjectWriteRequest<I>::handle_copyup(int r) {
     return;
   }
 
+  r = get_post_copyup_guard_result();
+  if (r < 0) {
+    ldout(image_ctx->cct, 10) << "guarded write skipped by copyup: "
+                              << cpp_strerror(r) << dendl;
+    this->finish(r);
+    return;
+  }
+
   post_write_object_map_update();
 }
 

@@ -193,6 +193,12 @@ protected:
     return false;
   }
 
+  // result of a write that was left out of the copyup because it is
+  // guarded and its guard can't hold after the copyup, otherwise 0
+  virtual int get_post_copyup_guard_result() const {
+    return 0;
+  }
+
   virtual void add_write_hint(neorados::WriteOp *wr);
   virtual void add_write_ops(neorados::WriteOp *wr) = 0;
 
@@ -280,9 +286,30 @@ public:
     return "write";
   }
 
+  void add_copyup_ops(neorados::WriteOp *wr) override {
+    // merging a guarded write into the copyup would drop the guard
+    if (get_post_copyup_guard_result() == 0) {
+      this->add_write_ops(wr);
+    }
+  }
+
 protected:
   void add_write_ops(neorados::WriteOp *wr) override;
   void add_write_hint(neorados::WriteOp *wr) override;
+
+  int get_post_copyup_guard_result() const override {
+    if ((m_write_flags & OBJECT_WRITE_FLAG_CREATE_EXCLUSIVE) != 0) {
+      return -EEXIST;
+    }
+    return 0;
+  }
+
+  Extents get_copyup_overwrite_extents() const override {
+    if (get_post_copyup_guard_result() != 0) {
+      return {};
+    }
+    return AbstractObjectWriteRequest<ImageCtxT>::get_copyup_overwrite_extents();
+  }
 
 private:
   ceph::bufferlist m_write_data;

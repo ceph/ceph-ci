@@ -3201,6 +3201,116 @@ TEST_F(TestLibRBD, EncryptedResize)
   }
 }
 
+// Write the sectors of one 4 KiB encryption block in parallel, each with its
+// own pattern: every write is a read-modify-write of the whole block, and none
+// of them may be lost.
+static void write_sectors_in_parallel(librbd::Image& image, uint64_t off,
+                                      char first, bool* passed)
+{
+  constexpr int sectors = 8;
+  constexpr size_t sector_size = 512;
+
+  std::string expected;
+  std::vector<std::unique_ptr<librbd::RBD::AioCompletion,
+                              void (*)(librbd::RBD::AioCompletion*)>> comps;
+  std::vector<ceph::bufferlist> bls(sectors);
+  for (int i = 0; i < sectors; i++) {
+    std::string data(sector_size, first + i);
+    expected += data;
+    bls[i].append(data);
+    comps.emplace_back(
+        new librbd::RBD::AioCompletion(nullptr, nullptr),
+        [](librbd::RBD::AioCompletion* comp) { comp->release(); });
+  }
+  for (int i = 0; i < sectors; i++) {
+    ASSERT_EQ(0, image.aio_write(off + i * sector_size, sector_size, bls[i],
+                                 comps[i].get()));
+  }
+  for (int i = 0; i < sectors; i++) {
+    ASSERT_EQ(0, comps[i]->wait_for_complete());
+    ASSERT_EQ(0, comps[i]->get_return_value());
+  }
+  ASSERT_EQ(0, image.flush());
+
+  ceph::bufferlist read_bl;
+  ASSERT_EQ(static_cast<ssize_t>(expected.size()),
+            image.read(off, expected.size(), read_bl));
+  std::string read(read_bl.to_str());
+  for (int i = 0; i < sectors; i++) {
+    ASSERT_EQ(std::string(1, expected[i * sector_size]),
+              std::string(1, read[i * sector_size]))
+      << "lost write of sector " << i << " at " << off;
+  }
+  ASSERT_EQ(expected, read);
+  *passed = true;
+}
+
+TEST_F(TestLibRBD, EncryptedCloneParallelUnalignedWrites)
+{
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
+  REQUIRE(!is_feature_enabled(RBD_FEATURE_STRIPINGV2));
+  REQUIRE(!is_feature_enabled(RBD_FEATURE_JOURNALING));
+
+  librados::IoCtx ioctx;
+  ASSERT_EQ(0, _rados.ioctx_create(m_pool_name.c_str(), ioctx));
+
+  librbd::RBD rbd;
+  auto parent_name = get_temp_image_name();
+  auto clone_name = get_temp_image_name();
+  uint64_t luks2_meta_size = 16 << 20;
+  uint64_t object_size = 4 << 20;
+  uint64_t data_size = 24 * object_size;
+  std::string passphrase = "some passphrase";
+
+  {
+    // the parent has data only in every fourth object
+    int order = 22;
+    ASSERT_EQ(0, create_image_pp(rbd, ioctx, parent_name.c_str(),
+                                 luks2_meta_size + data_size, &order));
+    librbd::Image parent;
+    ASSERT_EQ(0, rbd.open(ioctx, parent, parent_name.c_str(), nullptr));
+    ceph::bufferlist bl;
+    bl.append(std::string(8192, 'p'));
+    for (uint64_t off = 0; off < data_size; off += 4 * object_size) {
+      ASSERT_EQ(static_cast<ssize_t>(bl.length()),
+                parent.write(off, bl.length(), bl));
+    }
+    ASSERT_EQ(0, parent.snap_create("snap"));
+    ASSERT_EQ(0, parent.snap_protect("snap"));
+    uint64_t features;
+    ASSERT_EQ(0, parent.features(&features));
+    ASSERT_EQ(0, rbd.clone(ioctx, parent_name.c_str(), "snap", ioctx,
+                           clone_name.c_str(), features, &order));
+  }
+
+  librbd::Image clone;
+  ASSERT_EQ(0, rbd.open(ioctx, clone, clone_name.c_str(), nullptr));
+  librbd::encryption_luks2_format_options_t opts = {
+      RBD_ENCRYPTION_ALGORITHM_AES256, passphrase};
+  ASSERT_EQ(0, clone.encryption_format(RBD_ENCRYPTION_FORMAT_LUKS2, &opts,
+                                       sizeof(opts)));
+  // formatting a clone doesn't load the encryption
+  librbd::encryption_luks_format_options_t load_opts = {passphrase};
+  ASSERT_EQ(0, clone.encryption_load(RBD_ENCRYPTION_FORMAT_LUKS, &load_opts,
+                                     sizeof(load_opts)));
+  uint64_t size;
+  ASSERT_EQ(0, clone.size(&size));
+  ASSERT_EQ(data_size, size);
+  for (uint64_t off = 0; off < data_size; off += object_size) {
+    if (off == data_size / 2) {
+      ASSERT_EQ(0, clone.snap_create("snap"));
+    }
+    ASSERT_PASSED(write_sectors_in_parallel, clone, off, 'a');
+
+    // the rest is still what the parent has
+    ceph::bufferlist read_bl;
+    ASSERT_EQ(4096, clone.read(off + 4096, 4096, read_bl));
+    char c = (off % (4 * object_size) == 0 ? 'p' : '\0');
+    ASSERT_EQ(std::string(4096, c), read_bl.to_str());
+  }
+  ASSERT_PASSED(validate_object_map, clone);
+}
+
 TEST_F(TestLibRBD, EncryptedFlattenSmallData)
 {
   REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
