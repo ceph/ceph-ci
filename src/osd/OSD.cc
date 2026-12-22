@@ -7788,7 +7788,9 @@ bool OSD::heartbeat_dispatch(Message *m)
     break;
 
   default:
-    dout(0) << "dropping unexpected message " << *m << " from " << m->get_source_inst() << dendl;
+    // Only the type, as in _dispatch()
+    dout(0) << "dropping unexpected message of type " << m->get_type() << " ("
+	    << m->get_type_name() << ") from " << m->get_source_inst() << dendl;
     m->put();
   }
 
