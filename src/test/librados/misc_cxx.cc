@@ -3479,6 +3479,40 @@ TEST_P(LibRadosMiscPP, ReadsOfEvictedSnap) {
   ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
 }
 
+// A client can write to a redirect itself. A promote replaces what it wrote.
+static void check_promote_over_data(IoCtx& ioctx)
+{
+  const std::string data(8192, 't');
+  bufferlist bl = bl_of(data), end = bl_of("e");
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  ASSERT_EQ(0, ioctx.create("foo", true));
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+  ObjectWriteOperation write;
+  write.write(0, bl_of(std::string(16384, 'w')));
+  ASSERT_EQ(0, ioctx.operate("foo", &write, OPERATION_IGNORE_REDIRECT));
+
+  ObjectWriteOperation promote;
+  promote.tier_promote();
+  ASSERT_EQ(0, ioctx.operate("foo", &promote));
+  check_object(ioctx, "foo", data);
+  // Nothing of the old data is there when the object grows
+  ASSERT_EQ(0, ioctx.write("foo", end, end.length(), 12288));
+  check_object(ioctx, "foo", data + std::string(4096, '\0') + "e");
+}
+
+TEST_P(LibRadosMiscPP, PromoteOverData) {
+  SKIP_IF_CRIMSON();
+  check_promote_over_data(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteOverData) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_promote_over_data(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

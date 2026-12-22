@@ -11196,6 +11196,12 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
 	dout(20) << "fill_in_final_tx: writing "
 		 << "directly to final object" << dendl;
 	// write directly to final object
+	if (obs.exists && obs.oi.has_manifest() &&
+	    obs.oi.manifest.is_redirect() &&
+	    (obs.oi.size || obs.oi.is_omap())) {
+	  // A client has written to the redirect itself
+	  t->remove(obs.oi.soid);
+	}
 	cop->results.temp_oid = obs.oi.soid;
 	_write_copy_chunk(cop, t);
       } else {
@@ -11826,6 +11832,19 @@ void PrimaryLogPG::finish_promote(int r, CopyResults *results,
     tctx->delta_stats.num_objects_manifest--;
     if (obc->obs.oi.test_flag(object_info_t::FLAG_REDIRECT_HAS_REFERENCE)) {
       dec_all_refcount_manifest(obc->obs.oi, tctx.get());
+    }
+    if (!whiteout) {
+      // fill_in_final_tx() removes what a client has written to the redirect
+      // itself
+      if (obc->obs.oi.size) {
+	tctx->delta_stats.num_bytes -= obc->obs.oi.size;
+	tctx->clean_regions.mark_data_region_dirty(0, obc->obs.oi.size);
+      }
+      if (obc->obs.oi.is_omap()) {
+	tctx->new_obs.oi.clear_flag(object_info_t::FLAG_OMAP);
+	tctx->clean_regions.mark_omap_dirty();
+	--tctx->delta_stats.num_objects_omap;
+      }
     }
   }
 
