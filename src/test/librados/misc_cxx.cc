@@ -1780,6 +1780,57 @@ TEST_P(LibRadosMiscPP, TmapUpdateTooLarge) {
   ASSERT_EQ(size, size_after);
 }
 
+// An ordered read that comes after a write sees it, so it must be answered
+// after it: a write that is not committed can still be lost.
+static void check_ordered_read_waits_for_commit(const std::string& pool_name)
+{
+  // Of its own, with one thread, so that completions keep their order
+  Rados cluster;
+  ASSERT_EQ("", connect_cluster_pp(cluster, {{"librados_thread_count", "1"}}));
+  IoCtx ioctx;
+  ASSERT_EQ(0, cluster.ioctx_create(pool_name.c_str(), ioctx));
+
+  const uint64_t len = 16384;
+  for (int i = 0; i < 100; ++i) {
+    bufferlist bl = bl_of(std::string(len, 'a' + i % 26));
+    auto write = std::unique_ptr<AioCompletion>{
+      Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_write("foo", write.get(), bl, len, i * len));
+
+    uint64_t size = 0;
+    ObjectReadOperation op;
+    bufferlist in, out;
+    if (i % 2) {
+      op.stat(&size, nullptr, nullptr);
+    } else {
+      op.exec(cls::version::method::read, in, &out, nullptr);
+    }
+    auto read = std::unique_ptr<AioCompletion>{
+      Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_operate("foo", read.get(), &op,
+				   OPERATION_ORDER_READS_WRITES, nullptr));
+    read->wait_for_complete();
+    ASSERT_EQ(0, read->get_return_value());
+    ASSERT_TRUE(write->is_complete()) << "op " << i;
+    ASSERT_EQ(0, write->get_return_value());
+    if (i % 2) {
+      ASSERT_EQ((i + 1) * len, size);
+    }
+  }
+  ASSERT_EQ(0, ioctx.remove("foo"));
+}
+
+TEST_P(LibRadosMiscPP, OrderedReadWaitsForCommit) {
+  SKIP_IF_CRIMSON();
+  check_ordered_read_waits_for_commit(pool_name);
+}
+
+TEST_P(LibRadosMiscECPP, OrderedReadWaitsForCommit) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_ordered_read_waits_for_commit(pool_name);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

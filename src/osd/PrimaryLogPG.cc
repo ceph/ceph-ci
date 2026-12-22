@@ -1898,8 +1898,12 @@ bool PrimaryLogPG::get_rw_locks(bool write_ordered, OpContext *ctx)
    * to get the second.
    */
   if (write_ordered && ctx->op->may_read()) {
-    // In EC, reads can overtake writes unless the RWEXCL lock is held
+    // In EC, reads can overtake writes unless the RWEXCL lock is held.
+    // An op that only reads, like a STAT or a class method on a replicated
+    // pool, is answered at once. It must not see a write that has not been
+    // committed yet: that could still be lost.
     if (ctx->op->may_read_data() ||
+        !(ctx->op->may_write() || ctx->op->may_cache()) ||
         (pool.info.is_erasure() && ctx->op->may_read_data_for_ec())) {
       ctx->lock_type = RWState::RWEXCL;
     } else {
