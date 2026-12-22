@@ -12970,6 +12970,14 @@ ObjectContextRef PrimaryLogPG::get_object_context(
       bv = it_oi->second;
     } else {
       int r = pgbackend->objects_get_attr(soid, OI_ATTR, &bv);
+      if (r < 0 && r != -ENOENT && !soid.is_temp()) {
+	// The object is there. Only temp objects have no object_info.
+	dout(0) << __func__ << ": can't read object_info of " << soid << ": "
+		<< cpp_strerror(r) << dendl;
+	if (damaged)
+	  *damaged = true;
+	return ObjectContextRef();
+      }
       if (r < 0) {
 	if (!can_create) {
 	  dout(10) << __func__ << ": no obc for soid "
@@ -13000,7 +13008,9 @@ ObjectContextRef PrimaryLogPG::get_object_context(
       decode(oi, bliter);
     } catch (...) {
       dout(0) << __func__ << ": obc corrupt: " << soid << dendl;
-      return ObjectContextRef();   // -ENOENT!
+      if (damaged)
+	*damaged = true;
+      return ObjectContextRef();
     }
 
     ceph_assert(oi.soid.pool == (int64_t)info.pgid.pool());
@@ -13133,12 +13143,15 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 	     << " map_snapid_to_clone=true" << dendl;
     if (oid.snap > ssc->snapset.seq) {
       // already must be readable
-      ObjectContextRef obc = get_object_context(head, can_create);
+      ObjectContextRef obc = get_object_context(
+	head, can_create, nullptr, &damaged);
       dout(10) << __func__ << " " << oid << " @" << oid.snap
 	       << " snapset " << ssc->snapset
 	       << " maps to head" << dendl;
       *pobc = obc;
       put_snapset_context(ssc);
+      if (damaged)
+	return damaged_error(head);
       return (obc && obc->obs.exists) ? 0 : -ENOENT;
     } else {
       vector<snapid_t>::const_iterator citer = std::find(
@@ -13167,7 +13180,12 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 	return -EAGAIN;
       }
 
-      ObjectContextRef obc = get_object_context(oid, can_create);
+      ObjectContextRef obc = get_object_context(
+	oid, can_create, nullptr, &damaged);
+      if (damaged) {
+	put_snapset_context(ssc);
+	return damaged_error(oid);
+      }
       if (!obc || (!can_create && !obc->obs.exists)) {
 	dout(10) << __func__ << " " << oid << " @" << oid.snap
 		 << " snapset " << ssc->snapset
@@ -13192,7 +13210,15 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 
   // head?
   if (oid.snap > ssc->snapset.seq) {
-    ObjectContextRef obc = get_object_context(head, false);
+    ObjectContextRef obc = get_object_context(head, false, nullptr, &damaged);
+    if (!obc) {
+      put_snapset_context(ssc);
+      if (damaged)
+	return damaged_error(head);
+      if (pmissing)
+	*pmissing = head;
+      return -ENOENT;
+    }
     dout(10) << __func__ << " " << head
 	     << " want " << oid.snap << " > snapset seq " << ssc->snapset.seq
 	     << " -- HIT " << obc->obs
@@ -13230,7 +13256,11 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
     return -EAGAIN;
   }
 
-  ObjectContextRef obc = get_object_context(soid, false);
+  ObjectContextRef obc = get_object_context(soid, false, nullptr, &damaged);
+  if (damaged) {
+    put_snapset_context(ssc);
+    return damaged_error(soid);
+  }
   if (!obc || !obc->obs.exists) {
     if (pmissing)
       *pmissing = soid;
