@@ -322,3 +322,69 @@ TEST(BloomFilter, Assignement) {
   ASSERT_EQ(2U, bf1.element_count());
   ASSERT_EQ(1U, bf2.element_count());
 }
+
+// What the filter needs to be right is checked when it is decoded
+TEST(BloomFilter, DecodeWrongSalts) {
+  for (const auto& [salts, good] : std::map<uint64_t, bool>{
+	 {5, true}, {1001, false}, {~0ull, false}}) {
+    SCOPED_TRACE(salts);
+    bufferlist bl;
+    encode(bloom_filter(5, 100, 1, 10), bl);
+    // it comes first, after the version and the length
+    bufferlist field;
+    encode(salts, field);
+    bl.begin(6).copy_in(field.length(), field);
+    bloom_filter bf;
+    auto p = bl.cbegin();
+    if (good) {
+      ASSERT_NO_THROW(decode(bf, p));
+    } else {
+      ASSERT_THROW(decode(bf, p), ceph::buffer::malformed_input);
+    }
+  }
+}
+
+TEST(BloomFilter, DecodeWrongSizes) {
+  compressible_bloom_filter bf(5, 100, 1, 10);
+  bf.insert("foo");
+  ASSERT_TRUE(bf.compress(.5));
+  ASSERT_TRUE(bf.compress(.5));
+  bufferlist good;
+  encode(bf, good);
+  // The sizes are at the end
+  const unsigned sizes_at = good.length() - 3 * sizeof(uint64_t);
+  auto decode_with = [&] (const std::vector<uint64_t>& sizes) {
+    bufferlist bl;
+    // not to change what good has
+    bl.append(good.to_str());
+    bufferlist field;
+    for (uint64_t size : sizes) {
+      encode(size, field);
+    }
+    bl.begin(sizes_at).copy_in(field.length(), field);
+    compressible_bloom_filter decoded;
+    auto p = bl.cbegin();
+    decode(decoded, p);
+    EXPECT_TRUE(decoded.contains("foo"));
+  };
+  ASSERT_NO_THROW(decode_with({100, 50, 25}));
+  for (const auto& sizes : std::vector<std::vector<uint64_t>>{
+	 {100, 0, 25}, {0, 50, 25}, {100, 50, 0}, {100, 50, 26}, {100, 50, 24},
+	 {50, 100, 25}, {50, 50, 25}, {1ull << 61, 50, 25}}) {
+    SCOPED_TRACE(sizes[0]);
+    ASSERT_THROW(decode_with(sizes), ceph::buffer::malformed_input);
+  }
+}
+
+TEST(BloomFilter, DecodeEmpty) {
+  // without a table, and with one that has no bytes
+  for (const auto& bf : {compressible_bloom_filter(),
+			 compressible_bloom_filter(5, 0, 1, 0)}) {
+    bufferlist bl;
+    encode(bf, bl);
+    compressible_bloom_filter decoded;
+    auto p = bl.cbegin();
+    ASSERT_NO_THROW(decode(decoded, p));
+    EXPECT_FALSE(decoded.contains("foo"));
+  }
+}

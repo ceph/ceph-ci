@@ -4,7 +4,11 @@
 #include "common/bloom_filter.hpp"
 #include "common/Formatter.h"
 
+#include <algorithm>
 #include <bit>
+#include <climits>
+#include <functional>
+#include <limits>
 #include <numeric>
 
 using ceph::bufferlist;
@@ -39,6 +43,9 @@ void bloom_filter::decode(bufferlist::const_iterator& p)
   DECODE_START(2, p);
   uint64_t v;
   decode(v, p);
+  // find_optimal_parameters() gives less than that
+  if (v > 1000)
+    throw ceph::buffer::malformed_input("bloom_filter with too many salts");
   salt_count_ = v;
   decode(v, p);
   insert_count_ = v;
@@ -119,6 +126,17 @@ void compressible_bloom_filter::decode(bufferlist::const_iterator& p)
   }
 
   DECODE_FINISH(p);
+
+  // compute_indices() divides by the bits in each size, and compress() makes
+  // each one smaller than the one before.  The last one is that of the table.
+  if (table_size_ > 0) {
+    if (size_list.empty() || size_list.back() != table_size_ ||
+	size_list.front() > std::numeric_limits<size_t>::max() / CHAR_BIT ||
+	std::adjacent_find(size_list.begin(), size_list.end(),
+			   std::less_equal<size_t>()) != size_list.end())
+      throw ceph::buffer::malformed_input(
+	"compressible_bloom_filter with wrong sizes");
+  }
 }
 
 void compressible_bloom_filter::dump(Formatter *f) const
