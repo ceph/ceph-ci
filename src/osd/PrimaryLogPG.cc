@@ -1005,7 +1005,7 @@ bool PrimaryLogPG::pgls_filter(const PGLSFilter& filter, const hobject_t& sobj)
   bufferlist bl;
 
   // If filter has expressed an interest in an xattr, load it.
-  if (!filter.get_xattr().empty()) {
+  if (filter.needs_xattr(sobj)) {
     int ret = pgbackend->objects_get_attr(
       sobj,
       filter.get_xattr(),
@@ -1495,6 +1495,18 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
                candidate.get_namespace() != m->get_hobj().nspace)
 	    continue;
 
+	  if (filter && filter->needs_xattr(candidate) &&
+	      is_missing_object(candidate)) {
+	    // The filter needs an attr that this OSD does not have yet. Wait for
+	    // the object if the list starts with it, else end the list here.
+	    if (candidate == current) {
+	      wait_for_unreadable_object(candidate, op);
+	      return;
+	    }
+	    next = candidate;
+	    break;
+	  }
+
 	  if (filter && !pgls_filter(*filter, candidate))
 	    continue;
 
@@ -1638,6 +1650,18 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
 
 	  if (recovery_state.get_missing_loc().is_deleted(candidate))
 	    continue;
+
+	  if (filter && filter->needs_xattr(candidate) &&
+	      is_missing_object(candidate)) {
+	    // The filter needs an attr that this OSD does not have yet. Wait for
+	    // the object if the list starts with it, else end the list here.
+	    if (candidate == current) {
+	      wait_for_unreadable_object(candidate, op);
+	      return;
+	    }
+	    next = candidate;
+	    break;
+	  }
 
 	  if (filter && !pgls_filter(*filter, candidate))
 	    continue;
