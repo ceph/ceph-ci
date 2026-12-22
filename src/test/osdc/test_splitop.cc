@@ -706,6 +706,47 @@ TEST(SplitOpValidate, ReadCrossingAChunkBoundaryIsNotASingleDirectOp) {
   EXPECT_FALSE(is_single_direct_op(reads({{CHUNK / 2, CHUNK}}), pool));
 }
 
+/*
+ * A read that goes past truncate_size, with a truncate_seq, needs the
+ * truncate_seq of the object to say how long it is.  A shard of an erasure
+ * coded object that a truncation did not change can have an old one.
+ */
+TEST(SplitOpValidate, ReadPastTruncateSizeIsNotSplitOverShards) {
+  const pg_pool_t ec_pool = make_ec_pool();
+  const pg_pool_t rep_pool = make_replicated_pool();
+
+  auto accepted = [] (const pg_pool_t &pool, uint64_t offset, uint64_t length,
+                      uint32_t truncate_seq, uint64_t truncate_size) {
+    osdc_opvec ops;
+    ops.push_back(make_read(offset, length));
+    ops.back().op.extent.truncate_seq = truncate_seq;
+    ops.back().op.extent.truncate_size = truncate_size;
+    auto op = make_op(std::move(ops));
+    bool has_primary_ops = false;
+    bool single_direct_op = pool.is_erasure();
+    return test_validate_operations(op.get(), &pool, pool.is_erasure(), 0,
+                                    g_ceph_context, has_primary_ops,
+                                    single_direct_op);
+  };
+
+  for (auto &pool : {ec_pool, rep_pool}) {
+    // All that a file has which was never truncated, and up to truncate_size
+    EXPECT_TRUE(accepted(pool, 0, STRIPE_WIDTH, 1, -1ULL));
+    EXPECT_TRUE(accepted(pool, CHUNK, CHUNK, 1, -1ULL));
+    EXPECT_TRUE(accepted(pool, 0, STRIPE_WIDTH, 5, STRIPE_WIDTH));
+    EXPECT_TRUE(accepted(pool, CHUNK, CHUNK, 5, 2 * CHUNK));
+    // truncate_size means nothing without a truncate_seq
+    EXPECT_TRUE(accepted(pool, 0, STRIPE_WIDTH, 0, 0));
+    // One byte more, in one chunk and in several
+    const bool replicated = !pool.is_erasure();
+    EXPECT_EQ(replicated, accepted(pool, 0, STRIPE_WIDTH, 5, STRIPE_WIDTH - 1));
+    EXPECT_EQ(replicated, accepted(pool, CHUNK, CHUNK, 5, 2 * CHUNK - 1));
+    // All of it
+    EXPECT_EQ(replicated, accepted(pool, STRIPE_WIDTH, CHUNK, 5, CHUNK));
+    EXPECT_EQ(replicated, accepted(pool, 0, CHUNK, 5, 0));
+  }
+}
+
 TEST(SplitOpValidate, TwoReadsInsideTheSameChunkAreASingleDirectOp) {
   const pg_pool_t pool = make_ec_pool();
 
@@ -1036,6 +1077,32 @@ TEST_F(TestSplitOpInit, ReplicaLocalizeReadsOnlyLocalZone)
           EXPECT_EQ(1, zone_of(acting[(int)sr.abs_shard]))
             << "seed " << seed << " key " << key;
         }
+      }
+    }
+    op->put();
+  }
+}
+
+// Each replica is told where a truncation has cut the object off.
+TEST_F(TestSplitOpInit, ReplicaSubReadsHaveTruncateSize)
+{
+  std::vector<int> acting = {0, 1, 4, 5};
+  for (bool sparse : {false, true}) {
+    auto op = make_read_op(rep_pool_id, acting, 0, 4 * 4096,
+                           CEPH_OSD_FLAG_BALANCE_READS);
+    op->ops[0].op.extent.truncate_seq = 5;
+    op->ops[0].op.extent.truncate_size = 6000;
+    {
+      ReplicaSplitOpProbe split(op, *objecter, g_ceph_context, 16, false);
+      split.init_reference_sub_read();
+      ASSERT_FALSE(split.abort);
+      split.init_read(op->ops[0], sparse, 0, false);
+      ASSERT_FALSE(split.abort);
+      ASSERT_LT(1u, split.sub_reads.size());
+      for (auto& [key, sr] : split.sub_reads) {
+        ASSERT_EQ(1u, sr.rd.ops.size());
+        EXPECT_EQ(5u, sr.rd.ops[0].op.extent.truncate_seq) << "key " << key;
+        EXPECT_EQ(6000u, sr.rd.ops[0].op.extent.truncate_size) << "key " << key;
       }
     }
     op->put();
