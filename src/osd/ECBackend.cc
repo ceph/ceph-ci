@@ -162,7 +162,9 @@ void ECBackend::ECRecoveryBackend::maybe_load_obc(
     map<string, bufferlist, less<>> sanitized_attrs(op.xattrs);
     sanitized_attrs.erase(ECUtil::get_hinfo_key());
     op.obc = get_parent()->get_obc(op.hoid, sanitized_attrs);
-    ceph_assert(op.obc);
+    if (!op.obc) {
+      return; // the attributes are damaged, the caller handles it
+    }
     op.recovery_info.size = op.obc->obs.oi.size;
     op.recovery_info.oi = op.obc->obs.oi;
   }
@@ -595,6 +597,18 @@ void ECBackend::handle_sub_read(
       continue;
     }
 
+    // Each shard of an object has an object_info.
+    auto oi_iter = reply->attrs_read[*i].find(OI_ATTR);
+    if (oi_iter == reply->attrs_read[*i].end()) {
+      dout(0) << __func__ << ": missing object info attribute for " << *i
+	      << dendl;
+      get_parent()->clog_warn() << "missing object info attribute for " << *i;
+      reply->attrs_read.erase(*i);
+      reply->buffers_read.erase(*i);
+      reply->errors[*i] = -EIO;
+      continue;
+    }
+
     if (!op.omap_headers_to_read.contains(*i)) {
       continue;
     }
@@ -607,11 +621,6 @@ void ECBackend::handle_sub_read(
     // say that we want to read omap data.
     // Now we have access to the OI attribute so we can determine if omap data
     // should be read or not.
-    auto oi_iter = reply->attrs_read[*i].find(OI_ATTR);
-    if (oi_iter == reply->attrs_read[*i].end()) {
-      continue;
-    }
-
     try {
       object_info_t oi;
       auto p = oi_iter->second.cbegin();
@@ -628,6 +637,8 @@ void ECBackend::handle_sub_read(
       lgeneric_derr(cct) << __func__ << ": failed to decode OI for " << *i
               << ": " << e.what() << dendl;
       get_parent()->clog_warn() << "corrupt object info attribute for " << *i;
+      reply->attrs_read.erase(*i);
+      reply->buffers_read.erase(*i);
       reply->errors[*i] = -EIO;
       continue;
     }
@@ -710,9 +721,10 @@ void ECBackend::handle_sub_read(
       if (result < 0) {
         reply->attrs_read.erase(hoid);
         reply->omap_headers_read.erase(hoid);
+        reply->omaps_complete.erase(hoid);
         reply->buffers_read.erase(hoid);
         reply->errors[hoid] = result;
-        current_batch.clear();
+        continue;
       } else if (result == 0) {
         reply->omaps_complete[hoid] = true;
       }
@@ -802,6 +814,14 @@ void ECBackend::handle_sub_read_reply(
       }
     }
   }
+  // An older OSD can report an error for an object and still send a part of it.
+  for (auto &&[hoid, err]: op.errors) {
+    op.buffers_read.erase(hoid);
+    op.attrs_read.erase(hoid);
+    op.omap_headers_read.erase(hoid);
+    op.omap_entries_read.erase(hoid);
+    op.omaps_complete.erase(hoid);
+  }
   for (auto &&[hoid, offset_buffer_map]: op.buffers_read) {
     ceph_assert(!op.errors.contains(hoid));
     // If attribute error we better not have sent a buffer
@@ -871,6 +891,7 @@ void ECBackend::handle_sub_read_reply(
     }
     rop.complete.at(hoid).attrs.emplace();
     (*(rop.complete.at(hoid).attrs)).swap(attr);
+    rop.complete.at(hoid).attrs_from = from;
   }
   if (get_parent()->get_pool().supports_omap()) {
     for (auto &&[hoid, header]: op.omap_headers_read) {

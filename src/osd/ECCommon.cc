@@ -1580,6 +1580,17 @@ void ECCommon::RecoveryBackend::handle_recovery_read_complete(
     op.xattrs.swap(*(res.attrs));
     const auto empty_obc = !op.obc;
     maybe_load_obc(op.xattrs, op);
+    if (!op.obc) {
+      // The attributes are damaged. Do without the shard that sent them, the
+      // next attempt gets them from another one.
+      ceph_assert(res.attrs_from);
+      derr << __func__ << ": " << *res.attrs_from << " sent a copy of " << hoid
+	   << " with attributes that are missing or cannot be decoded"
+	   << dendl;
+      res.errors.emplace(*res.attrs_from, -EIO);
+      _failed_push(hoid, res);
+      return;
+    }
 #ifdef WITH_CRIMSON
     ceph_assert(hoid == op.hoid);
 #endif

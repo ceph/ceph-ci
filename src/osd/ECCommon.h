@@ -213,6 +213,7 @@ struct ECCommon {
     int r;
     std::map<pg_shard_t, int> errors;
     std::optional<std::map<std::string, ceph::buffer::list, std::less<>>> attrs;
+    std::optional<pg_shard_t> attrs_from; ///< the shard that sent attrs
     std::optional<ceph::buffer::list> omap_header;
     std::optional<std::map<std::string, ceph::buffer::list>> omap_entries;
     bool omap_complete = false;

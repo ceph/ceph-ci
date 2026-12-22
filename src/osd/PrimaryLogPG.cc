@@ -12907,6 +12907,16 @@ ObjectContextRef PrimaryLogPG::get_object_context(
     (it_objects != recovery_state.get_pg_log().get_log().objects.end() &&
       it_objects->second->op ==
       pg_log_entry_t::LOST_REVERT));
+  if (attrs &&
+      (!attrs->contains(OI_ATTR) ||
+       (soid.has_snapset() && !attrs->contains(SS_ATTR)))) {
+    // The copy that another OSD sent is damaged. Check this before looking for
+    // cached contexts: with those nobody uses the attributes, but recovery
+    // writes them.
+    dout(0) << __func__ << ": no object_info or no snapset in the attributes of "
+	    << soid << dendl;
+    return ObjectContextRef();
+  }
   ObjectContextRef obc = object_contexts.lookup(soid);
   osd->logger->inc(l_osd_object_ctx_cache_total);
   if (obc) {

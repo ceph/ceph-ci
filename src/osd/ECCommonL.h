@@ -125,6 +125,7 @@ struct ECCommonL {
     int r;
     std::map<pg_shard_t, int> errors;
     std::optional<std::map<std::string, ceph::buffer::list, std::less<>> > attrs;
+    std::optional<pg_shard_t> attrs_from; ///< the shard that sent attrs
     std::list<
       boost::tuple<
 	uint64_t, uint64_t, std::map<pg_shard_t, ceph::buffer::list> > > returned;

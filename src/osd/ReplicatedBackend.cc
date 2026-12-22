@@ -2116,11 +2116,32 @@ bool ReplicatedBackend::handle_pull_response(
     for (auto& a : attrset) {
       a.second.rebuild();
     }
-    pull_info.obc = get_parent()->get_obc(pull_info.recovery_info.soid, attrset);
-    if (attrset.find(SS_ATTR) != attrset.end()) {
-      bufferlist ssbv = attrset.at(SS_ATTR);
-      SnapSet ss(ssbv);
-      ceph_assert(!pull_info.obc->ssc->exists || ss.seq  == pull_info.obc->ssc->snapset.seq);
+    // get_obc() decodes the attributes only if they are not cached already,
+    // so check the snapset first.
+    std::optional<SnapSet> ss;
+    bool damaged = false;
+    if (auto it = attrset.find(SS_ATTR); it != attrset.end()) {
+      try {
+	ss.emplace(it->second);
+      } catch (const ceph::buffer::error& e) {
+	damaged = true;
+      }
+    }
+    if (!damaged) {
+      pull_info.obc = get_parent()->get_obc(
+	pull_info.recovery_info.soid, attrset);
+    }
+    if (!pull_info.obc) {
+      get_parent()->clog_error() << get_info().pgid << " " << from
+				 << " sent a copy of " << hoid
+				 << " with attributes that are missing"
+				 << " or cannot be decoded";
+      _failed_pull(from, hoid);
+      return false;
+    }
+    if (ss) {
+      ceph_assert(!pull_info.obc->ssc->exists ||
+		  ss->seq == pull_info.obc->ssc->snapset.seq);
     }
     pull_info.recovery_info.oi = pull_info.obc->obs.oi;
     pull_info.recovery_info = recalc_subsets(

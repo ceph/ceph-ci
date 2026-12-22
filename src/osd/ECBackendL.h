@@ -286,7 +286,8 @@ struct ECRecoveryHandle &h,
   void continue_recovery_op(
     RecoveryBackend::RecoveryOp &op,
     RecoveryMessages *m);
-  void handle_recovery_read_complete(
+  /// returns false if attrs are damaged; the caller then cancels the op
+  bool handle_recovery_read_complete(
     const hobject_t &hoid,
     boost::tuple<uint64_t, uint64_t, std::map<pg_shard_t, ceph::buffer::list> > &to_read,
     std::optional<std::map<std::string, ceph::buffer::list, std::less<>> > attrs,
