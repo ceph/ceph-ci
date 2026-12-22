@@ -148,6 +148,10 @@ int OpInfo::set_from_op(
 {
   vector<OSDOp>::const_iterator iter;
 
+  if (ops.empty()) {
+    return -EINVAL;
+  }
+
   // set bits based on op codes, called methods.
   for (iter = ops.begin(); iter != ops.end(); ++iter) {
     if (!has_names_and_values(*iter)) {
@@ -320,7 +324,9 @@ int OpInfo::set_from_op(
     }
   }
 
-  if (rmw_flags == 0)
+  // All ops read or write, or have to wait for writes. There may be bits that
+  // do not say this, as RETURNVEC, and then no lock fits the op.
+  if (rmw_flags == 0 || (!may_read() && !rwordered()))
     return -EINVAL;
 
   return 0;

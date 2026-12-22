@@ -2886,6 +2886,52 @@ TEST_P(LibRadosMiscECPP, TooShortMessage) {
   check_too_short_message(ioctx);
 }
 
+// An op with nothing to do. operate() does not send it, but aio_operate() does.
+static void check_empty_op(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of("data");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  const int returnvec = OPERATION_RETURNVEC;
+  const int ordered = OPERATION_ORDER_READS_WRITES;
+  for (const std::string oid : {"foo", "nosuch"}) {
+    for (int flags : {0, returnvec, ordered, returnvec | ordered}) {
+      SCOPED_TRACE(oid + " " + std::to_string(flags));
+      ObjectReadOperation read;
+      auto completion = std::unique_ptr<AioCompletion>{
+	Rados::aio_create_completion()};
+      ASSERT_EQ(0, ioctx.aio_operate(oid, completion.get(), &read, flags,
+				     nullptr));
+      completion->wait_for_complete();
+      ASSERT_EQ(-EINVAL, completion->get_return_value());
+
+      ObjectWriteOperation write;
+      completion.reset(Rados::aio_create_completion());
+      ASSERT_EQ(0, ioctx.aio_operate(oid, completion.get(), &write, flags));
+      completion->wait_for_complete();
+      ASSERT_EQ(-EINVAL, completion->get_return_value());
+    }
+  }
+
+  // A code that is not for an op, and says neither that it reads nor that it
+  // writes
+  RawReadOperation bad;
+  bad.stat(nullptr, nullptr, nullptr);
+  bad.raw().ops[0].op.op = 0;
+  for (int flags : {0, returnvec}) {
+    ASSERT_EQ(-EINVAL, ioctx.operate("foo", &bad, nullptr, flags));
+  }
+  check_object(ioctx, "foo", "data");
+}
+
+TEST_P(LibRadosMiscPP, EmptyOp) {
+  check_empty_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, EmptyOp) {
+  check_empty_op(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
