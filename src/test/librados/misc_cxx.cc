@@ -1908,6 +1908,36 @@ TEST_P(LibRadosMiscPP, ReferenceErrorOfOp) {
   check_object(ioctx, "foo", data);
 }
 
+// A chunk that does not start at 0, with a target whose reference count cannot
+// be changed
+TEST_P(LibRadosMiscPP, SetChunkReferenceError) {
+  SKIP_IF_CRIMSON();
+  const std::string data = "hi there";
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  bufferlist bad = bl_of("not a reference count");
+  ASSERT_EQ(0, ioctx.setxattr("target", CHUNK_REFCOUNT_ATTR, bad));
+
+  ObjectReadOperation op;
+  op.set_chunk(2, 2, ioctx, "target", 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  auto completion = std::unique_ptr<AioCompletion>{
+    Rados::aio_create_completion()};
+  ASSERT_EQ(0, ioctx.aio_operate("foo", completion.get(), &op,
+				 OPERATION_NOFLAG, nullptr));
+  for (int i = 0; i < 30 && !completion->is_complete(); ++i) {
+    sleep(1);
+  }
+  if (!completion->is_complete()) {
+    ioctx.aio_cancel(completion.get());
+    completion->wait_for_complete();
+    FAIL() << "no answer";
+  }
+  ASSERT_EQ(-EIO, completion->get_return_value());
+  // foo is not blocked
+  check_object(ioctx, "foo", data);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

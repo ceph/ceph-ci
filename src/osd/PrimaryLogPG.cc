@@ -11912,8 +11912,7 @@ int PrimaryLogPG::finish_set_dedup(hobject_t oid, int r, ceph_tid_t tid, uint64_
   ManifestOpRef mop = p->second;
   mop->results[offset] = r;
   if (r < 0) {
-    // if any failure occurs, put a mark on the results to recognize the failure
-    mop->results[0] = r;
+    mop->error = r;
   }
   if (mop->num_chunks != mop->results.size()) {
     // there are on-going works
@@ -11924,11 +11923,9 @@ int PrimaryLogPG::finish_set_dedup(hobject_t oid, int r, ceph_tid_t tid, uint64_
   ceph_assert(obc->is_blocked());
   obc->stop_block();
   kick_object_context_blocked(obc);
-  if (mop->results[0] < 0) {
-    // check if the previous op returns fail
-    ceph_assert(mop->num_chunks == mop->results.size());
+  if (mop->error < 0) {
     manifest_ops.erase(oid);
-    osd->reply_op_error(mop->op, mop->results[0]);
+    osd->reply_op_error(mop->op, mop->error);
     return -EIO;
   }
 
@@ -12016,8 +12013,7 @@ int PrimaryLogPG::finish_set_manifest_refcount(hobject_t oid, int r, ceph_tid_t 
   ManifestOpRef mop = p->second;
   mop->results[offset] = r;
   if (r < 0) {
-    // if any failure occurs, put a mark on the results to recognize the failure
-    mop->results[0] = r;
+    mop->error = r;
   }
   if (mop->num_chunks != mop->results.size()) {
     // there are on-going works
@@ -12025,7 +12021,7 @@ int PrimaryLogPG::finish_set_manifest_refcount(hobject_t oid, int r, ceph_tid_t 
   }
 
   if (mop->cb) {
-    mop->cb->complete(r);
+    mop->cb->complete(mop->error);
   }
 
   manifest_ops.erase(p);
