@@ -2154,6 +2154,11 @@ public:
   }
   int rep_repair_primary_object(const hobject_t& soid, OpContext *ctx);
 
+  void force_object_missing(ScrubberPasskey,
+			    const std::set<pg_shard_t>& peers,
+			    const hobject_t& soid,
+			    eversion_t version) final;
+
   // attr cache handling
   void setattr_maybe_cache(
     ObjectContextRef obc,

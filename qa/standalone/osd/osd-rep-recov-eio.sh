@@ -515,6 +515,66 @@ function TEST_tier_flush_with_eio() {
     test "$COUNT" = "2" || return 1
 }
 
+# A read finds a bad copy on the primary while the PG is repaired, and waits. The
+# repair has found another bad copy there.
+function TEST_rados_get_with_eio_during_repair() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    local badobj=obj-bad-$$
+    local lostobj=obj-lost-$$
+    local pgid=$(get_pg $poolname $badobj)
+    local primary=$(get_primary $poolname $badobj)
+    local log=$dir/osd.$primary.log
+    local asok=$(get_asok_path osd.$primary)
+
+    rados_put $dir $poolname $badobj || return 1
+    rados_put $dir $poolname $lostobj || return 1
+    inject_eio rep data $poolname $badobj $dir 0 || return 1
+    # no copy of this one can be read, so that the read is still waiting when
+    # the repair ends
+    for i in 0 1 2 ; do
+        inject_eio rep data $poolname $lostobj $dir $i || return 1
+    done
+
+    # The repair begins, and waits before it looks at the objects
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid block || return 1
+    ceph pg repair $pgid || return 1
+    for i in $(seq 1 60) ; do
+        grep -q "state -->> Session/Act/RangeBlocked" $log && break
+        sleep 1
+    done
+    grep -q "state -->> Session/Act/RangeBlocked" $log || return 1
+
+    rados_get $dir $poolname $lostobj hang || return 1
+    grep -q "rep_repair_primary_object .*$lostobj" $log || return 1
+
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid unblock || return 1
+    for i in $(seq 1 60) ; do
+        grep -q "$pgid repair .* errors, .* fixed" $log && break
+        kill -0 $(cat $dir/osd.$primary.pid) || return 1
+        sleep 1
+    done
+    grep -q "$pgid repair .* errors, .* fixed" $log || return 1
+
+    # It was the repair that got the other object back, and not this read
+    rados_get $dir $poolname $badobj || return 1
+    ! grep -q "rep_repair_primary_object .*$badobj" $log || return 1
+    kill -0 $(cat $dir/osd.$primary.pid) || return 1
+
+    for i in $(seq 1 60) ; do
+        ceph pg $pgid list_unfound | grep -q $lostobj && break
+        sleep 1
+    done
+    ceph pg $pgid mark_unfound_lost delete || return 1
+    wait_for_clean || return 1
+}
+
 function TEST_rados_repair_warning() {
     local dir=$1
     local OBJS=$(expr $warnings + 1)

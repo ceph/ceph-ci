@@ -210,8 +210,6 @@ class TestPg : public PgScrubBeListener {
     m_sinfo.reset(new ECUtil::stripe_info_t{k, m, stripe_width, pool});
   }
 
-  bool is_waiting_for_unreadable_object() const final { return false; }
-
   std::shared_ptr<PGPool> m_pool;
   pg_info_t& m_info;
   pg_shard_t m_pshard;

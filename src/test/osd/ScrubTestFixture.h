@@ -119,8 +119,6 @@ class MockPgScrubBeListener : public Scrub::PgScrubBeListener {
     return backend->ec_get_sinfo();
   }
 
-  bool is_waiting_for_unreadable_object() const override { return false; }
-
   bool get_is_nonprimary_shard(const pg_shard_t& shard) const override {
     return backend->get_is_nonprimary_shard(shard.shard);
   }

@@ -18768,6 +18768,35 @@ bool PrimaryLogPG::_range_available_for_scrub(const hobject_t& begin,
 }
 
 
+void PrimaryLogPG::force_object_missing(
+  ScrubberPasskey,
+  const set<pg_shard_t>& peers,
+  const hobject_t& soid,
+  eversion_t version)
+{
+  // The PG was clean when the scrub began, but since then a read may have found
+  // a bad copy, of this object or of another one, and started its recovery.
+  if (recovering.count(soid)) {
+    // It may no longer be missing here, but its recovery has not ended yet.
+    // The scrub after the repair looks at the object again.
+    dout(10) << __func__ << " " << soid << " is already recovering" << dendl;
+    return;
+  }
+
+  set<pg_shard_t> not_missing;
+  for (const auto& peer : peers) {
+    const auto *missing = maybe_get_shard_missing(peer);
+    if (!missing || !missing->is_missing(soid)) {
+      not_missing.insert(peer);
+    }
+  }
+  dout(10) << __func__ << " " << soid << " on osd." << not_missing << " of osd."
+	   << peers << dendl;
+  if (!not_missing.empty()) {
+    recovery_state.force_object_missing(not_missing, soid, version);
+  }
+}
+
 int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ctx)
 {
   OpRequestRef op = ctx->op;

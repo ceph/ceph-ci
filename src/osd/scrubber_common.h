@@ -264,6 +264,7 @@ struct PgScrubBeListener {
 
   virtual const PGPool& get_pgpool() const = 0;
   virtual pg_shard_t get_primary() const = 0;
+  // Mark the object as missing on the peers, unless its recovery has begun
   virtual void force_object_missing(ScrubberPasskey,
                                     const std::set<pg_shard_t>& peer,
                                     const hobject_t& oid,
@@ -274,9 +275,6 @@ struct PgScrubBeListener {
   virtual uint64_t logical_to_ondisk_size(uint64_t logical_size,
                                  shard_id_t shard_id,
                                  bool object_is_legacy_ec) const = 0;
-
-  // used to verify our "cleanliness" before scrubbing
-  virtual bool is_waiting_for_unreadable_object() const = 0;
 
   // A non-primary shard is one which can never become primary. It may
   // have an old version and cannot be considered authoritative.

@@ -244,11 +244,6 @@ public:
     return info.history.same_interval_since;
   }
 
-  bool is_waiting_for_unreadable_object() const final
-  {
-    return !waiting_for_unreadable_object.empty();
-  }
-
   bool get_is_nonprimary_shard(const pg_shard_t &shard) const final
   {
     return get_pgbackend()->get_is_nonprimary_shard(shard.shard);
@@ -1467,14 +1462,6 @@ public:
  const pg_info_t& get_pg_info(ScrubberPasskey) const final { return info; }
 
  OSDService* get_pg_osd(ScrubberPasskey) const { return osd; }
-
- void force_object_missing(ScrubberPasskey,
-                           const std::set<pg_shard_t>& peer,
-                           const hobject_t& oid,
-                           eversion_t version) final
- {
-   recovery_state.force_object_missing(peer, oid, version);
- }
 
  uint64_t logical_to_ondisk_size(uint64_t logical_size,
                                  shard_id_t shard_id,

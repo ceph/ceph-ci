@@ -422,8 +422,6 @@ void ScrubBackend::repair_object(
   }
 
   if (bad_peers.contains(m_pg_whoami)) {
-    // We should only be scrubbing if the PG is clean.
-    ceph_assert(!m_pg.is_waiting_for_unreadable_object());
     dout(10) << fmt::format("{}: note: primary marked as missing", __func__)
              << dendl;
   }
