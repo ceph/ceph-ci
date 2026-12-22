@@ -2434,6 +2434,16 @@ class CephManager:
                 return self.pools[pool_name]
             return 0
 
+    def pool_supports_omap(self, pool_name):
+        """
+        Whether objects of this pool can have omap: those of an erasure coded
+        pool only can with its supports_omap flag.
+        """
+        pool, = [p for p in self.get_osd_dump_json()['pools']
+                 if p['pool_name'] == pool_name]
+        return not pool['erasure_code_profile'] or \
+            'supports_omap' in pool['flags_names'].split(',')
+
     def get_pool_property(self, pool_name, prop):
         """
         :param pool_name: pool
