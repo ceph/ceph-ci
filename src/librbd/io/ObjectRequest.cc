@@ -729,24 +729,18 @@ int ObjectCompareAndWriteRequest<I>::filter_write_result(int r) const {
   // Error code value for cmpext mismatch. Works for both neorados and
   // mock image, which seems to be short-circuiting on nonexistence.
   if (r == -MAX_ERRNO) {
-    I *image_ctx = this->m_ictx;
-
-    // If the request was resent, an old OSD doesn't return the results of
-    // the individual ops, and there is no valid offset. It is the first byte
-    // then: the overall result would be less than -MAX_ERRNO otherwise.
-    uint64_t mismatch_object_offset = m_mismatch_object_offset;
-    if (mismatch_object_offset >= this->m_object_len) {
-      mismatch_object_offset = 0;
-    }
-
-    // Map only the byte that differs: what follows it can be beyond the end
-    // of the stripe unit or object.
-    auto [image_extents, _] = io::util::object_to_area_extents(
-        image_ctx, this->m_object_no, {{mismatch_object_offset, 1}});
-    ceph_assert(image_extents.size() == 1);
-
     if (m_mismatch_offset) {
-      *m_mismatch_offset = image_extents[0].first;
+      // This is relative to the start of the compare. As there is only one
+      // object extent, it is the offset in the buffer of the caller, too.
+      *m_mismatch_offset = m_mismatch_object_offset;
+
+      // If the request was resent, an old OSD doesn't return the results of
+      // the individual ops, and there is no valid offset. It is the first
+      // byte then: the overall result would be less than -MAX_ERRNO
+      // otherwise.
+      if (m_mismatch_object_offset >= this->m_object_len) {
+        *m_mismatch_offset = 0;
+      }
     }
     r = -EILSEQ;
   }

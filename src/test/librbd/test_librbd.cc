@@ -4055,13 +4055,20 @@ TEST_F(TestLibRBD, CompareAndWriteFullObjectMismatch)
     uint64_t mismatch_off = 0;
     ASSERT_EQ(-EILSEQ, image.compare_and_write(off, object_size, cmp_bl, b_bl,
                                                &mismatch_off, 0));
-    ASSERT_EQ(off + 100, mismatch_off);
+    // the offset in the buffer, not in the image
+    ASSERT_EQ(100U, mismatch_off);
 
     ceph::bufferlist read_bl;
     ASSERT_EQ(static_cast<ssize_t>(object_size),
               image.read(off, object_size, read_bl));
     ASSERT_TRUE(a_bl.contents_equal(read_bl));
   }
+
+  // not at the start of an object
+  uint64_t mismatch_off = 0;
+  ASSERT_EQ(-EILSEQ, image.compare_and_write(object_size + 512, 4096, cmp_bl,
+                                             b_bl, &mismatch_off, 0));
+  ASSERT_EQ(100U, mismatch_off);
 }
 
 TEST_F(TestLibRBD, CompareAndWriteFullObjectOnClone)
