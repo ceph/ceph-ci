@@ -155,6 +155,9 @@ static int snap_read_header(cls_method_context_t hctx, bufferlist& bl)
     break;
   }
 
+  // The callers change the header in place. Until here the buffer may be the
+  // one in the cache of the object store, which other reads get too.
+  bl.rebuild();
   return 0;
 }
 
