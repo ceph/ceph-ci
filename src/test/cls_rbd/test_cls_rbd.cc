@@ -651,6 +651,51 @@ TEST_P(TestClsRbd, protection_status)
 
 }
 
+TEST_P(TestClsRbd, failed_old_snapshot_op_changes_nothing)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED(); // the limit of snapshots is an omap key
+
+  string oid = get_temp_image_name();
+  rbd_obj_header_ondisk header;
+  memset(&header, 0, sizeof(header));
+  memcpy(&header.text, RBD_HEADER_TEXT, sizeof(RBD_HEADER_TEXT));
+  memcpy(&header.signature, RBD_HEADER_SIGNATURE, sizeof(RBD_HEADER_SIGNATURE));
+  memcpy(&header.version, RBD_HEADER_VERSION, sizeof(RBD_HEADER_VERSION));
+  header.image_size = 1 << 20;
+  bufferlist bl;
+  bl.append(reinterpret_cast<char*>(&header), sizeof(header));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  for (uint64_t id = 1; id <= 3; ++id) {
+    librados::ObjectWriteOperation op;
+    old_snapshot_add(&op, id, "snap" + stringify(id));
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+
+  // The first read brings the header into the cache of the OSD
+  bufferlist before;
+  ASSERT_LT(0, ioctx.read(oid, before, 0, 0));
+  const string expected = before.to_str();
+
+  bufferlist no;
+  no.append("no");
+  for (int i = 0; i < 3; ++i) {
+    librados::ObjectWriteOperation op;
+    if (i == 0) {
+      old_snapshot_add(&op, 4, "snap4");
+    } else if (i == 1) {
+      old_snapshot_remove(&op, "snap2");
+    } else {
+      old_snapshot_rename(&op, 2, "a longer name");
+    }
+    op.cmpxattr("missing", LIBRADOS_CMPXATTR_OP_EQ, no);
+    ASSERT_EQ(-ECANCELED, ioctx.operate(oid, &op));
+
+    bufferlist after;
+    ASSERT_LT(0, ioctx.read(oid, after, 0, 0));
+    ASSERT_EQ(expected, after.to_str()) << "after op " << i;
+  }
+}
+
 TEST_P(TestClsRbd, snapshot_limits)
 {
   SKIP_IF_OMAP_NOT_SUPPORTED();

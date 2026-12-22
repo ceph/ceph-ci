@@ -1181,6 +1181,20 @@ error:
       ghobject_t(
 	*i, ghobject_t::NO_GEN, shard),
       reply->attrs_read[*i]);
+    if (r >= 0) {
+      // The primary only asks for the attributes to get the object info, and
+      // cannot go on without it. Another shard may have a good one.
+      try {
+	object_info_t oi;
+	auto p = reply->attrs_read[*i].at(OI_ATTR).cbegin();
+	decode(oi, p);
+      } catch (const std::exception& e) {
+	derr << __func__ << ": failed to decode OI for " << *i << ": "
+	     << e.what() << dendl;
+	get_parent()->clog_warn() << "corrupt object info attribute for " << *i;
+	r = -EIO;
+      }
+    }
     if (r < 0) {
       // If we read error, we should not return the attrs too.
       reply->attrs_read.erase(*i);
@@ -1255,16 +1269,15 @@ void ECBackendL::handle_sub_read_reply(
   }
   ReadOp &rop = iter->second;
   if (cct->_conf->bluestore_debug_inject_read_err) {
-    for (auto i = op.buffers_read.begin();
-	 i != op.buffers_read.end();
-	 ++i) {
+    for (auto i = op.buffers_read.begin(); i != op.buffers_read.end(); ) {
       if (ECInject::test_read_error0(ghobject_t(i->first, ghobject_t::NO_GEN, op.from.shard))) {
 	dout(0) << __func__ << " Error inject - EIO error for shard " << op.from.shard << dendl;
-	op.buffers_read.erase(i->first);
 	op.attrs_read.erase(i->first);
 	op.errors[i->first] = -EIO;
+	i = op.buffers_read.erase(i);
+      } else {
+	++i;
       }
-
     }
   }
   for (auto i = op.buffers_read.begin();
@@ -1309,6 +1322,11 @@ void ECBackendL::handle_sub_read_reply(
   for (auto i = op.errors.begin();
        i != op.errors.end();
        ++i) {
+    if (!rop.to_read.count(i->first)) {
+      // We canceled this read! @see filter_read_op
+      dout(20) << __func__ << " to_read skipping" << dendl;
+      continue;
+    }
     rop.complete[i->first].errors.insert(
       make_pair(
 	from,
@@ -1333,6 +1351,11 @@ void ECBackendL::handle_sub_read_reply(
         rop.complete.begin();
       iter != rop.complete.end();
       ++iter) {
+      if (iter->second.r != 0) {
+	// Failed for good before, when another object had to be read again
+	++is_complete;
+	continue;
+      }
       set<int> have;
       for (map<pg_shard_t, bufferlist>::const_iterator j =
           iter->second.returned.front().get<2>().begin();
@@ -1364,6 +1387,9 @@ void ECBackendL::handle_sub_read_reply(
 	  // (usually EIO) to reader.  It is likely an error here is due to a
 	  // damaged pg.
 	  rop.complete[iter->first].r = err;
+	  // do not read it again with the others
+	  rop.to_read.at(iter->first).need.clear();
+	  rop.to_read.at(iter->first).want_attrs = false;
 	  ++is_complete;
 	}
       } else {

@@ -1113,9 +1113,7 @@ void ECPeeringTestFixture::run_recovery(
 // Must be called within event loop context on the primary OSD
 void ECPeeringTestFixture::do_run_parallel_recovery_impl(
   const std::vector<std::string>& obj_names,
-  bool recover_primary,
-  const std::vector<std::string>& expected_data,
-  int primary_shard)
+  bool recover_primary)
 {
   auto primary_ps = get_primary_test_pg()->get_peering_state();
 
@@ -1302,6 +1300,25 @@ void ECPeeringTestFixture::check_recovery_completion_impl(int osd_id)
 }
 
 // Public interface that schedules the recovery on the primary OSD
+void ECPeeringTestFixture::start_parallel_recovery(
+  const std::vector<std::string>& obj_names,
+  bool recover_primary)
+{
+  // Schedule the recovery operation on the primary OSD.  schedule_transaction()
+  // captures the current EventLoop TestPG context at call time; called from
+  // plain test scope (outside any event) that context is whatever a previous
+  // event happened to leave behind, so establish it explicitly via
+  // run_in_pg() rather than relying on that.
+  const int primary_shard = get_primary_shard_from_osdmap();
+  TestPG* primary_test_pg = get_primary_test_pg();
+  ceph_assert(primary_test_pg != nullptr);
+  event_loop->run_in_pg(primary_shard, primary_test_pg, [&] {
+    event_loop->schedule_transaction(primary_shard, [this, obj_names, recover_primary]() {
+      do_run_parallel_recovery_impl(obj_names, recover_primary);
+    });
+  });
+}
+
 void ECPeeringTestFixture::run_parallel_recovery(
   const std::vector<std::string>& obj_names,
   bool recover_primary,
@@ -1319,21 +1336,8 @@ void ECPeeringTestFixture::run_parallel_recovery(
     // No valid primary, cannot run recovery
     return;
   }
-  
-  // Schedule the recovery operation on the primary OSD.  schedule_transaction()
-  // captures the current EventLoop TestPG context at call time; called from
-  // plain test scope (outside any event) that context is whatever a previous
-  // event happened to leave behind, so establish it explicitly via
-  // run_in_pg() rather than relying on that.
-  {
-    TestPG* primary_test_pg = get_primary_test_pg();
-    ceph_assert(primary_test_pg != nullptr);
-    event_loop->run_in_pg(primary_shard, primary_test_pg, [&] {
-      event_loop->schedule_transaction(primary_shard, [this, obj_names, recover_primary, expected_data, primary_shard]() {
-        do_run_parallel_recovery_impl(obj_names, recover_primary, expected_data, primary_shard);
-      });
-    });
-  }
+
+  start_parallel_recovery(obj_names, recover_primary);
   event_loop->run_until_idle();
 
   // Verify recovery callbacks and the recovered data for each object, now

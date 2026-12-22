@@ -515,12 +515,16 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
     // a divergent entry or not.
     eversion_t original_crt = log.get_can_rollback_to();
     dout(20) << __func__ << " original_crt = " << original_crt << dendl;
+    // Roll the shared entries forward while the divergent ones are still in the
+    // log: if one of those took the object of a shared entry away, then the
+    // object has a generation number until that is rolled back below, and the
+    // backend looks for it in the log.
+    log.roll_forward_to(lower_bound, &info, rollbacker);
     auto divergent = log.rewind_from_head(lower_bound);
     // move aside divergent items
     for (auto &&oe: divergent) {
       dout(10) << "merge_log divergent " << oe << dendl;
     }
-    log.roll_forward_to(log.head, &info, rollbacker);
 
     mempool::osd_pglog::list<pg_log_entry_t> new_entries;
     new_entries.splice(new_entries.end(), olog.log, from, to);

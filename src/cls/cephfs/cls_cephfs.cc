@@ -151,22 +151,22 @@ public:
 
   ~PGLSCephFSFilter() override {}
   bool reject_empty_xattr() const override { return false; }
+  bool needs_xattr(const hobject_t& obj) const override {
+    return !scrub_tag.empty() && is_first_object(obj);
+  }
   bool filter(const hobject_t& obj,
               const bufferlist& xattr_data) const override;
+
+private:
+  static bool is_first_object(const hobject_t& obj) {
+    return obj.oid.name.ends_with(".00000000");
+  }
 };
 
 bool PGLSCephFSFilter::filter(const hobject_t &obj,
                               const bufferlist& xattr_data) const
 {
-  const std::string need_ending = ".00000000";
-  const std::string &obj_name = obj.oid.name;
-
-  if (obj_name.length() < need_ending.length()) {
-    return false;
-  }
-
-  const bool match = obj_name.compare (obj_name.length() - need_ending.length(), need_ending.length(), need_ending) == 0;
-  if (!match) {
+  if (!is_first_object(obj)) {
     return false;
   }
 

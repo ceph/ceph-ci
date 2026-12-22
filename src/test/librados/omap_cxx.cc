@@ -5,16 +5,21 @@
 
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
+#include "test/librados/raw_operation.h"
 #include "crimson_utils.h"
 #include "cls/fifo/cls_fifo_ops.h"
 #include "cls/version/cls_version_ops.h"
 #include "common/json/OSDStructures.h"
+#include "include/scope_guard.h"
+#include "include/stringify.h"
 #include "librados/librados_asio.h"
 
 #include <boost/asio/io_context.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
+#include <list>
 #include <thread>
 #include <chrono>
 
@@ -356,6 +361,89 @@ TEST_P(OmapTest, OmapGetKeys) {
   ASSERT_EQ(6u, returned_keys.size());
 }
 
+// The object and its omap are not on disk yet when the op lists the keys
+TEST_P(OmapTest, OmapGetInCreatingOp) {
+  SKIP_IF_CRIMSON();
+  std::set<std::string> keys{"stale"};
+  std::map<std::string, bufferlist> vals{{"stale", {}}};
+  bool more_keys = true, more_vals = true;
+  int keys_rval = 1, vals_rval = 1;
+
+  RawWriteOperation list_keys;
+  list_keys.omap_set(get_test_omap_data());
+  list_keys.raw().omap_get_keys("", 10, &keys, &more_keys, &keys_rval);
+  ASSERT_EQ(0, ioctx.operate("omap_get_keys_new", &list_keys,
+                             OPERATION_RETURNVEC));
+  ASSERT_EQ(0, keys_rval);
+  ASSERT_FALSE(more_keys);
+  ASSERT_TRUE(keys.empty());
+
+  RawWriteOperation list_vals;
+  list_vals.omap_set(get_test_omap_data());
+  list_vals.raw().omap_get_vals("", "", 10, &vals, &more_vals, &vals_rval);
+  ASSERT_EQ(0, ioctx.operate("omap_get_vals_new", &list_vals,
+                             OPERATION_RETURNVEC));
+  ASSERT_EQ(0, vals_rval);
+  ASSERT_FALSE(more_vals);
+  ASSERT_TRUE(vals.empty());
+}
+
+// List the keys after one that was just written. The list is sent right behind
+// the write, and another object of the PG is written all the time: an EC pool
+// then has the update of the omap still in its journal when the list runs.
+TEST_P(OmapTest, OmapListAfterNewKey) {
+  SKIP_IF_CRIMSON();
+  ioctx.locator_set_key("omap_list_after_new_key");
+  std::atomic<bool> stop = false;
+  std::thread writer([&] {
+    std::list<std::unique_ptr<AioCompletion>> writes;
+    bufferlist bl;
+    bl.append(std::string(20000, 'b'));
+    while (!stop) {
+      writes.emplace_back(Rados::aio_create_completion());
+      ioctx.aio_write_full("busy", writes.back().get(), bl);
+      if (writes.size() >= 6) {
+        writes.front()->wait_for_complete();
+        writes.pop_front();
+      }
+    }
+    for (auto& write : writes) {
+      write->wait_for_complete();
+    }
+  });
+  auto stop_writer = make_scope_guard([&] {
+    stop = true;
+    writer.join();
+  });
+
+  for (int i = 0; i < 100; ++i) {
+    std::map<std::string, bufferlist> new_vals;
+    for (const auto& key : {"a", "b", "c"}) {
+      new_vals[key].append("value" + stringify(i));
+    }
+    ObjectWriteOperation write;
+    write.omap_set(new_vals);
+    std::unique_ptr<AioCompletion> written(Rados::aio_create_completion());
+    ASSERT_EQ(0, ioctx.aio_operate("list", written.get(), &write));
+
+    std::set<std::string> keys;
+    std::map<std::string, bufferlist> vals;
+    bool more_keys, more_vals;
+    int keys_r, vals_r;
+    ObjectReadOperation list;
+    list.omap_get_keys2("a", 1, &keys, &more_keys, &keys_r);
+    list.omap_get_vals2("a", 1, &vals, &more_vals, &vals_r);
+    int r = ioctx.operate("list", &list, nullptr);
+    ASSERT_EQ(0, written->wait_for_complete());
+    ASSERT_EQ(0, written->get_return_value());
+    ASSERT_EQ(0, r);
+    ASSERT_EQ(std::set<std::string>{"b"}, keys) << "round " << i;
+    ASSERT_EQ(1u, vals.size());
+    ASSERT_EQ("b", vals.begin()->first) << "round " << i;
+    ASSERT_TRUE(more_keys && more_vals);
+  }
+}
+
 TEST_P(OmapTest, OmapGetHeader) {
   SKIP_IF_CRIMSON();
   const std::string oid = "test_omap_get_header";
@@ -509,6 +597,32 @@ TEST_P(OmapTest, OmapClear) {
   EXPECT_EQ(ret, 0);
   ASSERT_EQ(0, err);
   ASSERT_TRUE(returned_keys.empty());
+}
+
+// A clear removes the header too, but not one that the same op sets after it.
+// An EC pool applies both later, when the log entry is rolled forward.
+TEST_P(OmapTest, OmapClearThenSetHeader) {
+  SKIP_IF_CRIMSON();
+  const std::string oid = "test_omap_clear_then_set_header";
+  bufferlist old_header_bl, new_header_bl;
+  encode(std::string("old_header"), old_header_bl);
+  encode(std::string("new_header"), new_header_bl);
+  create_test_object_with_omap(oid, get_test_omap_data(), old_header_bl);
+
+  const std::map<std::string, bufferlist> new_omap{
+    {"new_key", get_test_omap_data().begin()->second}};
+  ObjectWriteOperation write_op;
+  write_op.omap_clear();
+  write_op.omap_set_header(new_header_bl);
+  write_op.omap_set(new_omap);
+  ASSERT_EQ(0, ioctx.operate(oid, &write_op));
+  verify_omap_state(oid, "new_header", new_omap);
+
+  // More writes, so that the entry of the one above is rolled forward
+  for (int i = 0; i < 5; ++i) {
+    trigger_clone(oid);
+  }
+  verify_omap_state(oid, "new_header", new_omap);
 }
 
 TEST_P(OmapTest, OmapPreservedAfterTruncateToZero) {
@@ -1397,6 +1511,55 @@ TEST_P(OmapTest, OmapCopyFromOverwritesTarget) {
   // For EC pools, verify journal-only key is NOT present
   if (pool_type == PoolType::FAST_EC) {
     ASSERT_EQ(0u, keys_read.count("dst_key_journal_only"));
+  }
+}
+
+// The omap of the source does not fit into one read with the data. The copy
+// then puts all of the data into a temporary object, which ends inside of a
+// stripe on an EC pool, so that an append in the same operation would need it.
+TEST_P(OmapTest, LargeOmapCopyFromThenAppend) {
+  SKIP_IF_CRIMSON();
+  bufferlist data;
+  data.append(std::string(5000, 's'));
+  ASSERT_EQ(0, ioctx.write_full("src", data));
+  std::string chunk;
+  ASSERT_EQ(0, rados.conf_get("osd_copyfrom_max_chunk", chunk));
+  const uint64_t max_chunk = std::stoull(chunk);
+  const uint64_t value_size = 128 * 1024;
+  uint64_t num_keys = 0;
+  for (; num_keys * value_size <= max_chunk; ++num_keys) {
+    bufferlist value;
+    value.append(std::string(value_size, 'v'));
+    ASSERT_EQ(0, ioctx.omap_set("src", {{fmt::format("{:06}", num_keys),
+                                         value}}));
+  }
+
+  auto check = [&] (const std::string& expected) {
+    bufferlist copied;
+    ASSERT_EQ(static_cast<int>(expected.size()),
+              ioctx.read("dst", copied, 0, 0));
+    ASSERT_EQ(expected, copied.to_str());
+    std::set<std::string> keys;
+    ASSERT_EQ(0, ioctx.omap_get_keys("dst", "", LONG_MAX, &keys));
+    ASSERT_EQ(num_keys, keys.size());
+  };
+  ObjectWriteOperation copy;
+  copy.copy_from("src", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("dst", &copy));
+  ASSERT_NO_FATAL_FAILURE(check(std::string(5000, 's')));
+
+  bufferlist more;
+  more.append(std::string(100, 'm'));
+  ObjectWriteOperation copy_and_append;
+  copy_and_append.copy_from("src", ioctx, 0, 0);
+  copy_and_append.append(more);
+  if (pool_type == PoolType::FAST_EC) {
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("dst", &copy_and_append));
+    ASSERT_NO_FATAL_FAILURE(check(std::string(5000, 's')));
+  } else {
+    ASSERT_EQ(0, ioctx.operate("dst", &copy_and_append));
+    ASSERT_NO_FATAL_FAILURE(check(std::string(5000, 's') +
+                                  std::string(100, 'm')));
   }
 }
 

@@ -82,6 +82,8 @@ protected:
   std::unique_ptr<Objecter> objecter;
   std::map<int, ceph::ref_t<RecordingConnection>> cons;
   C_SaferCond done;
+  // Set to look at the time before what the Objecter has posted runs
+  bool hold_posted = false;
 
   void SetUp() override
   {
@@ -132,6 +134,9 @@ protected:
 
   void poll()
   {
+    if (hold_posted) {
+      return;
+    }
     ioc.restart();
     ioc.poll();
   }
@@ -210,6 +215,25 @@ protected:
     return tid;
   }
 
+  // Read both chunks behind a guard, whose result goes to guard_rval.
+  ceph_tid_t submit_guarded_read(int *guard_rval)
+  {
+    osdc_opvec ops(2);
+    ops[0].op.op = CEPH_OSD_OP_CMPXATTR;
+    ops[1].op.op = CEPH_OSD_OP_READ;
+    ops[1].op.extent.offset = 0;
+    ops[1].op.extent.length = 2 * chunk_size;
+    auto op = new Objecter::Op(object_t("obj"), object_locator_t(ec_pool_id),
+                               std::move(ops),
+                               CEPH_OSD_FLAG_BALANCE_READS | CEPH_OSD_FLAG_READ,
+                               &done, nullptr);
+    op->out_rval[0] = guard_rval;
+    ceph_tid_t tid = 0;
+    objecter->op_submit(op, &tid);
+    poll();
+    return tid;
+  }
+
   ceph_tid_t submit_write()
   {
     osdc_opvec ops(1);
@@ -242,12 +266,19 @@ protected:
     return ops;
   }
 
-  void reply(int osd, const MessageRef& m)
+  // With an error, it is the first op that failed.
+  void reply(int osd, const MessageRef& m, int result = 0)
   {
     auto op = boost::static_pointer_cast<_mosdop::MOSDOp<osdc_opvec>>(m);
-    auto r = ceph::make_message<MOSDOpReply>();
-    r->set_tid(op->get_tid());
-    r->set_op_returns(std::vector<pg_log_op_return_item_t>(op->ops.size()));
+    spg_t spg = op->get_spg();
+    auto req = ceph::make_message<MOSDOp>(0, op->get_tid(), op->get_hobj(), spg,
+                                          op->get_map_epoch(), op->get_flags(),
+                                          0);
+    auto r = ceph::make_message<MOSDOpReply>(
+      req.get(), result, op->get_map_epoch(), 0, false);
+    std::vector<pg_log_op_return_item_t> returns(op->ops.size());
+    returns[0].rval = result;
+    r->set_op_returns(returns);
     r->set_connection(cons[osd]);
     objecter->ms_fast_dispatch2(r);
     poll();
@@ -311,6 +342,79 @@ TEST_F(TestSplitOpMapChange, ECSplitReadRedrivesWhenOtherShardOsdDown)
 TEST_F(TestSplitOpMapChange, ECSplitReadRedrivesWhenShardOsdDown)
 {
   split_read_redriven_on_new_interval([this] { mark_down(shard1_osd); });
+}
+
+// The guard of a split read fails while the sub-read to osd.1 is still
+// outstanding, and then the PG starts a new interval. The whole read goes to
+// the primary, and the guard gets its result from there.
+TEST_F(TestSplitOpMapChange, ECSplitReadGuardFailsBeforeNewInterval)
+{
+  int guard_rval = 0;
+  ceph_tid_t parent = submit_guarded_read(&guard_rval);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back(), -ECANCELED);
+
+  mark_down(shard1_osd);
+  ASSERT_EQ(2u, sent_to(primary).size());
+  EXPECT_EQ(parent, sent_to(primary).back().first);
+  reply(primary, cons[primary]->sent.back(), -ECANCELED);
+  EXPECT_EQ(-ECANCELED, done.wait_for(0));
+  EXPECT_EQ(-ECANCELED, guard_rval);
+}
+
+// A split read that times out is not sent again, even if one of its sub-reads
+// got -EAGAIN.
+TEST_F(TestSplitOpMapChange, ECSplitReadTimesOutAfterEagain)
+{
+  int guard_rval = 0;
+  ceph_tid_t parent = submit_guarded_read(&guard_rval);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back(), -EAGAIN);
+
+  objecter->op_cancel(parent, -ETIMEDOUT);
+  poll();
+  EXPECT_EQ(1u, sent_to(primary).size());
+  EXPECT_EQ(1u, sent_to(shard1_osd).size());
+  EXPECT_EQ(-ETIMEDOUT, done.wait_for(0));
+}
+
+// The timeout ends a split read of which another sub-read failed before, too: the
+// result cannot be that of the guard if the guard itself has none.
+TEST_F(TestSplitOpMapChange, ECSplitReadTimesOutAfterGuardFails)
+{
+  int guard_rval = 0;
+  ceph_tid_t parent = submit_guarded_read(&guard_rval);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back(), -ECANCELED);
+
+  objecter->op_cancel(parent, -ETIMEDOUT);
+  poll();
+  EXPECT_EQ(1u, sent_to(primary).size());
+  EXPECT_EQ(1u, sent_to(shard1_osd).size());
+  EXPECT_EQ(-ETIMEDOUT, done.wait_for(0));
+  EXPECT_EQ(0, guard_rval);
+}
+
+// A split read is cancelled when all of its sub-reads are done and it is about
+// to be sent again.
+TEST_F(TestSplitOpMapChange, ECSplitReadCancelledBeforeRedrive)
+{
+  ceph_tid_t parent = submit_read(0, 2 * chunk_size,
+                                  CEPH_OSD_FLAG_BALANCE_READS);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back());
+
+  hold_posted = true;
+  mark_down(shard1_osd);
+  EXPECT_EQ(0, objecter->op_cancel(parent, -ETIMEDOUT));
+  hold_posted = false;
+  poll();
+  EXPECT_EQ(1u, sent_to(primary).size());
+  EXPECT_EQ(-ETIMEDOUT, done.wait_for(0));
 }
 
 TEST_F(TestSplitOpMapChange, ECDirectReadRedrivesWhenPrimaryMoves)

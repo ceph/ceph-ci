@@ -17,6 +17,7 @@
 #include <gtest/gtest-spi.h>
 #include <cstring>
 #include "test/osd/ECPeeringTestFixture.h"
+#include "osd/ECInject.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/PrimaryLogPG.h"
 #include "messages/MOSDECSubOpRead.h"
@@ -4426,6 +4427,209 @@ TEST_P(TestECFailoverWithPeering, ExtentCacheGrowthHoleErasedByLineDeath) {
   verify_object("Y", expected_y, 0, sw);
 }
 
+/**
+ * Recovery reads: the shard that is asked for the attributes and the omap of an
+ * object returns an error. Most pools do not allow omap.
+ */
+class TestECRecoveryReadError : public TestECFailoverWithPeering {
+public:
+  explicit TestECRecoveryReadError(bool allow_omap = true) {
+    if (allow_omap) {
+      pool_flags |= pg_pool_t::FLAG_OMAP;
+    }
+  }
+
+  /**
+   * Recover the primary's shard of an object, after break_shard made that
+   * shard fail. The primary has to ask another one.
+   */
+  void recover_with_broken_shard(
+    std::function<void(MockStore&, TestPG*, const ghobject_t&)> break_shard)
+  {
+    if (m < 2) {
+      GTEST_SKIP() << "requires another shard to ask";
+    }
+    const std::string data(stripe_unit * k, 'a');
+    const int primary = get_primary_shard_from_osdmap();
+    mark_osd_down(primary);
+    ASSERT_EQ(0, create_and_write("obj", data));
+    mark_osd_up(primary);
+    ASSERT_EQ(primary, get_primary_shard_from_osdmap());
+
+    // Of the k shards that are read first, only this one can be a primary
+    TestPG* pg = get_test_pg_by_shard(get_shard(k));
+    MockStore& store = *get_osd_fixture(pg->pg_whoami.osd)->store;
+    const ghobject_t oid(make_test_object("obj"), ghobject_t::NO_GEN,
+                         pg->pg_whoami.shard);
+    ceph::buffer::ptr oi_attr;
+    ASSERT_EQ(0, store.getattr(pg->ch, oid, OI_ATTR, oi_attr));
+    break_shard(store, pg, oid);
+    run_recovery("obj", true, data);
+
+    // The objects are scrubbed at the end of the test
+    bufferlist bl;
+    bl.append(oi_attr);
+    set_object_info(store, pg, oid, bl);
+  }
+
+  static void set_object_info(MockStore& store, TestPG* pg,
+                              const ghobject_t& oid, bufferlist& bl)
+  {
+    ObjectStore::Transaction t;
+    t.setattr(pg->ch->cid, oid, OI_ATTR, bl);
+    ASSERT_EQ(0, store.queue_transaction(pg->ch, std::move(t)));
+  }
+
+  void recover_with_corrupt_object_info()
+  {
+    recover_with_broken_shard(
+      [](MockStore& store, TestPG* pg, const ghobject_t& oid) {
+        bufferlist bl;
+        bl.append("x");
+        set_object_info(store, pg, oid, bl);
+      });
+  }
+
+  void recover_with_missing_object_info()
+  {
+    recover_with_broken_shard(
+      [](MockStore& store, TestPG* pg, const ghobject_t& oid) {
+        ObjectStore::Transaction t;
+        t.rmattr(pg->ch->cid, oid, OI_ATTR);
+        ASSERT_EQ(0, store.queue_transaction(pg->ch, std::move(t)));
+      });
+  }
+};
+
+class TestECRecoveryReadErrorNoOmap : public TestECRecoveryReadError {
+public:
+  TestECRecoveryReadErrorNoOmap() : TestECRecoveryReadError(false) {}
+};
+
+TEST_P(TestECRecoveryReadError, InjectedError) {
+  set_config("bluestore_debug_inject_read_err", "true");
+  recover_with_broken_shard([](MockStore&, TestPG*, const ghobject_t& oid) {
+    ECInject::read_error(oid, 0, 0, 1);
+  });
+}
+
+TEST_P(TestECRecoveryReadError, CorruptObjectInfo) {
+  recover_with_corrupt_object_info();
+}
+
+TEST_P(TestECRecoveryReadError, MissingObjectInfo) {
+  recover_with_missing_object_info();
+}
+
+TEST_P(TestECRecoveryReadErrorNoOmap, CorruptObjectInfo) {
+  recover_with_corrupt_object_info();
+}
+
+TEST_P(TestECRecoveryReadErrorNoOmap, MissingObjectInfo) {
+  recover_with_missing_object_info();
+}
+
+// Two objects share the recovery reads. One of them cannot be recovered, and the
+// other one needs more reads.
+TEST_P(TestECRecoveryReadError, OneOfTwoObjectsFails) {
+  if (m < 2 || num_zones > 1) {
+    GTEST_SKIP() << "requires m > 1, and no other zone to read from";
+  }
+  const std::string data(stripe_unit * k, 'a');
+  const int primary = get_primary_shard_from_osdmap();
+  mark_osd_down(primary);
+  ASSERT_EQ(0, create_and_write("bad", data));
+  ASSERT_EQ(0, create_and_write("good", data));
+  mark_osd_up(primary);
+  ASSERT_EQ(primary, get_primary_shard_from_osdmap());
+
+  // The first k of the other shards are read, and then m - 1 are left
+  for (int i = 1; i <= m; ++i) {
+    inject_read_error_for_shard("bad", get_shard(i), -EIO);
+  }
+  inject_read_error_for_shard("good", get_shard(1), -EIO);
+  start_parallel_recovery({"bad", "good"}, true);
+  event_loop->run_until_idle();
+  const auto& tracker = get_primary_listener()->recovery_tracker;
+  EXPECT_EQ(std::vector{make_test_object("good")},
+            tracker.on_local_recover_objects);
+  EXPECT_EQ(std::vector{make_test_object("bad")},
+            tracker.on_failed_pull_objects);
+
+  // Each error was injected once
+  run_recovery("bad", true, data);
+}
+
+// One of the OSDs that recovery reads from goes down, and then another one
+// returns an error for the object. If the first one is not in the acting set,
+// the interval goes on, so only the reads are cancelled.
+TEST_P(TestECRecoveryReadError, ErrorAfterCancel) {
+  if (num_zones > 1) {
+    GTEST_SKIP() << "the reads may go to another zone";
+  }
+  const std::string data(stripe_unit * k, 'a');
+  const int primary = get_primary_shard_from_osdmap();
+  mark_osd_down(primary);
+  ASSERT_EQ(0, create_and_write("obj", data));
+  mark_osd_up(primary);
+  ASSERT_EQ(primary, get_primary_shard_from_osdmap());
+
+  const int goes_down = get_shard(1);
+  const int has_error = get_shard(2);
+  event_loop->suspend_from_to_osd(goes_down, primary);
+  event_loop->suspend_from_to_osd(has_error, primary);
+  inject_read_error_for_shard("obj", has_error, -EIO);
+  start_parallel_recovery({"obj"}, true);
+  event_loop->run_until_idle();
+
+  auto map = std::make_shared<OSDMap>();
+  map->deepish_copy_from(*osdmap);
+  OSDMapTestHelpers::mark_osd_down(map, goes_down);
+  TestPG* pg = get_primary_test_pg();
+  event_loop->run_in_pg(primary, pg, [&] {
+    pg->get_backend()->check_recovery_sources(map);
+  });
+  event_loop->unsuspend_from_to_osd(has_error, primary);
+  event_loop->run_until_idle();
+  event_loop->unsuspend_from_to_osd(goes_down, primary);
+  event_loop->run_until_idle();
+  EXPECT_TRUE(
+    get_primary_listener()->recovery_tracker.on_local_recover_objects.empty());
+
+  run_recovery("obj", true, data);
+}
+
+TEST_P(TestECRecoveryReadError, OmapError) {
+  recover_with_broken_shard(
+    [this](MockStore& store, TestPG* pg, const ghobject_t& oid) {
+      // The omap is only read if the object info says that there is one
+      object_info_t oi = read_shard_object_info("obj", oid.shard_id.id);
+      oi.set_flag(object_info_t::FLAG_OMAP);
+      bufferlist bl;
+      oi.encode(bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+      set_object_info(store, pg, oid, bl);
+      store.inject_omap_error(oid, -EIO);
+    });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECRecoveryReadError,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECRecoveryReadErrorNoOmap,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
 // ---------------------------------------------------------------------------
 // Partial-page writes queued behind a rollback
 // ---------------------------------------------------------------------------
@@ -4835,6 +5039,245 @@ TEST_P(TestECInvalidateReplay, UnalignedTruncate) {
 INSTANTIATE_TEST_SUITE_P(
   ECConfigs,
   TestECInvalidateReplay,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
+/**
+ * Omap updates of an EC pool stay in the PG log until they are rolled forward.
+ * These tests end the interval, or make a clone, while the log has updates of
+ * an object that was removed or replaced since.
+ */
+class TestECOmapWithPeering : public TestECFailoverWithPeering {
+public:
+  TestECOmapWithPeering() {
+    pool_flags |= pg_pool_t::FLAG_OMAP;
+  }
+
+  enum class Kind {
+    Update,         ///< of the object as it is, or a new one
+    Remove,
+    Replace,        ///< removes the object and makes it again in one op
+  };
+
+  /// Submit one op, without waiting for it
+  void queue(const std::string& obj, Kind kind,
+             std::optional<std::string> header = std::nullopt,
+             const std::map<std::string, std::string>& vals = {})
+  {
+    run_primary_op([=, this](std::shared_ptr<int> result) {
+      const hobject_t hoid = make_test_object(obj);
+      const eversion_t at_version = get_next_version();
+      ObjectContextRef obc = get_object_context(hoid, true);
+      auto pg_t = std::make_unique<PGTransaction>();
+      pg_t->obc_map[hoid] = obc;
+      TestPG* test_pg = get_test_pg();
+      test_pg->outstanding_writes[hoid]++;
+
+      pg_log_entry_t entry;
+      entry.op = kind == Kind::Remove ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY;
+      entry.soid = hoid;
+      entry.version = at_version;
+      entry.prior_version = obc->obs.oi.version;
+
+      if (kind != Kind::Update) {
+        pg_t->remove(hoid);
+      }
+      if (kind == Kind::Replace || !obc->obs.exists) {
+        pg_t->create(hoid);
+      }
+      obc->obs.exists = kind != Kind::Remove;
+      obc->obs.oi.prior_version = obc->obs.oi.version;
+      obc->obs.oi.version = at_version;
+      obc->obs.oi.set_flag(object_info_t::FLAG_OMAP);
+      if (obc->obs.exists) {
+        bufferlist oi_bl;
+        obc->obs.oi.encode(
+          oi_bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+        pg_t->setattr(hoid, OI_ATTR, oi_bl);
+      }
+      if (header) {
+        bufferlist bl;
+        bl.append(*header);
+        pg_t->omap_setheader(hoid, bl);
+      }
+      if (!vals.empty()) {
+        std::map<std::string, bufferlist> bls;
+        for (auto& [key, val] : vals) {
+          bls[key].append(val);
+        }
+        bufferlist bl;
+        encode(bls, bl);
+        pg_t->omap_setkeys(hoid, bl);
+      }
+      do_transaction(
+        hoid, std::move(pg_t), {}, at_version, {entry},
+        make_write_completion(test_pg, hoid, result, nullptr, nullptr));
+    }, false);
+  }
+
+  /// The omap in the store of each shard that has one must be as expected
+  void check_shards(const std::string& obj, const std::string& header,
+                    const std::map<std::string, std::string>& vals)
+  {
+    for (int shard : live_shards()) {
+      TestPG* pg = get_test_pg_by_shard(shard);
+      if (get_pool().is_nonprimary_shard(shard_id_t(shard))) {
+        continue;
+      }
+      auto* store = get_osd_fixture(pg->pg_whoami.osd)->store.get();
+      const ghobject_t oid(make_test_object(obj), ghobject_t::NO_GEN,
+                           pg->pg_whoami.shard);
+      bufferlist bl;
+      std::map<std::string, bufferlist> out;
+      ASSERT_EQ(0, store->omap_get(pg->ch, oid, &bl, &out)) << "shard " << shard;
+      EXPECT_EQ(header, bl.to_str()) << "shard " << shard;
+      std::map<std::string, std::string> got;
+      for (auto& [key, val] : out) {
+        got[key] = val.to_str();
+      }
+      EXPECT_EQ(vals, got) << "shard " << shard;
+    }
+  }
+
+  const pg_pool_t& get_pool() const {
+    return *osdmap->get_pg_pool(pool_id);
+  }
+
+  /**
+   * One shard gets none of the ops, so that they do not complete and nothing
+   * is rolled forward. Its OSD then fails, and the others roll all of them
+   * forward when they activate.
+   */
+  void end_interval_with_pending(std::function<void()> ops)
+  {
+    const int blocked = get_shard(k + m - 1);
+    suspend_primary_to_osd(blocked);
+    ops();
+    event_loop->run_until_idle();
+    mark_osd_down(blocked);
+    unsuspend_primary_to_osd(blocked);
+    event_loop->run_until_idle();
+    ASSERT_TRUE(all_shards_active());
+  }
+
+  /**
+   * All shards have an update, which is not rolled forward, and only the
+   * primary has the op after it. The primary fails, the others go on, and it
+   * has to undo its last op when it is back. The object then has the update.
+   */
+  void last_op_only_on_primary(Kind kind)
+  {
+    const int primary = get_primary_shard_from_osdmap();
+    std::vector<int> others;
+    for (int osd = 0; osd < get_instance_count(); ++osd) {
+      if (osd != primary) {
+        others.push_back(osd);
+        event_loop->suspend_from_to_osd(osd, primary);
+      }
+    }
+    queue("obj", Kind::Update, "header", {{"key", "1"}});
+    event_loop->run_until_idle();
+    for (int osd : others) {
+      event_loop->suspend_from_to_osd(primary, osd);
+    }
+    queue("obj", kind);
+    event_loop->run_until_idle();
+
+    mark_osd_down(primary);
+    for (int osd : others) {
+      event_loop->unsuspend_from_to_osd(osd, primary);
+      event_loop->unsuspend_from_to_osd(primary, osd);
+    }
+    event_loop->run_until_idle();
+    ASSERT_TRUE(all_shards_active());
+    queue("other", Kind::Update, "other header");
+    event_loop->run_until_idle();
+
+    mark_osd_up(primary);
+    event_loop->run_until_idle();
+    ASSERT_TRUE(all_shards_active());
+    check_shards("obj", "header", {{"key", "1"}});
+  }
+};
+
+TEST_P(TestECOmapWithPeering, UpdatesFromBeforeARemove) {
+  end_interval_with_pending([&] {
+    queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+    queue("obj", Kind::Remove);
+    queue("obj", Kind::Update, std::nullopt, {{"both", "2"}, {"new", "2"}});
+  });
+  check_shards("obj", "", {{"both", "2"}, {"new", "2"}});
+}
+
+TEST_P(TestECOmapWithPeering, UpdatesFromBeforeAReplace) {
+  end_interval_with_pending([&] {
+    queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+    queue("obj", Kind::Replace, std::nullopt, {{"both", "2"}});
+    queue("obj", Kind::Update, std::nullopt, {{"new", "3"}});
+  });
+  check_shards("obj", "", {{"both", "2"}, {"new", "3"}});
+}
+
+// All ops complete, and only some of them are rolled forward before activation
+TEST_P(TestECOmapWithPeering, ReplaceThenNewInterval) {
+  queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+  queue("obj", Kind::Replace, std::nullopt, {{"both", "2"}});
+  queue("obj", Kind::Update, std::nullopt, {{"new", "3"}});
+  event_loop->run_until_idle();
+  mark_osd_down(get_shard(k + m - 1));
+  event_loop->run_until_idle();
+  ASSERT_TRUE(all_shards_active());
+  check_shards("obj", "", {{"both", "2"}, {"new", "3"}});
+}
+
+TEST_P(TestECOmapWithPeering, UpdateBeforeDivergentRemove) {
+  last_op_only_on_primary(Kind::Remove);
+}
+
+TEST_P(TestECOmapWithPeering, UpdateBeforeDivergentReplace) {
+  last_op_only_on_primary(Kind::Replace);
+}
+
+// As after an import with ceph-objectstore-tool: the log has the removal, but
+// the store does not have the old object. The update goes to an empty one.
+TEST_P(TestECOmapWithPeering, OldObjectOfUpdateIsGone) {
+  const int blocked = get_shard(k + m - 1);
+  suspend_primary_to_osd(blocked);
+  queue("obj", Kind::Update, "old header", {{"old", "1"}});
+  queue("obj", Kind::Replace);
+  event_loop->run_until_idle();
+
+  TestPG* pg = get_primary_test_pg();
+  const auto& log = pg->get_peering_state()->get_pg_log().get_log().log;
+  ASSERT_EQ(2u, log.size());
+  auto* store = get_osd_fixture(pg->pg_whoami.osd)->store.get();
+  const ghobject_t old(make_test_object("obj"), log.back().version.version,
+                       pg->pg_whoami.shard);
+  struct stat st;
+  ASSERT_EQ(0, store->stat(pg->ch, old, &st));
+  ObjectStore::Transaction t;
+  t.remove(pg->ch->cid, old);
+  ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+
+  t = ObjectStore::Transaction();
+  pg->get_backend()->rollforward(log.front(), &t);
+  ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+  bufferlist header;
+  std::map<std::string, bufferlist> vals;
+  ASSERT_EQ(0, store->omap_get(pg->ch, old, &header, &vals));
+  EXPECT_EQ("old header", header.to_str());
+  EXPECT_EQ(1u, vals.size());
+
+  unsuspend_primary_to_osd(blocked);
+  event_loop->run_until_idle();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECOmapWithPeering,
   ::testing::ValuesIn(kECPeeringConfigs),
   [](const ::testing::TestParamInfo<BackendConfig>& info) {
     return info.param.label;

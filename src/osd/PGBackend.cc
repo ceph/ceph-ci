@@ -354,11 +354,6 @@ struct TrimmerPostRemove : public ObjectModDesc::Visitor {
       soid,
       old_version,
       t);
-
-    if (pg->get_parent()->get_pool().allows_ecoptimizations()
-        && pg->get_parent()->get_pool().supports_omap()) {
-      pg->omap_trim_delete_from_journal(soid, old_version);
-    }
   }
   // try_rmobject defaults to rmobject
   void rollback_extents(
@@ -404,7 +399,7 @@ struct Trimmer : TrimmerPostRemove {
     auto shard = pg->get_parent()->whoami_shard().shard;
     spg_t spg = pg->get_parent()->whoami_spg_t();
     auto sinfo = pg->ec_get_sinfo();
-    const auto [gen, lost_delete] = pg->omap_get_generation(soid);
+    const auto [gen, lost_delete] = pg->omap_get_generation(entry);
 
     if (!sinfo.is_nonprimary_shard(shard)) {
       // If lost_delete is true, check if the object exists before performing updates
@@ -423,17 +418,27 @@ struct Trimmer : TrimmerPostRemove {
       }
 
       if (should_update) {
+        if (gen != ghobject_t::NO_GEN && !lost_delete) {
+          // ceph-objectstore-tool does not export the objects that have a
+          // generation. An update of one that is not there would abort. No
+          // stat() here: the removal may be in the transaction before this one.
+          t->touch(
+            coll_t(spg),
+            ghobject_t(soid, gen, shard));
+        }
+
+        // a clear removes the header as well, so it goes first
+        if (clear_omap) {
+          t->omap_clear(
+            coll_t(spg),
+            ghobject_t(soid, gen, shard));
+        }
+
         if (omap_header) {
           t->omap_setheader(
             coll_t(spg),
             ghobject_t(soid, gen, shard),
             *(omap_header));
-        }
-
-        if (clear_omap) {
-          t->omap_clear(
-            coll_t(spg),
-            ghobject_t(soid, gen, shard));
         }
 
         for (auto &&up: omap_updates) {
@@ -472,6 +477,39 @@ struct Trimmer : TrimmerPostRemove {
     }
   }
 };
+
+std::pair<gen_t, bool> PGBackend::omap_get_generation(
+  const pg_log_entry_t &entry) const
+{
+  struct FindRemoval : public ObjectModDesc::Visitor {
+    std::optional<std::pair<gen_t, bool>> found;
+    void rmobject(version_t old_version) override {
+      found.emplace(old_version, false);
+    }
+    void try_rmobject(version_t old_version) override {
+      found.emplace(old_version, true);
+    }
+  };
+
+  std::pair<gen_t, bool> result{
+    static_cast<gen_t>(ghobject_t::NO_GEN), false};
+  const auto &log = get_parent()->get_log().get_log().log;
+  // From the newest on: there are not many after one that is rolled forward,
+  // and the first removal after it is the one that counts.
+  for (auto p = log.rbegin();
+       p != log.rend() && p->version > entry.version;
+       ++p) {
+    if (p->soid != entry.soid || !p->can_rollback()) {
+      continue;
+    }
+    FindRemoval removal;
+    p->mod_desc.visit(&removal);
+    if (removal.found) {
+      result = *removal.found;
+    }
+  }
+  return result;
+}
 
 void PGBackend::rollforward(
   const pg_log_entry_t &entry,

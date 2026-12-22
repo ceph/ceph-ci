@@ -884,6 +884,78 @@ TEST_P(LibRadosSnapshotsSelfManagedECPP, Xattrs) {
   check_snap_xattrs(ioctx);
 }
 
+// The omap of a clone when the object was deleted and made again shortly
+// before. The writes are sent without waiting for each other, so that an EC
+// pool has updates of the omap that are only in the PG log.
+static void check_snap_omap_after_recreate(IoCtx& ioctx)
+{
+  auto text = [] (const std::string& s) {
+    bufferlist bl;
+    bl.append(s);
+    return bl;
+  };
+  std::vector<uint64_t> snaps;
+  for (int round = 0; round < 10; ++round) {
+    const std::string oid = "snap_omap" + std::to_string(round);
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+
+    ObjectWriteOperation first, again, change;
+    first.omap_set_header(text("old header"));
+    first.omap_set({{"old", text("1")}, {"both", text("1")}});
+    again.create(true);
+    again.omap_set({{"both", text("2")}, {"new", text("2")}});
+    change.omap_set_header(text("header of the head"));
+    change.omap_set({{"new", text("3")}});
+    ObjectWriteOperation remove;
+    remove.remove();
+
+    std::vector<std::unique_ptr<AioCompletion>> sent;
+    auto send = [&] (ObjectWriteOperation& op) {
+      sent.emplace_back(Rados::aio_create_completion());
+      ASSERT_EQ(0, ioctx.aio_operate(oid, sent.back().get(), &op));
+    };
+    send(first);
+    send(remove);
+    send(again);
+    snaps.insert(snaps.begin(), snap);
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    send(change);
+    for (auto& c : sent) {
+      ASSERT_EQ(0, c->wait_for_complete());
+    }
+    if (sent.front()->get_return_value() == -EOPNOTSUPP) {
+      GTEST_SKIP() << "the pool has no omap";
+    }
+    for (auto& c : sent) {
+      ASSERT_EQ(0, c->get_return_value());
+    }
+
+    ioctx.snap_set_read(snap);
+    bufferlist header;
+    std::map<std::string, bufferlist> vals;
+    ASSERT_EQ(0, ioctx.omap_get_header(oid, &header));
+    EXPECT_EQ("", header.to_str());
+    ASSERT_EQ(0, ioctx.omap_get_vals(oid, "", 100, &vals));
+    EXPECT_EQ(2u, vals.size());
+    EXPECT_FALSE(vals.contains("old"));
+    EXPECT_EQ("2", vals["both"].to_str());
+    EXPECT_EQ("2", vals["new"].to_str());
+    ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+  }
+  for (auto snap : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedPP, OmapAfterRecreate) {
+  check_snap_omap_after_recreate(ioctx);
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedECPP, OmapAfterRecreate) {
+  check_snap_omap_after_recreate(ioctx);
+}
+
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosSnapshotsPP);
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosSnapshotsSelfManagedPP);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosSnapshotsECPP);

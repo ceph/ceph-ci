@@ -555,6 +555,10 @@ void ReplicaSplitOp::init_read(OSDOp &op, bool sparse, int ops_index, bool singl
     } else {
       sr.rd.read(offset, len, &sr.details[ops_index].ec, bl);
     }
+    // The replica ends the read where a truncation has cut the object off
+    auto &extent = sr.rd.ops.back().op.extent;
+    extent.truncate_seq = op.op.extent.truncate_seq;
+    extent.truncate_size = op.op.extent.truncate_size;
     offset += len;
     length -= len;
   }
@@ -893,9 +897,83 @@ void SplitOp::complete() {
     handler_error = objecter.process_op_reply_handlers(orig_op, out_ops);
     ldout(cct, DBG_LVL) << __func__ << " object_id=" << orig_op->target.base_oid << " success this=" << this << " rc=" << rc << dendl;
   } else {
-    ldout(cct, DBG_LVL) << __func__ << " object_id=" << orig_op->target.base_oid << " retry this=" << this << " rc=" << rc << dendl;
+    if (rc != -EAGAIN) {
+      rc = complete_failed_ops(rc, handler_error);
+    }
+    ldout(cct, DBG_LVL) << __func__ << " object_id=" << orig_op->target.base_oid
+                        << (rc == -EAGAIN ? " retry" : " failed") << " this=" << this
+                        << " rc=" << rc << dendl;
   }
   objecter.op_post_split_op_complete(orig_op, handler_error, rc);
+}
+
+/**
+ * @brief Give the ops of a failed operation their results.
+ *
+ * The caller sees what the reply to an op that was not split has: the ops
+ * before the failing one with their output, the failing one with its error, and
+ * nothing for those after it, which the OSD did not run.
+ *
+ * All ops but the reads come from one sub-read, so one OSD ran these together.
+ * Reads that come before the failing op do not: the sub-read that failed did not
+ * return its version, so the data may be torn. Then one OSD has to do all of it.
+ *
+ * @param rc The error of the operation
+ * @param[out] handler_error What process_op_reply_handlers() returned
+ * @return The error to return: rc, or that of a sub-read that had no reply.
+ *         -EAGAIN to send the op again without splitting it.
+ */
+int SplitOp::complete_failed_ops(int rc, boost::system::error_code &handler_error) {
+  // A sub-read that was cancelled or timed out ends the operation, and there
+  // are no results to give. One that got -EAGAIN, from its OSD or because its
+  // PG has a new interval, did not run its ops: one OSD has to do all of it, as
+  // for an op that is not split.
+  bool again = false;
+  for (const auto &[_, sub_read] : sub_reads) {
+    if (sub_read.rc == -EAGAIN) {
+      again = true;
+    } else if (!sub_read.reply_epoch) {
+      return sub_read.rc;
+    }
+  }
+  if (again) {
+    return -EAGAIN;
+  }
+
+  std::vector out_ops(orig_op->ops.begin(), orig_op->ops.end());
+  bool read_before = false;
+  for (unsigned ops_index = 0; ops_index < out_ops.size(); ++ops_index) {
+    auto &out_osd_op = out_ops[ops_index];
+    const bool is_read = out_osd_op.op.op == CEPH_OSD_OP_READ ||
+                         out_osd_op.op.op == CEPH_OSD_OP_SPARSE_READ;
+    out_osd_op.rval = 0;
+    if (is_read) {
+      // It may have failed on any of the OSDs that it was sent to
+      for (const auto &[_, sub_read] : sub_reads) {
+        if (!sub_read.details.contains(ops_index)) {
+          continue;
+        }
+        const Details &d = sub_read.details.at(ops_index);
+        out_osd_op.rval = d.ec ? ceph::from_error_code(d.ec) : std::min(d.rval, 0);
+        if (out_osd_op.rval < 0) {
+          break;
+        }
+      }
+    } else {
+      Details &d = sub_reads.at(reference_sub_read_key).details.at(ops_index);
+      out_osd_op.outdata = std::move(d.bl);
+      out_osd_op.rval = d.rval;
+    }
+    if (out_osd_op.rval < 0 && !(out_osd_op.op.flags & CEPH_OSD_OP_FLAG_FAILOK)) {
+      if (read_before) {
+        return -EAGAIN;
+      }
+      break;
+    }
+    read_before |= is_read;
+  }
+  handler_error = objecter.process_op_reply_handlers(orig_op, out_ops);
+  return rc;
 }
 
 /**
@@ -1048,6 +1126,16 @@ bool validate_operations(Objecter::Op *op, const pg_pool_t *pi, bool is_erasure,
           // length of zero actually means "the whole object". This code cannot
           // know the size of the object efficiently, so reject the op.
           ldout(cct, DBG_LVL) << __func__ << " REJECT: Zero length read" << dendl;
+          return false;
+        }
+        // CephFS says with a read where a truncation, that the object may not
+        // have seen yet, has cut it off. A replica can go by that, but a data
+        // shard may have an object_info_t from before a truncation that did not
+        // change that shard: only the primary can tell.
+        if (is_erasure && o.op.extent.truncate_seq != 0 &&
+            (length > o.op.extent.truncate_size ||
+             o.op.extent.offset > o.op.extent.truncate_size - length)) {
+          ldout(cct, DBG_LVL) << __func__ << " REJECT: Read past truncate_size" << dendl;
           return false;
         }
         if ((is_erasure && length > 0) ||
@@ -1423,6 +1511,8 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
     auto sub_op = objecter.prepare_read_op(
       target.base_oid, target.base_oloc, split_read->sub_reads.at(index).rd, op->snapid,
       nullptr, split_read->flags, -1, fin, objver);
+
+    sub_op->reply_epoch = &sub_read.reply_epoch;
 
     auto &st = sub_op->target;
     st = target; // Target can start off in same state as parent.

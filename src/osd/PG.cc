@@ -1396,6 +1396,7 @@ void PG::on_role_change() {
 void PG::on_new_interval()
 {
   projected_last_update = eversion_t();
+  projected_last_user_version = 0;
   cancel_recovery();
   m_scrubber->on_new_interval();
 }
@@ -1484,6 +1485,7 @@ void PG::on_activate(interval_set<snapid_t> snaps)
   snap_trimq = snaps;
   release_pg_backoffs();
   projected_last_update = info.last_update;
+  projected_last_user_version = info.last_user_version;
 }
 
 void PG::on_replica_activate()

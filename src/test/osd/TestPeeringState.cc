@@ -1791,6 +1791,34 @@ TEST_F(PeeringStateTest, HistoryUpdate) {
   get_ps(acting[0])->update_history(new_history);
 }
 
+TEST_F(PeeringStateTest, MergeKeepsLastUserVersion) {
+  // The merged PG must not give out the user versions of the source again,
+  // even if the versions of the target are the larger ones
+  test_create_peering_state(0);
+  test_create_peering_state(1);
+  test_init(0);
+  test_init(1);
+  PeeringState *target = get_ps(0);
+  PeeringState *source = get_ps(1);
+  hobject_t soid(object_t("foo"), "foo", 0, 1234, pool_id, "");
+
+  auto append = [&](PeeringState *ps, eversion_t v, version_t user_version) {
+    std::vector<pg_log_entry_t> entries;
+    ObjectStore::Transaction t;
+    entries.emplace_back(pg_log_entry_t::MODIFY, soid, v, eversion_t(),
+                         user_version, reqid, utime_t(), 0);
+    ps->append_log(std::move(entries), eversion_t(), v, v, t, true, false);
+  };
+  append(target, eversion_t(3, 300), 300);
+  append(source, eversion_t(2, 1000), 5000);
+
+  std::map<spg_t, PeeringState*> sources{
+    {spg_t(pg_t(1, pool_id), shard_id_t::NO_SHARD), source}};
+  target->merge_from(sources, *get_ctx(0), 1, pg_merge_meta_t());
+  EXPECT_EQ(eversion_t(3, 300), target->get_info().last_update);
+  EXPECT_EQ(5000u, target->get_info().last_user_version);
+}
+
 TEST_F(PeeringStateTest, PastIntervals) {
   // Test past intervals access
   auto ps = create_peering_state(0, 0);

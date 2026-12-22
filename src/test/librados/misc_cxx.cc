@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <errno.h>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <string>
@@ -23,6 +24,8 @@
 #include "test/librados/testcase_cxx.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
+#include "test/librados/raw_operation.h"
+#include "cls/cas/cls_cas_internal.h"
 #include "cls/version/cls_version_ops.h"
 #include "cls/rbd/cls_rbd_types.h"
 #include "erasure-code/consistency/RadosCommands.h"
@@ -1212,6 +1215,536 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   ObjectReadOperation read2;
   read2.cmpext(2097152, bl3, nullptr);
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
+}
+
+// Reads around the call of a class method that reads too: each gets its own
+// data, also where the reads of the op are done later, as on an EC pool.
+static void check_reads_around_calls(IoCtx& ioctx)
+{
+  std::string data(300000, 0);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = 'a' + (i / 1000 + i) % 26;
+  }
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  const std::vector<std::pair<uint64_t, size_t>> extents{
+    {0, 5000}, {70001, 3000}, {140002, 2000}, {210003, 1000}};
+  std::vector<bufferlist> out(extents.size());
+  std::vector<int> rval(extents.size(), 1);
+  bufferlist in;
+  uint64_t size = 0;
+  ObjectReadOperation read;
+  for (size_t i = 0; i < extents.size(); ++i) {
+    read.read(extents[i].first, extents[i].second, &out[i], &rval[i]);
+    if (i == 0) {
+      read.stat(&size, nullptr, nullptr);
+    } else {
+      read.exec(cls::version::method::read, in, nullptr, nullptr);
+    }
+  }
+  ASSERT_EQ(0, ioctx.operate("foo", &read, nullptr));
+  ASSERT_EQ(data.size(), size);
+  for (size_t i = 0; i < extents.size(); ++i) {
+    ASSERT_EQ(0, rval[i]) << "read " << i;
+    ASSERT_EQ(data.substr(extents[i].first, extents[i].second),
+              out[i].to_str()) << "read " << i;
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadsAroundCalls) {
+  check_reads_around_calls(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReadsAroundCalls) {
+  SKIP_IF_CRIMSON();
+  check_reads_around_calls(ioctx);
+}
+
+// An op with a read may run twice on an EC pool: once to start the read, and
+// again when the data is there. The other ops must not return their output
+// twice for that.
+static void check_output_before_read(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of(std::string(20000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  bufferlist in, alone, before_read, data;
+  ObjectReadOperation call;
+  call.exec(cls::version::method::read, in, &alone, nullptr);
+  ASSERT_EQ(0, ioctx.operate("foo", &call, nullptr));
+  ASSERT_LT(0u, alone.length());
+
+  ObjectReadOperation call_and_read;
+  call_and_read.exec(cls::version::method::read, in, &before_read, nullptr);
+  call_and_read.read(0, 20000, &data, nullptr);
+  ASSERT_EQ(0, ioctx.operate("foo", &call_and_read, nullptr));
+  ASSERT_EQ(20000u, data.length());
+  ASSERT_EQ(alone.length(), before_read.length());
+  ASSERT_EQ(alone.to_str(), before_read.to_str());
+}
+
+TEST_P(LibRadosMiscPP, OutputBeforeRead) {
+  check_output_before_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, OutputBeforeRead) {
+  SKIP_IF_CRIMSON();
+  check_output_before_read(ioctx);
+}
+
+// A write with a CMPEXT runs twice on an EC pool. The pool's statistics must
+// count what it wrote once.
+TEST_P(LibRadosMiscECPP, AppendAndCmpextStats) {
+  SKIP_IF_CRIMSON();
+  // A pool of its own, as the statistics of the others are never still
+  const std::string pool = get_temp_pool_name("LibRadosMiscECPP_");
+  ASSERT_EQ("", create_ec_pool_pp(pool, cluster, fast_ec));
+  auto destroy = make_scope_guard([&] { destroy_pool_pp(pool, cluster); });
+  IoCtx io;
+  ASSERT_EQ(0, cluster.ioctx_create(pool.c_str(), io));
+
+  bufferlist bl = bl_of(std::string(alignment, 'a'));
+  ASSERT_EQ(0, io.append("foo", bl, bl.length()));
+  ObjectWriteOperation append;
+  append.append(bl);
+  append.cmpext(0, bl, nullptr);
+  ASSERT_EQ(0, io.operate("foo", &append));
+
+  // Not num_bytes: that is the space in use on the OSDs, not what the PG counts
+  uint64_t num_wr = 0;
+  for (int i = 0; i < 120 && num_wr < 2; ++i) {
+    sleep(1);
+    std::list<std::string> pools{pool};
+    std::map<std::string, librados::pool_stat_t> stats;
+    ASSERT_EQ(0, cluster.get_pool_stats(pools, stats));
+    num_wr = stats[pool].num_wr;
+  }
+  ASSERT_EQ(2u, num_wr);
+}
+
+// A SET_CHUNK waits until the chunk has its reference, and then the vector runs
+// again. The references of the old chunks must be dropped only once: here the
+// second time would take the new one, and the chunk is removed with its last.
+TEST_P(LibRadosMiscPP, UnsetAndSetChunkInOneOp) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = bl_of(std::string(8192, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  auto set_chunk = [&] (RawWriteOperation& op) {
+    op.raw().set_chunk(0, 8192, object_locator_t(ioctx.get_id(), nspace),
+                       object_t("chunk"), 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  };
+  RawWriteOperation set;
+  set_chunk(set);
+  ASSERT_EQ(0, ioctx.operate("foo", &set));
+  bufferlist one_reference;
+  ASSERT_LT(0, ioctx.getxattr("chunk", CHUNK_REFCOUNT_ATTR, one_reference));
+
+  RawWriteOperation unset_and_set;
+  unset_and_set.unset_manifest();
+  set_chunk(unset_and_set);
+  ASSERT_EQ(0, ioctx.operate("foo", &unset_and_set));
+
+  // The OSD drops the reference after the reply
+  auto has_one_reference = [&] {
+    bufferlist refs;
+    return ioctx.getxattr("chunk", CHUNK_REFCOUNT_ATTR, refs) > 0 &&
+      refs.contents_equal(one_reference);
+  };
+  for (int i = 0; i < 60 && !has_one_reference(); ++i) {
+    ASSERT_EQ(0, ioctx.stat("chunk", nullptr, nullptr));
+    sleep(1);
+  }
+  sleep(2);
+  ASSERT_TRUE(has_one_reference());
+}
+
+// A read returns the data from before the op. The checksum that the object info
+// has for the new data does not fit that.
+static void check_write_full_and_read(IoCtx& ioctx)
+{
+  // a write may return no more than osd_max_write_op_reply_len
+  const std::string before(30, 'a'), after(30, 'b');
+  for (const bool sparse : {false, true}) {
+    SCOPED_TRACE(sparse ? "sparse_read" : "read");
+    bufferlist before_bl = bl_of(before);
+    ASSERT_EQ(0, ioctx.write_full("foo", before_bl));
+    RawWriteOperation op;
+    op.write_full(bl_of(after));
+    bufferlist out;
+    std::map<uint64_t, uint64_t> extents;
+    int rval = 1;
+    if (sparse) {
+      op.raw().sparse_read(0, 30, &extents, &out, &rval);
+    } else {
+      op.raw().read(0, 0, &out, &rval, nullptr);
+    }
+    ASSERT_EQ(0, ioctx.operate("foo", &op, OPERATION_RETURNVEC));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(before, out.to_str());
+    bufferlist now;
+    ASSERT_EQ(30, ioctx.read("foo", now, 0, 0));
+    ASSERT_EQ(after, now.to_str());
+  }
+}
+
+TEST_P(LibRadosMiscPP, WriteFullAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_full_and_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, WriteFullAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_full_and_read(ioctx);
+}
+
+// A vector that writes and reads. The read returns what was there before; on
+// an EC pool the vector waits for it and then runs again.
+static void check_write_and_read(IoCtx& ioctx)
+{
+  const std::string before(20000, 'a'), after(20000, 'b');
+  bufferlist before_bl = bl_of(before), value = bl_of("value");
+  ASSERT_EQ(0, ioctx.write_full("foo", before_bl));
+
+  for (const bool write_data : {false, true}) {
+    RawWriteOperation op;
+    if (write_data) {
+      op.write_full(bl_of(after));
+    } else {
+      op.setxattr("name", value);
+    }
+    bufferlist out;
+    int rval = 1;
+    // a write may return no more than osd_max_write_op_reply_len
+    op.raw().read(0, 50, &out, &rval, nullptr);
+    ASSERT_EQ(0, ioctx.operate("foo", &op, OPERATION_RETURNVEC));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(before.substr(0, 50), out.to_str());
+
+    // the log of the PG goes on as usual
+    ASSERT_EQ(0, ioctx.setxattr("foo", "another", value));
+  }
+  bufferlist now, name;
+  ASSERT_EQ(20000, ioctx.read("foo", now, 0, 0));
+  ASSERT_EQ(after, now.to_str());
+  ASSERT_EQ(5, ioctx.getxattr("foo", "name", name));
+}
+
+TEST_P(LibRadosMiscPP, WriteAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_and_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, WriteAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_and_read(ioctx);
+}
+
+// What a CephFS client does for copy_file_range() and a write after it. It
+// sends (1, -1) as (truncate_seq, truncate_size) if the file was never
+// truncated.
+static void check_copy_from2_then_extend(IoCtx& ioctx, const std::string& ns)
+{
+  for (const uint32_t seq : {0, 1}) {
+    const std::string dst = "dst" + stringify(seq);
+    bufferlist bl = bl_of(std::string(8192, 's'));
+    ASSERT_EQ(0, ioctx.write_full("src", bl));
+    RawWriteOperation copy;
+    copy.raw().copy_from2(object_t("src"), CEPH_NOSNAP,
+                          object_locator_t(ioctx.get_id(), ns), 0,
+                          CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ,
+                          seq, seq ? -1ULL : 0, 0);
+    ASSERT_EQ(0, ioctx.operate(dst, &copy));
+
+    bufferlist more = bl_of(std::string(4096, 'w'));
+    RawWriteOperation write;
+    write.raw().write(65536, more, -1ULL, 1);
+    ASSERT_EQ(0, ioctx.operate(dst, &write));
+
+    bufferlist out;
+    ASSERT_EQ(65536 + 4096, ioctx.read(dst, out, 0, 0)) << "seq " << seq;
+    ASSERT_EQ(std::string(8192, 's') + std::string(65536 - 8192, '\0') +
+              std::string(4096, 'w'), out.to_str()) << "seq " << seq;
+  }
+}
+
+TEST_P(LibRadosMiscPP, CopyFrom2ThenExtend) {
+  SKIP_IF_CRIMSON();
+  check_copy_from2_then_extend(ioctx, nspace);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFrom2ThenExtend) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from2_then_extend(ioctx, nspace);
+}
+
+// A write that returns more than osd_max_write_op_reply_len fails, and nothing
+// of it is seen: not by the next read, and not by the next write either.
+static void check_returnvec_overflow(IoCtx& ioctx)
+{
+  bufferlist big = bl_of(std::string(200, 'B')), bl = bl_of("aaaa");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.setxattr("foo", "big", big));
+
+  for (const bool read_data : {false, true}) {
+    bufferlist old = bl_of(std::string(1000, 'a'));
+    ASSERT_EQ(0, ioctx.write_full("foo", old));
+    RawWriteOperation op;
+    op.setxattr("new", bl_of("value"));
+    op.write_full(bl_of(std::string(5000, 'b')));
+    bufferlist out;
+    int rval = 0;
+    if (read_data) {
+      op.raw().read(0, 200, &out, &rval, nullptr);
+    } else {
+      op.raw().getxattr("big", &out, &rval);
+    }
+    ASSERT_EQ(-EOVERFLOW, ioctx.operate("foo", &op, OPERATION_RETURNVEC));
+    ASSERT_EQ(-EOVERFLOW, rval);
+    ASSERT_EQ(0u, out.length());
+
+    uint64_t size = 0;
+    ASSERT_EQ(0, ioctx.stat("foo", &size, nullptr));
+    ASSERT_EQ(1000u, size);
+    bufferlist data, xattr;
+    ASSERT_EQ(1000, ioctx.read("foo", data, 0, 0));
+    ASSERT_EQ(std::string(1000, 'a'), data.to_str());
+    ASSERT_EQ(-ENODATA, ioctx.getxattr("foo", "new", xattr));
+  }
+
+  // A rollback to what the object is now only changes its object info
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  RawWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  bufferlist out;
+  int rval = 0;
+  rollback.raw().getxattr("big", &out, &rval);
+  ASSERT_EQ(-EOVERFLOW, ioctx.operate("foo", &rollback, OPERATION_RETURNVEC));
+  ASSERT_EQ(-EOVERFLOW, rval);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosMiscPP, ReturnvecOverflow) {
+  SKIP_IF_CRIMSON();
+  check_returnvec_overflow(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReturnvecOverflow) {
+  SKIP_IF_CRIMSON();
+  check_returnvec_overflow(ioctx);
+}
+
+// A rollback or a large copy makes the object from another one. An EC pool
+// cannot change that data in the same operation: it has to refuse, not store
+// the wrong data.
+TEST_P(LibRadosMiscECPP, ChangeAfterRollbackInOneOp) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  bufferlist before = bl_of(std::string(20000, 'b'));
+  bufferlist after = bl_of(std::string(30000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", before));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write_full("foo", after));
+
+  const bufferlist change = bl_of(std::string(100, 'c'));
+  const std::vector<std::pair<const char*,
+                              std::function<void(ObjectWriteOperation&)>>>
+    changes{
+      {"write", [&] (auto& op) { op.write(5000, change); }},
+      {"write_full", [&] (auto& op) { op.write_full(change); }},
+      {"truncate", [&] (auto& op) { op.truncate(100); }},
+      {"append", [&] (auto& op) { op.append(change); }}};
+  for (const auto& [name, add_change] : changes) {
+    ObjectWriteOperation op;
+    op.selfmanaged_snap_rollback(snap);
+    add_change(op);
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &op)) << name;
+    bufferlist bl;
+    ASSERT_EQ(30000, ioctx.read("foo", bl, 0, 0)) << name;
+    ASSERT_EQ(std::string(30000, 'a'), bl.to_str()) << name;
+  }
+
+  // In two operations it works
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  ASSERT_EQ(0, ioctx.operate("foo", &rollback));
+  bufferlist write = change, bl;
+  ASSERT_EQ(0, ioctx.write("foo", write, 100, 5000));
+  ASSERT_EQ(20000, ioctx.read("foo", bl, 0, 0));
+  ASSERT_EQ(std::string(5000, 'b') + std::string(100, 'c') +
+            std::string(14900, 'b'), bl.to_str());
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+// Larger than osd_copyfrom_max_chunk: all but the last part goes to a
+// temporary object, which is renamed in the transaction that adds the rest
+TEST_P(LibRadosMiscECPP, CopyFromInParts) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  std::string chunk;
+  ASSERT_EQ(0, cluster.conf_get("osd_copyfrom_max_chunk", chunk));
+  const uint64_t size = std::stoull(chunk) * 2 + 12345;
+  std::string data(size, 0);
+  for (uint64_t i = 0; i < size; ++i) {
+    data[i] = 'a' + (i / 1000 + i) % 26;
+  }
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  auto check = [&] (const std::string& expected) {
+    bufferlist copied;
+    ASSERT_EQ(static_cast<int>(expected.size()),
+              ioctx.read("foo.copy", copied, 0, 0));
+    // not with ASSERT_EQ, which would print all of it
+    ASSERT_TRUE(expected == copied.to_str());
+  };
+  // One that is new, and one that is there
+  for (int again = 0; again < 2; ++again) {
+    ObjectWriteOperation op;
+    op.copy_from("foo", ioctx, 0, 0);
+    ASSERT_EQ(0, ioctx.operate("foo.copy", &op));
+    ASSERT_NO_FATAL_FAILURE(check(data));
+  }
+
+  const bufferlist change = bl_of(std::string(100, 'C'));
+  // This changes data that comes from the temporary object
+  ObjectWriteOperation copy_and_write;
+  copy_and_write.copy_from("foo", ioctx, 0, 0);
+  copy_and_write.write(0, change);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo.copy", &copy_and_write));
+  ASSERT_NO_FATAL_FAILURE(check(data));
+
+  // This does not
+  ObjectWriteOperation copy_and_append;
+  copy_and_append.copy_from("foo", ioctx, 0, 0);
+  copy_and_append.append(change);
+  ASSERT_EQ(0, ioctx.operate("foo.copy", &copy_and_append));
+  ASSERT_NO_FATAL_FAILURE(check(data + std::string(100, 'C')));
+}
+
+// Every write to an object gets a new version, also when it was deleted
+// while writes to it were in flight. The user version of a PG is larger than
+// its version once it has a copy of an object that was written more often.
+TEST_P(LibRadosMiscECPP, UserVersionsDoNotRepeat) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  uint32_t foo_pg;
+  ASSERT_EQ(0, ioctx.get_object_pg_hash_position2("foo", &foo_pg));
+  // One object in another PG, and one in the PG of "foo"
+  std::string source, big;
+  for (int i = 0; source.empty() || big.empty(); ++i) {
+    ASSERT_LT(i, 1000);
+    const std::string name = "object" + std::to_string(i);
+    uint32_t pg;
+    ASSERT_EQ(0, ioctx.get_object_pg_hash_position2(name, &pg));
+    (pg == foo_pg ? big : source) = name;
+  }
+  const bufferlist small = bl_of(std::string(100, 'x'));
+  for (int i = 0; i < 200; ++i) {
+    bufferlist bl = small;
+    ASSERT_EQ(0, ioctx.write_full(source, bl));
+  }
+  ObjectWriteOperation op;
+  op.copy_from(source, ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &op));
+
+  // The start of this object is no longer in the cache of an OSD, so a small
+  // write there has to read first. The writes of the PG that come after it
+  // wait for that, and only then are they logged.
+  const uint64_t piece = 4 << 20;
+  for (uint64_t off = 0; off < 6 * piece; off += piece) {
+    bufferlist bl = bl_of(std::string(piece, 'b'));
+    ASSERT_EQ(0, ioctx.write(big, bl, piece, off));
+  }
+
+  std::vector<std::unique_ptr<AioCompletion>> completions, big_completions;
+  for (int i = 0; i < 99; ++i) {
+    if (i % 3 == 0) {
+      big_completions.emplace_back(cluster.aio_create_completion());
+      ASSERT_EQ(0, ioctx.aio_write(big, big_completions.back().get(),
+                                   small, 100, i / 3 * (256 << 10) + 10));
+    }
+    completions.emplace_back(cluster.aio_create_completion());
+    if (i % 3 == 1) {
+      ASSERT_EQ(0, ioctx.aio_remove("foo", completions.back().get()));
+    } else {
+      ASSERT_EQ(0, ioctx.aio_write("foo", completions.back().get(),
+                                   small, 100, 10 + 50 * (i % 3)));
+    }
+  }
+  uint64_t last = 0;
+  for (auto &c : completions) {
+    ASSERT_EQ(0, c->wait_for_complete());
+    ASSERT_EQ(0, c->get_return_value());
+    EXPECT_LT(last, c->get_version64());
+    last = c->get_version64();
+  }
+  for (auto &c : big_completions) {
+    ASSERT_EQ(0, c->wait_for_complete());
+    ASSERT_EQ(0, c->get_return_value());
+  }
+}
+
+// A read in an op that makes the object, or more of it, gets what was there
+// before. An EC pool starts the read when the other ops have run.
+static void check_extend_and_read(IoCtx& ioctx)
+{
+  const std::string before(30, 'a');
+  struct {
+    const char *name;
+    bool exists;
+    uint64_t offset, length;
+    int result;
+    std::string expected;
+  } const cases[] = {
+    {"new object", false, 0, 50, -ENOENT, ""},
+    {"behind the old end", true, 65536, 50, 0, ""},
+    {"over the old end", true, 0, 50000, 0, before}};
+  for (const auto& c : cases) {
+    for (const bool sparse : {false, true}) {
+      const std::string oid = std::string(c.name) + (sparse ? " sparse" : "");
+      SCOPED_TRACE(oid);
+      if (c.exists) {
+        bufferlist bl = bl_of(before);
+        ASSERT_EQ(0, ioctx.write_full(oid, bl));
+      }
+      RawWriteOperation op;
+      op.write_full(bl_of(std::string(100000, 'b')));
+      bufferlist out;
+      std::map<uint64_t, uint64_t> extents;
+      int rval = 1;
+      if (sparse) {
+        op.raw().sparse_read(c.offset, c.length, &extents, &out, &rval);
+      } else {
+        op.raw().read(c.offset, c.length, &out, &rval, nullptr);
+      }
+      ASSERT_EQ(c.result, ioctx.operate(oid, &op, OPERATION_RETURNVEC));
+      uint64_t size = 0;
+      ASSERT_EQ(c.result, ioctx.stat(oid, &size, nullptr));
+      if (c.result == 0) {
+        ASSERT_EQ(0, rval);
+        ASSERT_EQ(c.expected, out.to_str());
+        ASSERT_EQ(100000u, size);
+      }
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ExtendAndRead) {
+  SKIP_IF_CRIMSON();
+  check_extend_and_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ExtendAndRead) {
+  SKIP_IF_CRIMSON();
+  check_extend_and_read(ioctx);
 }
 
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
