@@ -1258,6 +1258,38 @@ TEST_P(LibRadosMiscECPP, ReadsAroundCalls) {
   check_reads_around_calls(ioctx);
 }
 
+// An op with a read may run twice on an EC pool: once to start the read, and
+// again when the data is there. The other ops must not return their output
+// twice for that.
+static void check_output_before_read(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of(std::string(20000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  bufferlist in, alone, before_read, data;
+  ObjectReadOperation call;
+  call.exec(cls::version::method::read, in, &alone, nullptr);
+  ASSERT_EQ(0, ioctx.operate("foo", &call, nullptr));
+  ASSERT_LT(0u, alone.length());
+
+  ObjectReadOperation call_and_read;
+  call_and_read.exec(cls::version::method::read, in, &before_read, nullptr);
+  call_and_read.read(0, 20000, &data, nullptr);
+  ASSERT_EQ(0, ioctx.operate("foo", &call_and_read, nullptr));
+  ASSERT_EQ(20000u, data.length());
+  ASSERT_EQ(alone.length(), before_read.length());
+  ASSERT_EQ(alone.to_str(), before_read.to_str());
+}
+
+TEST_P(LibRadosMiscPP, OutputBeforeRead) {
+  check_output_before_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, OutputBeforeRead) {
+  SKIP_IF_CRIMSON();
+  check_output_before_read(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

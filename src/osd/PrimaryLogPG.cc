@@ -9644,6 +9644,14 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     return -EINVAL;
   }
 
+  // An op that had to wait for reads runs again from the start. Drop what the
+  // first run returned, except for the reads that have finished since.
+  for (unsigned i = 0; i < ctx->ops->size(); ++i) {
+    if (!ctx->op_finishers.contains(i)) {
+      (*ctx->ops)[i].outdata.clear();
+    }
+  }
+
   // prepare the actual mutation
   int result = do_osd_ops(ctx, *ctx->ops);
   if (ctx->op->may_write() || ctx->op->may_cache()) {
