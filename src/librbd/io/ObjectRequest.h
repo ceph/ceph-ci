@@ -443,6 +443,10 @@ public:
                                            completion),
     m_cmp_bl(std::move(cmp_bl)), m_write_bl(std::move(write_bl)),
     m_mismatch_offset(mismatch_offset), m_op_flags(op_flags) {
+    // the base class constructor can't see that this class overrides
+    // is_post_copyup_write_required(): the compare needs the parent data
+    // even if the whole object is about to be replaced
+    this->m_copyup_enabled = this->has_parent();
   }
 
   const char *get_op_type() const override {
@@ -454,7 +458,7 @@ public:
   }
 
 protected:
-  virtual bool is_post_copyup_write_required() const {
+  bool is_post_copyup_write_required() const override {
     return true;
   }
 

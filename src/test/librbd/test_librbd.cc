@@ -4013,6 +4013,78 @@ TEST_F(TestLibRBD, CompareAndWriteFullObjectMismatch)
   }
 }
 
+TEST_F(TestLibRBD, CompareAndWriteFullObjectOnClone)
+{
+  REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
+  REQUIRE(!is_feature_enabled(RBD_FEATURE_STRIPINGV2));
+
+  librados::IoCtx ioctx;
+  ASSERT_EQ(0, _rados.ioctx_create(m_pool_name.c_str(), ioctx));
+
+  librbd::RBD rbd;
+  auto parent_name = get_temp_image_name();
+  auto clone_name = get_temp_image_name();
+  int order = 16;
+  size_t object_size = 1 << order;
+  std::string zeros(object_size, '\0');
+  ceph::bufferlist a_bl, b_bl, zero_bl;
+  a_bl.append(std::string(object_size, 'a'));
+  b_bl.append(std::string(object_size, 'b'));
+  zero_bl.append(zeros);
+
+  {
+    // the second object doesn't exist
+    ASSERT_EQ(0, create_image_pp(rbd, ioctx, parent_name.c_str(),
+                                 2 * object_size, &order));
+    librbd::Image parent;
+    ASSERT_EQ(0, rbd.open(ioctx, parent, parent_name.c_str(), nullptr));
+    ASSERT_EQ(static_cast<ssize_t>(object_size),
+              parent.write(0, object_size, a_bl));
+    ASSERT_EQ(0, parent.snap_create("snap"));
+    ASSERT_EQ(0, parent.snap_protect("snap"));
+    uint64_t features;
+    ASSERT_EQ(0, parent.features(&features));
+    ASSERT_EQ(0, rbd.clone(ioctx, parent_name.c_str(), "snap", ioctx,
+                           clone_name.c_str(), features, &order));
+  }
+
+  librbd::Image clone;
+  ASSERT_EQ(0, rbd.open(ioctx, clone, clone_name.c_str(), nullptr));
+
+  // the clone has the data of the parent, not zeros
+  uint64_t mismatch_off = 123;
+  ASSERT_EQ(-EILSEQ, clone.compare_and_write(0, object_size, zero_bl, b_bl,
+                                             &mismatch_off, 0));
+  ASSERT_EQ(0U, mismatch_off);
+  ceph::bufferlist cmp_bl;
+  cmp_bl.append(std::string(100, 'a'));
+  cmp_bl.append(std::string(object_size - 100, 'x'));
+  ASSERT_EQ(-EILSEQ, clone.compare_and_write(0, object_size, cmp_bl, b_bl,
+                                             &mismatch_off, 0));
+  ASSERT_EQ(100U, mismatch_off);
+  ceph::bufferlist read_bl;
+  ASSERT_EQ(static_cast<ssize_t>(object_size),
+            clone.read(0, object_size, read_bl));
+  ASSERT_TRUE(a_bl.contents_equal(read_bl));
+
+  ASSERT_EQ(static_cast<ssize_t>(object_size),
+            clone.compare_and_write(0, object_size, a_bl, b_bl, &mismatch_off,
+                                    0));
+  read_bl.clear();
+  ASSERT_EQ(static_cast<ssize_t>(object_size),
+            clone.read(0, object_size, read_bl));
+  ASSERT_TRUE(b_bl.contents_equal(read_bl));
+
+  // neither the parent nor the clone has the object: zeros
+  ASSERT_EQ(static_cast<ssize_t>(object_size),
+            clone.compare_and_write(object_size, object_size, zero_bl, b_bl,
+                                    &mismatch_off, 0));
+  read_bl.clear();
+  ASSERT_EQ(static_cast<ssize_t>(object_size),
+            clone.read(object_size, object_size, read_bl));
+  ASSERT_TRUE(b_bl.contents_equal(read_bl));
+}
+
 TEST_F(TestLibRBD, TestIOWithIOHint)
 {
   rados_ioctx_t ioctx;
