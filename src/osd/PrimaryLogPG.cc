@@ -9538,6 +9538,15 @@ int PrimaryLogPG::_rollback_to(OpContext *ctx, OSDOp& op)
        * so promote_obc should be equal to rollback_to 
        * */
       promote_obc = rollback_to;
+      if (rollback_to && rollback_to->obs.oi.soid.is_snap() &&
+	  rollback_to->obs.oi.has_manifest() &&
+	  rollback_to->obs.oi.manifest.is_redirect() &&
+	  !(ctx->op->get_req<MOSDOp>()->get_flags() &
+	    CEPH_OSD_FLAG_IGNORE_REDIRECT)) {
+	dout(10) << __func__ << " " << rollback_to->obs.oi.soid
+		 << " is a redirect" << dendl;
+	return -EOPNOTSUPP;
+      }
       tier_mode_result =
 	maybe_handle_manifest_detail(
 	  ctx->op,
@@ -9564,6 +9573,9 @@ int PrimaryLogPG::_rollback_to(OpContext *ctx, OSDOp& op)
       return -EAGAIN;
     case cache_result_t::BLOCKED_FULL:
       block_write_on_full_cache(soid, ctx->op);
+      return -EAGAIN;
+    case cache_result_t::BLOCKED_RECOVERY:
+      // The op is in a queue already
       return -EAGAIN;
     case cache_result_t::REPLIED_WITH_EAGAIN:
       ceph_abort_msg("this can't happen, no rollback on replica");

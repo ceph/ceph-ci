@@ -3265,6 +3265,39 @@ TEST_P(LibRadosMiscPP, PromoteChunksInACircle) {
   ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
 }
 
+// The head has chunks, and the snapshot is from when it was a redirect
+TEST_P(LibRadosMiscPP, RollbackToRedirect) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = bl_of(std::string(8192, 't'));
+  const std::string data(8192, 'f');
+  bufferlist data_bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ASSERT_EQ(0, ioctx.create("foo", true));
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ObjectWriteOperation unset;
+  unset.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("foo", &unset));
+  ASSERT_EQ(0, ioctx.write_full("foo", data_bl));
+  ObjectReadOperation set_chunk;
+  set_chunk.set_chunk(0, 8192, ioctx, "chunk", 0,
+		      CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &rollback));
+  check_object(ioctx, "foo", data);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
