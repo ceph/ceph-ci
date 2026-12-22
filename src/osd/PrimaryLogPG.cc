@@ -12572,10 +12572,10 @@ void PrimaryLogPG::eval_repop(RepGather *repop)
 	 repop->on_committed.erase(p++)) {
       (*p)();
     }
-    // send dup commits, in order
+    // send dup commits
     auto it = waiting_for_ondisk.find(repop->v);
     if (it != waiting_for_ondisk.end()) {
-      ceph_assert(waiting_for_ondisk.begin()->first == repop->v);
+      // there may be dups of an earlier one that is not committed yet
       for (auto& i : it->second) {
         int return_code = repop->r;
         if (return_code >= 0) {
@@ -18592,6 +18592,7 @@ void PrimaryLogPG::agent_estimate_temp(const hobject_t& oid, int *temp)
 bool PrimaryLogPG::already_complete(eversion_t v)
 {
   dout(20) << __func__ << ": " << v << dendl;
+  bool complete = true;
   for (xlist<RepGather*>::iterator i = repop_queue.begin();
        !i.end();
        ++i) {
@@ -18607,15 +18608,19 @@ bool PrimaryLogPG::already_complete(eversion_t v)
 	       << " (*i)->v past v" << dendl;
       break;
     }
+    if ((*i)->v == v) {
+      // It may have been committed before an earlier one: a write to an EC pool
+      // may need fewer shards than an error that is only logged. Then
+      // eval_repop() has answered its dups already, and will not do so again.
+      complete = (*i)->all_committed;
+      break;
+    }
     if (!(*i)->all_committed) {
-      dout(20) << __func__ << ": " << **i
-	       << " not committed, returning false"
-	       << dendl;
-      return false;
+      complete = false;
     }
   }
-  dout(20) << __func__ << ": returning true" << dendl;
-  return true;
+  dout(20) << __func__ << ": returning " << complete << dendl;
+  return complete;
 }
 
 
