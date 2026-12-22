@@ -3091,7 +3091,14 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
       cls_rgw_obj_key key;
       RGWObjCategory category;
       rgw_bucket_category_stats stats;
-      const bool account = entry.get_info(&key, &category, &stats);
+      bool account = false;
+      try {
+        account = entry.get_info(&key, &category, &stats);
+      } catch (const ceph::buffer::error& err) {
+        CLS_LOG(0, "ERROR: %s: failed to decode the stored entry \"%s\"",
+                __func__, escape_str(entry.idx).c_str());
+        return -EIO;
+      }
       if (account) {
         auto& dest = header.stats[category];
         dest.total_size -= stats.total_size;
@@ -3117,7 +3124,14 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
     cls_rgw_obj_key key;
     RGWObjCategory category;
     rgw_bucket_category_stats stats;
-    const bool account = entry.get_info(&key, &category, &stats);
+    bool account = false;
+    try {
+      account = entry.get_info(&key, &category, &stats);
+    } catch (const ceph::buffer::error& err) {
+      CLS_LOG(0, "ERROR: %s: failed to decode the entry \"%s\"",
+              __func__, escape_str(entry.idx).c_str());
+      return -EINVAL;
+    }
     if (account) {
       auto& dest = header.stats[category];
       dest.total_size += stats.total_size;
@@ -3537,7 +3551,10 @@ static int reshard_log_list_entries(cls_method_context_t hctx, const string& mar
 
   map<string, bufferlist>::iterator iter;
   for (iter = keys.begin(); iter != keys.end(); ++iter) {
-    if (iter->first.compare(end_key) >= 0) {
+    // the marker is appended to the prefix, so only what follows the entries
+    // of the log can be without it
+    if (iter->first.compare(end_key) >= 0 ||
+        !iter->first.starts_with(bi_type_marker)) {
       if (truncated) {
         *truncated = false;
       }

@@ -1874,6 +1874,64 @@ TEST_P(TestClsRgw, bi_put_entries)
   }
 }
 
+TEST_P(TestClsRgw, bi_put_entries_undecodable)
+{
+  const string bucket = str_int("bi_put_entries_undecodable", 0);
+  {
+    ObjectWriteOperation op;
+    cls_rgw_bucket_init_index2(op);
+    ASSERT_EQ(0, ioctx.operate(bucket, &op));
+  }
+
+  rgw_cls_bi_entry entry;
+  entry.type = BIIndexType::Plain;
+  entry.idx = str_int("obj", 1);
+  entry.data.append("x");
+
+  // from the caller
+  {
+    ObjectWriteOperation op;
+    cls_rgw_bi_put_entries(op, {entry}, false);
+    ASSERT_EQ(-EINVAL, ioctx.operate(bucket, &op));
+  }
+
+  // in the index
+  ASSERT_EQ(0, cls_rgw_bi_put(ioctx, bucket, entry));
+  {
+    rgw_bucket_dir_entry dirent;
+    entry.data.clear();
+    encode(dirent, entry.data);
+    ObjectWriteOperation op;
+    cls_rgw_bi_put_entries(op, {entry}, true);
+    ASSERT_EQ(-EIO, ioctx.operate(bucket, &op));
+  }
+}
+
+TEST_P(TestClsRgw, reshardlog_list_other_keys)
+{
+  const string bucket = str_int("reshardlog_list_other_keys", 0);
+  {
+    ObjectWriteOperation op;
+    cls_rgw_bucket_init_index2(op);
+    ASSERT_EQ(0, ioctx.operate(bucket, &op));
+  }
+
+  // The listing ends at the first key behind those of the log. This one is
+  // shorter than their prefix, and its value is an entry that can be decoded
+  rgw_cls_bi_entry entry;
+  entry.type = BIIndexType::Plain;
+  entry.idx = "obj";
+  bufferlist bl;
+  encode(entry, bl);
+  ASSERT_EQ(0, ioctx.omap_set(bucket, {{"\x80" "3", bl}}));
+
+  std::list<rgw_cls_bi_entry> entries;
+  bool is_truncated = true;
+  ASSERT_EQ(0, reshardlog_list(ioctx, bucket, &entries, &is_truncated));
+  ASSERT_FALSE(is_truncated);
+  ASSERT_TRUE(entries.empty());
+}
+
 
 INSTANTIATE_TEST_SUITE_P(, TestClsRgw,
   ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
