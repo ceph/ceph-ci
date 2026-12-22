@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <errno.h>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <string>
@@ -1536,6 +1537,96 @@ TEST_P(LibRadosMiscPP, ReturnvecOverflow) {
 TEST_P(LibRadosMiscECPP, ReturnvecOverflow) {
   SKIP_IF_CRIMSON();
   check_returnvec_overflow(ioctx);
+}
+
+// A rollback or a large copy makes the object from another one. An EC pool
+// cannot change that data in the same operation: it has to refuse, not store
+// the wrong data.
+TEST_P(LibRadosMiscECPP, ChangeAfterRollbackInOneOp) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  bufferlist before = bl_of(std::string(20000, 'b'));
+  bufferlist after = bl_of(std::string(30000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", before));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write_full("foo", after));
+
+  const bufferlist change = bl_of(std::string(100, 'c'));
+  const std::vector<std::pair<const char*,
+                              std::function<void(ObjectWriteOperation&)>>>
+    changes{
+      {"write", [&] (auto& op) { op.write(5000, change); }},
+      {"write_full", [&] (auto& op) { op.write_full(change); }},
+      {"truncate", [&] (auto& op) { op.truncate(100); }},
+      {"append", [&] (auto& op) { op.append(change); }}};
+  for (const auto& [name, add_change] : changes) {
+    ObjectWriteOperation op;
+    op.selfmanaged_snap_rollback(snap);
+    add_change(op);
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &op)) << name;
+    bufferlist bl;
+    ASSERT_EQ(30000, ioctx.read("foo", bl, 0, 0)) << name;
+    ASSERT_EQ(std::string(30000, 'a'), bl.to_str()) << name;
+  }
+
+  // In two operations it works
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  ASSERT_EQ(0, ioctx.operate("foo", &rollback));
+  bufferlist write = change, bl;
+  ASSERT_EQ(0, ioctx.write("foo", write, 100, 5000));
+  ASSERT_EQ(20000, ioctx.read("foo", bl, 0, 0));
+  ASSERT_EQ(std::string(5000, 'b') + std::string(100, 'c') +
+            std::string(14900, 'b'), bl.to_str());
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+// Larger than osd_copyfrom_max_chunk: all but the last part goes to a
+// temporary object, which is renamed in the transaction that adds the rest
+TEST_P(LibRadosMiscECPP, CopyFromInParts) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  std::string chunk;
+  ASSERT_EQ(0, cluster.conf_get("osd_copyfrom_max_chunk", chunk));
+  const uint64_t size = std::stoull(chunk) * 2 + 12345;
+  std::string data(size, 0);
+  for (uint64_t i = 0; i < size; ++i) {
+    data[i] = 'a' + (i / 1000 + i) % 26;
+  }
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  auto check = [&] (const std::string& expected) {
+    bufferlist copied;
+    ASSERT_EQ(static_cast<int>(expected.size()),
+              ioctx.read("foo.copy", copied, 0, 0));
+    // not with ASSERT_EQ, which would print all of it
+    ASSERT_TRUE(expected == copied.to_str());
+  };
+  // One that is new, and one that is there
+  for (int again = 0; again < 2; ++again) {
+    ObjectWriteOperation op;
+    op.copy_from("foo", ioctx, 0, 0);
+    ASSERT_EQ(0, ioctx.operate("foo.copy", &op));
+    ASSERT_NO_FATAL_FAILURE(check(data));
+  }
+
+  const bufferlist change = bl_of(std::string(100, 'C'));
+  // This changes data that comes from the temporary object
+  ObjectWriteOperation copy_and_write;
+  copy_and_write.copy_from("foo", ioctx, 0, 0);
+  copy_and_write.write(0, change);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo.copy", &copy_and_write));
+  ASSERT_NO_FATAL_FAILURE(check(data));
+
+  // This does not
+  ObjectWriteOperation copy_and_append;
+  copy_and_append.copy_from("foo", ioctx, 0, 0);
+  copy_and_append.append(change);
+  ASSERT_EQ(0, ioctx.operate("foo.copy", &copy_and_append));
+  ASSERT_NO_FATAL_FAILURE(check(data + std::string(100, 'C')));
 }
 
 // A read in an op that makes the object, or more of it, gets what was there

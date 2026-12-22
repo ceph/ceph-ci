@@ -4713,6 +4713,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
   ctx->on_committed.clear();
   ctx->on_success.clear();
   ctx->on_finish.clear();
+  ctx->source_end.reset();
   OpRequestRef op = ctx->op;
   auto m = op->get_req<MOSDOp>();
   ObjectContextRef obc = ctx->obc;
@@ -9772,6 +9773,23 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     }
   }
 
+  // An EC pool cannot change the data of an object that the same transaction
+  // clones or renames from another one: the new parity needs data that is not
+  // in this object yet. The last part of a large copy, and what follows it, is
+  // fine: it begins with a new stripe (see source_end).
+  if (pool.info.is_erasure()) {
+    auto i = ctx->op_t->op_map.find(ctx->obs->oi.soid);
+    if (i != ctx->op_t->op_map.end() && i->second.has_source() &&
+	(i->second.truncate ||
+	 (!i->second.buffer_updates.empty() &&
+	  (!i->second.is_rename() || !ctx->source_end ||
+	   i->second.buffer_updates.begin().get_off() < *ctx->source_end)))) {
+      dout(10) << __func__ << " data change after a rollback or copy" << dendl;
+      ctx->update_log_only = ctx->op->may_write();
+      return -EOPNOTSUPP;
+    }
+  }
+
   // check for full
   if ((ctx->delta_stats.num_bytes > 0 ||
        ctx->delta_stats.num_objects > 0) &&  // FIXME: keys?
@@ -10749,6 +10767,7 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
 	   */
 	  t->remove(obs.oi.soid);
 	}
+	cop->results.temp_size = cop->temp_cursor.data_offset;
 	_write_copy_chunk(cop, t);
 	t->rename(obs.oi.soid, cop->results.temp_oid);
       }
@@ -11020,6 +11039,12 @@ void PrimaryLogPG::finish_copyfrom(CopyFromCallback *cb)
     obs.exists = true;
   }
   cb->results->fill_in_final_tx(ctx->op_t.get());
+  if (cb->results->started_temp_obj && pool.info.is_erasure()) {
+    // If the source has more omap than fits with its data, then the temp
+    // object has all the data and can end inside a stripe.
+    ctx->source_end = round_up_to(cb->results->temp_size,
+				  pool.info.required_alignment());
+  }
 
   // CopyFromCallback fills this in for us
   obs.oi.user_version = ctx->user_at_version;

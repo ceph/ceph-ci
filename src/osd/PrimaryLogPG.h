@@ -82,6 +82,7 @@ public:
     ceph::real_time mtime; ///< the copy source's mtime
     uint64_t object_size; ///< the copied object's size
     bool started_temp_obj; ///< true if the callback needs to delete temp object
+    uint64_t temp_size = 0; ///< data in the temp object before the final transaction
     hobject_t temp_oid;    ///< temp object (if any)
 
     /**
@@ -706,6 +707,9 @@ public:
     bool ignore_cache;    ///< true if IGNORE_CACHE flag is std::set
     bool ignore_log_op_stats;  // don't log op stats
     bool update_log_only; ///< this is a write that returned an error - just record in pg log for dup detection
+    /// Set when a COPY_FROM on an EC pool renames its temp object to the
+    /// object: no stripe from this offset on has data of the temp object.
+    std::optional<uint64_t> source_end;
     bool use_replace_op = false;  ///< use REPLACE op type instead of MODIFY/DELETE (set by finish_copyfrom)
     bool pool_migration;  ///< true if this is a pool migration copy — suppresses clone_overlap update in make_writeable
     ObjectCleanRegions clean_regions;

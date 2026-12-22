@@ -1400,6 +1400,55 @@ TEST_P(OmapTest, OmapCopyFromOverwritesTarget) {
   }
 }
 
+// The omap of the source does not fit into one read with the data. The copy
+// then puts all of the data into a temporary object, which ends inside of a
+// stripe on an EC pool, so that an append in the same operation would need it.
+TEST_P(OmapTest, LargeOmapCopyFromThenAppend) {
+  SKIP_IF_CRIMSON();
+  bufferlist data;
+  data.append(std::string(5000, 's'));
+  ASSERT_EQ(0, ioctx.write_full("src", data));
+  std::string chunk;
+  ASSERT_EQ(0, rados.conf_get("osd_copyfrom_max_chunk", chunk));
+  const uint64_t max_chunk = std::stoull(chunk);
+  const uint64_t value_size = 128 * 1024;
+  uint64_t num_keys = 0;
+  for (; num_keys * value_size <= max_chunk; ++num_keys) {
+    bufferlist value;
+    value.append(std::string(value_size, 'v'));
+    ASSERT_EQ(0, ioctx.omap_set("src", {{fmt::format("{:06}", num_keys),
+                                         value}}));
+  }
+
+  auto check = [&] (const std::string& expected) {
+    bufferlist copied;
+    ASSERT_EQ(static_cast<int>(expected.size()),
+              ioctx.read("dst", copied, 0, 0));
+    ASSERT_EQ(expected, copied.to_str());
+    std::set<std::string> keys;
+    ASSERT_EQ(0, ioctx.omap_get_keys("dst", "", LONG_MAX, &keys));
+    ASSERT_EQ(num_keys, keys.size());
+  };
+  ObjectWriteOperation copy;
+  copy.copy_from("src", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("dst", &copy));
+  ASSERT_NO_FATAL_FAILURE(check(std::string(5000, 's')));
+
+  bufferlist more;
+  more.append(std::string(100, 'm'));
+  ObjectWriteOperation copy_and_append;
+  copy_and_append.copy_from("src", ioctx, 0, 0);
+  copy_and_append.append(more);
+  if (pool_type == PoolType::FAST_EC) {
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("dst", &copy_and_append));
+    ASSERT_NO_FATAL_FAILURE(check(std::string(5000, 's')));
+  } else {
+    ASSERT_EQ(0, ioctx.operate("dst", &copy_and_append));
+    ASSERT_NO_FATAL_FAILURE(check(std::string(5000, 's') +
+                                  std::string(100, 'm')));
+  }
+}
+
 TEST_P(OmapTest, GenerationalObjectRecoveryDoesErrorInject) {
   SKIP_IF_CRIMSON();
   turn_balancing_off();
