@@ -658,3 +658,41 @@ TEST_F(PGOpsTest, CopyOfUntruncated)
   ASSERT_EQ(1u, con->replies.size());
   EXPECT_EQ(0, con->replies[0]->get_result());
 }
+
+// A write that returns too much with RETURNVEC fails. The object context must
+// not have the update, as the store never gets it.
+TEST_F(PGOpsTest, ReturnvecOverflow)
+{
+  constexpr uint64_t length = 100;
+  ASSERT_LT(g_ceph_context->_conf->osd_max_write_op_reply_len, length);
+  object_info_t oi(hoid("foo"));
+  oi.size = 1000;
+  oi.version = eversion_t(1, 7);
+  oi.user_version = 9;
+  put_object(oi);
+  auto op = request(1, "foo", {write(4000, string(1000, 'y')), read(0, length)},
+                    CEPH_OSD_FLAG_RETURNVEC);
+  // with this snap context, a write that succeeds makes a clone, too
+  auto *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+  m->set_snap_seq(4);
+  m->set_snaps({4});
+  {
+    scoped_lock l{*pg};
+    pg->run(op);
+    auto obc = pg->get_object_context(hoid("foo"), false);
+    ASSERT_TRUE(obc);
+    EXPECT_EQ(oi.size, obc->obs.oi.size);
+    EXPECT_EQ(oi.version, obc->obs.oi.version);
+    EXPECT_EQ(oi.user_version, obc->obs.oi.user_version);
+    EXPECT_EQ(snapid_t(0), obc->ssc->snapset.seq);
+    EXPECT_TRUE(obc->ssc->snapset.clones.empty());
+
+    // the same op again gets the same error
+    auto dup = pg->find_dup(op);
+    ASSERT_TRUE(dup);
+    EXPECT_EQ(-EOVERFLOW, dup->r);
+  }
+  wait_for_commits();
+  ASSERT_EQ(1u, con->replies.size());
+  EXPECT_EQ(-EOVERFLOW, con->replies[0]->get_result());
+}

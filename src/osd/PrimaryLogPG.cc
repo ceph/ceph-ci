@@ -4778,17 +4778,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       op->may_write() &&
       result >= 0) {
     // successful update
-    if (ctx->op->allows_returnvec()) {
-      // enforce reasonable bound on the return buffer sizes
-      for (auto& i : *ctx->ops) {
-	if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
-	  dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
-	  result = -EOVERFLOW;  // overall result is overflow
-	  i.rval = -EOVERFLOW;
-	  i.outdata.clear();
-	}
-      }
-    } else {
+    if (!ctx->op->allows_returnvec()) {
       // legacy behavior -- zero result and return data etc.
       ignore_out_data = true;
       result = 0;
@@ -9687,6 +9677,24 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
       ctx->update_log_only = true;
     }
     return result;
+  }
+
+  // enforce reasonable bound on the return buffer sizes, before anything of
+  // the update reaches the object context. The output of a READ or SPARSE_READ
+  // on an EC pool is not there yet.
+  if (ctx->op->may_write() && ctx->op->allows_returnvec()) {
+    for (auto& i : *ctx->ops) {
+      if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
+	dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
+	result = -EOVERFLOW;  // overall result is overflow
+	i.rval = -EOVERFLOW;
+	i.outdata.clear();
+      }
+    }
+    if (result == -EOVERFLOW) {
+      ctx->update_log_only = true;
+      return result;
+    }
   }
 
   // check for full
