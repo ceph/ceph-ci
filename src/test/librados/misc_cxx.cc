@@ -1217,6 +1217,44 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
 }
 
+// One op that removes the object, makes it, and removes it again
+static void check_remove_twice_in_one_op(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of(std::string(20000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  ObjectWriteOperation replace;
+  replace.remove();
+  replace.create(false);
+  replace.remove();
+  replace.write_full(bl_of(std::string(100, 'b')));
+  ASSERT_EQ(0, ioctx.operate("foo", &replace));
+  bufferlist read_bl;
+  ASSERT_EQ(100, ioctx.read("foo", read_bl, 0, 0));
+  ASSERT_EQ(std::string(100, 'b'), read_bl.to_str());
+
+  ObjectWriteOperation remove;
+  remove.remove();
+  remove.create(false);
+  remove.remove();
+  ASSERT_EQ(0, ioctx.operate("foo", &remove));
+  ASSERT_EQ(-ENOENT, ioctx.stat("foo", nullptr, nullptr));
+  // The list shows what is on disk
+  for (auto i = ioctx.nobjects_begin(); i != ioctx.nobjects_end(); ++i) {
+    ASSERT_NE("foo", i->get_oid());
+  }
+}
+
+TEST_P(LibRadosMiscPP, RemoveTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_remove_twice_in_one_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, RemoveTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_remove_twice_in_one_op(ioctx);
+}
+
 // Reads around the call of a class method that reads too: each gets its own
 // data, also where the reads of the op are done later, as on an EC pool.
 static void check_reads_around_calls(IoCtx& ioctx)
