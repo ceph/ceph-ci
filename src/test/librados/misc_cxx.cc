@@ -2739,6 +2739,85 @@ TEST_P(LibRadosMiscPP, TmapPutBadInput) {
 	       tmap_of({{"a", bl_of("6")}, {"b", bl_of("5")}}).to_str());
 }
 
+// Ops with less data than the names and values that they should have. The OSD
+// must answer them, and must be able to print them after that.
+static void check_too_little_data(Rados& cluster, IoCtx& ioctx,
+				  const std::string& pool_name,
+				  const std::string& nspace)
+{
+  bufferlist bl = bl_of("value");
+  ASSERT_EQ(0, ioctx.setxattr("foo", "name", bl));
+
+  bufferlist out;
+  RawReadOperation getxattr;
+  getxattr.getxattr("name", &out, nullptr);
+  getxattr.raw().ops[0].op.xattr.name_len = 10;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &getxattr, nullptr));
+
+  RawReadOperation cmpxattr;
+  cmpxattr.cmpxattr("name", CEPH_OSD_CMPXATTR_OP_EQ, bl);
+  cmpxattr.raw().ops[0].op.xattr.value_len = 10;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &cmpxattr, nullptr));
+
+  RawWriteOperation setxattr;
+  setxattr.setxattr("name", bl);
+  setxattr.raw().ops[0].op.xattr.value_len = 10;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &setxattr));
+
+  RawWriteOperation rmxattr;
+  rmxattr.rmxattr("name");
+  rmxattr.raw().ops[0].op.xattr.name_len = 0xffffffff;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &rmxattr));
+
+  for (auto [class_len, method_len, indata_len] :
+	 {std::tuple{200, 4, 0}, {7, 200, 0}, {7, 4, 1}}) {
+    RawReadOperation call;
+    bufferlist in;
+    call.exec(cls::version::method::read, in, &out, nullptr);
+    auto& cls = call.raw().ops[0].op.cls;
+    ASSERT_EQ(7, cls.class_len);
+    ASSERT_EQ(4, cls.method_len);
+    cls.class_len = class_len;
+    cls.method_len = method_len;
+    cls.indata_len = indata_len;
+    ASSERT_EQ(-EINVAL, ioctx.operate("foo", &call, nullptr));
+  }
+
+  // Names that are longer than 255 bytes together
+  RawReadOperation long_name;
+  const std::string name(200, 'n');
+  bufferlist in = bl_of("input");
+  long_name.raw().call(name.c_str(), name.c_str(), in);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &long_name, nullptr));
+
+  // The OSD can print them.  Only the one that got them has them in its history,
+  // so this cannot be done where OSDs are stopped during the test.
+  if (!std::getenv("CEPH_TEST_EXTERNAL_ERROR_INJECT")) {
+    ceph::consistency::RadosCommands commands(cluster);
+    const int primary = commands.get_primary_osd(pool_name, "foo", nspace);
+    bufferlist history;
+    ASSERT_EQ(0, cluster.osd_command(primary,
+				     R"({"prefix": "dump_historic_ops"})",
+				     {}, &history, nullptr));
+    ASSERT_LT(0u, history.length());
+  }
+
+  // The attr is as it was
+  out.clear();
+  ASSERT_EQ(5, ioctx.getxattr("foo", "name", out));
+  ASSERT_EQ("value", out.to_str());
+}
+
+TEST_P(LibRadosMiscPP, TooLittleData) {
+  SKIP_IF_CRIMSON();
+  check_too_little_data(cluster, ioctx, pool_name, nspace);
+}
+
+TEST_P(LibRadosMiscECPP, TooLittleData) {
+  SKIP_IF_CRIMSON();
+  check_too_little_data(cluster, ioctx, pool_name, nspace);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

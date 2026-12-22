@@ -3473,3 +3473,47 @@ TEST(MOSDOpReply, v9_read_as_v8)
  * "
  * End:
  */
+
+// The lengths in an op come from the client, and may be more than its data
+TEST(OSDOp, print_with_too_little_data)
+{
+  OSDOp getxattr(CEPH_OSD_OP_GETXATTR);
+  getxattr.op.xattr.name_len = 4;
+  getxattr.indata.append("name");
+  EXPECT_EQ("getxattr name in=4b", stringify(getxattr));
+  getxattr.op.xattr.name_len = 5;
+  EXPECT_EQ("getxattr in=4b", stringify(getxattr));
+
+  OSDOp call(CEPH_OSD_OP_CALL);
+  call.op.cls.class_len = 5;
+  call.op.cls.method_len = 6;
+  call.indata.append("classmethod");
+  EXPECT_EQ("call class.method in=11b", stringify(call));
+  call.op.cls.method_len = 7;
+  EXPECT_EQ("call in=11b", stringify(call));
+  call.op.cls.class_len = 12;
+  call.op.cls.method_len = 0;
+  EXPECT_EQ("call in=11b", stringify(call));
+}
+
+// What is left of an op for the history can still be printed
+TEST(OSDOp, clear_data_keeps_names)
+{
+  std::vector<OSDOp> ops(3);
+  ops[0].op.op = CEPH_OSD_OP_SETXATTR;
+  ops[0].op.xattr.name_len = 4;
+  ops[0].op.xattr.value_len = 5;
+  ops[0].indata.append("namevalue");
+  const std::string name(200, 'n');
+  for (int i = 1; i < 3; ++i) {
+    ops[i].op.op = CEPH_OSD_OP_CALL;
+    ops[i].op.cls.class_len = name.size();
+    ops[i].op.cls.method_len = name.size();
+    ops[i].indata.append(name + name + "input");
+  }
+  ops[2].op.cls.method_len = 255;
+  OSDOp::clear_data(ops);
+  EXPECT_EQ("setxattr name (5) in=4b", stringify(ops[0]));
+  EXPECT_EQ("call " + name + "." + name + " in=400b", stringify(ops[1]));
+  EXPECT_EQ("call", stringify(ops[2]));
+}

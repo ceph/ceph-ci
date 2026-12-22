@@ -8768,7 +8768,7 @@ ostream& operator<<(ostream& out, const OSDOp& op)
     }
   } else if (ceph_osd_op_type_attr(op.op.op)) {
     // xattr name
-    if (op.op.xattr.name_len && op.indata.length()) {
+    if (op.op.xattr.name_len && op.op.xattr.name_len <= op.indata.length()) {
       out << " ";
       op.indata.write(0, op.op.xattr.name_len, out);
     }
@@ -8779,7 +8779,8 @@ ostream& operator<<(ostream& out, const OSDOp& op)
 	  << " mode " << (int)op.op.xattr.cmp_mode;
   } else if (ceph_osd_op_type_exec(op.op.op)) {
     // class.method
-    if (op.op.cls.class_len && op.indata.length()) {
+    if (op.op.cls.class_len &&
+	op.op.cls.class_len + op.op.cls.method_len <= op.indata.length()) {
       out << " ";
       op.indata.write(0, op.op.cls.class_len, out);
       out << ".";

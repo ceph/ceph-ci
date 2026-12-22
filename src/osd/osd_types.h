@@ -4399,7 +4399,7 @@ struct OSDOp {
 		 op.op.cls.class_len &&
 		 op.indata.length() >
 	         (op.op.cls.class_len + op.op.cls.method_len)) {
-	__u8 len = op.op.cls.class_len + op.op.cls.method_len;
+	unsigned len = op.op.cls.class_len + op.op.cls.method_len;
 	ceph::buffer::list bl;
 	bl.push_back(ceph::buffer::ptr_node::create(len));
 	bl.begin().copy_in(len, op.indata);
