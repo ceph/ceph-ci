@@ -484,17 +484,7 @@ void PrimaryLogPG::on_local_recover(
     t->register_on_applied(new C_OSD_AppliedRecoveredObject(this, obc));
 
     publish_stats_to_osd();
-    release_backoffs(hoid);
-    if (!is_unreadable_object(hoid)) {
-      auto unreadable_object_entry = waiting_for_unreadable_object.find(hoid);
-      if (unreadable_object_entry != waiting_for_unreadable_object.end()) {
-	dout(20) << " kicking unreadable waiters on " << hoid << dendl;
-	requeue_ops(unreadable_object_entry->second,
-		    OpWaitingList::UNREADABLE_OBJECT);
-	finish_unreadable_object(unreadable_object_entry->first);
-	waiting_for_unreadable_object.erase(unreadable_object_entry);
-      }
-    }
+    kick_unreadable_object_waiters(hoid);
   } else {
     t->register_on_applied(
       new C_OSD_AppliedRecoveredObjectReplica(this));
@@ -834,8 +824,10 @@ void PrimaryLogPG::block_write_on_unreadable_snap(
 {
   dout(20) << __func__ << ": blocking object " << snap.get_head()
 	   << " on unreadable snap " << snap << dendl;
-  // otherwise, we'd have blocked in do_op
-  ceph_assert(objects_blocked_on_unreadable_snap.count(snap.get_head()) == 0);
+  // Usually we'd have blocked on an older entry in do_op.  But a newer write
+  // can add one while an op gathers from other objects before its rollback.
+  // That op is then queued behind the newer write, which is the wrong order.
+  // No class in the tree gathers.
   objects_blocked_on_unreadable_snap[snap.get_head()] = snap.snap;
   // the op must be queued before calling block_write_on_unreadable_snap
   ceph_assert(waiting_for_unreadable_object.count(snap) == 1);
@@ -4141,7 +4133,19 @@ bool PrimaryLogPG::recover_adjacent_clones(ObjectContextRef obc, OpRequestRef op
   if (!obc->obs.oi.manifest.is_chunked() && !has_manifest_op) {
     return false;
   }
-  return do_recover_adjacent_clones(obc, op) != snapid_t();
+  snapid_t snap = do_recover_adjacent_clones(obc, op);
+  if (snap == snapid_t()) {
+    return false;
+  }
+  // Not every newer write gets here and waits for the clone, too: see the
+  // conditions above.  Hold them all back.  In an erasure coded pool nothing is
+  // chunked, and SET_CHUNK is going to fail.
+  if (op->rwordered() && !pool.info.is_erasure()) {
+    hobject_t clone = obc->obs.oi.soid;
+    clone.snap = snap;
+    block_write_on_unreadable_snap(clone, op);
+  }
+  return true;
 }
 
 ObjectContextRef PrimaryLogPG::get_prev_clone_obc(ObjectContextRef obc)
@@ -13788,6 +13792,21 @@ void PrimaryLogPG::finish_degraded_object(const hobject_t oid)
     objects_blocked_on_degraded_snap.erase(i);
 }
 
+void PrimaryLogPG::kick_unreadable_object_waiters(const hobject_t& oid)
+{
+  release_backoffs(oid);
+  if (is_unreadable_object(oid)) {
+    return;
+  }
+  auto p = waiting_for_unreadable_object.find(oid);
+  if (p != waiting_for_unreadable_object.end()) {
+    dout(20) << " kicking unreadable waiters on " << oid << dendl;
+    requeue_ops(p->second, OpWaitingList::UNREADABLE_OBJECT);
+    finish_unreadable_object(oid);
+    waiting_for_unreadable_object.erase(p);
+  }
+}
+
 void PrimaryLogPG::finish_unreadable_object(const hobject_t oid)
 {
   dout(10) << __func__ << " " << oid << dendl;
@@ -14642,8 +14661,8 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   requeue_ops(waiting_for_peered, OpWaitingList::PEERED);
   requeue_ops(waiting_for_flush, OpWaitingList::FLUSH);
   requeue_ops(waiting_for_active, OpWaitingList::ACTIVE);
-  requeue_ops(waiting_for_readable, OpWaitingList::READABLE);
   requeue_ops(waiting_for_coro_op, OpWaitingList::CORO);
+  requeue_ops(waiting_for_readable, OpWaitingList::READABLE);
   requeue_ops(waiting_for_pool_migration_commit,
               OpWaitingList::POOL_MIGRATION_COMMIT);
 
@@ -14665,6 +14684,7 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   } else {
     waiting_for_unreadable_object.clear();
   }
+  objects_blocked_on_unreadable_snap.clear();
   for (map<hobject_t,list<OpRequestRef>>::iterator p = waiting_for_degraded_object.begin();
        p != waiting_for_degraded_object.end();
        waiting_for_degraded_object.erase(p++)) {
@@ -14699,6 +14719,13 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
     waiting_for_cache_not_full.clear();
   }
   objects_blocked_on_cache_full.clear();
+
+  if (is_primary()) {
+    requeue_ops(waiting_for_clean_to_primary_repair,
+                OpWaitingList::PRIMARY_REPAIR);
+  } else {
+    waiting_for_clean_to_primary_repair.clear();
+  }
 
   for (list<pair<OpRequestRef, OpContext*> >::iterator i =
          in_progress_async_reads.begin();
@@ -15173,6 +15200,9 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
 				     get_osdmap_epoch(),
 				     info.last_complete));
 	      osd->store->queue_transaction(ch, std::move(t));
+	      // The object can be read from now on. on_global_recover() comes
+	      // only after the push to the replicas.
+	      kick_unreadable_object_waiters(soid);
 	      continue;
 	    }
 	  } else {

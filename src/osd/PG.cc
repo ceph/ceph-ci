@@ -69,6 +69,7 @@
 #define tracepoint(...)
 #endif
 
+#include <algorithm>
 #include <sstream>
 
 #define dout_context cct
@@ -1230,35 +1231,104 @@ void PG::requeue_object_waiters(
   m.clear();
 }
 
+bool PG::is_newer_op(const OpRequestRef& a, const OpRequestRef& b)
+{
+  auto m = a->get_req<MOSDOp>();
+  auto n = b->get_req<MOSDOp>();
+  // get_head() copies; the hash tells most objects apart
+  return m->get_tid() > n->get_tid() &&
+    m->get_source() == n->get_source() &&
+    m->get_hobj().get_hash() == n->get_hobj().get_hash() &&
+    m->get_hobj().get_head() == n->get_hobj().get_head();
+}
+
+bool PG::requeue_before_newer_op(OpRequestRef op)
+{
+  if (op->get_req()->get_type() != CEPH_MSG_OSD_OP ||
+      op->op_info_needs_init() || !op->rwordered()) {
+    return false;
+  }
+  auto insert = [&](list<OpRequestRef>& ls, const char *state) {
+    auto p = std::find_if(ls.begin(), ls.end(), [&](const OpRequestRef& o) {
+      return is_newer_op(o, op);
+    });
+    if (p == ls.end()) {
+      return false;
+    }
+    dout(20) << "requeue_op " << *op->get_req() << " in front of "
+	     << *(*p)->get_req() << dendl;
+    ls.insert(p, op);
+    op->mark_delayed(state);
+    return true;
+  };
+  auto insert_object = [&](map<hobject_t, list<OpRequestRef>>& ls,
+			   const char *state) {
+    if (ls.empty()) {
+      return false;
+    }
+    auto p = ls.find(op->get_req<MOSDOp>()->get_hobj().get_head());
+    return p != ls.end() && insert(p->second, state);
+  };
+  auto insert_unreadable_clone = [&](const char *state) {
+    if (objects_blocked_on_unreadable_snap.empty()) {
+      return false;
+    }
+    hobject_t oid = op->get_req<MOSDOp>()->get_hobj().get_head();
+    auto b = objects_blocked_on_unreadable_snap.find(oid);
+    if (b == objects_blocked_on_unreadable_snap.end()) {
+      return false;
+    }
+    oid.snap = b->second;
+    auto p = waiting_for_unreadable_object.find(oid);
+    return p != waiting_for_unreadable_object.end() &&
+      insert(p->second, state);
+  };
+  // The list that is checked last first: it holds the oldest of the newer
+  // ops. Those that wait for a degraded clone, for the promotion of one or
+  // for the lock are not looked at: they follow an op that had the lock, and
+  // no op gets that before an older one. An op may wait for an unreadable
+  // clone without having had it.
+  // Only an op that comes back from waiting_for_clean_to_primary_repair may
+  // find newer ones there. It gave its lock up when it began to wait, and
+  // nothing holds newer ops back meanwhile; see the notes in PG.h.
+  return
+    insert_object(waiting_for_blocked_object, "waiting for blocked object") ||
+    insert(waiting_for_pool_migration_commit,
+	   "waiting for pool migration delete to commit") ||
+    insert(waiting_for_cache_not_full, "waiting for cache not full") ||
+    insert_unreadable_clone("waiting for missing object") ||
+    insert(waiting_for_scrub, "waiting for scrub") ||
+    insert_object(waiting_for_degraded_object,
+		  "waiting for degraded object") ||
+    insert_object(waiting_for_unreadable_object,
+		  "waiting for missing object");
+}
+
 void PG::requeue_op(OpRequestRef op, OpWaitingList prev_queue)
 {
-  auto p = waiting_for_map.find(op->get_source());
-  if (p != waiting_for_map.end()) {
-    dout(20) << __func__ << " " << *op->get_req()
-             << " (waiting_for_map " << p->first << ")"
-             << dendl;
-    if (prev_queue < OpWaitingList::MAP) {
-      p->second.push_back(op);
-    } else {
-      p->second.push_front(op);
-    }
-  } else if (!waiting_for_readable.empty()) {
+  if (prev_queue >= OpWaitingList::UNREADABLE_OBJECT &&
+      requeue_before_newer_op(op)) {
+    return;
+  }
+
+  // Newer ops may wait at each gate that this op has passed; the nearest one
+  // holds the oldest of them, and this op must go in front of those. An op
+  // that has not passed a gate yet gets there through the op queue.
+  if (!waiting_for_readable.empty() && prev_queue >= OpWaitingList::READABLE) {
     dout(20) << __func__ << " " << *op->get_req()
              << " (waiting_for_readable)" << dendl;
     op->mark_delayed("waiting for readable");
-    if (prev_queue < OpWaitingList::READABLE) {
-      waiting_for_readable.push_back(op);
-    } else {
-      waiting_for_readable.push_front(op);
-    }
-  } else if (coro_op_in_flight) {
+    waiting_for_readable.push_front(op);
+  } else if (coro_op_in_flight && prev_queue >= OpWaitingList::CORO) {
     dout(20) << __func__ << " " << *op->get_req()
              << " (waiting_for_coro_op)" << dendl;
-    if (prev_queue < OpWaitingList::CORO) {
-      waiting_for_coro_op.push_back(op);
-    } else {
-      waiting_for_coro_op.push_front(op);
-    }
+    waiting_for_coro_op.push_front(op);
+  } else if (auto p = waiting_for_map.find(op->get_source());
+             p != waiting_for_map.end()) {
+    dout(20) << __func__ << " " << *op->get_req()
+             << " (waiting_for_map " << p->first << ")"
+             << dendl;
+    p->second.push_front(op);
   } else {
     dout(20) << __func__ << " " << *op->get_req() << dendl;
     osd->enqueue_front(

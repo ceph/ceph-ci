@@ -1225,8 +1225,6 @@ protected:
   /// they commit the advance can be rolled back by peering, so do_op must not
   /// redirect ops for objects at or above the oldest entry.
   std::map<eversion_t, hobject_t> pool_migration_uncommitted_watermarks;
-  /// ops waiting for an entry in pool_migration_uncommitted_watermarks to commit
-  std::list<OpRequestRef> waiting_for_pool_migration_commit;
   /// count of snaps being migrated per head object
   std::map<hobject_t,int> pool_migration_clones_in_flight;
   /// Heads with a live C_Migrate callback. Distinct from a head whose own copy
@@ -2074,6 +2072,8 @@ public:
   }
   void maybe_kick_recovery(const hobject_t &soid);
   void wait_for_unreadable_object(const hobject_t& oid, OpRequestRef op);
+  /// requeue the ops that wait for oid, if the primary can read it now
+  void kick_unreadable_object_waiters(const hobject_t& oid);
   void finish_unreadable_object(const hobject_t oid);
 
   int get_manifest_ref_count(ObjectContextRef obc, std::string& fp_oid, OpRequestRef op);
