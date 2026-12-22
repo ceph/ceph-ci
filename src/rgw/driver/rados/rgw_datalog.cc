@@ -802,7 +802,6 @@ RGWDataChangesLog::renew_entries(const DoutPrefixProvider* dpp)
   // If we didn't error in pushing, we can now decrement the semaphores
   l.lock();
   for (auto index = 0u; index < unsigned(num_shards); ++index) {
-    using neorados::WriteOp;
     auto& keys = semaphores[index];
     while (!keys.empty()) {
       bc::flat_set<std::string> batch;
@@ -812,14 +811,24 @@ RGWDataChangesLog::renew_entries(const DoutPrefixProvider* dpp)
       auto to_copy = std::min<uint64_t>(sem_max_keys, keys.size());
       std::copy_n(keys.begin(), to_copy,
 		  std::inserter(batch, batch.end()));
-      auto op = WriteOp{}.exec(ss::decrement(std::move(batch)));
       l.unlock();
-      co_await rados->execute(get_sem_set_oid(index), loc, std::move(op),
-			      asio::use_awaitable);
+      auto left = batch;
+      std::exception_ptr failed;
+      try {
+	co_await decrement_batch(index, left, 0ns);
+      } catch (const std::exception&) {
+	failed = std::current_exception();
+      }
       l.lock();
-      auto iter = keys.cbegin();
-      std::advance(iter, to_copy);
-      keys.erase(keys.cbegin(), iter);
+      // If some failed, the others must not be decremented again
+      for (const auto& key : batch) {
+	if (!left.contains(key)) {
+	  keys.erase(key);
+	}
+      }
+      if (failed) {
+	std::rethrow_exception(failed);
+      }
     }
   }
   co_return;
@@ -1590,12 +1599,51 @@ RGWDataChangesLog::gather_working_sets(
 }
 
 asio::awaitable<void>
+RGWDataChangesLog::decrement_batch(int index, bc::flat_set<std::string>& keys,
+				   ceph::timespan grace)
+{
+  auto found = true;
+  try {
+    co_await rados->execute(
+      get_sem_set_oid(index), loc,
+      neorados::WriteOp{}.exec(ss::decrement(keys, grace)),
+      asio::use_awaitable);
+  } catch (const sys::system_error& e) {
+    if (e.code() != sys::errc::no_such_file_or_directory) {
+      throw;
+    }
+    found = false;
+  }
+  if (found || keys.size() <= 1) {
+    keys.clear();
+    co_return;
+  }
+  // One of them doesn't exist: its increment failed or is still on the way, or
+  // recovery in another RGW was faster. Then the OSD didn't decrement any.
+  std::exception_ptr failed;
+  for (auto iter = keys.begin(); iter != keys.end();) {
+    bc::flat_set<std::string> one;
+    one.insert(*iter);
+    try {
+      co_await decrement_batch(index, one, grace);
+    } catch (const std::exception&) {
+      if (!failed) {
+	failed = std::current_exception();
+      }
+    }
+    iter = one.empty() ? keys.erase(iter) : std::next(iter);
+  }
+  if (failed) {
+    std::rethrow_exception(failed);
+  }
+}
+
+asio::awaitable<void>
 RGWDataChangesLog::decrement_sems(
   int index,
   ceph::mono_time fetch_time,
   bc::flat_map<std::string, uint64_t>&& semcount)
 {
-  namespace sem_set = neorados::cls::sem_set;
   while (!semcount.empty()) {
     bc::flat_set<std::string> batch;
     for (auto j = 0u; j < sem_max_keys && !semcount.empty(); ++j) {
@@ -1604,10 +1652,7 @@ RGWDataChangesLog::decrement_sems(
       semcount.erase(std::move(iter));
     }
     auto grace = ((ceph::mono_clock::now() - fetch_time) * 4) / 3;
-    co_await rados->execute(
-      get_sem_set_oid(index), loc, neorados::WriteOp{}.exec(
-	ss::decrement(std::move(batch), grace)),
-      asio::use_awaitable);
+    co_await decrement_batch(index, batch, grace);
   }
 }
 

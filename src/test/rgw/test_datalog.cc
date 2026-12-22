@@ -441,6 +441,60 @@ CORO_TEST_F(DataLogBulky, TestSemBulky, DataLogBulky) {
   co_return;
 }
 
+// One semaphore that is not there must not keep the others from being released
+CORO_TEST_F(DataLogBulky, MissingSemaphores, DataLogBulky) {
+  for (auto i = 0u; i < bulky.size(); ++i) {
+    if (i % 5 != 0) {
+      co_await rados().execute(sem_set_oid(bulky[i]), loc(),
+			       WriteOp{}.exec(ss::increment(bulky[i].get_key())),
+			       asio::use_awaitable);
+    }
+    add_to_semaphores(bulky[i]);
+  }
+  co_await renew_entries(dpp());
+  auto sems = co_await read_all_sems_all_shards();
+  EXPECT_TRUE(sems.empty());
+  EXPECT_FALSE(has_semaphores());
+  co_return;
+}
+
+// Those that were released before another one failed must not be released again
+CORO_TEST_F(DataLogBulky, BrokenSemaphore, DataLogBulky) {
+  // in the order in which they are decremented
+  const BucketGen missing{{{"", "a"}, 0}, 0};
+  const BucketGen shared{{{"", "b"}, 0}, 0};
+  const BucketGen broken{{{"", "c"}, 0}, 0};
+  // by this RGW and another one
+  for (auto i = 0; i < 2; ++i) {
+    co_await rados().execute(sem_set_oid(shared), loc(),
+			     WriteOp{}.exec(ss::increment(shared.get_key())),
+			     asio::use_awaitable);
+  }
+  co_await break_semaphore(broken, *datalog);
+  add_to_semaphores(missing);
+  add_to_semaphores(shared);
+  add_to_semaphores(broken);
+
+  for (auto i = 0; i < 2; ++i) {
+    auto failed = false;
+    try {
+      co_await renew_entries(dpp());
+    } catch (const sys::system_error&) {
+      failed = true;
+    }
+    EXPECT_TRUE(failed);
+  }
+
+  // GCC 13 cannot compile a list in braces in the expression that is awaited
+  boost::container::flat_set<std::string> keys;
+  keys.insert("CLS_SEM_SET_" + broken.get_key());
+  co_await rados().execute(sem_set_oid(broken), loc(),
+			   WriteOp{}.rm_omap_keys(keys), asio::use_awaitable);
+  auto sems = co_await read_all_sems_all_shards();
+  EXPECT_EQ(1, sems[shared.get_key()]);
+  co_return;
+}
+
 CORO_TEST_F(DataLogBulky, BulkyRecovery, DataLogBulky) {
   for (const auto& bg : bulky) {
     co_await rados().execute(sem_set_oid(bg), loc(),
