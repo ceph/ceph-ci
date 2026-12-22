@@ -743,3 +743,53 @@ TEST_F(PGOpsTest, UserVersionsInFlight)
   }
   EXPECT_EQ((vector<version_t>{1000, 1001, 1002, 1003}), user_versions);
 }
+
+// What CephFS clients send for a file that was never truncated
+constexpr uint32_t untruncated_seq = 1;
+constexpr uint64_t untruncated_size = -1;
+
+// OSDs once stored this pair for a copied object. A write to it must not be
+// taken for one from before a truncate, and be cut off.
+TEST_F(PGOpsTest, WriteToUntruncatedCopy)
+{
+  object_info_t oi(hoid("foo"));
+  oi.size = 4096;
+  oi.version = eversion_t(1, 1);
+  oi.truncate_seq = untruncated_seq;
+  oi.truncate_size = untruncated_size;
+  put_object(oi);
+  auto op = write(4096, string(4096, 'y'));
+  op.op.extent.truncate_seq = untruncated_seq;
+  op.op.extent.truncate_size = untruncated_size;
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {op}));
+    auto obc = pg->get_object_context(hoid("foo"), false);
+    ASSERT_TRUE(obc);
+    EXPECT_EQ(8192u, obc->obs.oi.size);
+  }
+  wait_for_commits();
+  ASSERT_EQ(1u, con->replies.size());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+}
+
+// COPY_FROM2 must not store the pair
+TEST_F(PGOpsTest, CopyOfUntruncated)
+{
+  let_objecter_wait();
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {copy_from("source", untruncated_seq,
+                                         untruncated_size)}));
+    pg->finish_copy(hoid("foo"), "data");
+    auto obc = pg->get_object_context(hoid("foo"), false);
+    ASSERT_TRUE(obc);
+    EXPECT_TRUE(obc->obs.exists);
+    EXPECT_EQ(4u, obc->obs.oi.size);
+    EXPECT_EQ(0u, obc->obs.oi.truncate_seq);
+    EXPECT_EQ(0u, obc->obs.oi.truncate_size);
+  }
+  wait_for_commits();
+  ASSERT_EQ(1u, con->replies.size());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+}

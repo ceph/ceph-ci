@@ -24,6 +24,7 @@
 #include "test/librados/testcase_cxx.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
+#include "test/librados/raw_operation.h"
 #include "cls/version/cls_version_ops.h"
 #include "cls/rbd/cls_rbd_types.h"
 #include "erasure-code/consistency/RadosCommands.h"
@@ -1288,6 +1289,45 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   ObjectReadOperation read2;
   read2.cmpext(2097152, bl3, nullptr);
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
+}
+
+// What a CephFS client does for copy_file_range() and a write after it. It
+// sends (1, -1) as (truncate_seq, truncate_size) if the file was never
+// truncated.
+static void check_copy_from2_then_extend(IoCtx& ioctx, const std::string& ns)
+{
+  for (const uint32_t seq : {0, 1}) {
+    const std::string dst = "dst" + stringify(seq);
+    bufferlist bl = bl_of(std::string(8192, 's'));
+    ASSERT_EQ(0, ioctx.write_full("src", bl));
+    RawWriteOperation copy;
+    copy.raw().copy_from2(object_t("src"), CEPH_NOSNAP,
+                          object_locator_t(ioctx.get_id(), ns), 0,
+                          CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ,
+                          seq, seq ? -1ULL : 0, 0);
+    ASSERT_EQ(0, ioctx.operate(dst, &copy));
+
+    bufferlist more = bl_of(std::string(4096, 'w'));
+    RawWriteOperation write;
+    write.raw().write(65536, more, -1ULL, 1);
+    ASSERT_EQ(0, ioctx.operate(dst, &write));
+
+    bufferlist out;
+    ASSERT_EQ(65536 + 4096, ioctx.read(dst, out, 0, 0)) << "seq " << seq;
+    ASSERT_EQ(std::string(8192, 's') + std::string(65536 - 8192, '\0') +
+              std::string(4096, 'w'), out.to_str()) << "seq " << seq;
+  }
+}
+
+TEST_P(LibRadosMiscPP, CopyFrom2ThenExtend) {
+  SKIP_IF_CRIMSON();
+  check_copy_from2_then_extend(ioctx, nspace);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFrom2ThenExtend) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from2_then_extend(ioctx, nspace);
 }
 
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
