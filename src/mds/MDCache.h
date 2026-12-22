@@ -591,6 +591,9 @@ class MDCache {
   void _move_subtree_map_bound(dirfrag_t df, dirfrag_t oldparent, dirfrag_t newparent,
 			       std::map<dirfrag_t,std::vector<dirfrag_t> >& subtrees);
   ESubtreeMap *create_subtree_map(bool test=false);
+  void _add_claimed_ambiguous_imports(
+    std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+    const std::function<void(CDir*)>& add_dir);
   void _create_subtree_list(std::map<dirfrag_t, std::vector<dirfrag_t>>& out,
 			    std::set<dirfrag_t>& ambig, std::vector<CDir*>& dirs);
   void _create_subtree_list_slow(std::map<dirfrag_t, std::vector<dirfrag_t>>& out,
