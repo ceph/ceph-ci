@@ -50,6 +50,7 @@ static inline std::ostream& operator<<(std::ostream& out,
 }
 
 struct persistency_tracker {
+  ceph::coarse_real_time first_seen_time {ceph::coarse_real_clock::now()};
   ceph::coarse_real_time last_retry_time {ceph::coarse_real_clock::zero()};
   uint32_t retries_num {0};
 };
@@ -194,9 +195,9 @@ private:
   };
 
   enum class EntryProcessingResult {
-    Failure, Successful, Sleeping, Expired, Migrating
+    Failure, Successful, Sleeping, Expired
   };
-  std::vector<std::string> entryProcessingResultString = {"Failure", "Successful", "Sleeping", "Expired", "Migrating"};
+  std::vector<std::string> entryProcessingResultString = {"Failure", "Successful", "Sleeping", "Expired"};
 
   // processing of a specific entry
   // return whether processing was successful (true) or not (false)
@@ -220,7 +221,9 @@ private:
     }
 
     if (event_entry.creation_time == ceph::coarse_real_clock::zero()) {
-      return EntryProcessingResult::Migrating;
+      // queued by a release that did not record the time. count its time to
+      // live from when it was first seen here
+      event_entry.creation_time = entry_persistency_tracker.first_seen_time;
     }
     // overwrite the event entry values from the topics object fetched.
     event_entry.event.opaque_data = topic.opaque_data;
@@ -235,7 +238,7 @@ private:
     const auto topic_persistency_sleep_duration = event_entry.retry_sleep_duration != DEFAULT_GLOBAL_VALUE ?
         event_entry.retry_sleep_duration : conf->rgw_topic_persistency_sleep_duration;
     const auto time_now = ceph::coarse_real_clock::now();
-    if ( (topic_persistency_ttl != 0 && event_entry.creation_time != ceph::coarse_real_clock::zero() &&
+    if ( (topic_persistency_ttl != 0 &&
          time_now - event_entry.creation_time > std::chrono::seconds(topic_persistency_ttl))
          || ( topic_persistency_max_retries != 0 && entry_persistency_tracker.retries_num >  topic_persistency_max_retries) ) {
       ldpp_dout(this, 1) << "WARNING: Expiring entry marker: " << entry.marker
@@ -486,7 +489,6 @@ private:
       auto remove_entries = false;
       auto entry_idx = 1U;
       tokens_waiter tw(this);
-      std::vector<bool> needs_migration_vector(entries.size(), false);
       for (auto& entry : entries) {
         if (stop_processing) {
           break;
@@ -497,7 +499,7 @@ private:
         boost::asio::spawn(yield, std::allocator_arg, make_stack_allocator(),
           [this, &is_idle, &notifs_persistency_tracker, &queue_name, entry_idx,
            total_entries, &end_marker, &remove_entries, &stop_processing,
-           token = std::move(token), &entry, &needs_migration_vector,
+           token = std::move(token), &entry,
            push_endpoint = push_endpoint.get(),
            &topic_info](boost::asio::yield_context yield) {
             auto& persistency_tracker = notifs_persistency_tracker[entry.marker];
@@ -505,13 +507,11 @@ private:
             auto result =
                 process_entry(this->get_cct()->_conf, persistency_tracker,
                               entry, push_endpoint, topic_info, yield, result_code);
-            if (result == EntryProcessingResult::Successful || result == EntryProcessingResult::Expired
-                || result == EntryProcessingResult::Migrating) {
+            if (result == EntryProcessingResult::Successful || result == EntryProcessingResult::Expired) {
               ldpp_dout(this, 20) << "INFO: processing of entry: " << entry.marker
                 << " (" << entry_idx << "/" << total_entries << ") from: " << queue_name << " "
                 << entryProcessingResultString[static_cast<unsigned int>(result)] << dendl;
               remove_entries = true;
-              needs_migration_vector[entry_idx - 1] = (result == EntryProcessingResult::Migrating);
               notifs_persistency_tracker.erase(entry.marker);
               is_idle = false;
               if (result == EntryProcessingResult::Expired && perfcounter) perfcounter->inc(l_rgw_pubsub_push_failed);
@@ -545,21 +545,14 @@ private:
 
       // delete all published entries from queue
       if (remove_entries) {
-        std::vector<cls_queue_entry> entries_to_migrate;
-        uint64_t index = 0;
-
+        uint64_t entries_to_remove = 0;
         for (const auto& entry: entries) {
           if (end_marker == entry.marker) {
             break;
           }
-          if (needs_migration_vector[index]) {
-            ldpp_dout(this, 20) << "INFO: migrating entry " << entry.marker << " from: " << queue_name  << dendl;
-            entries_to_migrate.push_back(entry);
-          }
-          index++;
+          ++entries_to_remove;
         }
 
-        uint64_t entries_to_remove = index;
         librados::ObjectWriteOperation op;
         op.assert_exists();
         rados::cls::lock::assert_locked(&op, queue_name+"_lock", 
@@ -588,69 +581,6 @@ private:
           return;
         } else {
           ldpp_dout(this, 20) << "INFO: removed entries up to: " << end_marker <<  " from queue: " << queue_name << dendl;
-        }
-
-        // reserving and committing the migrating entries
-        if (!entries_to_migrate.empty()) {
-          std::vector<bufferlist> migration_vector;
-          std::string tenant_name;
-          // TODO: extract tenant name from queue_name once it is fixed
-          uint64_t size_to_migrate = 0;
-          RGWPubSub ps(rados_store, tenant_name, site);
-
-          rgw_pubsub_topic topic;
-          auto ret_of_get_topic = ps.get_topic(this, queue_name, topic,
-                                               yield, nullptr);
-          if (ret_of_get_topic < 0) {
-            // we can't migrate entries without topic info
-            ldpp_dout(this, 1) << "ERROR: failed to fetch topic: " << queue_name << " error: "
-              << ret_of_get_topic << ". Aborting migration!" << dendl;
-            return;
-          }
-
-          for (auto entry: entries_to_migrate) {
-            event_entry_t event_entry;
-            auto iter = entry.data.cbegin();
-            try {
-              decode(event_entry, iter);
-            } catch (buffer::error& err) {
-              ldpp_dout(this, 5) << "WARNING: failed to decode entry. error: " << err.what() << dendl;
-              continue;
-            }
-            size_to_migrate += entry.data.length();
-            event_entry.creation_time = ceph::coarse_real_clock::now();
-            event_entry.time_to_live = topic.dest.time_to_live;
-            event_entry.max_retries = topic.dest.max_retries;
-            event_entry.retry_sleep_duration = topic.dest.retry_sleep_duration;
-
-            bufferlist bl;
-            encode(event_entry, bl);
-            migration_vector.push_back(bl);
-          }
-
-          cls_2pc_reservation::id_t reservation_id;
-          buffer::list obl;
-          int rval;
-          op = librados::ObjectWriteOperation();
-          cls_2pc_queue_reserve(op, size_to_migrate, migration_vector.size(), &obl, &rval);
-          ret = rgw_rados_operate(this, rados_ioctx, queue_name, std::move(op), yield, librados::OPERATION_RETURNVEC);
-          if (ret < 0) {
-            ldpp_dout(this, 1) << "ERROR: failed to reserve migration space on queue: " << queue_name << ". error: " << ret << dendl;
-            return;
-          }
-          ret = cls_2pc_queue_reserve_result(obl, reservation_id);
-          if (ret < 0) {
-            ldpp_dout(this, 1) << "ERROR: failed to parse reservation id for migration. error: " << ret << dendl;
-            return;
-          }
-
-          op = librados::ObjectWriteOperation();
-          cls_2pc_queue_commit(op, migration_vector, reservation_id);
-          ret = rgw_rados_operate(this, rados_ioctx, queue_name, std::move(op), yield);
-          reservation_id = cls_2pc_reservation::NO_ID;
-          if (ret < 0) {
-            ldpp_dout(this, 1) << "ERROR: failed to commit reservation to queue: " << queue_name << ". error: " << ret << dendl;
-          }
         }
       }
 
