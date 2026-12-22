@@ -1831,6 +1831,40 @@ TEST_P(LibRadosMiscECPP, OrderedReadWaitsForCommit) {
   check_ordered_read_waits_for_commit(pool_name);
 }
 
+static void check_object(IoCtx& ioctx, const std::string& oid,
+                         const std::string& data)
+{
+  bufferlist bl;
+  ASSERT_EQ((int)data.size(), ioctx.read(oid, bl, 0, 0));
+  ASSERT_EQ(data, bl.to_str());
+}
+
+// The copy gets the truncate_seq and truncate_size given to copy_from2(), so a
+// write from before that truncate cannot make it larger.
+static void check_copy_from2_truncate_seq(IoCtx& ioctx)
+{
+  const std::string data(8192, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("src", bl));
+  ObjectWriteOperation copy;
+  copy.copy_from2("src", ioctx, 0, 5, data.size(), 0);
+  ASSERT_EQ(0, ioctx.operate("dst", &copy));
+  // librados writes with a truncate_seq of 0
+  ASSERT_EQ(0, ioctx.write("dst", bl, bl.length(), data.size()));
+  check_object(ioctx, "dst", data);
+}
+
+TEST_P(LibRadosMiscPP, CopyFrom2TruncateSeq) {
+  SKIP_IF_CRIMSON();
+  check_copy_from2_truncate_seq(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFrom2TruncateSeq) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from2_truncate_seq(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
