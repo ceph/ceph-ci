@@ -50,7 +50,8 @@ public:
     auto object_dispatch_spec = io::ObjectDispatchSpec::create_discard(
       &image_ctx, io::OBJECT_DISPATCH_LAYER_NONE, m_object_no, 0,
       image_ctx.layout.object_size, m_io_context,
-      io::OBJECT_DISCARD_FLAG_DISABLE_OBJECT_MAP_UPDATE, 0, {}, this);
+      io::OBJECT_DISCARD_FLAG_DISABLE_OBJECT_MAP_UPDATE |
+        io::OBJECT_DISCARD_FLAG_TRIM, 0, {}, this);
     object_dispatch_spec->send();
     return 0;
   }
@@ -359,14 +360,16 @@ void TrimRequest<I>::send_clean_boundary() {
     ldout(cct, 20) << " ex " << extent << dendl;
     Context *req_comp = new C_ContextCompletion(*completion);
 
+    int discard_flags = 0;
     if (extent.offset == 0) {
       // treat as a full object delete on the boundary
       extent.length = image_ctx.layout.object_size;
+      discard_flags |= io::OBJECT_DISCARD_FLAG_TRIM;
     }
 
     auto object_dispatch_spec = io::ObjectDispatchSpec::create_discard(
       &image_ctx, io::OBJECT_DISPATCH_LAYER_NONE, extent.objectno, extent.offset,
-      extent.length, io_context, 0, 0, {}, req_comp);
+      extent.length, io_context, discard_flags, 0, {}, req_comp);
     object_dispatch_spec->send();
   }
   completion->finish_adding_requests();

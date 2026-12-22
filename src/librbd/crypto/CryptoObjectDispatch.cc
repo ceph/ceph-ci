@@ -594,7 +594,8 @@ bool CryptoObjectDispatch<I>::discard(
         const ZTracer::Trace &parent_trace, int* object_dispatch_flags,
         uint64_t* journal_tid, io::DispatchResult* dispatch_result,
         Context** on_finish, Context* on_dispatched) {
-  if (object_no < m_data_offset_object_no) {
+  if (object_no < m_data_offset_object_no ||
+      (discard_flags & io::OBJECT_DISCARD_FLAG_TRIM) != 0) {
     return false;
   }
 

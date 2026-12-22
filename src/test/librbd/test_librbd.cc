@@ -3375,6 +3375,56 @@ TEST_F(TestLibRBD, EncryptedMigrationParallelUnalignedWrites)
   ASSERT_EQ(0, rbd.migration_commit(ioctx, dst_name.c_str()));
 }
 
+TEST_F(TestLibRBD, EncryptedShrinkFancyStriping)
+{
+  REQUIRE_FORMAT_V2();
+
+  librados::IoCtx ioctx;
+  ASSERT_EQ(0, _rados.ioctx_create(m_pool_name.c_str(), ioctx));
+
+  bool old_format;
+  uint64_t features;
+  ASSERT_EQ(0, get_features(&old_format, &features));
+  ASSERT_FALSE(old_format);
+  // encryption doesn't support journaling
+  features |= RBD_FEATURE_STRIPINGV2;
+  features &= ~RBD_FEATURE_JOURNALING;
+
+  librbd::RBD rbd;
+  auto name = get_temp_image_name();
+  uint64_t luks2_meta_size = 16 << 20;
+  uint64_t data_size = 32 << 20;
+  std::string passphrase = "some passphrase";
+
+  int order = 22;
+  ASSERT_EQ(0, rbd.create3(ioctx, name.c_str(), luks2_meta_size + data_size,
+                           features, &order, 1 << 20, 4));
+  librbd::Image image;
+  ASSERT_EQ(0, rbd.open(ioctx, image, name.c_str(), nullptr));
+  librbd::encryption_luks2_format_options_t opts = {
+      RBD_ENCRYPTION_ALGORITHM_AES256, passphrase};
+  ASSERT_EQ(0, image.encryption_format(RBD_ENCRYPTION_FORMAT_LUKS2, &opts,
+                                       sizeof(opts)));
+
+  ceph::bufferlist bl;
+  bl.append(std::string(data_size, 'a'));
+  ASSERT_EQ(static_cast<ssize_t>(data_size), image.write(0, data_size, bl));
+
+  // the end is in the first stripe: three objects of that stripe period have
+  // to go too, not only those of the next one
+  ASSERT_EQ(0, image.resize(4096));
+  ASSERT_PASSED(validate_object_map, image);
+
+  ASSERT_EQ(0, image.resize(data_size));
+  ceph::bufferlist read_bl;
+  ASSERT_EQ(static_cast<ssize_t>(data_size), image.read(0, data_size, read_bl));
+  ceph::bufferlist expected_bl;
+  expected_bl.append(std::string(4096, 'a'));
+  expected_bl.append_zero(data_size - 4096);
+  ASSERT_TRUE(expected_bl.contents_equal(read_bl));
+  ASSERT_PASSED(validate_object_map, image);
+}
+
 TEST_F(TestLibRBD, EncryptedFlattenSmallData)
 {
   REQUIRE_FEATURE(RBD_FEATURE_LAYERING);
@@ -3898,6 +3948,7 @@ TYPED_TEST(EncryptedFlattenTest, ShrinkToOneAfterSnapshot)
     ASSERT_PASSED(this->open_and_load, clone);
     ASSERT_EQ(0, clone.snap_create("snap"));
     ASSERT_EQ(0, clone.resize(1));
+    ASSERT_PASSED(this->validate_object_map, clone);
     this->verify_size_and_overlap(clone, 1, 1);
     this->verify_data(clone, expected_bl);
     ASSERT_EQ(0, clone.flatten());
