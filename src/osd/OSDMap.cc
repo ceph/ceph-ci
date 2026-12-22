@@ -3317,7 +3317,8 @@ shard_id_t OSDMap::pgtemp_undo_primaryfirst(const pg_pool_t& pool,
 bool OSDMap::undo_pre_stretch_zones_primaryfirst(spg_t *pgid) const
 {
   const pg_pool_t *pool = get_pg_pool(pgid->pool());
-  if (!pool || pgid->shard >= pool->size) {
+  if (!pool || pgid->shard < shard_id_t::NO_SHARD ||
+      pgid->shard >= pool->size) {
     return false;
   }
   if (pool->get_num_zones() < 2 ||
@@ -3358,7 +3359,8 @@ void OSDMap::Incremental::resend_pools(const OSDMap& next)
 bool OSDMap::undo_pre_tentacle_primaryfirst(spg_t *pgid) const
 {
   const pg_pool_t *pool = get_pg_pool(pgid->pool());
-  if (!pool || pgid->shard >= pool->size) {
+  if (!pool || pgid->shard < shard_id_t::NO_SHARD ||
+      pgid->shard >= pool->size) {
     return false;
   }
   pgid->reset_shard(pgtemp_undo_primaryfirst(*pool, pgid->pgid, pgid->shard));
@@ -3610,7 +3612,8 @@ int OSDMap::calc_pg_role(pg_shard_t who, const vector<int>& acting)
       }
     }
   } else {
-    if (who.shard < nrep && acting[static_cast<int>(who.shard)] == who.osd) {
+    if (who.shard >= 0 && who.shard < nrep &&
+	acting[static_cast<int>(who.shard)] == who.osd) {
       return static_cast<int>(who.shard);
     }
   }

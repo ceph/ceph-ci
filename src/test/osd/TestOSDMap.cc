@@ -3947,8 +3947,13 @@ TEST_F(OSDMapTest, undo_pre_tentacle_primaryfirst) {
   spg_t spgid(pgid, shard_id_t(1));
   ASSERT_TRUE(osdmap.undo_pre_tentacle_primaryfirst(&spgid));
   EXPECT_EQ(shard_id_t(2), spgid.shard);
-  spgid = spg_t(pgid, shard_id_t(4));
-  EXPECT_FALSE(osdmap.undo_pre_tentacle_primaryfirst(&spgid));
+  for (const int shard : {4, -2, -128}) {
+    spgid = spg_t(pgid, shard_id_t(shard));
+    EXPECT_FALSE(osdmap.undo_pre_tentacle_primaryfirst(&spgid)) << shard;
+  }
+  spgid = spg_t(pgid, shard_id_t::NO_SHARD);
+  EXPECT_TRUE(osdmap.undo_pre_tentacle_primaryfirst(&spgid));
+  EXPECT_EQ(shard_id_t::NO_SHARD, spgid.shard);
 
   {
     OSDMap::Incremental inc(osdmap.get_epoch() + 1);
@@ -3957,6 +3962,37 @@ TEST_F(OSDMapTest, undo_pre_tentacle_primaryfirst) {
   }
   spgid = spg_t(pgid, shard_id_t(1));
   EXPECT_FALSE(osdmap.undo_pre_tentacle_primaryfirst(&spgid));
+}
+
+// The shard of a PG can come from a message, and does not have to be one that
+// the PG has
+TEST_F(OSDMapTest, role_of_shard) {
+  const std::vector<int> acting{3, 4, 5};
+  for (int shard = 0; shard < 3; ++shard) {
+    EXPECT_EQ(shard, OSDMap::calc_pg_role(
+      pg_shard_t(acting[shard], shard_id_t(shard)), acting));
+  }
+  EXPECT_EQ(1, OSDMap::calc_pg_role(pg_shard_t(4, shard_id_t::NO_SHARD),
+                                    acting));
+  for (const int shard : {-128, -5, -2, 3, 127}) {
+    for (const auto& osds : {acting, std::vector<int>()}) {
+      EXPECT_EQ(-1, OSDMap::calc_pg_role(pg_shard_t(3, shard_id_t(shard)),
+                                         osds)) << shard;
+    }
+  }
+
+  set_up_map();
+  // a PG of the pool, one that is past the end of it, and one of no pool
+  const pg_t pgs[] = {
+    osdmap.raw_pg_to_pg(pg_t(0, my_ec_pool)),
+    pg_t(osdmap.get_pg_num(my_ec_pool), my_ec_pool),
+    pg_t(0, 12345)};
+  for (const auto& pgid : pgs) {
+    for (int osd = 0; osd < osdmap.get_max_osd(); ++osd) {
+      EXPECT_FALSE(osdmap.is_up_acting_osd_shard(spg_t(pgid, shard_id_t(-5)),
+                                                 osd)) << pgid;
+    }
+  }
 }
 
 // Helper function to test primaryfirst mapping with an OSD-per-shard array
@@ -4394,8 +4430,11 @@ TEST_F(OSDMapTest, UndoPreStretchZonesPrimaryFirst) {
         ASSERT_TRUE(osdmap.undo_pre_stretch_zones_primaryfirst(&untouched));
         EXPECT_EQ(shard_id_t(sent), untouched.shard);
       }
-      spg_t out_of_range(with_temp, shard_id_t(size));
-      EXPECT_FALSE(osdmap.undo_pre_stretch_zones_primaryfirst(&out_of_range));
+      for (const int shard : {size, -2, -128}) {
+        spg_t out_of_range(with_temp, shard_id_t(shard));
+        EXPECT_FALSE(osdmap.undo_pre_stretch_zones_primaryfirst(&out_of_range))
+          << shard;
+      }
     }
   }
 }

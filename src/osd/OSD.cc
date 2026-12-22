@@ -8006,6 +8006,12 @@ void OSD::ms_fast_dispatch(Message *m)
     (con->get_peer_type() == CEPH_ENTITY_TYPE_CLIENT &&
      !con->has_features(CEPH_FEATUREMASK_OSD_STRETCH_ZONES));
   spg_t spg = static_cast<MOSDFastDispatchOp*>(m)->get_spg();
+  if (spg.shard < shard_id_t::NO_SHARD) {
+    dout(10) << __func__ << " dropping " << m->get_type_name() << " from "
+	     << m->get_source_inst() << ": there is no shard " << spg.shard
+	     << dendl;
+    return;
+  }
   if (legacy) {
     // Optimization - replica pools and EC shard 0 are never remapped
     if ((spg.shard == shard_id_t::NO_SHARD) ||
