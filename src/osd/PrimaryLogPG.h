@@ -351,6 +351,9 @@ public:
     const object_stat_sum_t &delta_stats) override;
 
   bool primary_error(const hobject_t& soid, eversion_t v);
+  /// count our damaged copy of soid, or of its head, as missing. v is used
+  /// only if neither the copy nor the log tells the version.
+  void replace_damaged_object(hobject_t soid, eversion_t v);
 
   void remove_missing_object(const hobject_t &oid,
 			     eversion_t v,
