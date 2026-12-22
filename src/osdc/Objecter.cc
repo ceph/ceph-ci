@@ -824,6 +824,76 @@ void Objecter::shutdown()
   }
 }
 
+// The timeout, in seconds, in the payload of a NOTIFY op (see
+// ObjectOperation::notify()), which may come after an assert.
+static uint32_t get_notify_timeout(CephContext *cct, const osdc_opvec& ops)
+{
+  uint32_t prot_ver, timeout = 0;
+  for (auto& osd_op : ops) {
+    if (osd_op.op.op == CEPH_OSD_OP_NOTIFY) {
+      auto p = osd_op.indata.cbegin();
+      decode(prot_ver, p);
+      decode(timeout, p);
+    }
+  }
+  // as the OSD does
+  return timeout ? timeout : cct->_conf->osd_default_notify_timeout;
+}
+
+static void set_notify_timeout(osdc_opvec& ops, uint32_t timeout)
+{
+  for (auto& osd_op : ops) {
+    if (osd_op.op.op == CEPH_OSD_OP_NOTIFY) {
+      uint32_t prot_ver, old_timeout;
+      cb::list payload;
+      auto p = osd_op.indata.cbegin();
+      decode(prot_ver, p);
+      decode(old_timeout, p);
+      decode(payload, p);
+      osd_op.indata.clear();
+      encode(prot_ver, osd_op.indata);
+      encode(timeout, osd_op.indata);
+      encode(payload, osd_op.indata);
+    }
+  }
+}
+
+void Objecter::_set_remaining_notify_timeout(LingerOp *info, osdc_opvec& ops)
+{
+  // info->watch_lock is locked
+
+  // An OSD drops its notifies when the PG starts a new interval, and starts
+  // the timer of one that is sent again from the beginning. With the timeout
+  // that the caller gave, a notify whose watchers do not answer would last
+  // until the PG has been left alone for all of that time. This is not an
+  // upper limit: each new interval can still add the time below.
+  if (!info->notify_deadline) {
+    return;
+  }
+  const std::chrono::seconds timeout{get_notify_timeout(cct, ops)};
+  // The clients that watch the object also have to see the new map, at their
+  // next tick at the latest, and to register with the new primary. Do not
+  // report those that are alive as timed out. We do not know their
+  // objecter_tick_interval: take twice the default, or twice our own if that
+  // is longer.
+  const auto reconnect = std::min(
+    timeout,
+    std::max(
+      std::chrono::seconds{10},
+      std::chrono::ceil<std::chrono::seconds>(
+	2 * ceph::make_timespan(cct->_conf->objecter_tick_interval))));
+  const auto remaining = std::max(
+    reconnect,
+    std::chrono::ceil<std::chrono::seconds>(
+      *info->notify_deadline - ceph::coarse_mono_clock::now()));
+  if (remaining < timeout) {
+    ldout(cct, 10) << __func__ << " " << info->linger_id << " "
+		   << remaining.count() << " of " << timeout.count() << " s"
+		   << dendl;
+    set_notify_timeout(ops, remaining.count());
+  }
+}
+
 void Objecter::_send_linger(LingerOp *info,
 			    ceph::shunique_lock<ceph::shared_mutex>& sul)
 {
@@ -850,6 +920,7 @@ void Objecter::_send_linger(LingerOp *info,
     // target so we can handle these cases better.
     auto c = std::make_unique<CB_Linger_Commit>(this, info);
     if (!info->is_watch) {
+      _set_remaining_notify_timeout(info, opv);
       info->notify_id = 0;
       poutbl = &c->outbl;
     }
@@ -912,6 +983,11 @@ void Objecter::_linger_commit(LingerOp *info, bs::error_code ec,
   // only tell the user the first time we do this
   info->registered = true;
   info->pobjver = NULL;
+
+  if (!info->is_watch && !ec && !info->notify_deadline) {
+    info->notify_deadline = ceph::coarse_mono_clock::now() +
+      std::chrono::seconds(get_notify_timeout(cct, info->ops));
+  }
 
   if (!info->is_watch) {
     // make note of the notify_id
@@ -1070,10 +1146,11 @@ void Objecter::_linger_cancel(LingerOp *info)
   // rwlock is locked unique
   ldout(cct, 20) << __func__ << " linger_id=" << info->linger_id << dendl;
   if (!info->canceled) {
-    OSDSession *s = info->session;
-    std::unique_lock sl(s->lock);
-    _session_linger_op_remove(s, info);
-    sl.unlock();
+    // there is no session if the pool had the eio flag, see _linger_submit()
+    if (OSDSession *s = info->session; s) {
+      std::unique_lock sl(s->lock);
+      _session_linger_op_remove(s, info);
+    }
 
     linger_ops.erase(info->linger_id);
     linger_ops_set.erase(info);
@@ -1430,7 +1507,9 @@ void Objecter::_scan_requests(
 	(*pool_full_map)[op->target.base_oloc.pool];
     switch (r) {
     case RECALC_OP_TARGET_NO_ACTION:
-      if (!skipped_map && !force_resend_writes)
+      // a notify is a read: the OSD did not drop it, and sending it again
+      // would call all watchers again
+      if (!skipped_map && !(force_resend_writes && op->target.respects_full()))
 	break;
       // -- fall-thru --
     case RECALC_OP_TARGET_NEED_RESEND:
@@ -1522,6 +1601,8 @@ void Objecter::_scan_requests(
   for (auto iter = unregister_lingers.begin();
        iter != unregister_lingers.end();
        ++iter) {
+    // an earlier map of the same message can have put it there
+    need_resend_linger.remove(*iter);
     _linger_cancel(*iter);
     (*iter)->put();
   }
@@ -1731,6 +1812,23 @@ void Objecter::handle_osd_map(MOSDMap *m)
        p != need_resend_linger.end(); ++p) {
     LingerOp *op = *p;
     ceph_assert(op->session);
+    if (op->session->is_homeless() && op->target.osd >= 0) {
+      // The target did not change, but close_session() took the op's session
+      // away: we skipped the maps in which the OSD was down. Without this,
+      // it would not get one before the PG has a new interval.
+      OSDSession *s = nullptr;
+      int r = _get_session(op->target.osd, &s, sul);
+      ceph_assert(r == 0);
+      {
+	std::unique_lock sl(homeless_session->lock);
+	_session_linger_op_remove(homeless_session, op);
+      }
+      {
+	std::unique_lock sl(s->lock);
+	_session_linger_op_assign(s, op);
+      }
+      put_session(s);
+    }
     if (!op->session->is_homeless()) {
       logger->inc(l_osdc_linger_resend);
       _send_linger(op, sul);
