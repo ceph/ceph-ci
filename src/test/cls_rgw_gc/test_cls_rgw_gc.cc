@@ -570,6 +570,49 @@ TEST_P(TestClsRgwGc, gc_queue_list_expired_prefix)
   ASSERT_EQ("chain-1", list_info.back().tag);
 }
 
+TEST_P(TestClsRgwGc, gc_queue_list_deferred_full)
+{
+  // One entry fills the queue, and it is deferred. The class goes on until it
+  // has an entry that is not, or gets to the tail: also if the generation in
+  // the marker is not the one that the queue has there.
+  string queue_name = "my-deferred-queue";
+  cls_rgw_gc_obj_info info;
+  cls_rgw_obj obj1;
+  create_obj(obj1, 0, 1);
+  info.chain.objs.push_back(obj1);
+  info.tag = "chain-0";
+  bufferlist bl;
+  encode(info, bl);
+
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_rgw_gc_queue_init(op, QUEUE_ENTRY_OVERHEAD + bl.length(), 1);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  cls_rgw_gc_queue_enqueue(op, 0, info);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  const string markers[] = {
+    "", cls_queue_marker{QUEUE_START_OFFSET_1K, 5}.to_str()
+  };
+  list<cls_rgw_gc_obj_info> list_info;
+  string next_marker;
+  bool truncated;
+  for (const auto& marker : markers) {
+    ASSERT_EQ(0, cls_rgw_gc_queue_list_entries(ioctx, queue_name, marker, 1, false, list_info, truncated, next_marker));
+    ASSERT_EQ(1, list_info.size());
+    ASSERT_FALSE(truncated);
+  }
+
+  librados::ObjectWriteOperation defer_op;
+  cls_rgw_gc_queue_defer_entry(defer_op, 3600, info);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &defer_op));
+  for (const auto& marker : markers) {
+    ASSERT_EQ(0, cls_rgw_gc_queue_list_entries(ioctx, queue_name, marker, 1, false, list_info, truncated, next_marker));
+    ASSERT_EQ(0, list_info.size());
+    ASSERT_FALSE(truncated);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(, TestClsRgwGc,
   ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
   [](const ::testing::TestParamInfo<PoolType>& info) {
