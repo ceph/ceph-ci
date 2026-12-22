@@ -1,0 +1,45 @@
+# rados-vector-ops.yaml with balanced reads. A read of 8 KiB or more is split
+# over the replicas, also when it is one of several ops in a request; not when
+# one of the others reads the omap, so the pool is used without.
+#
+# Needs copy_from and the version of the object in the reply to an op that
+# fails, which crimson does not have (see qa/config/crimson_osd_type.yaml).
+teuthology:
+  requires:
+    - client-ops
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+tasks:
+- rados:
+    clients: [client.0]
+    ops: 400000
+    max_seconds: 600
+    max_in_flight: 64
+    objects: 1024
+    object_size: 65536
+    balance_reads: true
+    osd_min_split_replica_read_size: 4096
+    no_omap: true
+    op_weights:
+      read: 100
+      write: 100
+      append: 50
+      delete: 50
+      snap_create: 10
+      snap_remove: 10
+      rollback: 50
+      copy_from: 50
+      setattr: 25
+      rmattr: 25
+      write_multi: 50
+      zero: 50
+      truncate: 50
+      replace: 50
+      setattrs_omap_range: 50
+      guard_write: 50
+      guard_fail: 50
+      cmpext_write: 50
+      read_multi: 100
+- print: "**** done rados vector ops balanced task"
