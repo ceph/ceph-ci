@@ -2118,6 +2118,9 @@ public:
 
     ceph_tid_t tid = 0;
     std::unique_ptr<std::vector<ceph_tid_t>> split_op_tids;
+    // Set by op_cancel() for a split op. It is not lost then if there is no
+    // sub-op left to cancel, because the op is about to be sent again.
+    int split_cancel_rc = 0;
     int attempts = 0;
 
     version_t *objver;

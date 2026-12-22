@@ -82,6 +82,8 @@ protected:
   std::unique_ptr<Objecter> objecter;
   std::map<int, ceph::ref_t<RecordingConnection>> cons;
   C_SaferCond done;
+  // Set to look at the time before what the Objecter has posted runs
+  bool hold_posted = false;
 
   void SetUp() override
   {
@@ -132,6 +134,9 @@ protected:
 
   void poll()
   {
+    if (hold_posted) {
+      return;
+    }
     ioc.restart();
     ioc.poll();
   }
@@ -311,6 +316,25 @@ TEST_F(TestSplitOpMapChange, ECSplitReadRedrivesWhenOtherShardOsdDown)
 TEST_F(TestSplitOpMapChange, ECSplitReadRedrivesWhenShardOsdDown)
 {
   split_read_redriven_on_new_interval([this] { mark_down(shard1_osd); });
+}
+
+// A split read is cancelled when all of its sub-reads are done and it is about
+// to be sent again.
+TEST_F(TestSplitOpMapChange, ECSplitReadCancelledBeforeRedrive)
+{
+  ceph_tid_t parent = submit_read(0, 2 * chunk_size,
+                                  CEPH_OSD_FLAG_BALANCE_READS);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back());
+
+  hold_posted = true;
+  mark_down(shard1_osd);
+  EXPECT_EQ(0, objecter->op_cancel(parent, -ETIMEDOUT));
+  hold_posted = false;
+  poll();
+  EXPECT_EQ(1u, sent_to(primary).size());
+  EXPECT_EQ(-ETIMEDOUT, done.wait_for(0));
 }
 
 TEST_F(TestSplitOpMapChange, ECDirectReadRedrivesWhenPrimaryMoves)
