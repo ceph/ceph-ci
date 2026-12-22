@@ -230,8 +230,9 @@ public:
   const PGPool& get_pgpool() const final {
     return pool;
   }
+  /// The last user version given to a write, even if that is not logged yet
   uint64_t get_last_user_version() const {
-    return info.last_user_version;
+    return std::max(info.last_user_version, projected_last_user_version);
   }
   const pg_history_t& get_history() const {
     return info.history;
@@ -1391,6 +1392,8 @@ protected:
     int *return_code,
     std::vector<pg_log_op_return_item_t> *op_returns) const;
   eversion_t projected_last_update;
+  /// As info.last_user_version, but with the writes that are not logged yet
+  version_t projected_last_user_version = 0;
   eversion_t get_next_version() const {
     eversion_t at_version(
       get_osdmap_epoch(),

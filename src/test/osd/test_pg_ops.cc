@@ -460,3 +460,37 @@ TEST_F(PGOpsTest, ResentBeforeCommitOutOfOrder)
   EXPECT_EQ((vector<ceph_tid_t>{2, 2, 1, 1}), con->tids());
   EXPECT_TRUE(pg->waiting_for_ondisk.empty());
 }
+
+// The user versions of an object rise, also if a write of it runs after a
+// delete that is not logged yet
+TEST_F(PGOpsTest, UserVersionsInFlight)
+{
+  // the PG has larger user versions than versions, as after a COPY_FROM
+  object_info_t oi(hoid("copied"));
+  oi.size = 10;
+  oi.version = eversion_t(1, 1);
+  oi.user_version = 999;
+  put_object(oi);
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "copied", {write(0, "data")}));
+
+    auto &backend = *pg->backend;
+    backend.hold_writes = true;
+    pg->run(request(2, "foo", {write(0, "data")}));
+    pg->run(request(3, "foo", {OSDOp(CEPH_OSD_OP_DELETE)}));
+    pg->run(request(4, "foo", {write(0, "data")}));
+    ASSERT_EQ(3u, backend.held_writes.size());
+    while (!backend.held_writes.empty()) {
+      backend.submit_next();
+    }
+  }
+  wait_for_commits();
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3, 4}), con->tids());
+  vector<version_t> user_versions;
+  for (auto &reply : con->replies) {
+    EXPECT_EQ(0, reply->get_result());
+    user_versions.push_back(reply->get_user_version());
+  }
+  EXPECT_EQ((vector<version_t>{1000, 1001, 1002, 1003}), user_versions);
+}

@@ -13,8 +13,10 @@ transactions.
 user_at_version is modified only in PrimaryLogPG::prepare_transaction
 when the op was a "user modify" (a non-watch write), and the durable
 user_version is updated according to the following rules:
-1) set user_at_version to the maximum of ctx->new_obs.oi.user_version+1
-and info.last_user_version+1.
+1) set user_at_version to the maximum of ctx->new_obs.oi.user_version+1,
+info.last_user_version+1 and projected_last_user_version+1. The last one
+includes the writes that are not in the pg log yet: an EC pool logs a write
+only after it has read what it needs.
 2) set user_at_version to the maximum of itself and
 ctx->at_version.version.
 3) ctx->new_obs.oi.user_version = ctx->user_at_version (to change the
@@ -38,5 +40,6 @@ is filled in on every operation (reads included) while replay_version
 is filled in for writes.
 
 The objclass function get_current_version() now always returns the
-pg->info.last_user_version, which means it is guaranteed to contain
-the version of the last user update in the PG (including on reads!).
+larger of pg->info.last_user_version and projected_last_user_version, which
+means it is guaranteed to contain the version of the last user update in the
+PG (including on reads!), even if that update is still in flight.
