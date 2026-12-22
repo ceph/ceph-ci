@@ -8,6 +8,7 @@
 #include "include/rados/librados.hpp"
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
+#include "crimson_utils.h"
 
 using namespace librados;
 
@@ -882,6 +883,91 @@ TEST_P(LibRadosSnapshotsSelfManagedPP, Xattrs) {
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, Xattrs) {
   check_snap_xattrs(ioctx);
+}
+
+// Clones an object twice under the same name. A clone is named after the seq
+// of the snap context, which stays when the newest snap is removed. So the
+// name comes again if the first clone is trimmed and the object then deleted
+// and created by a client that does not know of the snaps.
+//
+// An OSD that leaks the PG here only shows it when it is stopped with
+// osd_fast_shutdown=false, see qa/standalone/osd/osd-object-context-refs.sh.
+static void check_clone_name_reuse(IoCtx& ioctx)
+{
+  const std::string oid = "clone_name_reuse";
+  bufferlist bl[4];
+  for (int i = 0; i < 4; ++i) {
+    bl[i].append(std::string(64, 'a' + i));
+  }
+  auto read_is = [&](const bufferlist& expected) {
+    bufferlist got;
+    int r = ioctx.read(oid, got, bufsize, 0);
+    return r == (int)expected.length() && got.contents_equal(expected);
+  };
+  librados::snap_set_t ss;
+  auto list_clones = [&]() {
+    ss.clones.clear();
+    ioctx.snap_set_read(LIBRADOS_SNAP_DIR);
+    int r = ioctx.list_snaps(oid, &ss);
+    ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+    return r;
+  };
+
+  uint64_t older, newer;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&older));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&newer));
+  std::vector<uint64_t> none, one{older}, both{newer, older};
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(older, one));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl[0]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(newer, both));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl[1]));
+  ASSERT_EQ(0, list_clones());
+  ASSERT_EQ(2u, ss.clones.size());
+  ASSERT_EQ(newer, ss.clones[0].cloneid);
+
+  // only the head is left once the clone is trimmed
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(newer));
+  for (int i = 0; i < 600 && ss.clones.size() > 1; ++i) {
+    sleep(1);
+    ASSERT_EQ(0, list_clones());
+  }
+  if (ss.clones.size() > 1) {
+    // A PG trims only while it is clean. That can take longer if OSDs are
+    // stopped during the test.
+    ioctx.selfmanaged_snap_remove(older);
+    GTEST_SKIP() << "the clone was not trimmed in time";
+  }
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(newer, one));
+  ASSERT_EQ(0, ioctx.remove(oid));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(0, none));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl[2]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(newer, one));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl[3]));
+
+  ASSERT_EQ(0, list_clones());
+  ASSERT_EQ(2u, ss.clones.size());
+  ASSERT_EQ(newer, ss.clones[0].cloneid);
+  ASSERT_EQ(one, ss.clones[0].snaps);
+  ASSERT_TRUE(read_is(bl[3]));
+  ioctx.snap_set_read(older);
+  ASSERT_TRUE(read_is(bl[2]));
+  ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(older));
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedPP, CloneNameReuse) {
+  // crimson keeps the seq of a deleted object, so it does not clone again
+  SKIP_IF_CRIMSON();
+  check_clone_name_reuse(ioctx);
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedECPP, CloneNameReuse) {
+  // crimson keeps the seq of a deleted object, so it does not clone again
+  SKIP_IF_CRIMSON();
+  check_clone_name_reuse(ioctx);
 }
 
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosSnapshotsPP);

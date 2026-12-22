@@ -9355,12 +9355,20 @@ void PrimaryLogPG::make_writeable(OpContext *ctx)
     object_info_t *snap_oi;
     if (is_primary()) {
       ctx->clone_obc = object_contexts.lookup_or_create(static_snap_oi.soid);
-      ctx->clone_obc->destructor_callback =
-	new C_PG_ObjectContext(this, ctx->clone_obc.get());
+      // A clone of this name may have existed and been trimmed, and its obc
+      // may still be cached: it has a callback and a ref on the ssc already.
+      if (!ctx->clone_obc->destructor_callback) {
+	ctx->clone_obc->destructor_callback =
+	  new C_PG_ObjectContext(this, ctx->clone_obc.get());
+      }
       ctx->clone_obc->obs.oi = static_snap_oi;
       ctx->clone_obc->obs.exists = true;
+      SnapSetContext *old_ssc = ctx->clone_obc->ssc;
       ctx->clone_obc->ssc = ctx->obc->ssc;
       ctx->clone_obc->ssc->ref++;
+      if (old_ssc) {
+	put_snapset_context(old_ssc);
+      }
       if (pool.info.is_erasure())
 	ctx->clone_obc->attr_cache = ctx->obc->attr_cache;
       snap_oi = &ctx->clone_obc->obs.oi;
