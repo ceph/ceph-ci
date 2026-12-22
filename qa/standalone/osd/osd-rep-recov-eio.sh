@@ -271,6 +271,52 @@ function TEST_rados_repair_warning() {
     delete_pool $poolname
 }
 
+function dump_ops_in_flight() {
+    CEPH_ARGS='' ceph --admin-daemon $(get_asok_path osd.$1) dump_ops_in_flight
+}
+
+# A read waits for the PG to get clean, so that the object can be repaired.
+# When another OSD becomes the primary, the client sends the read to that one,
+# and the first one must not keep it.
+function TEST_rep_repair_wait_new_primary() {
+    local dir=$1
+    local waits="waiting for clean to repair"
+
+    setup_osds 3 || return 1
+
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    # one more than there are OSDs: the PG does not get clean
+    ceph osd pool set $poolname size 4 || return 1
+    rados_put $dir $poolname obj || return 1
+    local pgid=$(get_pg $poolname obj)
+    for i in $(seq 1 60) ; do
+        get_state $pgid | grep -q active+undersized && break
+        sleep 1
+    done
+    get_state $pgid | grep -q active+undersized || return 1
+
+    local primary=$(get_primary $poolname obj)
+    inject_eio rep data $poolname obj $dir 0 || return 1
+    timeout 120 rados --pool $poolname get obj $dir/COPY &
+    local client=$!
+    for i in $(seq 1 60) ; do
+        dump_ops_in_flight $primary | grep -q "$waits" && break
+        sleep 1
+    done
+    dump_ops_in_flight $primary | grep -q "$waits" || return 1
+
+    ceph osd primary-affinity osd.$primary 0 || return 1
+    wait $client || return 1
+    diff $dir/ORIGINAL $dir/COPY || return 1
+    test "$(get_primary $poolname obj)" != "$primary" || return 1
+    dump_ops_in_flight $primary > $dir/ops || return 1
+    ! grep "$waits" $dir/ops || return 1
+
+    rm -f $dir/ORIGINAL $dir/COPY $dir/ops
+    delete_pool $poolname
+}
+
 # Test backfill with unfound object
 function TEST_rep_backfill_unfound() {
     local dir=$1

@@ -14429,6 +14429,13 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   }
   objects_blocked_on_cache_full.clear();
 
+  if (is_primary()) {
+    requeue_ops(waiting_for_clean_to_primary_repair,
+                OpWaitingList::PRIMARY_REPAIR);
+  } else {
+    waiting_for_clean_to_primary_repair.clear();
+  }
+
   for (list<pair<OpRequestRef, OpContext*> >::iterator i =
          in_progress_async_reads.begin();
        i != in_progress_async_reads.end();
