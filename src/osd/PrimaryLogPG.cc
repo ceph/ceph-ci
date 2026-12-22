@@ -815,8 +815,10 @@ void PrimaryLogPG::block_write_on_unreadable_snap(
 {
   dout(20) << __func__ << ": blocking object " << snap.get_head()
 	   << " on unreadable snap " << snap << dendl;
-  // otherwise, we'd have blocked in do_op
-  ceph_assert(objects_blocked_on_unreadable_snap.count(snap.get_head()) == 0);
+  // Usually we'd have blocked on an older entry in do_op.  But a newer write
+  // can add one while an op gathers from other objects before its rollback.
+  // That op is then queued behind the newer write, which is the wrong order.
+  // No class in the tree gathers.
   objects_blocked_on_unreadable_snap[snap.get_head()] = snap.snap;
   // the op must be queued before calling block_write_on_unreadable_snap
   ceph_assert(waiting_for_unreadable_object.count(snap) == 1);
@@ -4060,7 +4062,19 @@ bool PrimaryLogPG::recover_adjacent_clones(ObjectContextRef obc, OpRequestRef op
   if (!obc->obs.oi.manifest.is_chunked() && !has_manifest_op) {
     return false;
   }
-  return do_recover_adjacent_clones(obc, op) != snapid_t();
+  snapid_t snap = do_recover_adjacent_clones(obc, op);
+  if (snap == snapid_t()) {
+    return false;
+  }
+  // Not every newer write gets here and waits for the clone, too: see the
+  // conditions above.  Hold them all back.  In an erasure coded pool nothing is
+  // chunked, and SET_CHUNK is going to fail.
+  if (op->rwordered() && !pool.info.is_erasure()) {
+    hobject_t clone = obc->obs.oi.soid;
+    clone.snap = snap;
+    block_write_on_unreadable_snap(clone, op);
+  }
+  return true;
 }
 
 ObjectContextRef PrimaryLogPG::get_prev_clone_obc(ObjectContextRef obc)

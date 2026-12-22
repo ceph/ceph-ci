@@ -51,7 +51,9 @@ struct TestPG : public PrimaryLogPG {
   using PG::objects_blocked_on_unreadable_snap;
   using PG::waiting_for_degraded_object;
   using PG::waiting_for_unreadable_object;
+  using PrimaryLogPG::finish_unreadable_object;
   using PrimaryLogPG::kick_unreadable_object_waiters;
+  using PrimaryLogPG::recover_adjacent_clones;
 
   // stands in for the waiters of the ObjectContexts
   map<hobject_t, list<OpRequestRef>> waiting_for_lock;
@@ -382,4 +384,70 @@ TEST_F(RequeueOrderTest, UnreadableWaiters)
   EXPECT_TRUE(pg->objects_blocked_on_unreadable_snap.empty());
   EXPECT_FALSE(pg->waiting_for_unreadable_object.contains(foo_clone));
   EXPECT_EQ(1u, pg->waiting_for_unreadable_object[bar].size());
+}
+
+// The head of a manifest object, and its clone is unreadable
+struct AdjacentCloneTest : public RequeueOrderTest {
+  SnapSetContext ssc{foo};
+  ObjectContextRef obc = make_shared<ObjectContext>();
+
+  void SetUp() override {
+    RequeueOrderTest::SetUp();
+    ssc.snapset.clones = {foo_clone.snap};
+    obc->obs.oi.soid = foo;
+    obc->obs.exists = true;
+    obc->obs.oi.manifest.type = object_manifest_t::TYPE_CHUNKED;
+    obc->ssc = &ssc;
+    pg->lose(foo_clone);
+  }
+  bool held() const {
+    auto i = pg->objects_blocked_on_unreadable_snap.find(foo);
+    return i != pg->objects_blocked_on_unreadable_snap.end() &&
+      i->second == foo_clone.snap;
+  }
+};
+
+// Write 1 needs the clone. A rollback does not look at it here, so write 1 must
+// hold it back.
+TEST_F(AdjacentCloneTest, WriteHoldsHead)
+{
+  auto rollback = object_op(2, foo, CEPH_OSD_OP_ROLLBACK);
+  EXPECT_FALSE(pg->recover_adjacent_clones(obc, rollback));
+  EXPECT_FALSE(held());
+
+  EXPECT_TRUE(pg->recover_adjacent_clones(obc, write(1, foo)));
+  EXPECT_TRUE(held());
+  EXPECT_EQ(1u, pg->waiting_for_unreadable_object[foo_clone].size());
+
+  pg->release(List::UNREADABLE_OBJECT, foo_clone);
+  pg->finish_unreadable_object(foo_clone);
+  EXPECT_FALSE(held());
+  EXPECT_EQ(Tids({1}), osd->drain());
+}
+
+// Any number of reads may wait for the clone. They hold nothing back.
+TEST_F(AdjacentCloneTest, ReadDoesNotHoldHead)
+{
+  EXPECT_TRUE(pg->recover_adjacent_clones(obc, read(1, foo)));
+  EXPECT_FALSE(held());
+  EXPECT_TRUE(pg->recover_adjacent_clones(obc, write(2, foo)));
+  EXPECT_TRUE(held());
+  EXPECT_TRUE(pg->recover_adjacent_clones(obc, read(3, foo)));
+  EXPECT_EQ(3u, pg->waiting_for_unreadable_object[foo_clone].size());
+}
+
+// Rollback 1 waits for the lock, which the recovery of the head has, when
+// write 2 begins to wait for the clone
+TEST_F(AdjacentCloneTest, LockAndCloneWaiters)
+{
+  auto rollback = object_op(1, foo, CEPH_OSD_OP_ROLLBACK);
+  EXPECT_FALSE(pg->recover_adjacent_clones(obc, rollback));
+  pg->waiters(List::OBJECT_LOCK, foo).push_back(rollback);
+  EXPECT_TRUE(pg->recover_adjacent_clones(obc, write(2, foo)));
+
+  pg->release(List::OBJECT_LOCK, foo);
+  EXPECT_EQ("waiting for missing object", rollback->state_string());
+  EXPECT_EQ(Tids({}), osd->drain());
+  pg->release(List::UNREADABLE_OBJECT, foo_clone);
+  EXPECT_EQ(Tids({1, 2}), osd->drain());
 }

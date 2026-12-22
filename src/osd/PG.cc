@@ -1269,9 +1269,25 @@ bool PG::requeue_before_newer_op(OpRequestRef op)
     auto p = ls.find(op->get_req<MOSDOp>()->get_hobj().get_head());
     return p != ls.end() && insert(p->second, state);
   };
+  auto insert_unreadable_clone = [&](const char *state) {
+    if (objects_blocked_on_unreadable_snap.empty()) {
+      return false;
+    }
+    hobject_t oid = op->get_req<MOSDOp>()->get_hobj().get_head();
+    auto b = objects_blocked_on_unreadable_snap.find(oid);
+    if (b == objects_blocked_on_unreadable_snap.end()) {
+      return false;
+    }
+    oid.snap = b->second;
+    auto p = waiting_for_unreadable_object.find(oid);
+    return p != waiting_for_unreadable_object.end() &&
+      insert(p->second, state);
+  };
   // The list that is checked last first: it holds the oldest of the newer
-  // ops. Those that wait for a clone or for the lock are not looked at: they
-  // follow an op that had the lock, and no op gets that before an older one.
+  // ops. Those that wait for a degraded clone, for the promotion of one or
+  // for the lock are not looked at: they follow an op that had the lock, and
+  // no op gets that before an older one. An op may wait for an unreadable
+  // clone without having had it.
   // Only an op that comes back from waiting_for_clean_to_primary_repair may
   // find newer ones there. It gave its lock up when it began to wait, and
   // nothing holds newer ops back meanwhile; see the notes in PG.h.
@@ -1280,6 +1296,7 @@ bool PG::requeue_before_newer_op(OpRequestRef op)
     insert(waiting_for_pool_migration_commit,
 	   "waiting for pool migration delete to commit") ||
     insert(waiting_for_cache_not_full, "waiting for cache not full") ||
+    insert_unreadable_clone("waiting for missing object") ||
     insert(waiting_for_scrub, "waiting for scrub") ||
     insert_object(waiting_for_degraded_object,
 		  "waiting for degraded object") ||

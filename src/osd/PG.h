@@ -1057,6 +1057,8 @@ protected:
    *    - starts and stops blocking for varying intervals during scrub
    *  - waiting_for_unreadable_object[clone], waiting_for_degraded_object[clone]
    *    - writes that wait for a clone that an op on the head needs
+   *    - the first of them holds the head back, so that newer ones wait here
+   *      whether they need the clone or not
    *  - waiting_for_cache_not_full
    *    - objects_blocked_on_cache_full
    *  - waiting_for_pool_migration_commit
