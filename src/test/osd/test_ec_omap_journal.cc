@@ -1649,6 +1649,35 @@ TEST(ecomapjournal, remove_processed_clear_omap_cleans_up_removed_ranges_node)
   EXPECT_FALSE(journal.has_omap_updates(hoid));
 }
 
+// An omap clear marks the keys that older entries inserted as removed. Once the
+// clear itself is applied, nothing may stay of those marks: they would hide the
+// keys when they are inserted again.
+TEST(ecomapjournal, remove_processed_clear_omap_forgets_the_keys_it_removed)
+{
+  MockDoutPrefixProvider dpp;
+  ECOmapJournal journal(dpp);
+  const hobject_t hoid("clear_omap_keys", CEPH_NOSNAP, 1, 0, "test_namespace");
+
+  ceph::buffer::list val_bl, map_bl;
+  encode(std::string("value"), val_bl);
+  const std::map<std::string, ceph::buffer::list> keys = {{"key", val_bl}};
+  encode(keys, map_bl);
+  ECOmapJournalEntry insert(eversion_t(1, 1), false, std::nullopt,
+                            {{OmapUpdateType::Insert, map_bl}});
+  ECOmapJournalEntry clear(eversion_t(1, 2), true, std::nullopt, {});
+  journal.add_entry(hoid, insert);
+  journal.add_entry(hoid, clear);
+
+  auto [updates, ranges] = journal.get_value_updates(hoid);
+  ASSERT_TRUE(updates.contains("key"));
+  EXPECT_FALSE(updates.at("key").value.has_value());
+
+  journal.remove_entry(hoid, insert);
+  journal.remove_entry(hoid, clear);
+
+  EXPECT_FALSE(journal.has_omap_updates(hoid));
+}
+
 TEST(ecomapjournal, remove_processed_range_by_version_cleans_up_removed_ranges_node)
 {
   MockDoutPrefixProvider dpp;

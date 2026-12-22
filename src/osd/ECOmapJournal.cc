@@ -340,6 +340,12 @@ bool ECOmapJournal::remove_processed_entry(const hobject_t &hoid, const ECOmapJo
 
   // Remove key updates if version matches
   auto &obj_map = key_map[hoid];
+  if (entry.clear_omap) {
+    // process_entries() marked the keys of older entries as removed
+    std::erase_if(obj_map, [&entry](const auto &kv) {
+      return kv.second.version == entry.version;
+    });
+  }
   for (const auto & [type, update] : entry.omap_updates) {
     auto iter = update.cbegin();
     switch (type) {
