@@ -23,6 +23,7 @@ enum class OpType {
   Read2,                 // Two reads in a single op
   Read3,                 // Three reads in a single op
   SparseRead,            // Sparse read (CEPH_OSD_OP_SPARSE_READ)
+  ReadAll,               // Read past the end of the object, check data and size
   Write,                 // Write
   Write2,                // Two writes in a single op
   Write3,                // Three writes in a single op
@@ -38,6 +39,16 @@ enum class OpType {
   WriteTruncate2,        // Write + two truncates in a single op
   FailedWriteTruncate,   // Write + truncate in a single op which should fail
   FailedWriteTruncate2,  // Write + two truncates in a single op which should fail
+  Zero,                  // Zero
+  ZeroWrite,             // Zero + write in a single op
+  WriteSame,             // Write that repeats a pattern
+  WriteFull,             // Replace the data of an existing object
+  CmpExtWrite,           // Compare that matches + write in a single op
+  FailedZero,            // A zero which should fail
+  FailedZeroWrite,       // Zero + write in a single op which should fail
+  FailedWriteSame,       // A write that repeats a pattern which should fail
+  FailedWriteFull,       // A replacement of the data which should fail
+  FailedCmpExtWrite,     // Compare that does not match + write in a single op
   Copy,                  // Copy from primary to secondary object
   InjectReadError,       // Op to tell OSD to inject read errors
   InjectWriteError,      // Op to tell OSD to inject write errors
@@ -84,6 +95,8 @@ struct fmt::formatter<ceph::io_exerciser::OpType> {
         return fmt::format_to(ctx.out(), "Read3");
       case ceph::io_exerciser::OpType::SparseRead:
         return fmt::format_to(ctx.out(), "SparseRead");
+      case ceph::io_exerciser::OpType::ReadAll:
+        return fmt::format_to(ctx.out(), "ReadAll");
       case ceph::io_exerciser::OpType::Write:
         return fmt::format_to(ctx.out(), "Write");
       case ceph::io_exerciser::OpType::Write2:
@@ -114,6 +127,26 @@ struct fmt::formatter<ceph::io_exerciser::OpType> {
         return fmt::format_to(ctx.out(), "FailedWriteTruncate");
       case ceph::io_exerciser::OpType::FailedWriteTruncate2:
         return fmt::format_to(ctx.out(), "FailedWriteTruncate2");
+      case ceph::io_exerciser::OpType::Zero:
+        return fmt::format_to(ctx.out(), "Zero");
+      case ceph::io_exerciser::OpType::ZeroWrite:
+        return fmt::format_to(ctx.out(), "ZeroWrite");
+      case ceph::io_exerciser::OpType::WriteSame:
+        return fmt::format_to(ctx.out(), "WriteSame");
+      case ceph::io_exerciser::OpType::WriteFull:
+        return fmt::format_to(ctx.out(), "WriteFull");
+      case ceph::io_exerciser::OpType::CmpExtWrite:
+        return fmt::format_to(ctx.out(), "CmpExtWrite");
+      case ceph::io_exerciser::OpType::FailedZero:
+        return fmt::format_to(ctx.out(), "FailedZero");
+      case ceph::io_exerciser::OpType::FailedZeroWrite:
+        return fmt::format_to(ctx.out(), "FailedZeroWrite");
+      case ceph::io_exerciser::OpType::FailedWriteSame:
+        return fmt::format_to(ctx.out(), "FailedWriteSame");
+      case ceph::io_exerciser::OpType::FailedWriteFull:
+        return fmt::format_to(ctx.out(), "FailedWriteFull");
+      case ceph::io_exerciser::OpType::FailedCmpExtWrite:
+        return fmt::format_to(ctx.out(), "FailedCmpExtWrite");
       case ceph::io_exerciser::OpType::InjectReadError:
         return fmt::format_to(ctx.out(), "InjectReadError");
       case ceph::io_exerciser::OpType::InjectWriteError:

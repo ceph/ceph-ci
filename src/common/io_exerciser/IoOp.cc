@@ -32,6 +32,9 @@ using SingleWriteTruncateOp = ceph::io_exerciser::SingleWriteTruncateOp;
 using DoubleWriteTruncateOp = ceph::io_exerciser::DoubleWriteTruncateOp;
 using SingleFailedWriteTruncateOp = ceph::io_exerciser::SingleFailedWriteTruncateOp;
 using DoubleFailedWriteTruncateOp = ceph::io_exerciser::DoubleFailedWriteTruncateOp;
+using ReadAllOp = ceph::io_exerciser::ReadAllOp;
+using CmpExtWriteOp = ceph::io_exerciser::CmpExtWriteOp;
+using FailedCmpExtWriteOp = ceph::io_exerciser::FailedCmpExtWriteOp;
 
 namespace {
 std::string value_to_string(uint64_t v) {
@@ -480,6 +483,190 @@ template class ceph::io_exerciser::WriteTruncateOp<OpType::WriteTruncate, 1>;
 template class ceph::io_exerciser::WriteTruncateOp<OpType::WriteTruncate2, 2>;
 template class ceph::io_exerciser::WriteTruncateOp<OpType::FailedWriteTruncate, 1>;
 template class ceph::io_exerciser::WriteTruncateOp<OpType::FailedWriteTruncate2, 2>;
+
+ReadAllOp::ReadAllOp(std::optional<bool> balanced_read)
+    : TestOp<OpType::ReadAll>(), balanced_read(balanced_read) {}
+
+std::unique_ptr<ReadAllOp> ReadAllOp::generate(
+    std::optional<bool> balanced_read) {
+  return std::make_unique<ReadAllOp>(balanced_read);
+}
+
+std::string ReadAllOp::to_string(uint64_t block_size) const {
+  return "ReadAll";
+}
+
+template <OpType opType>
+ceph::io_exerciser::BasicZeroOp<opType>::BasicZeroOp(uint64_t offset,
+                                                     uint64_t length)
+    : TestOp<opType>(), offset(offset), length(length) {
+  ceph_assert(length > 0);
+}
+
+template <OpType opType>
+std::unique_ptr<ceph::io_exerciser::BasicZeroOp<opType>>
+ceph::io_exerciser::BasicZeroOp<opType>::generate(uint64_t offset,
+                                                  uint64_t length) {
+  return std::make_unique<BasicZeroOp>(offset, length);
+}
+
+template <OpType opType>
+std::string ceph::io_exerciser::BasicZeroOp<opType>::to_string(
+    uint64_t block_size) const {
+  return fmt::format("{} (offset={},length={})", opType,
+                     value_to_string(offset * block_size),
+                     value_to_string(length * block_size));
+}
+
+template class ceph::io_exerciser::BasicZeroOp<OpType::Zero>;
+template class ceph::io_exerciser::BasicZeroOp<OpType::FailedZero>;
+
+template <OpType opType>
+ceph::io_exerciser::BasicZeroWriteOp<opType>::BasicZeroWriteOp(
+    uint64_t zero_offset, uint64_t zero_length, uint64_t offset,
+    uint64_t length)
+    : TestOp<opType>(),
+      zero_offset(zero_offset),
+      zero_length(zero_length),
+      offset(offset),
+      length(length) {
+  ceph_assert(zero_length > 0);
+  ceph_assert(length > 0);
+}
+
+template <OpType opType>
+std::unique_ptr<ceph::io_exerciser::BasicZeroWriteOp<opType>>
+ceph::io_exerciser::BasicZeroWriteOp<opType>::generate(uint64_t zero_offset,
+                                                       uint64_t zero_length,
+                                                       uint64_t offset,
+                                                       uint64_t length) {
+  return std::make_unique<BasicZeroWriteOp>(zero_offset, zero_length, offset,
+                                            length);
+}
+
+template <OpType opType>
+std::string ceph::io_exerciser::BasicZeroWriteOp<opType>::to_string(
+    uint64_t block_size) const {
+  return fmt::format("{} (zero_offset={},zero_length={},offset={},length={})",
+                     opType, value_to_string(zero_offset * block_size),
+                     value_to_string(zero_length * block_size),
+                     value_to_string(offset * block_size),
+                     value_to_string(length * block_size));
+}
+
+template class ceph::io_exerciser::BasicZeroWriteOp<OpType::ZeroWrite>;
+template class ceph::io_exerciser::BasicZeroWriteOp<OpType::FailedZeroWrite>;
+
+template <OpType opType>
+ceph::io_exerciser::BasicWriteSameOp<opType>::BasicWriteSameOp(
+    uint64_t offset, uint64_t length, uint64_t pattern_length)
+    : TestOp<opType>(),
+      offset(offset),
+      length(length),
+      pattern_length(pattern_length) {
+  ceph_assert(length > 0);
+  ceph_assert(pattern_length > 0);
+  // The OSD refuses a length that is not a multiple of the pattern's
+  ceph_assert(length % pattern_length == 0);
+}
+
+template <OpType opType>
+std::unique_ptr<ceph::io_exerciser::BasicWriteSameOp<opType>>
+ceph::io_exerciser::BasicWriteSameOp<opType>::generate(
+    uint64_t offset, uint64_t length, uint64_t pattern_length) {
+  return std::make_unique<BasicWriteSameOp>(offset, length, pattern_length);
+}
+
+template <OpType opType>
+std::string ceph::io_exerciser::BasicWriteSameOp<opType>::to_string(
+    uint64_t block_size) const {
+  return fmt::format("{} (offset={},length={},pattern_length={})", opType,
+                     value_to_string(offset * block_size),
+                     value_to_string(length * block_size),
+                     value_to_string(pattern_length * block_size));
+}
+
+template class ceph::io_exerciser::BasicWriteSameOp<OpType::WriteSame>;
+template class ceph::io_exerciser::BasicWriteSameOp<OpType::FailedWriteSame>;
+
+template <OpType opType>
+ceph::io_exerciser::BasicWriteFullOp<opType>::BasicWriteFullOp(uint64_t size)
+    : TestOp<opType>(), size(size) {}
+
+template <OpType opType>
+std::unique_ptr<ceph::io_exerciser::BasicWriteFullOp<opType>>
+ceph::io_exerciser::BasicWriteFullOp<opType>::generate(uint64_t size) {
+  return std::make_unique<BasicWriteFullOp>(size);
+}
+
+template <OpType opType>
+std::string ceph::io_exerciser::BasicWriteFullOp<opType>::to_string(
+    uint64_t block_size) const {
+  return fmt::format("{} (size={})", opType,
+                     value_to_string(size * block_size));
+}
+
+template class ceph::io_exerciser::BasicWriteFullOp<OpType::WriteFull>;
+template class ceph::io_exerciser::BasicWriteFullOp<OpType::FailedWriteFull>;
+
+CmpExtWriteOp::CmpExtWriteOp(uint64_t cmp_offset, uint64_t cmp_length,
+                             uint64_t offset, uint64_t length)
+    : TestOp<OpType::CmpExtWrite>(),
+      cmp_offset(cmp_offset),
+      cmp_length(cmp_length),
+      offset(offset),
+      length(length) {
+  ceph_assert(cmp_length > 0);
+  ceph_assert(length > 0);
+}
+
+std::unique_ptr<CmpExtWriteOp> CmpExtWriteOp::generate(uint64_t cmp_offset,
+                                                       uint64_t cmp_length,
+                                                       uint64_t offset,
+                                                       uint64_t length) {
+  return std::make_unique<CmpExtWriteOp>(cmp_offset, cmp_length, offset,
+                                         length);
+}
+
+std::string CmpExtWriteOp::to_string(uint64_t block_size) const {
+  return fmt::format(
+      "CmpExtWrite (cmp_offset={},cmp_length={},offset={},length={})",
+      value_to_string(cmp_offset * block_size),
+      value_to_string(cmp_length * block_size),
+      value_to_string(offset * block_size),
+      value_to_string(length * block_size));
+}
+
+FailedCmpExtWriteOp::FailedCmpExtWriteOp(uint64_t cmp_offset,
+                                         uint64_t cmp_length, uint64_t offset,
+                                         uint64_t length, uint64_t mismatch)
+    : TestOp<OpType::FailedCmpExtWrite>(),
+      cmp_offset(cmp_offset),
+      cmp_length(cmp_length),
+      offset(offset),
+      length(length),
+      mismatch(mismatch) {
+  ceph_assert(mismatch < cmp_length);
+  ceph_assert(length > 0);
+}
+
+std::unique_ptr<FailedCmpExtWriteOp> FailedCmpExtWriteOp::generate(
+    uint64_t cmp_offset, uint64_t cmp_length, uint64_t offset, uint64_t length,
+    uint64_t mismatch) {
+  return std::make_unique<FailedCmpExtWriteOp>(cmp_offset, cmp_length, offset,
+                                               length, mismatch);
+}
+
+std::string FailedCmpExtWriteOp::to_string(uint64_t block_size) const {
+  return fmt::format(
+      "FailedCmpExtWrite (cmp_offset={},cmp_length={},offset={},length={},"
+      "mismatch={})",
+      value_to_string(cmp_offset * block_size),
+      value_to_string(cmp_length * block_size),
+      value_to_string(offset * block_size),
+      value_to_string(length * block_size),
+      value_to_string(mismatch * block_size));
+}
 
 template <ceph::io_exerciser::OpType opType>
 ceph::io_exerciser::InjectErrorOp<opType>::InjectErrorOp(

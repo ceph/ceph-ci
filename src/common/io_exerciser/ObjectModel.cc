@@ -130,6 +130,41 @@ void ObjectModel::applyIoOp(IoOp& op) {
         num_io++;
       };
 
+  // For ops that depend on the size of the object or can change it: no other
+  // I/O may run in parallel with them, wherever it is in the object.
+  auto start_whole_object_op = [this](interval_set<uint64_t>& ios) {
+    ceph_assert(primary_created);
+    ceph_assert(reads.empty());
+    ceph_assert(writes.empty());
+    write_seeds.clear();
+    ios.insert(0, std::numeric_limits<uint64_t>::max());
+    num_io++;
+  };
+
+  // Store what choose_data chose, repeated every pattern_length blocks
+  auto store_data = [this](uint64_t offset, uint64_t length,
+                           uint64_t pattern_length) {
+    if (offset + length > primary_contents.size()) {
+      primary_contents.resize(offset + length);
+    }
+    for (uint64_t i = 0; i < length; i++) {
+      primary_contents[offset + i] = write_seeds[offset + i % pattern_length];
+    }
+  };
+
+  // A zero does not make the object larger. One that reaches the end of the
+  // object truncates it to the offset of the zero.
+  auto zero_data = [this](uint64_t offset, uint64_t length) {
+    if (offset >= primary_contents.size()) {
+      return;
+    }
+    if (offset + length >= primary_contents.size()) {
+      primary_contents.resize(offset);
+    } else {
+      std::fill_n(primary_contents.begin() + offset, length, 0);
+    }
+  };
+
   switch (op.getOpType()) {
     case OpType::Barrier:
       reads.clear();
@@ -395,6 +430,68 @@ void ObjectModel::applyIoOp(IoOp& op) {
       ceph_assert(writeTruncOp.offset + writeTruncOp.length <= primary_contents.size());
       choose_data(writeTruncOp.offset, writeTruncOp.length);
       num_io++;
+    } break;
+
+    case OpType::ReadAll:
+      start_whole_object_op(reads);
+      static_cast<ReadAllOp&>(op).length = primary_contents.size();
+      break;
+
+    case OpType::Zero: {
+      start_whole_object_op(writes);
+      ZeroOp& zeroOp = static_cast<ZeroOp&>(op);
+      zero_data(zeroOp.offset, zeroOp.length);
+    } break;
+    case OpType::ZeroWrite: {
+      start_whole_object_op(writes);
+      ZeroWriteOp& zeroWriteOp = static_cast<ZeroWriteOp&>(op);
+      choose_data(zeroWriteOp.offset, zeroWriteOp.length);
+      zero_data(zeroWriteOp.zero_offset, zeroWriteOp.zero_length);
+      store_data(zeroWriteOp.offset, zeroWriteOp.length, zeroWriteOp.length);
+    } break;
+    case OpType::WriteSame: {
+      start_whole_object_op(writes);
+      WriteSameOp& writeSameOp = static_cast<WriteSameOp&>(op);
+      choose_data(writeSameOp.offset, writeSameOp.pattern_length);
+      store_data(writeSameOp.offset, writeSameOp.length,
+                 writeSameOp.pattern_length);
+    } break;
+    case OpType::WriteFull: {
+      start_whole_object_op(writes);
+      WriteFullOp& writeFullOp = static_cast<WriteFullOp&>(op);
+      choose_data(0, writeFullOp.size);
+      primary_contents.clear();
+      store_data(0, writeFullOp.size, writeFullOp.size);
+    } break;
+    case OpType::CmpExtWrite: {
+      start_whole_object_op(writes);
+      CmpExtWriteOp& cmpWriteOp = static_cast<CmpExtWriteOp&>(op);
+      choose_data(cmpWriteOp.offset, cmpWriteOp.length);
+      store_data(cmpWriteOp.offset, cmpWriteOp.length, cmpWriteOp.length);
+    } break;
+
+    case OpType::FailedZero:
+      start_whole_object_op(writes);
+      break;
+    case OpType::FailedZeroWrite: {
+      start_whole_object_op(writes);
+      FailedZeroWriteOp& zeroWriteOp = static_cast<FailedZeroWriteOp&>(op);
+      choose_data(zeroWriteOp.offset, zeroWriteOp.length);
+    } break;
+    case OpType::FailedWriteSame: {
+      start_whole_object_op(writes);
+      FailedWriteSameOp& writeSameOp = static_cast<FailedWriteSameOp&>(op);
+      choose_data(writeSameOp.offset, writeSameOp.pattern_length);
+    } break;
+    case OpType::FailedWriteFull: {
+      start_whole_object_op(writes);
+      FailedWriteFullOp& writeFullOp = static_cast<FailedWriteFullOp&>(op);
+      choose_data(0, writeFullOp.size);
+    } break;
+    case OpType::FailedCmpExtWrite: {
+      start_whole_object_op(writes);
+      FailedCmpExtWriteOp& cmpWriteOp = static_cast<FailedCmpExtWriteOp&>(op);
+      choose_data(cmpWriteOp.offset, cmpWriteOp.length);
     } break;
     default:
       break;

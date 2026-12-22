@@ -302,6 +302,115 @@ class DoubleFailedWriteTruncateOp
       uint64_t offset, uint64_t length, uint64_t size1, uint64_t size2);
 };
 
+// Reads the whole object and one block past its end, so that it also checks the
+// size: the read must return what the model holds and nothing more. The model
+// fills in the length.
+class ReadAllOp : public TestOp<OpType::ReadAll> {
+ public:
+  ReadAllOp(std::optional<bool> balanced_read);
+  static std::unique_ptr<ReadAllOp> generate(
+      std::optional<bool> balanced_read = std::nullopt);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t length = 0;
+  std::optional<bool> balanced_read;
+};
+
+// The ops below have a second type for the case that the op should fail, with
+// an injected write error or a compare that does not match. The object must
+// then not change.
+
+template <OpType opType>
+class BasicZeroOp : public TestOp<opType> {
+ public:
+  BasicZeroOp(uint64_t offset, uint64_t length);
+  static std::unique_ptr<BasicZeroOp> generate(uint64_t offset,
+                                               uint64_t length);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t offset;
+  uint64_t length;
+};
+using ZeroOp = BasicZeroOp<OpType::Zero>;
+using FailedZeroOp = BasicZeroOp<OpType::FailedZero>;
+
+template <OpType opType>
+class BasicZeroWriteOp : public TestOp<opType> {
+ public:
+  BasicZeroWriteOp(uint64_t zero_offset, uint64_t zero_length, uint64_t offset,
+                   uint64_t length);
+  static std::unique_ptr<BasicZeroWriteOp> generate(uint64_t zero_offset,
+                                                    uint64_t zero_length,
+                                                    uint64_t offset,
+                                                    uint64_t length);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t zero_offset;
+  uint64_t zero_length;
+  uint64_t offset;
+  uint64_t length;
+};
+using ZeroWriteOp = BasicZeroWriteOp<OpType::ZeroWrite>;
+using FailedZeroWriteOp = BasicZeroWriteOp<OpType::FailedZeroWrite>;
+
+// Sends pattern_length blocks, which the OSD repeats up to length
+template <OpType opType>
+class BasicWriteSameOp : public TestOp<opType> {
+ public:
+  BasicWriteSameOp(uint64_t offset, uint64_t length, uint64_t pattern_length);
+  static std::unique_ptr<BasicWriteSameOp> generate(uint64_t offset,
+                                                    uint64_t length,
+                                                    uint64_t pattern_length);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t offset;
+  uint64_t length;
+  uint64_t pattern_length;
+};
+using WriteSameOp = BasicWriteSameOp<OpType::WriteSame>;
+using FailedWriteSameOp = BasicWriteSameOp<OpType::FailedWriteSame>;
+
+template <OpType opType>
+class BasicWriteFullOp : public TestOp<opType> {
+ public:
+  BasicWriteFullOp(uint64_t size);
+  static std::unique_ptr<BasicWriteFullOp> generate(uint64_t size);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t size;
+};
+using WriteFullOp = BasicWriteFullOp<OpType::WriteFull>;
+using FailedWriteFullOp = BasicWriteFullOp<OpType::FailedWriteFull>;
+
+class CmpExtWriteOp : public TestOp<OpType::CmpExtWrite> {
+ public:
+  CmpExtWriteOp(uint64_t cmp_offset, uint64_t cmp_length, uint64_t offset,
+                uint64_t length);
+  static std::unique_ptr<CmpExtWriteOp> generate(uint64_t cmp_offset,
+                                                 uint64_t cmp_length,
+                                                 uint64_t offset,
+                                                 uint64_t length);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t cmp_offset;
+  uint64_t cmp_length;
+  uint64_t offset;
+  uint64_t length;
+};
+
+// The compared data differs from the object from the start of block mismatch
+// (counted from cmp_offset) to the end of the compared extent
+class FailedCmpExtWriteOp : public TestOp<OpType::FailedCmpExtWrite> {
+ public:
+  FailedCmpExtWriteOp(uint64_t cmp_offset, uint64_t cmp_length,
+                      uint64_t offset, uint64_t length, uint64_t mismatch);
+  static std::unique_ptr<FailedCmpExtWriteOp> generate(uint64_t cmp_offset,
+                                                       uint64_t cmp_length,
+                                                       uint64_t offset,
+                                                       uint64_t length,
+                                                       uint64_t mismatch);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t cmp_offset;
+  uint64_t cmp_length;
+  uint64_t offset;
+  uint64_t length;
+  uint64_t mismatch;
+};
+
 template <ceph::io_exerciser::OpType opType>
 class InjectErrorOp : public TestOp<opType> {
  public:
