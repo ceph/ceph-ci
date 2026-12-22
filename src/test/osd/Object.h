@@ -312,6 +312,96 @@ public:
     const ContDesc &cont, std::map<uint64_t, uint64_t> &out) override;
 };
 
+/// What one vector of writes, zeros and truncates makes of an object: the
+/// extents that it leaves, later ops over earlier ones, and the new size.
+///
+/// Bytes in no extent are as in the layers below. A truncate to a smaller size
+/// needs no extent: ObjectDesc::iterator takes all that is past the size of a
+/// layer as zero, also when a later layer makes the object longer again.
+///
+/// The data does not come from the ContDesc, but from a seed for each write, so
+/// that two writes to the same bytes in one vector differ, and so that a vector
+/// that does not write the "_header" xattr can keep the ContDesc that is there.
+class VectorGenerator : public ContentsGenerator {
+  using RandWrap = RandGenerator::RandWrap;
+
+  struct Extent {
+    uint64_t end;
+    bool zero;
+    unsigned seed;
+    uint64_t origin;  ///< where the write started
+    uint64_t unit;    ///< the data starts again after this many bytes
+  };
+  std::map<uint64_t, Extent> extents;
+  uint64_t size;
+
+  void set_extent(uint64_t off, const Extent &extent);
+  void clear_extents(uint64_t off, uint64_t end);
+
+public:
+  /// @param size the size of the object before the vector
+  explicit VectorGenerator(uint64_t size) : size(size) {}
+
+  static bufferlist gen_data(unsigned seed, uint64_t len);
+
+  /// write gen_data(seed, unit), repeated up to @c len bytes
+  void write(uint64_t off, uint64_t len, unsigned seed, uint64_t unit);
+  /// as the OSD does it: a zero up to the end of the object, or past it, is a
+  /// truncate to @c off
+  void zero(uint64_t off, uint64_t len);
+  void truncate(uint64_t new_size);
+
+  uint64_t get_length(const ContDesc &in) override { return size; }
+  void get_ranges_map(
+    const ContDesc &cont, std::map<uint64_t, uint64_t> &out) override;
+
+  class iterator_impl : public ContentsGenerator::iterator_impl {
+    const VectorGenerator *gen;
+    ContDesc cont;
+    uint64_t pos = 0;
+    uint64_t next_load;  ///< up to here the bytes come from the same source
+    bool zero;
+    RandWrap rand;
+    char current;
+
+    void load();
+  public:
+    iterator_impl(const ContDesc &cont, const VectorGenerator *gen)
+      : gen(gen), cont(cont) {
+      load();
+    }
+    ContDesc get_cont() const override { return cont; }
+    uint64_t get_pos() const override { return pos; }
+    iterator_impl &operator++() override {
+      if (++pos == next_load) {
+	load();
+      } else if (!zero) {
+	current = rand();
+      }
+      return *this;
+    }
+    char operator*() override { return current; }
+    void seek(uint64_t _pos) override {
+      if (_pos != pos) {
+	pos = _pos;
+	load();
+      }
+    }
+    bool end() override { return pos >= gen->size; }
+  };
+
+  ContentsGenerator::iterator_impl *get_iterator_impl(const ContDesc &in) override {
+    return new iterator_impl(in, this);
+  }
+  ContentsGenerator::iterator_impl *dup_iterator_impl(
+    const ContentsGenerator::iterator_impl *in) override {
+    return new iterator_impl(*static_cast<const iterator_impl*>(in));
+  }
+  void put_iterator_impl(ContentsGenerator::iterator_impl *in) override {
+    delete in;
+  }
+};
+
 class ObjectDesc {
 public:
   ObjectDesc()
@@ -517,6 +607,13 @@ public:
   bool has_contents() {
     return layers.size();
   }
+
+  uint64_t size() {
+    return has_contents() ? most_recent_gen()->get_length(most_recent()) : 0;
+  }
+
+  /// the bytes in [off, off + len), zero past the end of the object
+  bufferlist content(uint64_t off, uint64_t len);
 
   // takes ownership of gen
   void update(ContentsGenerator *gen, const ContDesc &next);

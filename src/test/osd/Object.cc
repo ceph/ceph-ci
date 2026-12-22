@@ -81,6 +81,105 @@ void VarLenGenerator::get_ranges_map(
   }
 }
 
+void VectorGenerator::clear_extents(uint64_t off, uint64_t end) {
+  auto i = extents.lower_bound(off);
+  if (i != extents.begin()) {
+    auto before = std::prev(i);
+    Extent extent = before->second;
+    if (extent.end > off) {
+      before->second.end = off;
+      if (extent.end > end) {
+	extents.emplace(end, extent);
+      }
+    }
+  }
+  while (i != extents.end() && i->first < end) {
+    if (i->second.end > end) {
+      extents.emplace(end, i->second);
+    }
+    i = extents.erase(i);
+  }
+}
+
+void VectorGenerator::set_extent(uint64_t off, const Extent &extent) {
+  clear_extents(off, extent.end);
+  extents.emplace(off, extent);
+}
+
+bufferlist VectorGenerator::gen_data(unsigned seed, uint64_t len) {
+  RandWrap rand(seed);
+  bufferptr data = buffer::create(len);
+  for (uint64_t i = 0; i < len; ++i) {
+    data[i] = rand();
+  }
+  bufferlist bl;
+  bl.push_back(std::move(data));
+  return bl;
+}
+
+void VectorGenerator::write(
+  uint64_t off, uint64_t len, unsigned seed, uint64_t unit) {
+  if (off + len > size) {
+    truncate(off + len);
+  }
+  if (len > 0) {
+    set_extent(off, Extent{off + len, false, seed, off, unit});
+  }
+}
+
+void VectorGenerator::zero(uint64_t off, uint64_t len) {
+  if (off >= size) {
+    return;
+  }
+  if (off + len >= size) {
+    truncate(off);
+  } else {
+    set_extent(off, Extent{off + len, true, 0, 0, 0});
+  }
+}
+
+void VectorGenerator::truncate(uint64_t new_size) {
+  if (new_size > size) {
+    // the layers below may have data here, if this vector made the object
+    // smaller before
+    set_extent(size, Extent{new_size, true, 0, 0, 0});
+  } else {
+    clear_extents(new_size, size);
+  }
+  size = new_size;
+}
+
+void VectorGenerator::get_ranges_map(
+  const ContDesc &cont, std::map<uint64_t, uint64_t> &out) {
+  for (auto &[off, extent] : extents) {
+    out[off] = extent.end - off;
+  }
+}
+
+void VectorGenerator::iterator_impl::load() {
+  zero = true;
+  current = 0;
+  auto i = gen->extents.upper_bound(pos);
+  next_load = i == gen->extents.end() ?
+    std::numeric_limits<uint64_t>::max() : i->first;
+  if (i == gen->extents.begin()) {
+    return;
+  }
+  const Extent &extent = std::prev(i)->second;
+  if (extent.end <= pos) {
+    return;
+  }
+  next_load = extent.end;
+  if (!extent.zero) {
+    zero = false;
+    uint64_t done = (pos - extent.origin) % extent.unit;
+    next_load = std::min(next_load, pos + extent.unit - done);
+    rand.seed(extent.seed);
+    rand.discard(done);
+    current = rand();
+  }
+}
+
 void ObjectDesc::iterator::adjust_stack() {
   while (!stack.empty() && pos >= stack.top().second.next) {
     ceph_assert(pos == stack.top().second.next);
@@ -125,6 +224,19 @@ void ObjectDesc::update(ContentsGenerator *gen, const ContDesc &next) {
   return;
 }
 
+bufferlist ObjectDesc::content(uint64_t off, uint64_t len) {
+  bufferlist bl;
+  if (has_contents()) {
+    iterator i = begin();
+    i.seek(off);
+    bl = i.gen_bl_advance(len);
+    bl.rebuild();
+  } else {
+    bl.append_zero(len);
+  }
+  return bl;
+}
+
 bool ObjectDesc::check(bufferlist &to_check,
 		       const std::pair<uint64_t, uint64_t>& offlen) {
   iterator objiter = begin();
@@ -149,7 +261,7 @@ bool ObjectDesc::check_sparse(const std::map<uint64_t, uint64_t>& extents,
 			      bufferlist &to_check,
 			      const std::pair<uint64_t, uint64_t>& offlen)
 {
-  const auto [offset_to_skip, _] = offlen;
+  const auto [offset_to_skip, length] = offlen;
   uint64_t pos = offset_to_skip;
   uint64_t off = 0;
   auto objiter = begin();
@@ -194,8 +306,8 @@ bool ObjectDesc::check_sparse(const std::map<uint64_t, uint64_t>& extents,
 
   // final hole
   bufferlist bl;
-  uint64_t size = layers.begin()->first->get_length(layers.begin()->second);
-  bl.append_zero(size - pos);
+  uint64_t end = std::min(size(), offset_to_skip + length);
+  bl.append_zero(end > pos ? end - pos : 0);
   uint64_t error_at;
   if (!objiter.check_bl_advance(bl, &error_at)) {
     std::cout << "sparse read omitted non-zero data at "
