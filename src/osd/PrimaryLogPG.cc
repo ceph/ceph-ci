@@ -6950,6 +6950,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       dout(10) << " munging ZERO " << op.extent.offset << "~" << op.extent.length
 	       << " -> TRUNCATE " << op.extent.offset << " (old size is " << oi.size << ")" << dendl;
       op.op = CEPH_OSD_OP_TRUNCATE;
+      // A ZERO does not look at these
+      op.extent.truncate_seq = 0;
+      op.extent.truncate_size = 0;
     }
 
     switch (op.op) {
@@ -7861,7 +7864,13 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 
 	if (op.extent.truncate_seq) {
-	  ceph_assert(op.extent.offset == op.extent.truncate_size);
+	  if (op.extent.offset != op.extent.truncate_size) {
+	    dout(10) << " truncate to " << op.extent.offset
+		     << " does not match truncate_size "
+		     << op.extent.truncate_size << dendl;
+	    result = -EINVAL;
+	    break;
+	  }
 	  if (op.extent.truncate_seq <= oi.truncate_seq) {
 	    dout(10) << " truncate seq " << op.extent.truncate_seq << " <= current " << oi.truncate_seq
 		     << ", no-op" << dendl;

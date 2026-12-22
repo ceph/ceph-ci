@@ -2568,6 +2568,50 @@ TEST_P(LibRadosMiscPP, SetChunkReferenceError) {
   check_object(ioctx, "foo", data);
 }
 
+// Set the truncate_seq and truncate_size of the last op, as CephFS does
+static void set_truncate(RawWriteOperation& op, uint32_t seq, uint64_t size)
+{
+  auto& extent = op.raw().ops.back().op.extent;
+  extent.truncate_seq = seq;
+  extent.truncate_size = size;
+}
+
+// A TRUNCATE whose two sizes differ is an error, a ZERO does not use the second
+static void check_truncate_to_two_sizes(IoCtx& ioctx)
+{
+  const std::string data(8192, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  RawWriteOperation truncate;
+  truncate.truncate(4096);
+  set_truncate(truncate, 5, 0);
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &truncate));
+  check_object(ioctx, "foo", data);
+
+  RawWriteOperation zero;
+  zero.zero(4096, 4096);
+  set_truncate(zero, 5, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &zero));
+  check_object(ioctx, "foo", data.substr(0, 4096));
+
+  // truncate_seq is still 0, or this would be an old write past the end
+  bufferlist more = bl_of(std::string(4096, 'b'));
+  ASSERT_EQ(0, ioctx.write("foo", more, 4096, 4096));
+  check_object(ioctx, "foo", data.substr(0, 4096) + std::string(4096, 'b'));
+}
+
+TEST_P(LibRadosMiscPP, TruncateToTwoSizes) {
+  SKIP_IF_CRIMSON();
+  check_truncate_to_two_sizes(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, TruncateToTwoSizes) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_truncate_to_two_sizes(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
