@@ -18772,7 +18772,8 @@ void PrimaryLogPG::force_object_missing(
   ScrubberPasskey,
   const set<pg_shard_t>& peers,
   const hobject_t& soid,
-  eversion_t version)
+  eversion_t version,
+  bool changed)
 {
   // The PG was clean when the scrub began, but since then a read may have found
   // a bad copy, of this object or of another one, and started its recovery.
@@ -18792,9 +18793,35 @@ void PrimaryLogPG::force_object_missing(
   }
   dout(10) << __func__ << " " << soid << " on osd." << not_missing << " of osd."
 	   << peers << dendl;
-  if (!not_missing.empty()) {
-    recovery_state.force_object_missing(not_missing, soid, version);
+  if (not_missing.empty()) {
+    return;
   }
+
+  ObjectContextRef obc = object_contexts.lookup(soid);
+  const bool in_use = obc && !obc->rwstate.can_get_read_lock();
+  if (in_use && not_missing.contains(pg_whoami)) {
+    // on_local_recover() could not get the lock that it needs
+    dout(10) << __func__ << " " << soid << " is in use: " << obc->rwstate
+	     << dendl;
+    return;
+  }
+
+  // Recovery has to ask for the version that the other copies have now
+  const auto& missing = recovery_state.get_pg_log().get_missing();
+  if (missing.is_missing(soid)) {
+    version = missing.get_items().at(soid).need;
+  } else if (changed || in_use) {
+    obc = get_object_context(soid, false);
+    if (!obc || !obc->obs.exists) {
+      dout(10) << __func__ << " " << soid << " has been deleted" << dendl;
+      return;
+    }
+    // a write that an EC pool still prepares is not in the log yet
+    if (obc->obs.oi.version <= info.last_update) {
+      version = obc->obs.oi.version;
+    }
+  }
+  recovery_state.force_object_missing(not_missing, soid, version);
 }
 
 int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ctx)

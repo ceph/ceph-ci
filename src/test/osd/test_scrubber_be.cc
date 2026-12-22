@@ -96,8 +96,13 @@ class TestPg : public PgScrubBeListener {
   void force_object_missing(ScrubberPasskey,
 			    const std::set<pg_shard_t>& peer,
 			    const hobject_t& oid,
-			    eversion_t version) final
-  {}
+			    eversion_t version,
+			    bool changed) final
+  {
+    m_forced_missing.emplace_back(oid, changed);
+  }
+  // the objects that force_object_missing() got, and whether they had changed
+  std::vector<std::pair<hobject_t, bool>> m_forced_missing;
 
   const pg_info_t& get_pg_info(ScrubberPasskey) const final { return m_info; }
 
@@ -840,6 +845,34 @@ TEST_F(TestTScrubberBe_data_2, smaps_clone_size)
   EXPECT_EQ(fix_list.size(), 0);  // snap-mapper fix should be empty
 
   EXPECT_EQ(incons.size(), 1);	// one inconsistency
+}
+
+/// a repair tells the PG if a damaged object has changed since it was compared
+TEST_F(TestTScrubberBe_data_2, repair_of_changed_object)
+{
+  ASSERT_TRUE(sbe);
+  sbe->update_repair_status(true);
+  // one for the object, and one each time that the errors are processed
+  logger.set_expected_err_count(4);
+  std::ignore = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  auto& forced = test_pg->m_forced_missing;
+  sbe->scrub_process_inconsistent();
+  ASSERT_EQ(forced.size(), 1);
+  const auto damaged = forced[0].first;
+  EXPECT_FALSE(forced[0].second);
+
+  // the damaged object is a clone, and the head is fine
+  ASSERT_TRUE(damaged.is_snap());
+  sbe->object_changed(damaged.get_head());
+  sbe->scrub_process_inconsistent();
+  ASSERT_EQ(forced.size(), 2);
+  EXPECT_EQ(forced[1], std::make_pair(damaged, false));
+
+  sbe->object_changed(damaged);
+  sbe->scrub_process_inconsistent();
+  ASSERT_EQ(forced.size(), 3);
+  EXPECT_EQ(forced[2], std::make_pair(damaged, true));
 }
 
 class TestTScrubberBeECCorruptShards : public TestTScrubberBe {

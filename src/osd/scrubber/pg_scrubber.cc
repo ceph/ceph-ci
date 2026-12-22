@@ -2724,6 +2724,11 @@ PerfCounters* PgScrubber::get_labeled_counters() const
       (m_is_deep ? scrub_level_t::deep : scrub_level_t::shallow));
 }
 
+void PgScrubber::object_changed(const hobject_t& soid)
+{
+  m_be->object_changed(soid);
+}
+
 void PgScrubber::cleanup_on_finish()
 {
   dout(10) << __func__ << dendl;

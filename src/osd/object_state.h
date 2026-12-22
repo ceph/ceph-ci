@@ -81,6 +81,11 @@ struct RWState {
     }
   }
 
+  /// whether get_read_lock() would succeed
+  bool can_get_read_lock() const {
+    return waiters == 0 && (state == RWNONE || state == RWREAD);
+  }
+
   bool get_write_lock(bool greedy=false) {
     if (!greedy) {
       // don't starve anybody!

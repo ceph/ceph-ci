@@ -342,6 +342,19 @@ function wait_for_op_event() {
     return 1
 }
 
+# Wait until the log has this text so many times
+function wait_for_log() {
+    local log=$1
+    local text=$2
+    local count=$3
+
+    for i in $(seq 1 60) ; do
+        test $(grep -c -e "$text" $log) -ge $count && return 0
+        sleep 1
+    done
+    return 1
+}
+
 # A cache flush reads the object from the cache pool without a lock.  While a
 # write of the object is not committed, the object cannot be repaired.
 function TEST_cache_flush_with_eio() {
@@ -573,6 +586,78 @@ function TEST_rados_get_with_eio_during_repair() {
     done
     ceph pg $pgid mark_unfound_lost delete || return 1
     wait_for_clean || return 1
+}
+
+# A repair has found bad copies.  Before it ends, the objects are overwritten or
+# deleted.
+function TEST_rados_change_during_repair() {
+    local dir=$1
+    # the repair looks at 5 objects first, and then at the rest
+    local -x CEPH_ARGS="$CEPH_ARGS --osd_scrub_chunk_min=5 --osd_scrub_chunk_max=5"
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    for i in $(seq 1 8) ; do
+        rados_put $dir $poolname obj-$i || return 1
+    done
+    # these are listed in the order in which they are scrubbed
+    local -a objs=($(rados --pool $poolname ls))
+    test ${#objs[@]} = 8 || return 1
+    local written=${objs[0]}
+    local deleted=${objs[1]}
+    local deleted_rep=${objs[2]}
+
+    local pgid=$(get_pg $poolname $written)
+    local -a object_osds=($(get_osds $poolname $written))
+    local primary=${object_osds[0]}
+    local stopped=${object_osds[2]}
+    local log=$dir/osd.$primary.log
+    local asok=$(get_asok_path osd.$primary)
+
+    inject_eio rep data $poolname $written $dir 0 || return 1
+    inject_eio rep data $poolname $deleted $dir 0 || return 1
+    inject_eio rep data $poolname $deleted_rep $dir 1 || return 1
+
+    # The repair waits before it looks at the first objects ...
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid block || return 1
+    ceph pg repair $pgid || return 1
+    wait_for_log $log "state -->> Session/Act/RangeBlocked" 1 || return 1
+
+    # ... and again when it has compared them.  The stopped OSD keeps it from
+    # going on before it is told to wait.
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$stopped.pid) || return 1
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid unblock || return 1
+    wait_for_log $log "state -->> Session/Act/WaitReplicas" 1 || return 1
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid block || return 1
+    kill -CONT $(cat $dir/osd.$stopped.pid) || return 1
+    ceph osd unset nodown || return 1
+    wait_for_log $log "state -->> Session/Act/RangeBlocked" 2 || return 1
+
+    echo "written during the repair" > $dir/CHANGED
+    timeout 60 rados --pool $poolname put $written $dir/CHANGED || return 1
+    timeout 60 rados --pool $poolname rm $deleted || return 1
+    timeout 60 rados --pool $poolname rm $deleted_rep || return 1
+    test $(grep -c "object_changed: " $log) -ge 3 || return 1
+
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid unblock || return 1
+    wait_for_log $log "$pgid repair .* errors, .* fixed" 1 || return 1
+
+    # Nothing is unfound, and it was the repair that got the new data back
+    timeout 60 rados --pool $poolname get $written $dir/COPY || return 1
+    cmp $dir/CHANGED $dir/COPY || return 1
+    ! grep -q "rep_repair_primary_object .*$written" $log || return 1
+    timeout 60 rados --pool $poolname ls > $dir/LIST || return 1
+    test $(wc -l < $dir/LIST) = 6 || return 1
+    timeout 60 rados --pool $poolname put $deleted $dir/CHANGED || return 1
+    timeout 60 rados --pool $poolname put $deleted_rep $dir/CHANGED || return 1
+    wait_for_clean || return 1
+    ! grep -q "unfound? 1" $log || return 1
+    kill -0 $(cat $dir/osd.$primary.pid) || return 1
 }
 
 function TEST_rados_repair_warning() {

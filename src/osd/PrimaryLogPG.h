@@ -2157,7 +2157,8 @@ public:
   void force_object_missing(ScrubberPasskey,
 			    const std::set<pg_shard_t>& peers,
 			    const hobject_t& soid,
-			    eversion_t version) final;
+			    eversion_t version,
+			    bool changed) final;
 
   // attr cache handling
   void setattr_maybe_cache(

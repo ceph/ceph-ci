@@ -87,7 +87,8 @@ class MockPgScrubBeListener : public Scrub::PgScrubBeListener {
   void force_object_missing(ScrubberPasskey,
                             const std::set<pg_shard_t>& peer,
                             const hobject_t& oid,
-                            eversion_t version) override {}
+                            eversion_t version,
+                            bool changed) override {}
 
   const pg_info_t& get_pg_info(ScrubberPasskey) const override { return info; }
 
