@@ -49,6 +49,13 @@ struct ClientConnection : public MockConnection {
     replies.push_back(boost::static_pointer_cast<MOSDOpReply>(std::move(m)));
     return 0;
   }
+  vector<ceph_tid_t> tids() const {
+    vector<ceph_tid_t> tids;
+    for (auto &reply : replies) {
+      tids.push_back(reply->get_tid());
+    }
+    return tids;
+  }
 };
 
 // Everything here needs the PG lock
@@ -170,7 +177,9 @@ struct TestPG : public PrimaryLogPG {
     pgbackend.reset(backend);
   }
 
+  using PrimaryLogPG::already_complete;
   using PrimaryLogPG::get_object_context;
+  using PrimaryLogPG::waiting_for_ondisk;
 
   // What do_op() does with an op after its checks. These would stop it, as
   // the PG does not get as far as being active.
@@ -182,6 +191,34 @@ struct TestPG : public PrimaryLogPG {
     bool locked = get_rw_locks(op->rwordered(), ctx);
     ceph_assert(locked);
     execute_ctx(ctx);
+  }
+
+  struct Dup {
+    eversion_t version;
+    version_t user_version = 0;
+    int r = 0;
+    vector<pg_log_op_return_item_t> op_returns;
+  };
+  // How do_op() finds out that it has seen an op before
+  optional<Dup> find_dup(const OpRequestRef &op) const {
+    Dup dup;
+    if (check_in_progress_op(op->get_req<MOSDOp>()->get_reqid(), &dup.version,
+                             &dup.user_version, &dup.r, &dup.op_returns)) {
+      return dup;
+    }
+    return nullopt;
+  }
+  // What do_op() does then
+  void resend(const OpRequestRef &op) {
+    auto dup = find_dup(op);
+    ceph_assert(dup);
+    if (already_complete(dup->version)) {
+      osd->reply_op_error(op, dup->r, dup->version, dup->user_version,
+                          dup->op_returns);
+    } else {
+      waiting_for_ondisk[dup->version].emplace_back(
+        op, dup->user_version, dup->r, dup->op_returns);
+    }
   }
 };
 
@@ -367,4 +404,59 @@ TEST_F(PGOpsTest, WriteAndRead)
   auto &ops = con->replies[1]->get_ops();
   ASSERT_EQ(1u, ops.size());
   EXPECT_EQ("data", ops[0].outdata.to_str());
+}
+
+// A write to an EC pool may need fewer shards than the one before, and be
+// committed first
+TEST_F(PGOpsTest, CommitOutOfOrder)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  pg->run(request(1, "foo", {write(0, "first")}));
+  pg->run(request(2, "foo", {write(0, "second")}));
+  ASSERT_EQ(2u, backend.held_commits.size());
+  const eversion_t first = backend.held_commits.begin()->first;
+  const eversion_t second = backend.held_commits.rbegin()->first;
+  EXPECT_FALSE(pg->already_complete(first));
+  EXPECT_FALSE(pg->already_complete(second));
+
+  backend.commit(second);
+  EXPECT_FALSE(pg->already_complete(first));
+  EXPECT_TRUE(pg->already_complete(second));
+  EXPECT_EQ((vector<ceph_tid_t>{2}), con->tids());
+  // nothing would answer it later
+  pg->resend(request(2, "foo", {write(0, "second")}));
+  EXPECT_EQ((vector<ceph_tid_t>{2, 2}), con->tids());
+
+  backend.commit(first);
+  EXPECT_TRUE(pg->already_complete(first));
+  EXPECT_EQ((vector<ceph_tid_t>{2, 2, 1}), con->tids());
+}
+
+// The same, but both writes were sent again before the commits
+TEST_F(PGOpsTest, ResentBeforeCommitOutOfOrder)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  for (ceph_tid_t tid : {1, 2}) {
+    pg->run(request(tid, "foo", {write(0, "data")}));
+  }
+  for (ceph_tid_t tid : {1, 2}) {
+    pg->resend(request(tid, "foo", {write(0, "data")}));
+  }
+  ASSERT_EQ(2u, backend.held_commits.size());
+  ASSERT_EQ(2u, pg->waiting_for_ondisk.size());
+  EXPECT_TRUE(con->replies.empty());
+  const eversion_t first = backend.held_commits.begin()->first;
+  const eversion_t second = backend.held_commits.rbegin()->first;
+
+  // the op that waits for the first one must not matter here
+  backend.commit(second);
+  EXPECT_EQ((vector<ceph_tid_t>{2, 2}), con->tids());
+  EXPECT_EQ(1u, pg->waiting_for_ondisk.size());
+  backend.commit(first);
+  EXPECT_EQ((vector<ceph_tid_t>{2, 2, 1, 1}), con->tids());
+  EXPECT_TRUE(pg->waiting_for_ondisk.empty());
 }
