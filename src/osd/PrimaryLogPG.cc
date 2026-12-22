@@ -6495,14 +6495,16 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     int r = pgbackend->objects_read_sync(
       soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
       oi.size, ctx->op->coro_handles);
-    // whole object?  can we verify the checksum?
+    // whole object?  can we verify the checksum?  Not with the one in oi: an
+    // op before this one may have new data, which is not on disk yet.
+    const object_info_t& disk_oi = ctx->obs->oi;
     if (r >= 0 && op.extent.offset == 0 &&
-        (uint64_t)r == oi.size && oi.is_data_digest()) {
+        (uint64_t)r == disk_oi.size && disk_oi.is_data_digest()) {
       uint32_t crc = osd_op.outdata.crc32c(-1);
-      if (oi.data_digest != crc) {
+      if (disk_oi.data_digest != crc) {
         osd->clog->error() << info.pgid << std::hex
                            << " full-object read crc 0x" << crc
-                           << " != expected 0x" << oi.data_digest
+                           << " != expected 0x" << disk_oi.data_digest
                            << std::dec << " on " << soid;
         r = -EIO; // try repair later
       }
@@ -6601,13 +6603,14 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
     // Why SPARSE_READ need checksum? In fact, librbd always use sparse-read.
     // Maybe at first, there is no much whole objects. With continued use, more
     // and more whole object exist. So from this point, for spare-read add
-    // checksum make sense.
-    if ((uint64_t)r == oi.size && oi.is_data_digest()) {
+    // checksum make sense. As in do_read(), take that of the data on disk.
+    const object_info_t& disk_oi = ctx->obs->oi;
+    if ((uint64_t)r == disk_oi.size && disk_oi.is_data_digest()) {
       uint32_t crc = data_bl.crc32c(-1);
-      if (oi.data_digest != crc) {
+      if (disk_oi.data_digest != crc) {
         osd->clog->error() << info.pgid << std::hex
           << " full-object read crc 0x" << crc
-          << " != expected 0x" << oi.data_digest
+          << " != expected 0x" << disk_oi.data_digest
           << std::dec << " on " << soid;
         r = rep_repair_primary_object(soid, ctx);
         if (r < 0) {

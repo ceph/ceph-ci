@@ -1359,6 +1359,40 @@ TEST_P(LibRadosMiscPP, UnsetAndSetChunkInOneOp) {
   ASSERT_TRUE(has_one_reference());
 }
 
+// A read returns the data from before the op. The checksum that the object info
+// has for the new data does not fit that.
+static void check_write_full_and_read(IoCtx& ioctx)
+{
+  // a write may return no more than osd_max_write_op_reply_len
+  const std::string before(30, 'a'), after(30, 'b');
+  for (const bool sparse : {false, true}) {
+    SCOPED_TRACE(sparse ? "sparse_read" : "read");
+    bufferlist before_bl = bl_of(before);
+    ASSERT_EQ(0, ioctx.write_full("foo", before_bl));
+    RawWriteOperation op;
+    op.write_full(bl_of(after));
+    bufferlist out;
+    std::map<uint64_t, uint64_t> extents;
+    int rval = 1;
+    if (sparse) {
+      op.raw().sparse_read(0, 30, &extents, &out, &rval);
+    } else {
+      op.raw().read(0, 0, &out, &rval, nullptr);
+    }
+    ASSERT_EQ(0, ioctx.operate("foo", &op, OPERATION_RETURNVEC));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(before, out.to_str());
+    bufferlist now;
+    ASSERT_EQ(30, ioctx.read("foo", now, 0, 0));
+    ASSERT_EQ(after, now.to_str());
+  }
+}
+
+TEST_P(LibRadosMiscPP, WriteFullAndRead) {
+  SKIP_IF_CRIMSON();
+  check_write_full_and_read(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
