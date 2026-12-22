@@ -1181,6 +1181,20 @@ error:
       ghobject_t(
 	*i, ghobject_t::NO_GEN, shard),
       reply->attrs_read[*i]);
+    if (r >= 0) {
+      // The primary only asks for the attributes to get the object info, and
+      // cannot go on without it. Another shard may have a good one.
+      try {
+	object_info_t oi;
+	auto p = reply->attrs_read[*i].at(OI_ATTR).cbegin();
+	decode(oi, p);
+      } catch (const std::exception& e) {
+	derr << __func__ << ": failed to decode OI for " << *i << ": "
+	     << e.what() << dendl;
+	get_parent()->clog_warn() << "corrupt object info attribute for " << *i;
+	r = -EIO;
+      }
+    }
     if (r < 0) {
       // If we read error, we should not return the attrs too.
       reply->attrs_read.erase(*i);

@@ -4428,13 +4428,15 @@ TEST_P(TestECFailoverWithPeering, ExtentCacheGrowthHoleErasedByLineDeath) {
 }
 
 /**
- * Recovery reads of a pool that allows omap: the shard that is asked for the
- * attributes and the omap of an object returns an error.
+ * Recovery reads: the shard that is asked for the attributes and the omap of an
+ * object returns an error. Most pools do not allow omap.
  */
 class TestECRecoveryReadError : public TestECFailoverWithPeering {
 public:
-  TestECRecoveryReadError() {
-    pool_flags |= pg_pool_t::FLAG_OMAP;
+  explicit TestECRecoveryReadError(bool allow_omap = true) {
+    if (allow_omap) {
+      pool_flags |= pg_pool_t::FLAG_OMAP;
+    }
   }
 
   /**
@@ -4457,10 +4459,51 @@ public:
     // Of the k shards that are read first, only this one can be a primary
     TestPG* pg = get_test_pg_by_shard(get_shard(k));
     MockStore& store = *get_osd_fixture(pg->pg_whoami.osd)->store;
-    break_shard(store, pg, ghobject_t(make_test_object("obj"),
-                                      ghobject_t::NO_GEN, pg->pg_whoami.shard));
+    const ghobject_t oid(make_test_object("obj"), ghobject_t::NO_GEN,
+                         pg->pg_whoami.shard);
+    ceph::buffer::ptr oi_attr;
+    ASSERT_EQ(0, store.getattr(pg->ch, oid, OI_ATTR, oi_attr));
+    break_shard(store, pg, oid);
     run_recovery("obj", true, data);
+
+    // The objects are scrubbed at the end of the test
+    bufferlist bl;
+    bl.append(oi_attr);
+    set_object_info(store, pg, oid, bl);
   }
+
+  static void set_object_info(MockStore& store, TestPG* pg,
+                              const ghobject_t& oid, bufferlist& bl)
+  {
+    ObjectStore::Transaction t;
+    t.setattr(pg->ch->cid, oid, OI_ATTR, bl);
+    ASSERT_EQ(0, store.queue_transaction(pg->ch, std::move(t)));
+  }
+
+  void recover_with_corrupt_object_info()
+  {
+    recover_with_broken_shard(
+      [](MockStore& store, TestPG* pg, const ghobject_t& oid) {
+        bufferlist bl;
+        bl.append("x");
+        set_object_info(store, pg, oid, bl);
+      });
+  }
+
+  void recover_with_missing_object_info()
+  {
+    recover_with_broken_shard(
+      [](MockStore& store, TestPG* pg, const ghobject_t& oid) {
+        ObjectStore::Transaction t;
+        t.rmattr(pg->ch->cid, oid, OI_ATTR);
+        ASSERT_EQ(0, store.queue_transaction(pg->ch, std::move(t)));
+      });
+  }
+};
+
+class TestECRecoveryReadErrorNoOmap : public TestECRecoveryReadError {
+public:
+  TestECRecoveryReadErrorNoOmap() : TestECRecoveryReadError(false) {}
 };
 
 TEST_P(TestECRecoveryReadError, InjectedError) {
@@ -4470,9 +4513,47 @@ TEST_P(TestECRecoveryReadError, InjectedError) {
   });
 }
 
+TEST_P(TestECRecoveryReadError, CorruptObjectInfo) {
+  recover_with_corrupt_object_info();
+}
+
+TEST_P(TestECRecoveryReadError, MissingObjectInfo) {
+  recover_with_missing_object_info();
+}
+
+TEST_P(TestECRecoveryReadErrorNoOmap, CorruptObjectInfo) {
+  recover_with_corrupt_object_info();
+}
+
+TEST_P(TestECRecoveryReadErrorNoOmap, MissingObjectInfo) {
+  recover_with_missing_object_info();
+}
+
+TEST_P(TestECRecoveryReadError, OmapError) {
+  recover_with_broken_shard(
+    [this](MockStore& store, TestPG* pg, const ghobject_t& oid) {
+      // The omap is only read if the object info says that there is one
+      object_info_t oi = read_shard_object_info("obj", oid.shard_id.id);
+      oi.set_flag(object_info_t::FLAG_OMAP);
+      bufferlist bl;
+      oi.encode(bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+      set_object_info(store, pg, oid, bl);
+      store.inject_omap_error(oid, -EIO);
+    });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   ECConfigs,
   TestECRecoveryReadError,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECRecoveryReadErrorNoOmap,
   ::testing::ValuesIn(kECPeeringConfigs),
   [](const ::testing::TestParamInfo<BackendConfig>& info) {
     return info.param.label;

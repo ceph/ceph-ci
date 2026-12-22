@@ -509,6 +509,16 @@ void ECBackend::handle_sub_write(
   }
 }
 
+/// The reply must have nothing else of an object that has an error
+static void set_read_error(ECSubReadReply &reply, const hobject_t &hoid, int r) {
+  reply.buffers_read.erase(hoid);
+  reply.attrs_read.erase(hoid);
+  reply.omap_headers_read.erase(hoid);
+  reply.omap_entries_read.erase(hoid);
+  reply.omaps_complete.erase(hoid);
+  reply.errors[hoid] = r;
+}
+
 void ECBackend::handle_sub_read(
   pg_shard_t from,
   const ECSubRead &op,
@@ -550,8 +560,7 @@ void ECBackend::handle_sub_read(
   error:
     // Do NOT check osd_read_eio_on_bad_digest here.  We need to report
     // the state of our chunk in case other chunks could substitute.
-    reply->buffers_read.erase(hoid);
-    reply->errors[hoid] = r;
+    set_read_error(*reply, hoid, r);
   }
   for (set<hobject_t>::iterator i = op.attrs_to_read.begin();
        i != op.attrs_to_read.end();
@@ -566,10 +575,21 @@ void ECBackend::handle_sub_read(
         *i, ghobject_t::NO_GEN, shard),
       reply->attrs_read[*i]);
     if (r < 0) {
-      // If we read error, we should not return the attrs too.
-      reply->attrs_read.erase(*i);
-      reply->buffers_read.erase(*i);
-      reply->errors[*i] = r;
+      set_read_error(*reply, *i, r);
+      continue;
+    }
+
+    // The primary only asks for the attributes to get the object info, and
+    // cannot go on without it. Another shard may have a good one.
+    object_info_t oi;
+    try {
+      auto p = reply->attrs_read[*i].at(OI_ATTR).cbegin();
+      decode(oi, p);
+    } catch (const std::exception& e) {
+      lgeneric_derr(cct) << __func__ << ": failed to decode OI for " << *i
+              << ": " << e.what() << dendl;
+      get_parent()->clog_warn() << "corrupt object info attribute for " << *i;
+      set_read_error(*reply, *i, -EIO);
       continue;
     }
 
@@ -585,29 +605,13 @@ void ECBackend::handle_sub_read(
     // say that we want to read omap data.
     // Now we have access to the OI attribute so we can determine if omap data
     // should be read or not.
-    auto oi_iter = reply->attrs_read[*i].find(OI_ATTR);
-    if (oi_iter == reply->attrs_read[*i].end()) {
-      continue;
-    }
-
-    try {
-      object_info_t oi;
-      auto p = oi_iter->second.cbegin();
-      decode(oi, p);
-      if (!oi.is_omap()) {
-        reply->omaps_complete[*i] = true;
-        dout(20) << __func__ << ": object " << *i
-                 << " has no omap flag, skipping omap read" << dendl;
-      } else {
-        dout(20) << __func__ << ": object " << *i
-                 << " has omap flag set" << dendl;
-      }
-    } catch (ceph::buffer::error& e) {
-      lgeneric_derr(cct) << __func__ << ": failed to decode OI for " << *i
-              << ": " << e.what() << dendl;
-      get_parent()->clog_warn() << "corrupt object info attribute for " << *i;
-      reply->errors[*i] = -EIO;
-      continue;
+    if (!oi.is_omap()) {
+      reply->omaps_complete[*i] = true;
+      dout(20) << __func__ << ": object " << *i
+               << " has no omap flag, skipping omap read" << dendl;
+    } else {
+      dout(20) << __func__ << ": object " << *i
+               << " has omap flag set" << dendl;
     }
   }
 
@@ -634,10 +638,7 @@ void ECBackend::handle_sub_read(
         &reply->omap_headers_read[*i], false,
         switcher->store);
       if (r < 0) {
-        reply->attrs_read.erase(*i);
-        reply->omap_headers_read.erase(*i);
-        reply->buffers_read.erase(*i);
-        reply->errors[*i] = r;
+        set_read_error(*reply, *i, r);
       }
     }
 
@@ -686,12 +687,10 @@ void ECBackend::handle_sub_read(
         }, switcher->store);
 
       if (result < 0) {
-        reply->attrs_read.erase(hoid);
-        reply->omap_headers_read.erase(hoid);
-        reply->buffers_read.erase(hoid);
-        reply->errors[hoid] = result;
-        current_batch.clear();
-      } else if (result == 0) {
+        set_read_error(*reply, hoid, result);
+        continue;
+      }
+      if (result == 0) {
         reply->omaps_complete[hoid] = true;
       }
       reply->omap_entries_read[hoid] = std::move(current_batch);
@@ -767,19 +766,13 @@ void ECBackend::handle_sub_read_reply(
   ReadOp &rop = iter->second;
   if (cct->_conf->bluestore_debug_inject_read_err) {
     for (auto i = op.buffers_read.begin(); i != op.buffers_read.end(); ) {
+      const hobject_t hoid = (i++)->first;
       if (ECInject::test_read_error0(
-        ghobject_t(i->first, ghobject_t::NO_GEN, op.from.shard))) {
+        ghobject_t(hoid, ghobject_t::NO_GEN, op.from.shard))) {
         dout(0) << __func__ << " Error inject - EIO error for shard "
                 << op.from.shard << dendl;
-        op.attrs_read.erase(i->first);
-        op.omap_headers_read.erase(i->first);
-        op.omap_entries_read.erase(i->first);
-        op.omaps_complete.erase(i->first);
-        op.errors[i->first] = -EIO;
-        i = op.buffers_read.erase(i);
+        set_read_error(op, hoid, -EIO);
         rop.debug_log.emplace_back(ECUtil::INJECT_EIO, op.from);
-      } else {
-        ++i;
       }
     }
   }
