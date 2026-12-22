@@ -34,11 +34,14 @@ The tool is built from several components:
 - ``TestRados.cc`` — CLI parsing, ``main()``, and the
   ``WeightedTestGenerator`` which selects operations by weight.
 - ``RadosModel.h`` — The ``RadosTestContext`` (in-memory model) and all
-  26 ``TestOp`` subclasses (``ReadOp``, ``WriteOp``, ``SnapCreateOp``,
-  etc.).
+  the ``TestOp`` subclasses (``ReadOp``, ``WriteOp``, ``SnapCreateOp``,
+  etc.). ``VectorOp`` is the base of the ops that send one vector with
+  several changes.
 - ``Object.h`` / ``Object.cc`` — Content generators
-  (``VarLenGenerator``, ``AppendGenerator``) and the ``ObjectDesc``
-  model that tracks layered object contents across snapshots.
+  (``VarLenGenerator``, ``AppendGenerator``, and ``VectorGenerator`` for
+  what a vector of writes, zeros and truncates leaves) and the
+  ``ObjectDesc`` model that tracks layered object contents across
+  snapshots.
 - ``TestOpStat.h`` — Per-operation-type latency statistics collector.
 
 Synopsis
@@ -51,7 +54,9 @@ Synopsis
               rollback|setattr|rmattr|watch|copy_from|hit_set_list|is_dirty|
               undirty|cache_flush|cache_try_flush|cache_evict|append|append_excl|
               set_redirect|unset_redirect|chunk_read|tier_promote|tier_flush|
-              set_chunk|tier_evict> <weight>
+              set_chunk|tier_evict|write_multi|zero|truncate|replace|
+              setattrs_omap_range|guard_write|guard_fail|cmpext_write|
+              read_multi> <weight>
         [--op <operation_type> <weight> ...]
         [--pool <pool_name>]
         [--max-ops <op_count>]
@@ -143,8 +148,9 @@ Pool Type and Behavior
 
     1. Implicitly sets ``--no-sparse``.
     2. Initial object creation writes use ``append`` mode instead of ``write``.
-    3. Overwrite operations (``write``, ``write_excl``, ``writesame``) are
-       disallowed and will cause startup validation to fail.
+    3. Overwrite operations (``write``, ``write_excl``, ``writesame``,
+       ``write_multi``, ``zero``, ``truncate``) are disallowed and will
+       cause startup validation to fail.
 
 ``--no-omap``
     Disable omap operations. Automatically set if the pool does not
@@ -350,6 +356,51 @@ weight 50.
    * - ``tier_evict``
      - Yes
      - Evict object to backing tier.
+   * - ``write_multi``
+     - No
+     - Two to five writes and writesames in one vector, that often touch or
+       overlap, with xattrs and omap keys.
+   * - ``zero``
+     - No
+     - One or two zeros in one vector, sometimes with a write before or
+       after them. A zero up to the end of the object makes it smaller.
+   * - ``truncate``
+     - No
+     - Truncate to a smaller or larger size, sometimes with a write before
+       or after it in the same vector.
+   * - ``replace``
+     - Yes
+     - Delete, create and write the object in one vector, with new xattrs
+       and omap keys. No old ones may remain.
+   * - ``setattrs_omap_range``
+     - Yes
+     - Remove a range of omap keys, or clear the omap, and set other keys in
+       the same vector; or set the omap header alone. On a pool without omap
+       only the xattrs are changed.
+   * - ``guard_write``
+     - Yes
+     - A change of the data behind one or two guards that hold
+       (``assert_version``, ``cmpxattr``, exclusive ``create``,
+       ``assert_exists``, ``cmpext``).
+   * - ``guard_fail``
+     - Yes
+     - Changes behind a guard that fails. Checks the error code, and that
+       nothing changed.
+   * - ``cmpext_write``
+     - Yes
+     - Compare an extent with what it should be, and write, in one vector.
+   * - ``read_multi``
+     - Yes
+     - Several reads and sparse reads, some of them past the end of the
+       object, with stat, xattrs and, in half of them, omap keys in one
+       vector: one with omap keys is not split over several OSDs. Uses
+       snapshots, and ``--balance-reads`` and ``--localize-reads``.
+
+The ops from ``write_multi`` to ``cmpext_write`` send one vector each. After
+half of them, and after every ``guard_fail``, a read of the whole object
+follows right behind the vector, ordered after it, and is checked. Except
+``setattrs_omap_range`` they cannot be used with ``--set_redirect``,
+``--set_chunk`` or ``--enable_dedup``.
 
 Environment Variables
 ---------------------
@@ -376,7 +427,7 @@ Example YAML configuration::
         ops: 400000
         max_seconds: 600
         objects: 1024
-        size: 16384
+        object_size: 16384
         op_weights:
           read: 100
           write: 100
@@ -384,6 +435,8 @@ Example YAML configuration::
           snap_create: 50
           snap_remove: 50
           rollback: 50
+          write_multi: 50
+          guard_fail: 50
 
 Workload examples are in ``qa/suites/rados/thrash*/workloads/``.
 
@@ -392,7 +445,8 @@ Workload examples are in ``qa/suites/rados/thrash*/workloads/``.
    The Teuthology wrapper automatically splits ``write`` and ``append``
    weights into regular and ``_excl`` halves. This does not happen at
    the CLI level: specify both variants explicitly when invoking the
-   binary directly.
+   binary directly. An operation in ``op_weights`` that the task does not
+   know is an error.
 
 Examples
 --------
