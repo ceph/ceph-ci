@@ -1095,10 +1095,13 @@ public:
 protected:
 
   ObjectContextRef create_object_context(const object_info_t& oi, SnapSetContext *ssc);
+  /// if this returns NULL, *damaged says whether the object is there, but has
+  /// attributes that are missing or cannot be decoded
   ObjectContextRef get_object_context(
     const hobject_t& soid,
     bool can_create,
-    const std::map<std::string, ceph::buffer::list, std::less<>> *attrs = 0
+    const std::map<std::string, ceph::buffer::list, std::less<>> *attrs = 0,
+    bool *damaged = nullptr
     );
 
   void context_registry_on_change();
@@ -1115,11 +1118,14 @@ protected:
 
   void get_src_oloc(const object_t& oid, const object_locator_t& oloc, object_locator_t& src_oloc);
 
+  /// if this returns NULL, *damaged says whether the head is there, but its
+  /// snapset is missing or cannot be decoded
   SnapSetContext *get_snapset_context(
     const hobject_t& oid,
     bool can_create,
     const std::map<std::string, ceph::buffer::list, std::less<>> *attrs = 0,
-    bool oid_existed = true //indicate this oid whether exsited in backend
+    bool oid_existed = true, //indicate this oid whether exsited in backend
+    bool *damaged = nullptr
     );
   void register_snapset_context(SnapSetContext *ssc) {
     std::lock_guard l(snapset_contexts_lock);
