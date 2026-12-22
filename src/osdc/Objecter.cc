@@ -903,6 +903,7 @@ void Objecter::_send_linger(LingerOp *info,
   osdc_opvec opv;
   std::shared_lock watchl(info->watch_lock);
   cb::list *poutbl = nullptr;
+  version_t *pobjver = nullptr;
   if (info->registered && info->is_watch) {
     ldout(cct, 15) << "send_linger " << info->linger_id << " reconnect"
 		   << dendl;
@@ -919,6 +920,9 @@ void Objecter::_send_linger(LingerOp *info,
     // TODO Augment ca::Completion with an equivalent of
     // target so we can handle these cases better.
     auto c = std::make_unique<CB_Linger_Commit>(this, info);
+    // Not info->pobjver: this op can still be waiting for its reply when the
+    // caller has its answer from an earlier one.
+    pobjver = &c->objver;
     if (!info->is_watch) {
       _set_remaining_notify_timeout(info, opv);
       info->notify_id = 0;
@@ -931,7 +935,7 @@ void Objecter::_send_linger(LingerOp *info,
   watchl.unlock();
   auto o = new Op(info->target.base_oid, info->target.base_oloc,
 		  std::move(opv), info->target.flags | CEPH_OSD_FLAG_READ,
-		  std::move(oncommit), info->pobjver);
+		  std::move(oncommit), pobjver);
   o->outbl = poutbl;
   o->snapid = info->snap;
   o->snapc = info->snapc;
@@ -965,11 +969,15 @@ void Objecter::_send_linger(LingerOp *info,
 }
 
 void Objecter::_linger_commit(LingerOp *info, bs::error_code ec,
-			      cb::list& outbl)
+			      cb::list& outbl, version_t objver)
 {
   std::unique_lock wl(info->watch_lock);
   ldout(cct, 10) << "_linger_commit " << info->linger_id << dendl;
   if (info->on_reg_commit) {
+    // the caller is still waiting, so this is still there
+    if (info->pobjver) {
+      *info->pobjver = objver;
+    }
     asio::defer(service.get_executor(),
 		asio::append(std::move(info->on_reg_commit),
 			     ec, cb::list{}));

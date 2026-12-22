@@ -110,6 +110,10 @@ protected:
   boost::intrusive_ptr<Objecter::LingerOp> linger;
   std::optional<bs::error_code> registered;
   std::optional<bs::error_code> finished;
+  version_t objver = 0;
+
+  // set while no thread has time for what is queued in the io_context
+  bool busy = false;
 
   void SetUp() override
   {
@@ -157,6 +161,9 @@ protected:
 
   void poll()
   {
+    if (busy) {
+      return;
+    }
     ioc.restart();
     ioc.poll();
   }
@@ -237,7 +244,7 @@ protected:
     op.notify(linger->get_cookie(), 1, timeout, bl, &inbl);
     objecter->linger_notify(
       linger.get(), op, CEPH_NOSNAP, inbl,
-      [this](bs::error_code ec, bufferlist) { registered = ec; }, nullptr);
+      [this](bs::error_code ec, bufferlist) { registered = ec; }, &objver);
     poll();
   }
 
@@ -250,7 +257,7 @@ protected:
     op.watch(linger->get_cookie(), CEPH_OSD_WATCH_OP_WATCH, 0);
     objecter->linger_watch(
       linger.get(), op, SnapContext(), ceph::real_clock::now(), inbl,
-      [this](bs::error_code ec, bufferlist) { registered = ec; }, nullptr);
+      [this](bs::error_code ec, bufferlist) { registered = ec; }, &objver);
     poll();
   }
 
@@ -285,18 +292,20 @@ protected:
   }
 
   // The primary took the last op that was sent.
-  void reply(uint64_t notify_id)
+  void reply(uint64_t notify_id, version_t version = 1)
   {
-    send_reply(notify_id);
+    send_reply(notify_id, version);
     poll();
   }
 
-  void send_reply(uint64_t notify_id)
+  void send_reply(uint64_t notify_id, version_t version = 1, int result = 0)
   {
     auto op = sent().back();
     auto r = ceph::make_message<MOSDOpReply>();
     r->set_tid(op->get_tid());
+    r->set_result(result);
     r->set_op_returns(std::vector<pg_log_op_return_item_t>(op->ops.size()));
+    r->set_reply_versions(eversion_t(), version);
     bufferlist bl;
     encode(notify_id, bl);
     r->set_data(bl);
@@ -379,4 +388,54 @@ TEST_F(TestObjecterLinger, ShortNotifyTimeoutStartsAgainInNewInterval)
   let_notify_wait(5s);
   new_interval();
   EXPECT_EQ((std::vector<uint32_t>{8, 8}), sent_timeouts());
+}
+
+// What the Objecter does with the reply to a watch waits for a thread of the
+// io_context, and a map that makes it send the watch again can be faster. The
+// caller then has its answer from the first op, and can free the memory for
+// the version, while the second op is still under way.
+TEST_F(TestObjecterLinger, LateReplyToWatchDoesNotWriteVersion)
+{
+  watch();
+  send_reply(0, 5);
+  new_interval();
+  ASSERT_EQ(2u, sent().size());
+  ASSERT_TRUE(registered);
+  EXPECT_FALSE(*registered);
+  EXPECT_EQ(5u, objver);
+
+  objver = 1234;   // something else is there now
+  reply(0, 6);
+  EXPECT_EQ(1234u, objver);
+}
+
+// The same for a notify, whose caller also waits for the end of it.
+TEST_F(TestObjecterLinger, LateReplyToNotifyDoesNotWriteVersion)
+{
+  notify(30);
+  busy = true;
+  send_reply(1, 5);
+  new_interval();
+  ASSERT_EQ(2u, sent().size());
+  busy = false;
+  complete(2, 0);
+  ASSERT_TRUE(registered);
+  EXPECT_FALSE(*registered);
+  ASSERT_TRUE(finished);
+  EXPECT_FALSE(*finished);
+  EXPECT_EQ(5u, objver);
+
+  objver = 1234;
+  reply(2, 6);
+  EXPECT_EQ(1234u, objver);
+}
+
+TEST_F(TestObjecterLinger, VersionInErrorReply)
+{
+  watch();
+  send_reply(0, 5, -ENOENT);
+  poll();
+  ASSERT_TRUE(registered);
+  EXPECT_EQ(bs::errc::no_such_file_or_directory, *registered);
+  EXPECT_EQ(5u, objver);
 }
