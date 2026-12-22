@@ -4,6 +4,7 @@
 #include <fmt/format.h>
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
+#include "test/librados/raw_operation.h"
 #include "crimson_utils.h"
 #include "cls/fifo/cls_fifo_ops.h"
 #include "cls/version/cls_version_ops.h"
@@ -27,6 +28,56 @@ bufferlist make_pattern_bl(uint64_t len) {
   }
   bl.append(s);
   return bl;
+}
+
+// A read vector of which one op fails, and all that it returns
+struct FailingRead {
+  RawReadOperation op;
+  std::list<int> rvals;
+  uint64_t size = 1;
+  time_t mtime = 1;
+  std::map<std::string, bufferlist> attrs;
+  std::map<uint64_t, uint64_t> extents;
+  bufferlist data;
+
+  int *new_rval() {
+    return &rvals.emplace_back(1);
+  }
+  void cmpxattr(const char *name, const std::string& value) {
+    bufferlist bl;
+    bl.append(value);
+    op.cmpxattr(name, CEPH_OSD_CMPXATTR_OP_EQ, bl);
+    op.raw().out_rval.back() = new_rval();
+  }
+};
+
+// The same read gives the same results, whether or not it is split
+void compare_failed(const FailingRead& split, const FailingRead& whole) {
+  EXPECT_EQ(whole.rvals, split.rvals);
+  EXPECT_EQ(whole.size, split.size);
+  EXPECT_EQ(whole.mtime, split.mtime);
+  EXPECT_EQ(whole.attrs, split.attrs);
+  EXPECT_EQ(whole.extents, split.extents);
+  EXPECT_TRUE(whole.data.contents_equal(split.data));
+}
+
+// Guards, of which the second fails, before a read of data
+void add_failing_guard(FailingRead& r, uint64_t length) {
+  r.op.stat(&r.size, &r.mtime, r.new_rval());
+  r.op.getxattrs(&r.attrs, r.new_rval());
+  r.cmpxattr("name", "value");
+  r.cmpxattr("name", "another value");
+  r.op.read(0, length, &r.data, r.new_rval());
+}
+
+// Reads of data before an op that fails
+void add_failing_last_op(FailingRead& r, uint64_t length, bool sparse) {
+  if (sparse) {
+    r.op.sparse_read(0, length, &r.extents, &r.data, r.new_rval());
+  } else {
+    r.op.read(0, length, &r.data, r.new_rval());
+  }
+  r.op.getxattr("no_such_key", nullptr, r.new_rval());
 }
 } // namespace
 
@@ -238,6 +289,61 @@ TEST_P(LibRadosSplitOpPP, GetXattrBeforeRead) {
   ASSERT_EQ(0, getxattr_rval);
   ASSERT_EQ(0, read_rval);
   ASSERT_EQ(min_split_size * 2, read_bl.length());
+}
+
+// The caller is told which op of a split read failed: here the first, and the
+// read of data after it is not blamed.
+TEST_P(LibRadosSplitOpPP, FailedOpBeforeRead) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl;
+  ASSERT_NO_FATAL_FAILURE(write_pattern_object(2, 0, &bl));
+
+  ObjectReadOperation read;
+  bufferlist attr_bl, read_bl;
+  int getxattr_rval = 1;
+  int read_rval = 1;
+  read.getxattr("no_such_key", &attr_bl, &getxattr_rval);
+  read.read(0, bl.length(), &read_bl, &read_rval);
+
+  bufferlist result_bl;
+  ASSERT_TRUE(AssertOperateWithSplitOp(-ENODATA, 2, "foo", &read, &result_bl, balanced_read_flags));
+  ASSERT_EQ(-ENODATA, getxattr_rval);
+  ASSERT_EQ(0, read_rval);
+  ASSERT_EQ(0u, read_bl.length());
+}
+
+TEST_P(LibRadosSplitOpPP, FailedOpAmongOthers) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl;
+  ASSERT_NO_FATAL_FAILURE(write_pattern_object(2, 0, &bl));
+  bufferlist attr_bl;
+  attr_bl.append("value");
+  ASSERT_EQ(0, ioctx.setxattr("foo", "name", attr_bl));
+  ASSERT_NO_FATAL_FAILURE(stabilize_pg_log(bl));
+  FailingRead whole, split;
+  add_failing_guard(whole, bl.length());
+  add_failing_guard(split, bl.length());
+  ASSERT_EQ(-ECANCELED, ioctx.operate("foo", &whole.op, nullptr));
+  bufferlist result_bl;
+  ASSERT_TRUE(AssertOperateWithSplitOp(-ECANCELED, 2, "foo", &split.op, &result_bl, balanced_read_flags));
+  compare_failed(split, whole);
+  // the ops before the one that failed did return something
+  ASSERT_EQ((std::list<int>{0, 0, 1, -ECANCELED, 0}), split.rvals);
+  ASSERT_EQ(bl.length(), split.size);
+  ASSERT_EQ(1u, split.attrs.size());
+
+  // Here the reads come first. Their data can only be returned if all of it is
+  // of one version of the object, so one OSD does the whole read again.
+  for (const bool sparse : {false, true}) {
+    FailingRead whole, split;
+    add_failing_last_op(whole, bl.length(), sparse);
+    add_failing_last_op(split, bl.length(), sparse);
+    ASSERT_EQ(-ENODATA, ioctx.operate("foo", &whole.op, nullptr));
+    ASSERT_EQ(-ENODATA, ioctx.operate("foo", &split.op, nullptr, balanced_read_flags));
+    compare_failed(split, whole);
+    ASSERT_EQ(bl.length(), split.data.length());
+    ASSERT_TRUE(bl.contents_equal(split.data));
+  }
 }
 
 TEST_P(LibRadosSplitOpPP, BigReadPattern) {
@@ -589,6 +695,66 @@ TEST_P(LibRadosSplitOpECPP, GetXattrBeforeRead) {
   ASSERT_EQ(2 * get_ec_stripe_unit(), read_bl.length());
 }
 
+// The caller is told which op of a split read failed: here the first, and the
+// read of data after it is not blamed.
+TEST_P(LibRadosSplitOpECPP, FailedOpBeforeRead) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = make_pattern_bl(2 * get_ec_stripe_unit());
+  ObjectWriteOperation write1;
+  write1.write(0, bl);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write1));
+  ensure_log_committed("foo", 0, bl.length());
+
+  ObjectReadOperation read;
+  bufferlist attr_bl, read_bl;
+  int getxattr_rval = 1;
+  int read_rval = 1;
+  read.getxattr("no_such_key", &attr_bl, &getxattr_rval);
+  read.read(0, bl.length(), &read_bl, &read_rval);
+
+  bufferlist result_bl;
+  ASSERT_TRUE(AssertOperateWithSplitOp(-ENODATA, 2, "foo", &read, &result_bl, balanced_read_flags));
+  ASSERT_EQ(-ENODATA, getxattr_rval);
+  ASSERT_EQ(0, read_rval);
+  ASSERT_EQ(0u, read_bl.length());
+}
+
+TEST_P(LibRadosSplitOpECPP, FailedOpAmongOthers) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = make_pattern_bl(2 * get_ec_stripe_unit());
+  ObjectWriteOperation write1;
+  write1.write(0, bl);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write1));
+  bufferlist attr_bl;
+  attr_bl.append("value");
+  ASSERT_EQ(0, ioctx.setxattr("foo", "name", attr_bl));
+  ensure_log_committed("foo", 0, bl.length());
+  FailingRead whole, split;
+  add_failing_guard(whole, bl.length());
+  add_failing_guard(split, bl.length());
+  ASSERT_EQ(-ECANCELED, ioctx.operate("foo", &whole.op, nullptr));
+  bufferlist result_bl;
+  ASSERT_TRUE(AssertOperateWithSplitOp(-ECANCELED, 2, "foo", &split.op, &result_bl, balanced_read_flags));
+  compare_failed(split, whole);
+  // the ops before the one that failed did return something
+  ASSERT_EQ((std::list<int>{0, 0, 1, -ECANCELED, 0}), split.rvals);
+  ASSERT_EQ(bl.length(), split.size);
+  ASSERT_EQ(1u, split.attrs.size());
+
+  // Here the reads come first. Their data can only be returned if all of it is
+  // of one version of the object, so one OSD does the whole read again.
+  for (const bool sparse : {false, true}) {
+    FailingRead whole, split;
+    add_failing_last_op(whole, bl.length(), sparse);
+    add_failing_last_op(split, bl.length(), sparse);
+    ASSERT_EQ(-ENODATA, ioctx.operate("foo", &whole.op, nullptr));
+    ASSERT_EQ(-ENODATA, ioctx.operate("foo", &split.op, nullptr, balanced_read_flags));
+    compare_failed(split, whole);
+    ASSERT_EQ(bl.length(), split.data.length());
+    ASSERT_TRUE(bl.contents_equal(split.data));
+  }
+}
+
 TEST_P(LibRadosSplitOpPP, CancelReplica)
 {
   SKIP_IF_CRIMSON();
@@ -607,7 +773,7 @@ TEST_P(LibRadosSplitOpPP, CancelReplica)
   int ret = 0;
   auto c = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
   ObjectReadOperation op;
-  int osd_ret;
+  int osd_ret = 1;
   bufferlist outval;
   op.read(0, length, &outval, &osd_ret);
   ioctx.aio_operate(oid, c.get(), &op, balanced_read_flags, nullptr);
@@ -620,6 +786,8 @@ TEST_P(LibRadosSplitOpPP, CancelReplica)
   ret = c->get_return_value();
 
   EXPECT_EQ(-ECANCELED, ret);
+  // No OSD said anything about the read, so its result is left alone
+  EXPECT_EQ(1, osd_ret);
 }
 
 // ===========================================================================

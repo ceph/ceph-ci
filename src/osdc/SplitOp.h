@@ -245,7 +245,7 @@ class SplitOp {
    */
   struct Details {
     bufferlist bl;
-    int rval;
+    int rval = 0;
     boost::system::error_code ec;
     std::optional<extents_map> e;
   };
@@ -275,6 +275,7 @@ class SplitOp {
     ::ObjectOperation rd;
     mini_flat_map<int, Details> details;
     int rc = -EIO;
+    epoch_t reply_epoch = 0; ///< set when the OSD has replied
     std::optional<InternalVersion> internal_version;
     shard_id_t abs_shard; ///< absolute shard index into the acting set (relative shard + zone_offset)
 
@@ -320,6 +321,7 @@ class SplitOp {
  protected:
 
   int assemble_rc() const;
+  int complete_failed_ops(int rc, boost::system::error_code &handler_error);
   virtual std::pair<extent_set, bufferlist> assemble_buffer_sparse_read(int ops_index) const = 0;
   virtual void assemble_buffer_read(bufferlist &bl_out, int ops_index) const = 0;
   virtual void init_read(OSDOp &op, bool sparse, int ops_index, bool single_op) = 0;

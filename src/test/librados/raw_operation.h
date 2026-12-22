@@ -14,3 +14,9 @@ struct RawWriteOperation : public librados::ObjectWriteOperation {
     return impl->o;
   }
 };
+
+struct RawReadOperation : public librados::ObjectReadOperation {
+  ::ObjectOperation& raw() {
+    return impl->o;
+  }
+};
