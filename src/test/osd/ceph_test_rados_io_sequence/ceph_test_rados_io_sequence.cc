@@ -1,8 +1,11 @@
 #include "ceph_test_rados_io_sequence.h"
 
 #include <boost/asio/io_context.hpp>
+#include <chrono>
 #include <iostream>
 #include <random>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include "common/Formatter.h"
@@ -1095,6 +1098,44 @@ void ceph::io_sequence::tester::SelectErasurePool::configureServices(
     rc = send_mon_command(max_markdown_request, rados,
                           "ConfigSetRequest", {}, &outbl, formatter.get());
     ceph_assert(rc == 0);
+
+    waitForErrorInjection();
+  }
+}
+
+// The monitor replies to a config set before the OSDs have the new value. Until
+// an OSD has it, it ignores injected errors.
+void ceph::io_sequence::tester::SelectErasurePool::waitForErrorInjection() {
+  constexpr std::string_view option = "bluestore_debug_inject_read_err";
+  constexpr auto timeout = std::chrono::seconds(60);
+  const auto start = std::chrono::steady_clock::now();
+
+  bufferlist outbl;
+  int rc = rados.mon_command(R"({"prefix": "osd ls", "format": "json"})",
+                             bufferlist(), &outbl, nullptr);
+  ceph_assert(rc == 0);
+  JSONParser p;
+  bool success = p.parse(outbl.c_str(), outbl.length());
+  ceph_assert(success);
+  std::vector<int> osds;
+  decode_json_obj(osds, &p);
+
+  for (int osd : osds) {
+    while (true) {
+      outbl.clear();
+      rc = rados.osd_command(
+          osd, fmt::format(R"({{"prefix": "config get", "var": "{}"}})", option),
+          bufferlist(), &outbl, nullptr);
+      // An OSD that is down gets the value when it starts
+      if (rc < 0 || outbl.to_str().find("true") != std::string::npos) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() - start > timeout) {
+        throw std::runtime_error(
+            fmt::format("osd.{} did not get the value of {}", osd, option));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
   }
 }
 
