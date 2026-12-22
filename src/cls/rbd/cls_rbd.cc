@@ -7921,7 +7921,12 @@ int trash_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     }
 
     for (auto it = raw_data.begin(); it != raw_data.end(); ++it) {
-      decode(data[trash::image_id_from_key(it->first)], it->second);
+      try {
+        decode(data[trash::image_id_from_key(it->first)], it->second);
+      } catch (const ceph::buffer::error &err) {
+        CLS_ERR("error decoding trash image spec: %s", it->first.c_str());
+        return -EIO;
+      }
     }
 
     if (!more) {

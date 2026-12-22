@@ -2883,6 +2883,21 @@ TEST_P(TestClsRbd, trash_methods)
 
 }
 
+TEST_P(TestClsRbd, trash_list_undecodable)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string id = "123456789";
+  ASSERT_EQ(0, trash_add(&ioctx, id, cls::rbd::TrashImageSpec()));
+
+  bufferlist bl;
+  bl.append("x");
+  ASSERT_EQ(0, ioctx.omap_set(RBD_TRASH, {{"id_" + id, bl}}));
+
+  std::map<string, cls::rbd::TrashImageSpec> entries;
+  ASSERT_EQ(-EIO, trash_list(&ioctx, "", 1024, &entries));
+  ASSERT_EQ(0, trash_remove(&ioctx, id));
+}
+
 TEST_P(TestClsRbd, op_features)
 {
   SKIP_IF_OMAP_NOT_SUPPORTED();
