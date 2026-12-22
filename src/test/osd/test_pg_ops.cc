@@ -20,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include "cls/version/cls_version_types.h"
 #include "common/Cond.h"
 #include "common/Finisher.h"
 #include "global/global_context.h"
@@ -29,6 +30,7 @@
 #include "mon/MonClient.h"
 #include "msg/Messenger.h"
 #include "os/ObjectStore.h"
+#include "osd/ClassHandler.h"
 #include "osd/OSD.h"
 #include "osd/PrimaryLogPG.h"
 #include "osd/ReplicatedBackend.h"
@@ -599,6 +601,78 @@ TEST_F(PGOpsTest, OutputBeforeRead)
   encode(xattrs, encoded);
   EXPECT_EQ(encoded.to_str(), ops[2].outdata.to_str());
   EXPECT_EQ(string(4096, 'x'), ops[3].outdata.to_str());
+}
+
+// Requests to an EC pool with a class method that runs an op of its own:
+// version.read gets an xattr
+class PGOpsCallTest : public PGOpsTest {
+protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(PGOpsTest::SetUp());
+    // This directory comes from CEPH_LIB, which ctest sets
+    ClassHandler::ClassData *cls;
+    ASSERT_EQ(0, ClassHandler::get_instance().open_class("version", &cls))
+      << "in " << g_ceph_context->_conf->osd_class_dir;
+
+    object_info_t oi(hoid("foo"));
+    oi.size = 4096;
+    oi.version = eversion_t(1, 1);
+    bufferlist version;
+    encode(obj_version(7, "tag"), version);
+    put_object(oi, SnapSet(), {{"ceph.objclass.version", version.to_str()}});
+    scoped_lock l{*pg};
+    pg->make_pool_erasure();
+  }
+
+  static OSDOp version_read() {
+    const string cls = "version", method = "read";
+    OSDOp op(CEPH_OSD_OP_CALL);
+    op.op.cls.class_len = cls.size();
+    op.op.cls.method_len = method.size();
+    op.indata.append(cls + method);
+    return op;
+  }
+
+  // Runs the ops in one request, and returns the output of each. The caller has
+  // the PG lock.
+  vector<string> outputs(const vector<OSDOp> &ops) {
+    const size_t tid = con->replies.size() + 1;
+    pg->run(request(tid, "foo", ops));
+    while (!pg->backend->held_reads.empty()) {
+      pg->backend->finish_read();
+    }
+    vector<string> out;
+    EXPECT_EQ(tid, con->replies.size());
+    if (tid == con->replies.size()) {
+      EXPECT_EQ(0, con->replies.back()->get_result());
+      for (auto &op : con->replies.back()->get_ops()) {
+        out.push_back(op.outdata.to_str());
+      }
+    }
+    return out;
+  }
+};
+
+TEST_F(PGOpsCallTest, ReadAfterCall)
+{
+  scoped_lock l{*pg};
+  const auto version = outputs({version_read()});
+  ASSERT_EQ(1u, version.size());
+  EXPECT_NE(string::npos, version[0].find("tag"));
+  EXPECT_EQ((vector<string>{version[0], string(100, 'x')}),
+            outputs({version_read(), read(0, 100)}));
+}
+
+// The last read must not be taken for one of those before the call
+TEST_F(PGOpsCallTest, ReadsAroundCall)
+{
+  scoped_lock l{*pg};
+  const auto alone = outputs({OSDOp(CEPH_OSD_OP_STAT), version_read()});
+  ASSERT_EQ(2u, alone.size());
+  EXPECT_EQ((vector<string>{string(100, 'x'), alone[0], string(50, 'x'),
+                            alone[1], string(30, 'x')}),
+            outputs({read(0, 100), OSDOp(CEPH_OSD_OP_STAT), read(200, 50),
+                     version_read(), read(1000, 30)}));
 }
 
 // What CephFS clients send for a file that was never truncated
