@@ -29,6 +29,7 @@
 #include "global/global_init.h"
 #include "common/Cond.h"
 #include "common/errno.h"
+#include "include/scope_guard.h"
 #include "include/stringify.h"
 #include <gtest/gtest.h>
 #include <fmt/format.h>
@@ -485,6 +486,41 @@ TEST_P(KVTest, ShardingRMRange) {
   fini();
 }
 
+
+// The iterator does not know where the range ends without this option
+TEST_P(KVTest, ShardingRMRangeWithoutIteratorBounds) {
+  if (string(GetParam()) != "rocksdb") {
+    GTEST_SKIP() << "only RocksDB has sharding";
+  }
+  auto& conf = g_ceph_context->_conf;
+  conf.set_val_or_die("osd_rocksdb_iterator_bounds_enabled", "false");
+  conf.apply_changes(nullptr);
+  auto restore = make_scope_guard([&] {
+    conf.rm_val("osd_rocksdb_iterator_bounds_enabled");
+    conf.apply_changes(nullptr);
+  });
+  ASSERT_EQ(0, db->create_and_open(cout, "O(7)="));
+  bufferlist value;
+  value.append("value");
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (int i = 100; i < 200; ++i) {
+      t->set("O", "key" + stringify(i), value);
+    }
+    db->submit_transaction_sync(t);
+  }
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->rm_range_keys("O", "key130", "key160");
+    db->submit_transaction_sync(t);
+  }
+  for (int i = 100; i < 200; ++i) {
+    bufferlist bl;
+    EXPECT_EQ(i >= 130 && i < 160 ? -ENOENT : 0,
+              db->get("O", "key" + stringify(i), &bl)) << i;
+  }
+  fini();
+}
 
 TEST_P(KVTest, ShardingRmKeysByPrefix) {
   if(string(GetParam()) != "rocksdb")

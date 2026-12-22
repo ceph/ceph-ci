@@ -1893,7 +1893,7 @@ void RocksDBStore::RocksDBTransactionImpl::rm_range_keys(const string &prefix,
       bat.SetSavePoint();
       auto it = db->new_shard_iterator(cf, prefix, bounds);
       for (it->lower_bound(start);
-	   it->valid() && (--cnt) != 0;
+	   it->valid() && db->comparator->Compare(it->key(), end) < 0 && (--cnt) != 0;
 	   it->next()) {
 	bat.Delete(cf, it->key());
       }
