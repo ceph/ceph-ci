@@ -3043,6 +3043,107 @@ TEST_P(LibRadosMiscECPP, CloneOfRedirect) {
   check_clone_of_redirect(ioctx);
 }
 
+// A redirect can be to a snapshot of an object. The snapshots of that object
+// are then not those of the one that is promoted.
+static void check_promote_from_snap(IoCtx& ioctx)
+{
+  const std::string before(8192, 'b'), after(4096, 'a');
+  bufferlist before_bl = bl_of(before), after_bl = bl_of(after);
+  ASSERT_EQ(0, ioctx.write_full("target", before_bl));
+  ASSERT_EQ(0, ioctx.write_full("foo", after_bl));
+  // Nothing is written between these two, so there is one clone for both
+  std::vector<uint64_t> snaps(2);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snaps[1]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snaps[0]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snaps[0], snaps));
+  ASSERT_EQ(0, ioctx.write_full("target", after_bl));
+
+  // The hash of a locator is not a part of the name of an object
+  RawWriteOperation redirect_with_hash;
+  redirect_with_hash.raw().set_redirect(
+    object_t("foo"), CEPH_NOSNAP,
+    object_locator_t(ioctx.get_id(), ioctx.get_namespace(), 12345), 0, 0);
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &redirect_with_hash));
+
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  for (const auto snap : snaps) {
+    SCOPED_TRACE(snap == snaps[0] ? "newer snapshot" : "older snapshot");
+    at_snap.snap_set_read(snap);
+    ObjectWriteOperation redirect_to_self;
+    redirect_to_self.set_redirect("foo", at_snap, 0);
+    ASSERT_EQ(-EINVAL, ioctx.operate("foo", &redirect_to_self));
+
+    ObjectWriteOperation redirect;
+    redirect.set_redirect("target", at_snap, 0);
+    ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+    ObjectWriteOperation promote;
+    promote.tier_promote();
+    ASSERT_EQ(0, ioctx.operate("foo", &promote));
+    check_object(ioctx, "foo", before);
+    check_object(at_snap, "foo", after);
+    check_object(ioctx, "target", after);
+    // It is an ordinary object now
+    ObjectWriteOperation unset;
+    unset.unset_manifest();
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &unset));
+  }
+
+  // A client can write to the redirect itself. The clone of that does not have
+  // the data that a promote gets from the target.
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", at_snap, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+  ObjectWriteOperation write;
+  write.write(0, bl_of(std::string(8192, 'w')));
+  ASSERT_EQ(0, ioctx.operate("foo", &write, OPERATION_IGNORE_REDIRECT));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  snaps.insert(snaps.begin(), snap);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ObjectWriteOperation write_half;
+  write_half.write(0, bl_of(std::string(4096, 'x')));
+  ASSERT_EQ(0, ioctx.operate("foo", &write_half, OPERATION_IGNORE_REDIRECT));
+
+  auto get_overlap = [&] (std::vector<std::pair<uint64_t, uint64_t>> *overlap) {
+    at_snap.snap_set_read(LIBRADOS_SNAP_DIR);
+    snap_set_t clones;
+    ASSERT_EQ(0, at_snap.list_snaps("foo", &clones));
+    for (const auto& clone : clones.clones) {
+      if (clone.cloneid == static_cast<snap_t>(snap)) {
+	*overlap = clone.overlap;
+	return;
+      }
+    }
+    FAIL() << "there is no clone";
+  };
+  std::vector<std::pair<uint64_t, uint64_t>> overlap;
+  ASSERT_NO_FATAL_FAILURE(get_overlap(&overlap));
+  const std::vector<std::pair<uint64_t, uint64_t>> other_half{{4096, 4096}};
+  ASSERT_EQ(other_half, overlap);
+  ObjectWriteOperation promote;
+  promote.tier_promote();
+  ASSERT_EQ(0, ioctx.operate("foo", &promote));
+  check_object(ioctx, "foo", before);
+  ASSERT_NO_FATAL_FAILURE(get_overlap(&overlap));
+  ASSERT_TRUE(overlap.empty());
+
+  for (const auto s : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(s));
+  }
+}
+
+TEST_P(LibRadosMiscPP, PromoteFromSnap) {
+  SKIP_IF_CRIMSON();
+  check_promote_from_snap(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteFromSnap) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_promote_from_snap(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

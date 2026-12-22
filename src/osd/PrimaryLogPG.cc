@@ -4717,6 +4717,22 @@ struct PromoteFinisher : public PrimaryLogPG::OpFinisher {
   }
 };
 
+/// Is it a redirect to a snapshot? The snap id is then one that a client reads
+/// from, and need not be that of a clone.
+static bool is_redirect_to_snap(const object_info_t& oi)
+{
+  return oi.has_manifest() && oi.manifest.is_redirect() &&
+    oi.manifest.redirect_target.snap != CEPH_NOSNAP;
+}
+
+/// Is the source of a copy the same object, or a snapshot of it? The copy finds
+/// it by its name and locator, whatever hash the client gave for it.
+static bool is_copy_of_itself(const hobject_t& src, const hobject_t& dest)
+{
+  return src.oid == dest.oid &&
+    object_locator_t(src) == object_locator_t(dest);
+}
+
 void PrimaryLogPG::promote_object(ObjectContextRef obc,
 				  const hobject_t& missing_oid,
 				  const object_locator_t& oloc,
@@ -4783,10 +4799,14 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
 
   unsigned flags = CEPH_OSD_COPY_FROM_FLAG_IGNORE_OVERLAY |
                    CEPH_OSD_COPY_FROM_FLAG_IGNORE_CACHE |
-                   CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE |
                    CEPH_OSD_COPY_FROM_FLAG_RWORDERED;
+  if (!is_redirect_to_snap(obc->obs.oi)) {
+    flags |= CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE;
+  }
+  // Only a head has a snapset
   start_copy(cb, obc, src_hoid, my_oloc, 0, flags,
-	     obc->obs.oi.soid.snap == CEPH_NOSNAP,
+	     obc->obs.oi.soid.snap == CEPH_NOSNAP &&
+	     src_hoid.snap == CEPH_NOSNAP,
 	     src_fadvise_flags, 0);
 
   ceph_assert(obc->is_blocked());
@@ -8130,7 +8150,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	hobject_t target(target_name, target_oloc.key, target_snapid,
 		raw_pg.ps(), raw_pg.pool(),
 		target_oloc.nspace);
-	if (target == soid) {
+	// A promote blocks the head, and then reads the target
+	if (is_copy_of_itself(target, soid)) {
 	  dout(20) << " set-redirect self is invalid" << dendl;
 	  result = -EINVAL;
 	  break;
@@ -8371,6 +8392,11 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    object_locator_t src_oloc(obs.oi.manifest.redirect_target);
 	    my_oloc = src_oloc;
 	    src_hoid = obs.oi.manifest.redirect_target;
+	    if (is_copy_of_itself(src_hoid, soid)) {
+	      // SET_REDIRECT did not always refuse that
+	      result = -EINVAL;
+	      break;
+	    }
 	  } else {
 	    ceph_abort_msg("unrecognized manifest type");
 	  }
@@ -8379,11 +8405,15 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
             new PromoteFinisher(cb));
 	  unsigned flags = CEPH_OSD_COPY_FROM_FLAG_IGNORE_OVERLAY |
 			   CEPH_OSD_COPY_FROM_FLAG_IGNORE_CACHE |
-			   CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE |
 			   CEPH_OSD_COPY_FROM_FLAG_RWORDERED;
+	  if (!is_redirect_to_snap(obs.oi)) {
+	    flags |= CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE;
+	  }
 	  unsigned src_fadvise_flags = LIBRADOS_OP_FLAG_FADVISE_SEQUENTIAL;
+	  // Only a head has a snapset
 	  start_copy(cb, ctx->obc, src_hoid, my_oloc, 0, flags,
-		     obs.oi.soid.snap == CEPH_NOSNAP,
+		     obs.oi.soid.snap == CEPH_NOSNAP &&
+		     src_hoid.snap == CEPH_NOSNAP,
 		     src_fadvise_flags, 0);
 
 	  dout(10) << "tier-promote oid:" << oi.soid << " manifest: " << obs.oi.manifest << dendl;
@@ -11781,6 +11811,16 @@ void PrimaryLogPG::finish_promote(int r, CopyResults *results,
     tctx->new_snapset.from_snap_set(
       results->snapset,
       get_osdmap()->require_osd_release < ceph_release_t::luminous);
+  } else if (soid.is_head() && !tctx->new_snapset.clones.empty()) {
+    // The newest clone has no data in common with the head any more, as after
+    // a write of the whole object
+    auto& [snap, overlap] = *tctx->new_snapset.clone_overlap.rbegin();
+    hobject_t clone = soid;
+    clone.snap = snap;
+    if (is_present_clone(clone)) {
+      tctx->delta_stats.num_bytes += overlap.size();
+    }
+    overlap.clear();
   }
   dout(20) << __func__ << " new_snapset " << tctx->new_snapset << dendl;
 
