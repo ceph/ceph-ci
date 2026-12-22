@@ -675,6 +675,44 @@ class TestDataScan(CephFSTestCase):
     def test_parallel_execution(self):
         self._rebuild_metadata(ManyFilesWorkload(self.fs, self.mount_a, 25), workers=7)
 
+    @for_teuthology
+    def test_parallel_corrupt_dirfrag(self):
+        """
+        That when several workers find the same directory with a corrupt header, one of them
+        writes a new header, and all of them link their files.
+        """
+        file_count = 40
+        workers = 7
+
+        self.mount_a.create_n_files("subdir/file", file_count, sync=True)
+        dir_ino = self.mount_a.path_to_ino("subdir")
+        frag_obj_id = "{0:x}.00000000".format(dir_ino)
+
+        # Flush journal and stop MDS
+        self.mount_a.umount_wait()
+        self.fs.flush()
+        self.fs.fail()
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        self.fs.data_scan(["scan_extents"], worker_count=workers)
+        # The workers don't meet every time
+        for _ in range(0, 15):
+            self.fs.radosm(["clearomap", frag_obj_id])
+            self.fs.radosm(["setomapheader", frag_obj_id, "corrupt"])
+            self.fs.data_scan(["scan_inodes", "--force-corrupt"], worker_count=workers)
+            self.assertCountEqual(self._dirfrag_keys(frag_obj_id),
+                                  [f"file_{n}_head" for n in range(0, file_count)])
+        self.fs.data_scan(["scan_links"])
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        for n in range(0, file_count):
+            # data-scan doesn't know the owner
+            out = self.mount_a.run_shell_payload(f"sudo cat subdir/file_{n}", omit_sudo=False).stdout.getvalue()
+            self.assertEqual(out.strip(), f"{n}")
+
     def test_pg_files(self):
         """
         That the pg files command tells us which files are associated with
