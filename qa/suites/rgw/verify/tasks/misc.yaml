@@ -3,3 +3,4 @@ tasks:
     clients:
       client.0:
         - rgw/run-append.sh
+        - rgw/run-metadata-put.sh
