@@ -3298,6 +3298,41 @@ TEST_P(LibRadosMiscPP, RollbackToRedirect) {
   ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
 }
 
+// The range of a chunk has to be in the object
+TEST_P(LibRadosMiscPP, SetChunkRange) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  struct range_t {
+    uint64_t src_offset, src_length, tgt_offset;
+    int expected;
+  };
+  const std::vector<range_t> ranges{
+    {0, 8193, 0, -ERANGE},
+    {8192, 1, 0, -ERANGE},
+    // The end does not fit in 64 bits
+    {4096, ~0ull, 0, -ERANGE},
+    {4096, ~0ull - 4000, 0, -ERANGE},
+    {~0ull - 4095, 8192, 0, -ERANGE},
+    // The object info has 32 bits for the offset in the target
+    {4096, 4096, 1ull << 32, -ERANGE},
+    {4096, 4096, (1ull << 32) + 4096, -ERANGE},
+    {4096, 4096, ~0ull, -ERANGE},
+    {4096, 4096, 4096, 0}};
+  for (const auto& range : ranges) {
+    SCOPED_TRACE(std::to_string(range.src_offset) + "~" +
+		 std::to_string(range.src_length) + " to " +
+		 std::to_string(range.tgt_offset));
+    ObjectReadOperation op;
+    op.set_chunk(range.src_offset, range.src_length, ioctx, "chunk",
+		 range.tgt_offset, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    ASSERT_EQ(range.expected, ioctx.operate("foo", &op, nullptr));
+    check_object(ioctx, "foo", data);
+  }
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

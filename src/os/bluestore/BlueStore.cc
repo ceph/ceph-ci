@@ -14581,7 +14581,7 @@ int BlueStore::_zero(TransContext *txc,
 	   << dendl;
   auto start = mono_clock::now();
   int r = 0;
-  if (offset + length >= OBJECT_MAX_SIZE) {
+  if (offset >= OBJECT_MAX_SIZE || length >= OBJECT_MAX_SIZE - offset) {
     r = -E2BIG;
   } else {
     _assign_nid(txc, o);

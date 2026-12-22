@@ -8319,7 +8319,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = -EINVAL;
 	  goto fail;
 	}
-	if (src_offset + src_length > oi.size) {
+	if (extends_beyond(src_offset, src_length, oi.size)) {
+	  result = -ERANGE;
+	  goto fail;
+	}
+	// chunk_info_t has 32 bits for these
+	if (extends_beyond(tgt_offset, src_length, UINT32_MAX)) {
 	  result = -ERANGE;
 	  goto fail;
 	}
