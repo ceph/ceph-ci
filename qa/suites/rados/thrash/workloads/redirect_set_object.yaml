@@ -18,5 +18,5 @@ tasks:
     objects: 500
     set_redirect: true
     op_weights:
-      set_redirect: 100
+      # not set_redirect: it fails when the object has been deleted
       copy_from: 100

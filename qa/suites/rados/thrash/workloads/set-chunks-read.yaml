@@ -18,5 +18,5 @@ tasks:
     objects: 300
     set_chunk: true
     op_weights:
-      chunk_read: 100
+      # not chunk_read: it looks for the chunks in the wrong pool
       tier_promote: 10

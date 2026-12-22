@@ -49,6 +49,66 @@ class CephTestRados(WatchedProcess):
             log.info("Stopping instance %s", test_id)
             proc.stdin.close()
 
+# The operations that ceph_test_rados knows, except write_excl and append_excl,
+# which get half of the weight of write and append. Parallel of the op_types in
+# test/osd/TestRados.cc.
+OPS = [
+    "read",
+    "write",
+    "delete",
+    "snap_create",
+    "snap_remove",
+    "rollback",
+    "setattr",
+    "rmattr",
+    "watch",
+    "copy_from",
+    "hit_set_list",
+    "is_dirty",
+    "undirty",
+    "cache_flush",
+    "cache_try_flush",
+    "cache_evict",
+    "append",
+    "writesame",
+    "set_redirect",
+    "unset_redirect",
+    "chunk_read",
+    "set_chunk",
+    "tier_promote",
+    "tier_flush",
+    "tier_evict",
+    "write_multi",
+    "zero",
+    "truncate",
+    "replace",
+    "setattrs_omap_range",
+    "guard_write",
+    "guard_fail",
+    "cmpext_write",
+    "read_multi",
+]
+
+
+def _get_op_weights(config):
+    op_weights = config.get('op_weights', {})
+    unknown = set(op_weights) - set(OPS)
+    if unknown:
+        raise ValueError(
+            "unknown operations in op_weights: " + ", ".join(sorted(unknown))
+        )
+
+    weights = {'read': 100, 'write': 100, 'delete': 10}
+    weights.update(op_weights)
+
+    if config.get('write_append_excl', True):
+        for op in ['write', 'append']:
+            if op in weights:
+                weights[op] = weights[op] // 2
+                weights[op + '_excl'] = weights[op]
+    return weights
+
+
 def _validate_pool_config(config):
     num_zones = config.get('num_zones', 1)
     if num_zones > 1:
@@ -88,6 +148,16 @@ def task(ctx, config):
           min_stride_size: <minimum write stride size in bytes>
           max_stride_size: <maximum write stride size in bytes>
           op_weights: <dictionary mapping operation type to integer weight>
+                      The operations are in OPS above, and described in
+                      doc/dev/osd_internals/ceph_test_rados.rst. An unknown one
+                      is an error. Without a weight here, read and write have
+                      100, delete has 10 and all others are off. With
+                      erasure_code_use_overwrites false, ec_pool cannot do
+                      write, writesame, write_multi, zero and truncate: give
+                      write the weight 0.
+                      Several ops in one request: write_multi, zero, truncate,
+                      replace, setattrs_omap_range, guard_write, guard_fail
+                      (nothing may change), cmpext_write, read_multi.
           runs: <number of times to run> - the pool is remade between runs
           ec_pool: use an ec pool
           erasure_code_profile: profile to use with the erasure coded pool
@@ -290,7 +360,6 @@ def task(ctx, config):
     _validate_pool_config(config)
 
     object_size = int(config.get('object_size', 4000000))
-    op_weights = config.get('op_weights', {})
     testdir = teuthology.get_testdir(ctx)
     pct_update_delay = None
     program = config.get('program', 'ceph_test_rados')
@@ -350,51 +419,7 @@ def task(ctx, config):
         '--max-seconds', str(config.get('max_seconds', 0))
         ])
 
-    weights = {}
-    weights['read'] = 100
-    weights['write'] = 100
-    weights['delete'] = 10
-    # Parallel of the op_types in test/osd/TestRados.cc
-    for field in [
-        # read handled above
-        # write handled above
-        # delete handled above
-        "snap_create",
-        "snap_remove",
-        "rollback",
-        "setattr",
-        "rmattr",
-        "watch",
-        "copy_from",
-        "hit_set_list",
-        "is_dirty",
-        "undirty",
-        "cache_flush",
-        "cache_try_flush",
-        "cache_evict",
-        "append",
-        "write",
-        "read",
-        "delete",
-        "set_chunk",
-        "tier_promote",
-        "tier_evict",
-        "tier_promote",
-        "tier_flush"
-        ]:
-        if field in op_weights:
-            weights[field] = op_weights[field]
-
-    if config.get('write_append_excl', True):
-        if 'write' in weights:
-            weights['write'] = weights['write'] // 2
-            weights['write_excl'] = weights['write']
-
-        if 'append' in weights:
-            weights['append'] = weights['append'] // 2
-            weights['append_excl'] = weights['append']
-
-    for op, weight in weights.items():
+    for op, weight in _get_op_weights(config).items():
         args.extend([
             '--op', op, str(weight)
         ])
