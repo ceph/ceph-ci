@@ -377,6 +377,7 @@ void Watch::connect(ConnectionRef con, bool _will_ping)
     return;
   }
   dout(10) << __func__ << " con " << con << dendl;
+  leave_session();
   conn = con;
   will_ping = _will_ping;
   auto priv = con->get_priv();
@@ -405,10 +406,21 @@ void Watch::connect(ConnectionRef con, bool _will_ping)
   }
 }
 
+void Watch::leave_session()
+{
+  if (is_connected()) {
+    if (auto priv = conn->get_priv(); priv) {
+      auto session = static_cast<Session*>(priv.get());
+      session->wstate.removeWatch(self.lock());
+    }
+    conn = ConnectionRef();
+  }
+}
+
 void Watch::disconnect()
 {
   dout(10) << "disconnect (con was " << conn << ")" << dendl;
-  conn = ConnectionRef();
+  leave_session();
   if (!will_ping)
     register_cb();
 }
@@ -432,13 +444,7 @@ void Watch::discard_state()
   in_progress_notifies.clear();
   unregister_cb();
   discarded = true;
-  if (is_connected()) {
-    if (auto priv = conn->get_priv(); priv) {
-      auto session = static_cast<Session*>(priv.get());
-      session->wstate.removeWatch(self.lock());
-    }
-    conn = ConnectionRef();
-  }
+  leave_session();
   obc = ObjectContextRef();
 }
 
