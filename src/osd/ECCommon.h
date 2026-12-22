@@ -168,6 +168,15 @@ struct ECCommon {
 
     bool operator==(const read_request_t &other) const;
 
+    /// The object is done, or failed: do not read it again when the ReadOp has
+    /// to send more reads for other objects
+    void stop_reading() {
+      shard_reads.clear();
+      want_attrs = false;
+      want_omap_header = false;
+      want_omap_keys = false;
+    }
+
     void print(std::ostream &os) const {
       os << "read_request_t(to_read=[" << to_read << "]"
           << ", flags=" << flags

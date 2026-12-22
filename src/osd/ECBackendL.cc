@@ -1346,6 +1346,11 @@ void ECBackendL::handle_sub_read_reply(
         rop.complete.begin();
       iter != rop.complete.end();
       ++iter) {
+      if (iter->second.r != 0) {
+	// Failed for good before, when another object had to be read again
+	++is_complete;
+	continue;
+      }
       set<int> have;
       for (map<pg_shard_t, bufferlist>::const_iterator j =
           iter->second.returned.front().get<2>().begin();
@@ -1377,6 +1382,9 @@ void ECBackendL::handle_sub_read_reply(
 	  // (usually EIO) to reader.  It is likely an error here is due to a
 	  // damaged pg.
 	  rop.complete[iter->first].r = err;
+	  // do not read it again with the others
+	  rop.to_read.at(iter->first).need.clear();
+	  rop.to_read.at(iter->first).want_attrs = false;
 	  ++is_complete;
 	}
       } else {

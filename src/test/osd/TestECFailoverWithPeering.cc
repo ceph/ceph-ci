@@ -4529,6 +4529,37 @@ TEST_P(TestECRecoveryReadErrorNoOmap, MissingObjectInfo) {
   recover_with_missing_object_info();
 }
 
+// Two objects share the recovery reads. One of them cannot be recovered, and the
+// other one needs more reads.
+TEST_P(TestECRecoveryReadError, OneOfTwoObjectsFails) {
+  if (m < 2 || num_zones > 1) {
+    GTEST_SKIP() << "requires m > 1, and no other zone to read from";
+  }
+  const std::string data(stripe_unit * k, 'a');
+  const int primary = get_primary_shard_from_osdmap();
+  mark_osd_down(primary);
+  ASSERT_EQ(0, create_and_write("bad", data));
+  ASSERT_EQ(0, create_and_write("good", data));
+  mark_osd_up(primary);
+  ASSERT_EQ(primary, get_primary_shard_from_osdmap());
+
+  // The first k of the other shards are read, and then m - 1 are left
+  for (int i = 1; i <= m; ++i) {
+    inject_read_error_for_shard("bad", get_shard(i), -EIO);
+  }
+  inject_read_error_for_shard("good", get_shard(1), -EIO);
+  start_parallel_recovery({"bad", "good"}, true);
+  event_loop->run_until_idle();
+  const auto& tracker = get_primary_listener()->recovery_tracker;
+  EXPECT_EQ(std::vector{make_test_object("good")},
+            tracker.on_local_recover_objects);
+  EXPECT_EQ(std::vector{make_test_object("bad")},
+            tracker.on_failed_pull_objects);
+
+  // Each error was injected once
+  run_recovery("bad", true, data);
+}
+
 TEST_P(TestECRecoveryReadError, OmapError) {
   recover_with_broken_shard(
     [this](MockStore& store, TestPG* pg, const ghobject_t& oid) {

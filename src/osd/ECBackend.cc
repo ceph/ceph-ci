@@ -920,6 +920,11 @@ void ECBackend::handle_sub_read_reply(
   // or in a non-recovery read check for completion once all the shards read.
   if (rop.do_redundant_reads || all_sub_reads_done) {
     for (auto &&[oid, read_result]: rop.complete) {
+      if (read_result.r != 0) {
+        // Failed for good before, when another object had to be read again
+        ++is_complete;
+        continue;
+      }
       shard_id_set have;
       read_result.processed_read_requests.populate_shard_id_set(have);
       shard_id_set dummy_minimum;
@@ -979,6 +984,7 @@ void ECBackend::handle_sub_read_reply(
           // (usually EIO) to reader.  It is likely an error here is due to a
           // damaged pg.
           rop.complete.at(oid).r = err;
+          rop.to_read.at(oid).stop_reading();
           ++is_complete;
         }
       }
@@ -1002,10 +1008,7 @@ void ECBackend::handle_sub_read_reply(
         }
         // avoid re-read for completed object as we may send remaining reads for
         // uncompleted objects
-        rop.to_read.at(oid).shard_reads.clear();
-        rop.to_read.at(oid).want_attrs = false;
-        rop.to_read.at(oid).want_omap_header = false;
-        rop.to_read.at(oid).want_omap_keys = false;
+        rop.to_read.at(oid).stop_reading();
         ++is_complete;
       }
     }

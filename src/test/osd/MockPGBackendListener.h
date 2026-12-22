@@ -80,6 +80,8 @@ public:
     int on_global_recover_calls = 0;
     std::vector<hobject_t> on_global_recover_objects;
 
+    std::vector<hobject_t> on_failed_pull_objects;
+
     void reset() {
       on_local_recover_calls = 0;
       on_local_recover_objects.clear();
@@ -87,6 +89,7 @@ public:
       on_peer_recover_objects.clear();
       on_global_recover_calls = 0;
       on_global_recover_objects.clear();
+      on_failed_pull_objects.clear();
     }
   };
   RecoveryCallbackTracker recovery_tracker;
@@ -218,6 +221,7 @@ public:
     const std::set<pg_shard_t> &from,
     const hobject_t &soid,
     const eversion_t &v) override {
+    recovery_tracker.on_failed_pull_objects.push_back(soid);
   }
 
   void cancel_pull(const hobject_t &soid) override {
