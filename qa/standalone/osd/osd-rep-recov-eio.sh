@@ -400,6 +400,69 @@ function TEST_cache_flush_with_eio() {
     test "$COUNT" = "1" || return 1
 }
 
+# A pool with one PG whose objects can be flushed to the pool "chunks"
+function create_dedup_pool() {
+    local poolname=$1
+
+    create_pool chunks 8 8 || return 1
+    create_pool $poolname 1 1 || return 1
+    ceph osd pool set $poolname fingerprint_algorithm sha1 || return 1
+    ceph osd pool set $poolname dedup_chunk_algorithm fastcdc || return 1
+    ceph osd pool set $poolname dedup_cdc_chunk_size 4096 || return 1
+    ceph osd pool set $poolname dedup_tier chunks || return 1
+    wait_for_clean || return 1
+}
+
+# A dedup flush must not make chunks from a copy that can be read, but is not
+# what was written: once the object is evicted they are all that is left.
+function TEST_tier_flush_with_bad_digest() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_dedup_pool $poolname || return 1
+
+    local objname=obj-digest-$$
+    local pgid=$(get_pg $poolname $objname)
+    local primary=$(get_primary $poolname $objname)
+
+    rados_put $dir $poolname $objname || return 1
+    printf "%*s" $(stat -c %s $dir/ORIGINAL) BAD > $dir/CORRUPT
+    objectstore_tool $dir $primary $objname set-bytes $dir/CORRUPT || return 1
+    test "$(get_primary $poolname $objname)" = "$primary" || return 1
+
+    timeout 60 rados --pool $poolname tier-flush $objname || return 1
+    test -n "$(rados --pool chunks ls)" || return 1
+    timeout 60 rados --pool $poolname tier-evict $objname || return 1
+    # this gets the data from the chunks
+    rados_get $dir $poolname $objname || return 1
+
+    grep -q "full-object read crc .* on .*$objname" $dir/osd.$primary.log || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+
+    # If all copies are the same and only the digest does not match, a repair
+    # does not help.  No OSD sees that if it sends the object in pieces.  The
+    # flush must fail then, and not repair the object again and again.
+    local object_osds=($(get_osds $poolname $objname-2))
+    rados_put $dir $poolname $objname-2 || return 1
+    for osd in ${object_osds[@]} ; do
+        objectstore_tool $dir $osd $objname-2 set-bytes $dir/CORRUPT || return 1
+    done
+    for osd in ${object_osds[@]} ; do
+        set_config osd $osd osd_recovery_max_chunk 1024 || return 1
+    done
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    timeout 60 rados --pool $poolname tier-flush $objname-2 2> $dir/flush.err
+    test $? = 1 || return 1
+    grep -q "Input/output error" $dir/flush.err || return 1
+    wait_for_clean || return 1
+    test "$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')" = \
+        "$(expr $COUNT + 1)" || return 1
+}
+
 # A dedup flush reads the object to cut it into chunks
 function TEST_tier_flush_with_eio() {
     local dir=$1
@@ -409,13 +472,7 @@ function TEST_tier_flush_with_eio() {
     setup_osds 4 || return 1
 
     local poolname=pool-rep
-    create_pool chunks 8 8 || return 1
-    create_pool $poolname 1 1 || return 1
-    ceph osd pool set $poolname fingerprint_algorithm sha1 || return 1
-    ceph osd pool set $poolname dedup_chunk_algorithm fastcdc || return 1
-    ceph osd pool set $poolname dedup_cdc_chunk_size 4096 || return 1
-    ceph osd pool set $poolname dedup_tier chunks || return 1
-    wait_for_clean || return 1
+    create_dedup_pool $poolname || return 1
 
     local objname=obj-flush-$$
     local pgid=$(get_pg $poolname $objname-1)

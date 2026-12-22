@@ -8239,9 +8239,10 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    result = -EAGAIN;
 	  else if (result == -EIO && !pool.info.is_erasure() &&
 		   (is_clean() || !is_primary()))
-	    // do_cdc() could not read the object.  Do not wait here for a PG
-	    // that is not clean: it is not clean either when the op runs again
-	    // after a repair, and if that did not help, the next one will not.
+	    // do_cdc() could not read the object, or the data is wrong.  Do not
+	    // wait here for a PG that is not clean: it is not clean either when
+	    // the op runs again after a repair, and if that did not help, the
+	    // next one will not.
 	    result = rep_repair_primary_object(soid, ctx);
 	} else {
 	  result = 0;
@@ -11898,6 +11899,18 @@ int PrimaryLogPG::do_cdc(const object_info_t& oi,
 	    << oi.size << " during chunking " << dendl;
     // not EIO: a repair may not help, and the op would then run without end
     return -EINVAL;
+  }
+  // This is the whole object.  Its chunks may soon be the only copy of the
+  // data, see TIER_EVICT, so do not make any from data that is wrong.
+  if (oi.is_data_digest()) {
+    uint32_t crc = bl.crc32c(-1);
+    if (oi.data_digest != crc) {
+      osd->clog->error() << info.pgid << std::hex
+			 << " full-object read crc 0x" << crc
+			 << " != expected 0x" << oi.data_digest
+			 << std::dec << " on " << oi.soid;
+      return -EIO;
+    }
   }
 
   dout(10) << __func__ << " oid: " << oi.soid << " len: " << bl.length() 
