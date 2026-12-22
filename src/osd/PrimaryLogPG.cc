@@ -368,8 +368,10 @@ public:
       ctx->pg->execute_ctx(ctx);
     } else {
       if (r != -ECANCELED) { // on cancel just toss it out; client resends
-	if (ctx->op)
+	if (ctx->op) {
+	  osd_op.rval = r; // was -EINPROGRESS
 	  ctx->pg->osd->reply_op_error(ctx->op, r);
+	}
       } else if (results->should_requeue) {
 	if (ctx->op)
 	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -3912,8 +3914,10 @@ public:
        // on cancel simply toss op out,
        // or requeue as requested
       if (r != -ECANCELED) {
-        if (ctx->op)
+        if (ctx->op) {
+          osd_op.rval = r; // was -EINPROGRESS
           ctx->pg->osd->reply_op_error(ctx->op, r);
+        }
       } else if (requeue) {
         if (ctx->op)
           ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);

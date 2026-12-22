@@ -1865,6 +1865,30 @@ TEST_P(LibRadosMiscECPP, CopyFrom2TruncateSeq) {
   check_copy_from2_truncate_seq(ioctx);
 }
 
+// A copy that fails says so in the result of its own op too
+static void check_copy_error_of_op(IoCtx& ioctx)
+{
+  RawWriteOperation copy;
+  copy.create(false);
+  copy.copy_from("nosuch", ioctx, 0, 0);
+  int rval[2] = {1, 1};
+  copy.raw().out_rval[0] = &rval[0];
+  copy.raw().out_rval[1] = &rval[1];
+  ASSERT_EQ(-ENOENT, ioctx.operate("dst", &copy));
+  ASSERT_EQ(0, rval[0]);
+  ASSERT_EQ(-ENOENT, rval[1]);
+}
+
+TEST_P(LibRadosMiscPP, CopyErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  check_copy_error_of_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  check_copy_error_of_op(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
