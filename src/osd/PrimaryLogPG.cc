@@ -8447,7 +8447,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	uint32_t num = 0;
 	bool truncated = false;
 	if (oi.is_omap()) {
-          const auto result = get_pgbackend()->omap_iterate(
+          const auto r = get_pgbackend()->omap_iterate(
             ch, ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
             ObjectStore::omap_iter_seek_t{
               .seek_position = start_after,
@@ -8463,9 +8463,13 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	      ++num;
               return ObjectStore::omap_iter_ret_t::NEXT;
             });
-          if (result < 0) {
-	    ceph_abort();
-	  } else if (const auto more = static_cast<bool>(result); more) {
+          if (r == -ENOENT) {
+	    // an earlier op of the same vector makes the object, there is
+	    // nothing on disk yet
+	  } else if (r < 0) {
+	    result = r;
+	    goto fail;
+	  } else if (r > 0) {
 	    truncated = true;
 	  }
 	} // else return empty out_set
@@ -8503,7 +8507,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	bufferlist bl;
 	if (oi.is_omap()) {
 	  using omap_iter_seek_t = ObjectStore::omap_iter_seek_t;
-	  const auto result = get_pgbackend()->omap_iterate(
+	  const auto r = get_pgbackend()->omap_iterate(
 	    ch, ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
 	    // try to seek as many keys-at-once as possible for the sake of performance.
 	    // note complexity should be logarithmic, so seek(n/2) + seek(n/2) is worse
@@ -8528,7 +8532,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	      ++num;
 	      return ObjectStore::omap_iter_ret_t::NEXT;
 	    });
-	  if (result < 0) {
+	  // ENOENT: as for OMAPGETKEYS
+	  if (r < 0 && r != -ENOENT) {
+	    result = r;
 	    goto fail;
 	  }
 	} // else return empty out_set

@@ -5,6 +5,7 @@
 
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
+#include "test/librados/raw_operation.h"
 #include "crimson_utils.h"
 #include "cls/fifo/cls_fifo_ops.h"
 #include "cls/version/cls_version_ops.h"
@@ -354,6 +355,33 @@ TEST_P(OmapTest, OmapGetKeys) {
   EXPECT_EQ(ret, 0);
   ASSERT_EQ(0, err);
   ASSERT_EQ(6u, returned_keys.size());
+}
+
+// The object and its omap are not on disk yet when the op lists the keys
+TEST_P(OmapTest, OmapGetInCreatingOp) {
+  SKIP_IF_CRIMSON();
+  std::set<std::string> keys{"stale"};
+  std::map<std::string, bufferlist> vals{{"stale", {}}};
+  bool more_keys = true, more_vals = true;
+  int keys_rval = 1, vals_rval = 1;
+
+  RawWriteOperation list_keys;
+  list_keys.omap_set(get_test_omap_data());
+  list_keys.raw().omap_get_keys("", 10, &keys, &more_keys, &keys_rval);
+  ASSERT_EQ(0, ioctx.operate("omap_get_keys_new", &list_keys,
+                             OPERATION_RETURNVEC));
+  ASSERT_EQ(0, keys_rval);
+  ASSERT_FALSE(more_keys);
+  ASSERT_TRUE(keys.empty());
+
+  RawWriteOperation list_vals;
+  list_vals.omap_set(get_test_omap_data());
+  list_vals.raw().omap_get_vals("", "", 10, &vals, &more_vals, &vals_rval);
+  ASSERT_EQ(0, ioctx.operate("omap_get_vals_new", &list_vals,
+                             OPERATION_RETURNVEC));
+  ASSERT_EQ(0, vals_rval);
+  ASSERT_FALSE(more_vals);
+  ASSERT_TRUE(vals.empty());
 }
 
 TEST_P(OmapTest, OmapGetHeader) {
