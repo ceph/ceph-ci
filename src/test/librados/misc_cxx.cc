@@ -1629,6 +1629,69 @@ TEST_P(LibRadosMiscECPP, CopyFromInParts) {
   ASSERT_NO_FATAL_FAILURE(check(data + std::string(100, 'C')));
 }
 
+// Every write to an object gets a new version, also when it was deleted
+// while writes to it were in flight. The user version of a PG is larger than
+// its version once it has a copy of an object that was written more often.
+TEST_P(LibRadosMiscECPP, UserVersionsDoNotRepeat) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  uint32_t foo_pg;
+  ASSERT_EQ(0, ioctx.get_object_pg_hash_position2("foo", &foo_pg));
+  // One object in another PG, and one in the PG of "foo"
+  std::string source, big;
+  for (int i = 0; source.empty() || big.empty(); ++i) {
+    ASSERT_LT(i, 1000);
+    const std::string name = "object" + std::to_string(i);
+    uint32_t pg;
+    ASSERT_EQ(0, ioctx.get_object_pg_hash_position2(name, &pg));
+    (pg == foo_pg ? big : source) = name;
+  }
+  const bufferlist small = bl_of(std::string(100, 'x'));
+  for (int i = 0; i < 200; ++i) {
+    bufferlist bl = small;
+    ASSERT_EQ(0, ioctx.write_full(source, bl));
+  }
+  ObjectWriteOperation op;
+  op.copy_from(source, ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &op));
+
+  // The start of this object is no longer in the cache of an OSD, so a small
+  // write there has to read first. The writes of the PG that come after it
+  // wait for that, and only then are they logged.
+  const uint64_t piece = 4 << 20;
+  for (uint64_t off = 0; off < 6 * piece; off += piece) {
+    bufferlist bl = bl_of(std::string(piece, 'b'));
+    ASSERT_EQ(0, ioctx.write(big, bl, piece, off));
+  }
+
+  std::vector<std::unique_ptr<AioCompletion>> completions, big_completions;
+  for (int i = 0; i < 99; ++i) {
+    if (i % 3 == 0) {
+      big_completions.emplace_back(cluster.aio_create_completion());
+      ASSERT_EQ(0, ioctx.aio_write(big, big_completions.back().get(),
+                                   small, 100, i / 3 * (256 << 10) + 10));
+    }
+    completions.emplace_back(cluster.aio_create_completion());
+    if (i % 3 == 1) {
+      ASSERT_EQ(0, ioctx.aio_remove("foo", completions.back().get()));
+    } else {
+      ASSERT_EQ(0, ioctx.aio_write("foo", completions.back().get(),
+                                   small, 100, 10 + 50 * (i % 3)));
+    }
+  }
+  uint64_t last = 0;
+  for (auto &c : completions) {
+    ASSERT_EQ(0, c->wait_for_complete());
+    ASSERT_EQ(0, c->get_return_value());
+    EXPECT_LT(last, c->get_version64());
+    last = c->get_version64();
+  }
+  for (auto &c : big_completions) {
+    ASSERT_EQ(0, c->wait_for_complete());
+    ASSERT_EQ(0, c->get_return_value());
+  }
+}
+
 // A read in an op that makes the object, or more of it, gets what was there
 // before. An EC pool starts the read when the other ops have run.
 static void check_extend_and_read(IoCtx& ioctx)

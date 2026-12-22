@@ -4875,7 +4875,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
 
     if (result == -ENOENT) {
       reply->set_enoent_reply_versions(info.last_update,
-				       info.last_user_version);
+				       get_last_user_version());
     }
     reply->add_flags(CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK);
     // append to pg log for dup detection - don't save buffers for now
@@ -9886,7 +9886,8 @@ void PrimaryLogPG::finish_ctx(OpContext *ctx, int log_op_type, int result)
   // finish and log the op.
   if (ctx->user_modify) {
     // update the user_version for any modify ops, except for the watch op
-    ctx->user_at_version = std::max(info.last_user_version, ctx->new_obs.oi.user_version) + 1;
+    ctx->user_at_version = std::max<version_t>(
+      get_last_user_version(), ctx->new_obs.oi.user_version) + 1;
     /* In order for new clients and old clients to interoperate properly
      * when exchanging versions, we need to lower bound the user_version
      * (which our new clients pay proper attention to)
@@ -10035,7 +10036,7 @@ void PrimaryLogPG::complete_read_ctx(int result, OpContext *ctx)
     }
   } else if (result == -ENOENT) {
     // on ENOENT, set a floor for what the next user version will be.
-    reply->set_enoent_reply_versions(info.last_update, info.last_user_version);
+    reply->set_enoent_reply_versions(info.last_update, get_last_user_version());
   }
 
   reply->set_result(result);
@@ -12632,6 +12633,8 @@ void PrimaryLogPG::issue_repop(RepGather *repop, OpContext *ctx)
     projected_last_update = ctx->at_version;
   }
   for (auto &&entry: ctx->log) {
+    projected_last_user_version =
+      std::max(projected_last_user_version, entry.user_version);
     projected_log.add(entry);
   }
 
