@@ -439,6 +439,11 @@ private:
       context.cout_prefix() << m_op << ": " << "tier_evict oid " << oid << std::endl;
       return new TierEvictOp(m_op, &context, oid, m_stats);
 
+    case TEST_OP_READ_MULTI:
+      oid = *(rand_choose(context.oid_not_in_use));
+      return new ReadMultiOp(m_op, &context, oid, m_balance_reads,
+			     m_localize_reads, m_stats);
+
     default:
       cerr << m_op << ": Invalid op type " << type << std::endl;
       ceph_abort();
@@ -472,7 +477,7 @@ void usage(const char *prog)
   cout << "              rollback|setattr|rmattr|watch|copy_from|hit_set_list|is_dirty|" << std::endl;
   cout << "              undirty|cache_flush|cache_try_flush|cache_evict|append|append_excl|" << std::endl;
   cout << "              set_redirect|unset_redirect|chunk_read|tier_promote|tier_flush|" << std::endl;
-  cout << "              set_chunk|tier_evict> <weight>" << std::endl;
+  cout << "              set_chunk|tier_evict|read_multi> <weight>" << std::endl;
   cout << "        [--op <operation_type> <weight> ...]" << std::endl;
   cout << "        [--pool <pool_name>]" << std::endl;
   cout << "        [--max-ops <op_count>]" << std::endl;
@@ -556,6 +561,7 @@ int main(int argc, char **argv)
     { TEST_OP_TIER_FLUSH, "tier_flush", true },
     { TEST_OP_SET_CHUNK, "set_chunk", true },
     { TEST_OP_TIER_EVICT, "tier_evict", true },
+    { TEST_OP_READ_MULTI, "read_multi", true },
     { TEST_OP_READ /* grr */, NULL },
   };
 

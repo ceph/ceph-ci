@@ -69,7 +69,8 @@ enum TestOpType {
   TEST_OP_TIER_PROMOTE,
   TEST_OP_TIER_FLUSH,
   TEST_OP_SET_CHUNK,
-  TEST_OP_TIER_EVICT
+  TEST_OP_TIER_EVICT,
+  TEST_OP_READ_MULTI
 };
 
 class LogHelper {
@@ -1990,6 +1991,300 @@ public:
   std::string getType() override
   {
     return "ReadOp";
+  }
+};
+
+/// Several reads of one object in one vector, and the check of all that they
+/// return.
+class VectorRead {
+  struct Extent {
+    uint64_t off;
+    uint64_t len;
+    bool sparse;
+    bufferlist bl;
+    std::map<uint64_t, uint64_t> filled;
+    int rval = 0;
+  };
+
+  RadosTestContext *context;
+  std::list<Extent> extents;
+  uint64_t size = 0;
+  int stat_rval = 0;
+  std::map<std::string, bufferlist> xattrs;
+  int xattrs_rval = 0;
+  std::set<std::string> keys;
+  std::map<std::string, bufferlist> vals;
+  int vals_rval = 0;
+  const bool list_omap;
+  // a vector that reads the omap is not split over several OSDs
+  const bool read_omap;
+  std::map<std::string, bufferlist> omap;
+  int omap_rval = 0;
+  bufferlist header;
+  int header_rval = 0;
+
+  void add_read(uint64_t off, uint64_t len) {
+    Extent &e = extents.emplace_back(
+      Extent{off, len, !context->no_sparse && rand() % 2});
+    if (e.sparse) {
+      op.sparse_read(off, len, &e.filled, &e.bl, &e.rval);
+    } else {
+      op.read(off, len, &e.bl, &e.rval);
+    }
+  }
+
+  void add_metadata(const ObjectDesc &value) {
+    op.stat(&size, nullptr, &stat_rval);
+    op.getxattrs(&xattrs, &xattrs_rval);
+    if (!read_omap) {
+      return;
+    }
+    for (auto &[key, _] : value.attrs) {
+      if (rand() % 2) {
+	keys.insert(rand() % 4 ? key : key + 'a');
+      }
+    }
+    op.omap_get_vals_by_keys(keys, &vals, &vals_rval);
+    if (list_omap) {
+      op.omap_get_vals2("", -1, &omap, nullptr, &omap_rval);
+      op.omap_get_header(&header, &header_rval);
+    }
+  }
+
+  void check_extent(const Extent &e, ObjectDesc &value) {
+    std::string name = (e.sparse ? "sparse read " : "read ") +
+      std::to_string(e.off) + "~" + std::to_string(e.len);
+    if (e.rval < 0) {
+      fail(name + " returned " + std::to_string(e.rval));
+    }
+    uint64_t expected = value.size() > e.off ?
+      std::min(value.size() - e.off, e.len) : 0;
+    uint64_t length = expected;
+    if (e.sparse) {
+      length = 0;
+      uint64_t pos = e.off;
+      for (auto [off, len] : e.filled) {
+	if (off < pos || off + len > e.off + expected) {
+	  fail(name + " returned the extent " + std::to_string(off) + "~" +
+	       std::to_string(len));
+	}
+	length += len;
+	pos = off + len;
+      }
+    }
+    if (e.bl.length() != length) {
+      fail(name + " returned " + std::to_string(e.bl.length()) +
+	   " bytes, expected " + std::to_string(length));
+    }
+    if (expected == 0) {
+      return;
+    }
+    bufferlist bl = e.bl;
+    if (e.sparse ? !value.check_sparse(e.filled, bl, {e.off, expected}) :
+	!value.check(bl, {e.off, expected})) {
+      fail(name + " returned wrong data");
+    }
+  }
+
+  /// compare all xattrs, or all omap keys, with the attributes of @c value
+  void check_attrs(const std::string &name,
+		   const std::map<std::string, bufferlist> &found,
+		   const ObjectDesc &value) {
+    for (auto &[key, _] : found) {
+      if (!value.attrs.count(key)) {
+	fail(name + " " + key + " should not be there");
+      }
+    }
+    for (auto &[key, val] : value.attrs) {
+      auto i = found.find(key);
+      if (i == found.end()) {
+	fail(name + " " + key + " is missing");
+      } else if (i->second != context->attr_gen.gen_bl(val)) {
+	fail(name + " " + key + " has the wrong value");
+      }
+    }
+  }
+
+  std::string who;
+  void fail(const std::string &what) {
+    std::cerr << who << ": Error: " << what << std::endl;
+    ceph_abort_msg("the object is not as the model has it");
+  }
+
+public:
+  librados::ObjectReadOperation op;
+
+  /// @param value what the object should be
+  /// @param all read all of it, not some extents
+  VectorRead(RadosTestContext *context, ObjectDesc &value, bool all)
+    : context(context), list_omap(all),
+      read_omap(!context->no_omap && (all || rand() % 2))
+  {
+    const bool metadata_first = rand() % 2;
+    if (metadata_first) {
+      add_metadata(value);
+    }
+    if (all) {
+      // ask for more than there is, to see that there is no more
+      add_read(0, value.size() + 1 + rand() % 4096);
+    } else {
+      uint64_t off = 0, len = 0;
+      for (int i = 2 + rand() % 5; i > 0; --i) {
+	switch (rand() % 4) {
+	case 0: // continues where the last read ended
+	  off += len;
+	  break;
+	case 1: // starts near the end of the object, or past it
+	  off = value.size() - std::min<uint64_t>(value.size(), rand() % 4096) +
+	    rand() % 4096;
+	  break;
+	default:
+	  off = rand() % (value.size() + 1);
+	}
+	len = 1 + rand() % (rand() % 2 ? context->max_stride_size : 4096);
+	add_read(off, len);
+      }
+    }
+    if (!metadata_first) {
+      add_metadata(value);
+    }
+  }
+
+  /// @param who names the op and the object, for the error message
+  /// @param r what the vector returned
+  /// @param version the version of the object that the reply had
+  void check(const std::string &who, int r, uint64_t version, ObjectDesc &value)
+  {
+    this->who = who;
+    if (r != (value.exists ? 0 : -ENOENT)) {
+      fail("read returned " + std::to_string(r) + ", the object should " +
+	   (value.exists ? "exist" : "not exist"));
+    }
+    if (!value.exists) {
+      return;
+    }
+    if (version != value.version) {
+      fail("read version " + std::to_string(version) + ", expected " +
+	   std::to_string(value.version));
+    }
+    if (stat_rval || size != value.size()) {
+      fail("stat returned " + std::to_string(stat_rval) + ", size " +
+	   std::to_string(size) + ", expected " + std::to_string(value.size()));
+    }
+    for (auto &e : extents) {
+      check_extent(e, value);
+    }
+
+    if (xattrs_rval) {
+      fail("getxattrs returned " + std::to_string(xattrs_rval));
+    }
+    auto i = xattrs.find("_header");
+    if ((i != xattrs.end()) != value.has_contents()) {
+      fail(value.has_contents() ? "no header xattr" : "found a header xattr");
+    }
+    if (i != xattrs.end()) {
+      ContDesc cont;
+      auto p = i->second.cbegin();
+      decode(cont, p);
+      if (cont != value.most_recent()) {
+	fail("the header xattr is from another write");
+      }
+      xattrs.erase(i);
+    }
+    check_attrs("xattr", xattrs, value);
+
+    if (!read_omap) {
+      return;
+    }
+    if (vals_rval || omap_rval || header_rval) {
+      fail("omap reads returned " + std::to_string(vals_rval) + ", " +
+	   std::to_string(omap_rval) + ", " + std::to_string(header_rval));
+    }
+    ObjectDesc asked_for;
+    for (auto &key : keys) {
+      if (value.attrs.count(key)) {
+	asked_for.attrs[key] = value.attrs[key];
+      }
+    }
+    check_attrs("omap by key", vals, asked_for);
+    if (list_omap) {
+      check_attrs("omap", omap, value);
+      if (header != value.header) {
+	fail("wrong omap header");
+      }
+    }
+  }
+};
+
+class ReadMultiOp : public TestOp {
+  const std::string oid;
+  const int flags;
+  ObjectDesc value;
+  std::unique_ptr<VectorRead> read;
+  librados::AioCompletion *comp = nullptr;
+  std::shared_ptr<int> in_use;
+
+public:
+  ReadMultiOp(int n,
+	      RadosTestContext *context,
+	      const std::string &oid,
+	      bool balance_reads,
+	      bool localize_reads,
+	      TestOpStat *stat = 0)
+    : TestOp(n, context, stat),
+      oid(oid),
+      flags((balance_reads ? librados::OPERATION_BALANCE_READS : 0) |
+	    (localize_reads ? librados::OPERATION_LOCALIZE_READS : 0))
+  {}
+
+  void _begin() override
+  {
+    std::lock_guard l{context->state_lock};
+    int snap = -1;
+    if (!(rand() % 4) && !context->snaps.empty()) {
+      snap = rand_choose(context->snaps)->first;
+      in_use = context->snaps_in_use.lookup_or_create(snap, snap);
+    }
+    context->cout_prefix() << num << ": read_multi oid " << oid << " snap "
+			   << snap << std::endl;
+    context->oid_in_use.insert(oid);
+    context->oid_not_in_use.erase(oid);
+    context->find_object(oid, &value, snap);
+    read = std::make_unique<VectorRead>(context, value, false);
+
+    comp = context->rados.aio_create_completion((void *) this, &read_callback);
+    if (snap >= 0) {
+      context->io_ctx.snap_set_read(context->snaps[snap]);
+    }
+    int r = context->io_ctx.aio_operate(context->prefix+oid, comp, &read->op,
+					flags, NULL);
+    ceph_assert(r == 0);
+    if (snap >= 0) {
+      context->io_ctx.snap_set_read(0);
+    }
+  }
+
+  void _finish(CallbackInfo *info) override
+  {
+    std::lock_guard l{context->state_lock};
+    read->check(std::to_string(num) + ": oid " + oid, comp->get_return_value(),
+		comp->get_version64(), value);
+    comp->release();
+    in_use.reset();
+    context->oid_in_use.erase(oid);
+    context->oid_not_in_use.insert(oid);
+    context->kick();
+    done = true;
+  }
+
+  bool finished() override
+  {
+    return done;
+  }
+
+  std::string getType() override
+  {
+    return "ReadMultiOp";
   }
 };
 
