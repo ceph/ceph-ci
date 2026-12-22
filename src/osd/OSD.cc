@@ -7884,8 +7884,13 @@ void OSD::dispatch_session_waiting(const ceph::ref_t<Session>& session, OSDMapRe
     spg_t pgid;
     if (m->get_type() == CEPH_MSG_OSD_OP &&
 	!m->get_connection()->has_features(CEPH_FEATUREMASK_RESEND_ON_SPLIT)) {
-      pg_t actual_pgid = osdmap->raw_pg_to_pg(
-	static_cast<const MOSDOp*>(m)->get_pg());
+      const pg_t raw_pgid = static_cast<const MOSDOp*>(m)->get_pg();
+      if (!osdmap->have_pg_pool(raw_pgid.pool())) {
+	dout(10) << __func__ << " dropping " << *m << ": there is no pool "
+		 << raw_pgid.pool() << " in e" << osdmap->get_epoch() << dendl;
+	continue;
+      }
+      pg_t actual_pgid = osdmap->raw_pg_to_pg(raw_pgid);
       if (!osdmap->get_primary_shard(actual_pgid, &pgid)) {
 	continue;
       }
