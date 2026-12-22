@@ -661,6 +661,25 @@ int MultipartObjectProcessor::complete(
 int AppendObjectProcessor::process_first_chunk(bufferlist &&data, rgw::sal::DataProcessor **processor)
 {
   int r = writer.write_exclusive(data);
+  if (r == -EEXIST) {
+    // an append that did not get to its head left this tail object, or another
+    // append writes it now. randomize the oid prefix of this part, as for a
+    // multipart upload. only one append gets to change the head
+    manifest.set_prefix(head_obj.key.name + "." +
+                        gen_rand_alphanumeric(store->ctx(), 32) + "_");
+
+    r = manifest_gen.create_begin(store->ctx(), &manifest, bucket_info.placement_rule,
+                                  &tail_placement_rule, head_obj.bucket, head_obj);
+    if (r < 0) {
+      return r;
+    }
+    r = writer.set_stripe_obj(manifest_gen.get_cur_obj(store));
+    if (r < 0) {
+      return r;
+    }
+    // resubmit the write op on the new tail object
+    r = writer.write_exclusive(data);
+  }
   if (r < 0) {
     return r;
   }
@@ -843,13 +862,18 @@ int AppendObjectProcessor::complete(
     }
     return r;
   }
-  if (!obj_op.meta.canceled) {
-    // on success, clear the set of objects for deletion
-    writer.clear_written();
-  }
   if (pcanceled) {
     *pcanceled = obj_op.meta.canceled;
   }
+  if (obj_op.meta.canceled) {
+    // the head changed after prepare() read it, so this part is not in the
+    // object. a plain put that loses such a race counts as overwritten, but an
+    // append does not overwrite anything
+    ldpp_dout(dpp, 5) << "ERROR: The object was changed during the append" << dendl;
+    return -ERR_CONCURRENT_MODIFICATION;
+  }
+  // on success, clear the set of objects for deletion
+  writer.clear_written();
   *cur_accounted_size += accounted_size;
 
   return 0;

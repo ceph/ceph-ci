@@ -471,6 +471,8 @@ The following HTTP response may be returned:
 +---------------+----------------------------+---------------------------------------------------+
 | **409**       | InvalidBucketstate         | Bucket versioning is enabled or suspended         |
 +---------------+----------------------------+---------------------------------------------------+
+| **409**       | ConcurrentModification     | The object was changed while data was appended    |
++---------------+----------------------------+---------------------------------------------------+
 
 
 Put Object Retention

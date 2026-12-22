@@ -851,8 +851,8 @@ int RGWRados::get_max_chunk_size(const rgw_placement_rule& placement_rule, const
   if (r < 0) {
     ldpp_dout(dpp, -1) << "ERROR: failed writing data log" << dendl;
   }
-  // DataLog error *is* fatal so that if we fail to write to the
-  // semaphore set we return an error.
+  // An entry that could not be written is not an error here: add_entry() leaves
+  // it to the next renew cycle.
   return r;
 }
 
@@ -3811,9 +3811,10 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   index_op.set_zones_trace(meta.zones_trace);
   
   // a guarded write expects the head it names; an exclusive create would
-  // recreate it if it was deleted meanwhile
+  // recreate it if it was deleted meanwhile. an append builds on the head that
+  // prepare() read, and must not overwrite one that was written since then
   bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL &&
-                       meta.id_tag_guard == nullptr);
+                       meta.id_tag_guard == nullptr && !meta.appendable);
   int r = 0;
   if (assume_noent) {
     r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);

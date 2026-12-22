@@ -1636,6 +1636,40 @@ int RadosBucket::remove_logging_object(const std::string& obj_name, const std::s
       y);
 }
 
+// copy the records of a logging object to the data pool
+static int write_logging_data(const DoutPrefixProvider *dpp,
+    RadosStore* store,
+    const rgw_pool& data_pool,
+    const std::string& oid,
+    const bufferlist& bl_data,
+    optional_yield y) {
+  uint64_t chunk_size = 0;
+  if (const auto ret = store->getRados()->get_max_chunk_size(data_pool, &chunk_size, dpp); ret < 0) {
+    return ret;
+  }
+  librados::IoCtx io_ctx;
+  if (const auto ret = rgw_init_ioctx(dpp, store->getRados()->get_rados_handle(), data_pool, io_ctx); ret < 0) {
+    return ret;
+  }
+  // the osd refuses a write above osd_max_write_size, and the log may be larger
+  uint64_t ofs = 0;
+  do {
+    bufferlist chunk;
+    chunk.substr_of(bl_data, ofs, std::min<uint64_t>(chunk_size, bl_data.length() - ofs));
+    librados::ObjectWriteOperation op;
+    if (ofs == 0) {
+      op.write_full(chunk);
+    } else {
+      op.write(ofs, chunk);
+    }
+    if (const auto ret = rgw_rados_operate(dpp, io_ctx, oid, std::move(op), y); ret < 0) {
+      return ret;
+    }
+    ofs += chunk_size;
+  } while (ofs < bl_data.length());
+  return 0;
+}
+
 int RadosBucket::commit_logging_object(const std::string& obj_name,
     optional_yield y,
     const DoutPrefixProvider *dpp,
@@ -1694,9 +1728,13 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
     return 0;
   }
 
+  RGWObjectCtx obj_ctx(store);
+  obj_ctx.set_atomic(head_obj, true);
+
   std::map<string, bufferlist> obj_attrs;
   ceph::real_time mtime;
   bufferlist bl_data;
+  bool copy_data = false;
   if (ret = rgw_get_system_obj(store->svc()->sysobj,
                      temp_data_pool,
                      temp_obj_name,
@@ -1714,42 +1752,18 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
     }
     mtime = ceph::real_time::clock::now();
     ldpp_dout(dpp, 20) << "INFO: temporary logging object '" << temp_obj_name << "' does not exist. committing it empty" << dendl;
-  } else if (is_ec_pool) {
-    if (ret = rgw_put_system_obj(dpp, store->svc()->sysobj,
-                             data_pool,
-                             temp_obj_name,
-                             bl_data,
-                             true,
-                             nullptr,
-                             mtime,
-                             y,
-                             &obj_attrs); ret < 0){
-
-      if (ret == -EEXIST) {
-        ldpp_dout(dpp, 5) << "WARNING: race detected in committing logging object '" << temp_obj_name << dendl;
-      } else {
-        ldpp_dout(dpp, 1) << "ERROR: failed to write logging data when committing object '" << temp_obj_name
-                          << ". error: " << ret << dendl;
-      }
-      return ret;
-    }
-    ldpp_dout(dpp, 20) << "INFO: wrote logging data when committing object '" << temp_obj_name << dendl;
-
-    if (ret = rgw_delete_system_obj(dpp, store->svc()->sysobj,
-                                temp_data_pool,
-                                temp_obj_name,
-                                nullptr,
-                                y); ret < 0 && ret != -ENOENT) {
-      ldpp_dout(dpp, 1) << "ERROR: failed to delete temp logging object when "
-                        << "committing object '" << temp_obj_name
-                        << ". error: " << ret << dendl;
-    }
+  } else {
+    copy_data = is_ec_pool;
   }
 
   uint64_t size = bl_data.length();
   const uint64_t max_obj_size = store->ctx()->_conf->osd_max_object_size;
   RGWObjManifest manifest;
-  manifest.set_prefix(obj_name);
+  // another radosgw may commit the same log at the same time, so each commit
+  // makes a copy under a name of its own, and the one that creates the head wins
+  manifest.set_prefix(copy_data ?
+                      obj_name + "." + gen_rand_alphanumeric(store->ctx(), 32) :
+                      obj_name);
   manifest.set_trivial_rule(0, max_obj_size);
   RGWObjManifest::generator manifest_gen;
   if (const auto ret = manifest_gen.create_begin(store->ctx(), &manifest,
@@ -1768,16 +1782,34 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
     return ret;
   }
 
-  if (const auto expected_temp_obj = manifest_gen.get_cur_obj(store->getRados());
-      temp_obj_name != expected_temp_obj.oid) {
+  const auto tail_obj = manifest_gen.get_cur_obj(store->getRados());
+  if (!copy_data && temp_obj_name != tail_obj.oid) {
     // TODO: cleanup temporary object, commit would never succeed
     ldpp_dout(dpp, 1) << "ERROR: temporary logging object name mismatch: '" <<
-      temp_obj_name << "' != '" << expected_temp_obj.oid << "'" << dendl;
+      temp_obj_name << "' != '" << tail_obj.oid << "'" << dendl;
     return -EINVAL;
   }
 
-  RGWObjectCtx obj_ctx(store);
-  obj_ctx.set_atomic(head_obj, true);
+  const auto remove_copy = [&] {
+    if (const auto ret = rgw_delete_system_obj(dpp, store->svc()->sysobj,
+                                               data_pool, tail_obj.oid,
+                                               nullptr, y); ret < 0 && ret != -ENOENT) {
+      ldpp_dout(dpp, 1) << "ERROR: failed to delete copy '" << tail_obj.oid
+                        << "' of logging object '" << temp_obj_name
+                        << "'. error: " << ret << dendl;
+    }
+  };
+
+  if (copy_data) {
+    if (ret = write_logging_data(dpp, store, data_pool, tail_obj.oid, bl_data, y); ret < 0) {
+      ldpp_dout(dpp, 1) << "ERROR: failed to write logging data when committing object '" << temp_obj_name
+                        << "'. error: " << ret << dendl;
+      remove_copy();
+      return ret;
+    }
+    ldpp_dout(dpp, 20) << "INFO: wrote logging data when committing object '" << temp_obj_name << "'" << dendl;
+  }
+
   const auto& bucket_info = get_info();
   RGWRados::Object rgw_head_obj(store->getRados(),
       bucket_info,
@@ -1790,6 +1822,10 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
   head_obj_wop.meta.bucket_owner = bucket_info.owner;
   head_obj_wop.meta.flags = PUT_OBJ_CREATE;
   head_obj_wop.meta.mtime = &mtime;
+  // a commit may run again, after a crash or when another radosgw took over.
+  // only the first one may write the head: the data may be gone by now, and
+  // replacing the head would send its tail, which is this same data, to gc
+  head_obj_wop.meta.if_nomatch = "*";
   // TODO: head_obj_wop.meta.ptag
   // the owner of the logging object is the bucket owner
   // not the user that wrote the log that triggered the commit
@@ -1804,15 +1840,36 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
   obj_attrs.emplace(RGW_ATTR_ETAG, std::move(bl_etag));
   const req_context rctx{dpp, y, nullptr};
   jspan_context trace{false, false};
-  if (const auto ret = head_obj_wop.write_meta(0, size, obj_attrs, rctx, trace); ret < 0) {
-  ldpp_dout(dpp, 1) << "ERROR: failed to commit logging object '" << temp_obj_name <<
-    "' to bucket '" << get_key() <<"'. error: " << ret << dendl;
+  ret = head_obj_wop.write_meta(0, size, obj_attrs, rctx, trace);
+  if (copy_data && ret < 0 && ret != -ETIMEDOUT) {
+    // after a timeout the head may still get written
+    remove_copy();
+  }
+  if (ret == -ERR_PRECONDITION_FAILED) {
+    ldpp_dout(dpp, 5) << "INFO: logging object '" << obj_name << "' was already committed to bucket '" <<
+      get_key() << "'" << dendl;
+  } else if (ret < 0) {
+    ldpp_dout(dpp, 1) << "ERROR: failed to commit logging object '" << temp_obj_name <<
+      "' to bucket '" << get_key() <<"'. error: " << ret << dendl;
     return ret;
+  } else {
+    ldpp_dout(dpp, 20) << "INFO: committed logging object '" << temp_obj_name <<
+      "' with size of " << size << " bytes, to bucket '" << get_key() << "' as '" <<
+      obj_name << "'" << dendl;
   }
 
-  ldpp_dout(dpp, 20) << "INFO: committed logging object '" << temp_obj_name <<
-    "' with size of " << size << " bytes, to bucket '" << get_key() << "' as '" <<
-    obj_name << "'" << dendl;
+  if (is_ec_pool) {
+    // the temporary object was copied, and is needed until the head is there
+    if (ret = rgw_delete_system_obj(dpp, store->svc()->sysobj,
+                                temp_data_pool,
+                                temp_obj_name,
+                                nullptr,
+                                y); ret < 0 && ret != -ENOENT) {
+      ldpp_dout(dpp, 1) << "ERROR: failed to delete temp logging object when "
+                        << "committing object '" << temp_obj_name
+                        << "'. error: " << ret << dendl;
+    }
+  }
 
   if (const int ret = set_committed_logging_object(store,
         obj_name_oid,

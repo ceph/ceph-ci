@@ -516,6 +516,11 @@ public:
   gather_working_sets(const DoutPrefixProvider* dpp,
 		      int index,
 		      bc::flat_map<std::string, uint64_t>& semcount);
+  // Decrements the semaphores that exist. Removes the keys that are done from
+  // the set, also if it throws because of others
+  asio::awaitable<void>
+  decrement_batch(int index, bc::flat_set<std::string>& keys,
+		  ceph::timespan grace);
   asio::awaitable<void>
   decrement_sems(int index,
 		 ceph::mono_time fetch_time,
