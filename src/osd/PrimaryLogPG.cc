@@ -5804,7 +5804,9 @@ int PrimaryLogPG::do_tmapup_slow(OpContext *ctx, bufferlist::const_iterator& bp,
     auto p = bl.cbegin();
     decode(header, p);
     decode(m, p);
-    ceph_assert(p.end());
+    if (!p.end()) {
+      return -EINVAL;
+    }
   }
 
   // do the update(s)
@@ -8571,7 +8573,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
 	// verify sort order
 	bool unsorted = false;
-	if (true) {
+	bufferlist newbl;
+	try {
 	  bufferlist header;
 	  decode(header, bp);
 	  uint32_t n;
@@ -8590,6 +8593,21 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    }
 	    last_key = key;
 	  }
+	  if (unsorted) {
+	    bp = osd_op.indata.begin();
+	    map<string, bufferlist> m;
+	    decode(header, bp);
+	    decode(m, bp);
+	    if (!bp.end()) {
+	      result = -EINVAL;
+	      break;
+	    }
+	    encode(header, newbl);
+	    encode(m, newbl);
+	  }
+	} catch (const ceph::buffer::error& e) {
+	  result = -EINVAL;
+	  break;
 	}
 
 	// write it
@@ -8597,23 +8615,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	OSDOp& newop = nops[0];
 	newop.op.op = CEPH_OSD_OP_WRITEFULL;
 	newop.op.extent.offset = 0;
-	newop.op.extent.length = osd_op.indata.length();
-	newop.indata = osd_op.indata;
-
-	if (unsorted) {
-	  bp = osd_op.indata.begin();
-	  bufferlist header;
-	  map<string, bufferlist> m;
-	  decode(header, bp);
-	  decode(m, bp);
-	  ceph_assert(bp.end());
-	  bufferlist newbl;
-	  encode(header, newbl);
-	  encode(m, newbl);
-	  newop.indata = newbl;
-	}
+	newop.indata = unsorted ? newbl : osd_op.indata;
+	newop.op.extent.length = newop.indata.length();
 	result = do_osd_ops(ctx, nops);
-	ceph_assert(result == 0);
       }
       break;
 
@@ -8624,7 +8628,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	break;
       }
       ++ctx->num_write;
-      result = do_tmapup(ctx, bp, osd_op);
+      try {
+	result = do_tmapup(ctx, bp, osd_op);
+      } catch (const ceph::buffer::error& e) {
+	// the update or the object is not a tmap
+	result = -EINVAL;
+      }
       break;
 
     case CEPH_OSD_OP_TMAP2OMAP:

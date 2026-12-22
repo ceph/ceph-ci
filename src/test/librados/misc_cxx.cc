@@ -2676,6 +2676,69 @@ TEST_P(LibRadosMiscECPP, WriteBeforeHugeTruncate) {
   check_write_before_huge_truncate(ioctx);
 }
 
+TEST_P(LibRadosMiscPP, TmapUpdateBadInput) {
+  SKIP_IF_CRIMSON();
+  // Here comes a new header, but it does not
+  bufferlist no_header = bl_of(std::string(1, CEPH_OSD_TMAP_HDR));
+  ASSERT_EQ(-EINVAL, ioctx.tmap_update("foo", no_header));
+
+  // The object is not a tmap, or has more in it than its count of keys says.
+  // Keys out of order take another way through the code.
+  bufferlist more_than_keys;
+  encode(bufferlist(), more_than_keys);
+  encode((uint32_t)0, more_than_keys);
+  encode(std::string("key"), more_than_keys);
+  encode(bl_of("val"), more_than_keys);
+  for (auto& data : {bl_of(std::string(100, '\xff')), more_than_keys}) {
+    bufferlist bl = data;
+    ASSERT_EQ(0, ioctx.write_full("foo", bl));
+    bufferlist set = tmap_set("b", "1");
+    set.append(tmap_set("a", "2"));
+    ASSERT_EQ(-EINVAL, ioctx.tmap_update("foo", set));
+    check_object(ioctx, "foo", data.to_str());
+  }
+}
+
+TEST_P(LibRadosMiscPP, TmapPutBadInput) {
+  SKIP_IF_CRIMSON();
+  auto put = [this] (const bufferlist& tmap) {
+    bufferlist bl = tmap;
+    RawWriteOperation op;
+    op.raw().add_data(CEPH_OSD_OP_TMAPPUT, 0, bl.length(), bl);
+    return ioctx.operate("foo", &op);
+  };
+  using keys_t = std::vector<std::pair<std::string, bufferlist>>;
+  auto tmap_of = [] (const keys_t& keys) {
+    bufferlist bl;
+    encode(bl_of("header"), bl);
+    encode(keys, bl);
+    return bl;
+  };
+
+  const bufferlist sorted = tmap_of({{"a", bl_of("1")}, {"b", bl_of("2")}});
+  ASSERT_EQ(0, put(sorted));
+  check_object(ioctx, "foo", sorted.to_str());
+
+  // Ends within the header, or within a key
+  bufferlist part;
+  for (unsigned len : {6u, sorted.length() - 3}) {
+    part.substr_of(sorted, 0, len);
+    ASSERT_EQ(-EINVAL, put(part));
+  }
+
+  // Out of order, with something after the last key
+  bufferlist unsorted = tmap_of({{"b", bl_of("3")}, {"a", bl_of("4")}});
+  unsorted.append("x");
+  ASSERT_EQ(-EINVAL, put(unsorted));
+  check_object(ioctx, "foo", sorted.to_str());
+
+  // Out of order, with a key that occurs twice: the first one counts
+  ASSERT_EQ(0, put(tmap_of({{"b", bl_of("5")}, {"a", bl_of("6")},
+			    {"a", bl_of("7")}})));
+  check_object(ioctx, "foo",
+	       tmap_of({{"a", bl_of("6")}, {"b", bl_of("5")}}).to_str());
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
