@@ -626,6 +626,39 @@ CORO_TEST_P(TestNeoClsFifo, fifo_trim_all)
   EXPECT_TRUE(marker.empty());
 }
 
+TEST(neocls_fifo_types, journal_entry)
+{
+  using rados::cls::fifo::journal_entry;
+  // what journal_entry::encode() writes, also for an entry that is not valid
+  auto encoded = [](int op, std::int64_t part_num) {
+    using ceph::encode;
+    ceph::buffer::list bl;
+    ENCODE_START(1, 1, bl);
+    encode(op, bl);
+    encode(part_num, bl);
+    encode(std::string{}, bl);
+    ENCODE_FINISH(bl);
+    return bl;
+  };
+
+  for (int op : {1, 2, 3}) {
+    auto bl = encoded(op, 5);
+    journal_entry e;
+    auto p = bl.cbegin();
+    ASSERT_NO_THROW(decode(e, p));
+    ASSERT_EQ(journal_entry(journal_entry::Op(op), 5), e);
+    ceph::buffer::list again;
+    encode(e, again);
+    ASSERT_EQ(bl, again);
+  }
+  for (auto [op, part_num] : {std::pair{-1, 5}, {0, 5}, {4, 5}, {1, -1}}) {
+    auto bl = encoded(op, part_num);
+    journal_entry e;
+    auto p = bl.cbegin();
+    ASSERT_THROW(decode(e, p), ceph::buffer::malformed_input);
+  }
+}
+
 TEST(neocls_fifo_bare, lambdata)
 {
   asio::io_context c;

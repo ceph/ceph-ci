@@ -186,6 +186,10 @@ struct journal_entry {
     std::string part_tag;
     decode(part_tag, bl);
     DECODE_FINISH(bl);
+    // encode() relies on it
+    if (!valid()) {
+      throw ceph::buffer::malformed_input("invalid journal entry");
+    }
   }
   void dump(ceph::Formatter* f) const {
     f->dump_int("op", (int)op);
