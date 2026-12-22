@@ -1086,20 +1086,23 @@ void ceph::io_sequence::tester::SelectErasurePool::configureServices(
     }
   }
 
-  if (test_recovery) {
+  // The consistency checker reads the parity with an injected error
+  if (test_recovery || check_consistency) {
     ceph::messaging::config::ConfigSetRequest bluestore_debug_request{
         "global", "bluestore_debug_inject_read_err", "true", std::nullopt};
     rc = send_mon_command(bluestore_debug_request, rados,
                           "ConfigSetRequest", {}, &outbl, formatter.get());
     ceph_assert(rc == 0);
 
+    waitForErrorInjection();
+  }
+
+  if (test_recovery) {
     ceph::messaging::config::ConfigSetRequest max_markdown_request{
         "global", "osd_max_markdown_count", "99999999", std::nullopt};
     rc = send_mon_command(max_markdown_request, rados,
                           "ConfigSetRequest", {}, &outbl, formatter.get());
     ceph_assert(rc == 0);
-
-    waitForErrorInjection();
   }
 }
 
