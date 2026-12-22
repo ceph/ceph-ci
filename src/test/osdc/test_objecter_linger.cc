@@ -456,3 +456,31 @@ TEST_F(TestObjecterLinger, PoolWithEIO)
   objecter->linger_cancel(linger.get());
   linger.reset();
 }
+
+// Two maps in one message: the first has a new interval, so that the watch is
+// to be sent again, and the pool is gone in the second.
+TEST_F(TestObjecterLinger, PoolDeletedAfterNewInterval)
+{
+  watch();
+  reply(0);
+  new_interval();
+  ASSERT_EQ(2u, sent().size());
+
+  OSDMap map;
+  get_map(&map);
+  OSDMap::Incremental inc1(map.get_epoch() + 1), inc2(map.get_epoch() + 2);
+  inc1.fsid = inc2.fsid = map.get_fsid();
+  pg_pool_t pool = *map.get_pg_pool(pool_id);
+  pool.min_size = 3;
+  inc1.new_pools[pool_id] = pool;
+  inc2.old_pools.insert(pool_id);
+  auto m = ceph::make_message<MOSDMap>(monc.get_fsid(),
+                                       CEPH_FEATURES_SUPPORTED_DEFAULT);
+  for (auto inc : {&inc1, &inc2}) {
+    inc->encode(m->incremental_maps[inc->epoch],
+                CEPH_FEATURES_SUPPORTED_DEFAULT | CEPH_FEATURE_RESERVED);
+  }
+  deliver(m.get(), inc2.epoch);
+  EXPECT_EQ(2u, sent().size());
+  EXPECT_FALSE(objecter->linger_by_cookie(linger->get_cookie()));
+}
