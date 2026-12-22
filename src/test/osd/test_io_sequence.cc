@@ -201,3 +201,42 @@ TEST(DataGenerator, ShortReadIsAMiscompare) {
   EXPECT_FALSE(check_read_of(4 * block_size - 100));
   EXPECT_FALSE(check_read_of(0));
 }
+
+// A write that should fail must send other data than the object has, or the
+// read after it cannot see whether the write was rolled back. The model still
+// expects the old data.
+TEST(ObjectModel, FailedWriteSendsNewData) {
+  using namespace ceph::io_exerciser;
+  constexpr uint64_t size = 8;
+  ObjectModel model("primary", "secondary", 4096, 1);
+  model.applyIoOp(*CreateOp::generate(size));
+  model.applyIoOp(*BarrierOp::generate());
+  auto get_seeds = [&model] {
+    std::vector<int> seeds;
+    for (uint64_t block = 0; block < size; block++) {
+      seeds.push_back(model.get_seed(block));
+    }
+    return seeds;
+  };
+  const std::vector<int> old_seeds = get_seeds();
+
+  auto check = [&](std::unique_ptr<IoOp> op, std::vector<uint64_t> written) {
+    SCOPED_TRACE(op->to_string(4096));
+    model.applyIoOp(*op);
+    const std::vector<int> sent_seeds = get_seeds();
+    for (uint64_t block = 0; block < size; block++) {
+      if (std::ranges::find(written, block) != written.end()) {
+        EXPECT_NE(sent_seeds[block], old_seeds[block]) << "block " << block;
+      } else {
+        EXPECT_EQ(sent_seeds[block], old_seeds[block]) << "block " << block;
+      }
+    }
+    model.applyIoOp(*BarrierOp::generate());
+    EXPECT_EQ(get_seeds(), old_seeds);
+  };
+  check(SingleFailedWriteOp::generate(1, 2), {1, 2});
+  check(DoubleFailedWriteOp::generate(0, 1, 4, 2), {0, 4, 5});
+  check(TripleFailedWriteOp::generate(0, 1, 2, 1, 6, 2), {0, 2, 6, 7});
+  check(SingleFailedWriteTruncateOp::generate(3, 2, 4), {3, 4});
+  check(DoubleFailedWriteTruncateOp::generate(5, 3, 2, 10), {5, 6, 7});
+}
