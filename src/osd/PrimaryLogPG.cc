@@ -4878,6 +4878,13 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
     remove_copy_temp_object(ctx);
   }
 
+  if (result == -EAGAIN) {
+    // The op is in a queue, to run again with a new ctx, or it was dropped.
+    // Clean up after the ctx, with the reads that it has not started yet.
+    close_op_ctx(ctx);
+    return;
+  }
+
   if (result == -EINPROGRESS || pending_async_reads) {
     // come back later.
     if (pending_async_reads) {
@@ -4885,12 +4892,6 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       in_progress_async_reads.push_back(make_pair(op, ctx));
       ctx->start_async_reads(this);
     }
-    return;
-  }
-
-  if (result == -EAGAIN) {
-    // clean up after the ctx
-    close_op_ctx(ctx);
     return;
   }
 
