@@ -1,14 +1,18 @@
 
 from mgr_module import MgrModule, CommandResult, HandleCommandResult, Option
 import enum
+import errno
+import gc
 import json
 import random
 import sys
 import threading
+import time
 from code import InteractiveInterpreter
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from io import StringIO
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .cli import SelftestCLICommand
 
@@ -85,6 +89,16 @@ class Module(MgrModule):
         '''
         self._self_test()
         return 0, '', 'Self-test succeeded'
+
+    @SelftestCLICommand('mgr self-test refleaks')
+    def refleaks(self) -> Tuple[int, str, str]:
+        '''
+        Check that calls into the ceph-mgr C++ code don't leak python objects
+        '''
+        leaks = self._find_refleaks()
+        if leaks:
+            return -errno.EFAULT, '', 'Leaked python objects:\n' + '\n'.join(leaks)
+        return 0, '', 'No leaks found'
 
     @SelftestCLICommand('mgr self-test background start')
     def backgroun_start(self, workload: Workload) -> Tuple[int, str, str]:
@@ -400,6 +414,142 @@ class Module(MgrModule):
         # inc.set_crush_compat_weight_set_weights
 
         self.log.info("Finished self-test procedure.")
+
+    def _find_refleaks(self) -> List[str]:
+        """
+        Call the C++ interface in a loop and report calls after which the
+        number of objects tracked by the garbage collector keeps growing.
+
+        A leaked list, dict or instance stays linked in the collector's
+        lists, so valgrind sees it as reachable and never reports it.
+        """
+        loops = 50
+
+        def growth(fn: Callable[[], Any]) -> int:
+            gc.collect()
+            before = len(gc.get_objects())
+            for _ in range(loops):
+                fn()
+            gc.collect()
+            return len(gc.get_objects()) - before
+
+        leaks = []
+        for name, fn in self._refleak_calls().items():
+            fn()  # let caches fill up
+            # Other modules share the interpreter and allocate too: a leak is
+            # what grows in every round, also after giving them time to finish.
+            grown = [growth(fn)]
+            while grown[-1] > loops // 2 and len(grown) < 5:
+                time.sleep(1)
+                grown.append(growth(fn))
+            self.log.info("refleaks: %s grew by %s", name, grown)
+            if grown[-1] > loops // 2:
+                leaks.append(f'{name}: {min(grown)} objects in {loops} calls')
+        return leaks
+
+    def _refleak_calls(self) -> Dict[str, Callable[[], Any]]:
+        osd_query = {
+            'key_descriptor': [{'type': 'pool_id', 'regex': '^(.*)$'}],
+            'performance_counter_descriptors': ['ops'],
+            'limit': {'order_by': 'ops', 'max_count': 1},
+        }
+        mds_query = {
+            'key_descriptor': [{'type': 'mds_rank', 'regex': '^(.*)$'}],
+            'performance_counter_descriptors': ['cap_hit'],
+            'limit': {'order_by': 'cap_hit', 'max_count': 1},
+        }
+        health: Any = {
+            'SELFTEST_REFLEAKS': {
+                'severity': 'warning',
+                'summary': 'refleaks',
+                'count': 1,
+                'detail': ['refleaks'],
+            }
+        }
+
+        def osd_perf_query() -> None:
+            query_id = self.add_osd_perf_query(osd_query)
+            assert query_id is not None
+            self.get_osd_perf_counters(query_id)
+            self.remove_osd_perf_query(query_id)
+
+        def mds_perf_query() -> None:
+            query_id = self.add_mds_perf_query(mds_query)
+            assert query_id is not None
+            self.get_mds_perf_counters(query_id)
+            self.remove_mds_perf_query(query_id)
+
+        def health_checks() -> None:
+            self.set_health_checks(health)
+            self.set_health_checks(self._health)
+
+        def progress_event() -> None:
+            self.update_progress_event('refleaks', 'refleaks', 0.5, False)
+            self.complete_progress_event('refleaks')
+
+        def remote_error() -> None:
+            try:
+                self.remote('crash', 'idontexist')
+            except NameError:
+                pass
+
+        def bad_command() -> None:
+            try:
+                self.send_command(CommandResult(), 'osd', 'x', '{}', '')
+            except ValueError:
+                pass
+
+        def osdmap() -> None:
+            osdmap = self.get_osdmap()
+            crush = osdmap.get_crush()
+            crush.dump()
+            for take in crush.find_takes():
+                osdmap.get_pools_by_take(take)
+                crush.get_take_weight_osd_map(take)
+            for pool in osdmap.get_pools():
+                osdmap.map_pool_pgs_up(pool)
+                osdmap.pg_to_up_acting_osds(pool, 0)
+                osdmap.pool_raw_used_rate(pool)
+
+        def osdmap_incremental() -> None:
+            osdmap = self.get_osdmap()
+            inc = osdmap.new_incremental()
+            inc.set_osd_reweights({0: 1.0})
+            inc.set_crush_compat_weight_set_weights({0: 1.0})  # type: ignore
+            osdmap.calc_pg_upmaps(inc, 1, 1)
+            inc.dump()
+            osdmap.apply_incremental(inc)
+
+        calls: Dict[str, Callable[[], Any]] = {
+            f'get {what}': partial(self.get, what)
+            for what in ('config', 'df', 'devices', 'health', 'mgr_map',
+                         'mon_map', 'mon_status', 'osd_map', 'osd_stats',
+                         'pg_dump', 'pg_summary', 'pool_stats', 'service_map')
+        }
+        calls.update({
+            'add_mds_perf_query': mds_perf_query,
+            'add_osd_perf_query': osd_perf_query,
+            'get_daemon_health_metrics': self.get_daemon_health_metrics,
+            'get_metadata': lambda: self.get_metadata('osd', '0'),
+            'get_perf_schema': lambda: self.get_perf_schema('osd', '0'),
+            'get_store_prefix': lambda: self.get_store_prefix(''),
+            'get_unlabeled_counter':
+                lambda: self.get_unlabeled_counter('osd', '0', 'osd.op'),
+            'get_unlabeled_perf_schema':
+                lambda: self.get_unlabeled_perf_schema('osd', '0'),
+            'is_authorized': lambda: self.is_authorized({'refleaks': 'x'}),
+            'list_servers': self.list_servers,
+            'mon_command': lambda: self.mon_command({'prefix': 'mgr stat'}),
+            'osdmap': osdmap,
+            'osdmap incremental': osdmap_incremental,
+            'progress event': progress_event,
+            # crash is always on
+            'remote': lambda: self.remote('crash', 'get_mgr_id'),
+            'remote, unknown method': remote_error,
+            'send_command, invalid osd': bad_command,
+            'set_health_checks': health_checks,
+        })
+        return calls
 
     def _test_remote_calls(self) -> None:
         # Test making valid call
