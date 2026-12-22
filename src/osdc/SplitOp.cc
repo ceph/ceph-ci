@@ -555,6 +555,10 @@ void ReplicaSplitOp::init_read(OSDOp &op, bool sparse, int ops_index, bool singl
     } else {
       sr.rd.read(offset, len, &sr.details[ops_index].ec, bl);
     }
+    // The replica ends the read where a truncation has cut the object off
+    auto &extent = sr.rd.ops.back().op.extent;
+    extent.truncate_seq = op.op.extent.truncate_seq;
+    extent.truncate_size = op.op.extent.truncate_size;
     offset += len;
     length -= len;
   }
@@ -1122,6 +1126,16 @@ bool validate_operations(Objecter::Op *op, const pg_pool_t *pi, bool is_erasure,
           // length of zero actually means "the whole object". This code cannot
           // know the size of the object efficiently, so reject the op.
           ldout(cct, DBG_LVL) << __func__ << " REJECT: Zero length read" << dendl;
+          return false;
+        }
+        // CephFS says with a read where a truncation, that the object may not
+        // have seen yet, has cut it off. A replica can go by that, but a data
+        // shard may have an object_info_t from before a truncation that did not
+        // change that shard: only the primary can tell.
+        if (is_erasure && o.op.extent.truncate_seq != 0 &&
+            (length > o.op.extent.truncate_size ||
+             o.op.extent.offset > o.op.extent.truncate_size - length)) {
+          ldout(cct, DBG_LVL) << __func__ << " REJECT: Read past truncate_size" << dendl;
           return false;
         }
         if ((is_erasure && length > 0) ||
