@@ -368,8 +368,10 @@ public:
       ctx->pg->execute_ctx(ctx);
     } else {
       if (r != -ECANCELED) { // on cancel just toss it out; client resends
-	if (ctx->op)
+	if (ctx->op) {
+	  osd_op.rval = r; // was -EINPROGRESS
 	  ctx->pg->osd->reply_op_error(ctx->op, r);
+	}
       } else if (results->should_requeue) {
 	if (ctx->op)
 	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -664,6 +666,13 @@ void PrimaryLogPG::maybe_kick_recovery(
     dout(7) << "object " << soid << " v " << v << ", already recovering." << dendl;
   } else if (recovery_state.get_missing_loc().is_unfound(soid)) {
     dout(7) << "object " << soid << " v " << v << ", is unfound." << dendl;
+  } else if (is_missing_object(soid) &&
+	     !recovery_state.get_missing_loc().is_deleted(soid) &&
+	     osd->check_failsafe_full(get_dpp())) {
+    // The OSD would abort when it gets the data.  DoRecovery is tried again
+    // until there is space.
+    dout(7) << "object " << soid << " v " << v
+	    << ", not recovering, out of space (failsafe)." << dendl;
   } else {
     dout(7) << "object " << soid << " v " << v << ", recovering." << dendl;
     PGBackend::RecoveryHandle *h = pgbackend->open_recovery_op();
@@ -1898,8 +1907,12 @@ bool PrimaryLogPG::get_rw_locks(bool write_ordered, OpContext *ctx)
    * to get the second.
    */
   if (write_ordered && ctx->op->may_read()) {
-    // In EC, reads can overtake writes unless the RWEXCL lock is held
+    // In EC, reads can overtake writes unless the RWEXCL lock is held.
+    // An op that only reads, like a STAT or a class method on a replicated
+    // pool, is answered at once. It must not see a write that has not been
+    // committed yet: that could still be lost.
     if (ctx->op->may_read_data() ||
+        !(ctx->op->may_write() || ctx->op->may_cache()) ||
         (pool.info.is_erasure() && ctx->op->may_read_data_for_ec())) {
       ctx->lock_type = RWState::RWEXCL;
     } else {
@@ -2205,6 +2218,14 @@ bool PrimaryLogPG::should_use_coroutine(MOSDOp* m)
   return false;
 }
 
+/// Does the client resend an op that is dropped because the pool is full? It
+/// goes by the flags of the op, and these may not say that it writes:
+/// rados_exec() sends any class method as a read.
+static bool client_resends_when_full(const MOSDOp& m)
+{
+  return m.has_flag(CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_RWORDERED);
+}
+
 void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
 {
   MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
@@ -2362,6 +2383,12 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
   // order this op as a write?
   bool write_ordered = op->rwordered();
 
+  // Discard this op when full?  Not a watch ping, which is ordered as a write
+  // but does not write: the client never resends it, and without pings the
+  // watch of a client that is alive expires.
+  const bool discard_when_full = op->may_write() || op->may_cache() ||
+    m->has_flag(CEPH_OSD_FLAG_RWORDERED);
+
   // discard due to cluster full transition?  (we discard any op that
   // originates before the cluster or pool is marked full; the client
   // will resend after the full flag is removed or if they expect the
@@ -2370,9 +2397,10 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
   // bypass all full checks anyway.  If this op isn't write or
   // read-ordered, we skip.
   // FIXME: we exclude mds writes for now.
-  if (write_ordered && !(m->get_source().is_mds() ||
-			 m->has_flag(CEPH_OSD_FLAG_FULL_TRY) ||
-			 m->has_flag(CEPH_OSD_FLAG_FULL_FORCE)) &&
+  if (discard_when_full && client_resends_when_full(*m) &&
+      !(m->get_source().is_mds() ||
+	m->has_flag(CEPH_OSD_FLAG_FULL_TRY) ||
+	m->has_flag(CEPH_OSD_FLAG_FULL_FORCE)) &&
       info.history.last_epoch_marked_full > m->get_map_epoch()) {
     dout(10) << __func__ << " discarding op sent before full " << m << " "
 	     << *m << dendl;
@@ -2381,8 +2409,13 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
   // mds should have stopped writing before this point.
   // We can't allow OSD to become non-startable even if mds
   // could be writing as part of file removals.
-  if (write_ordered && osd->check_failsafe_full(get_dpp()) &&
+  if (discard_when_full && osd->check_failsafe_full(get_dpp()) &&
       !m->has_flag(CEPH_OSD_FLAG_FULL_TRY)) {
+    if (!client_resends_when_full(*m)) {
+      dout(10) << __func__ << " fail-safe full check failed" << dendl;
+      osd->reply_op_error(op, -ENOSPC);
+      return;
+    }
     dout(10) << __func__ << " fail-safe full check failed, dropping request." << dendl;
     return;
   }
@@ -3908,8 +3941,10 @@ public:
        // on cancel simply toss op out,
        // or requeue as requested
       if (r != -ECANCELED) {
-        if (ctx->op)
+        if (ctx->op) {
+          osd_op.rval = r; // was -EINPROGRESS
           ctx->pg->osd->reply_op_error(ctx->op, r);
+        }
       } else if (requeue) {
         if (ctx->op)
           ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -5781,8 +5816,7 @@ int PrimaryLogPG::do_tmapup_slow(OpContext *ctx, bufferlist::const_iterator& bp,
   newop.op.extent.offset = 0;
   newop.op.extent.length = obl.length();
   newop.indata = obl;
-  do_osd_ops(ctx, nops);
-  return 0;
+  return do_osd_ops(ctx, nops);
 }
 
 int PrimaryLogPG::do_tmapup(OpContext *ctx, bufferlist::const_iterator& bp, OSDOp& osd_op)
@@ -5968,7 +6002,7 @@ int PrimaryLogPG::do_tmapup(OpContext *ctx, bufferlist::const_iterator& bp, OSDO
       newop.op.extent.offset = 0;
       newop.op.extent.length = obl.length();
       newop.indata = obl;
-      do_osd_ops(ctx, nops);
+      result = do_osd_ops(ctx, nops);
     }
   }
   return result;
@@ -8203,6 +8237,13 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = start_flush(ctx->op, ctx->obc, true, NULL, std::nullopt, true);
 	  if (result == -EINPROGRESS)
 	    result = -EAGAIN;
+	  else if (result == -EIO && !pool.info.is_erasure() &&
+		   (is_clean() || !is_primary()))
+	    // do_cdc() could not read the object, or the data is wrong.  Do not
+	    // wait here for a PG that is not clean: it is not clean either when
+	    // the op runs again after a repair, and if that did not help, the
+	    // next one will not.
+	    result = rep_repair_primary_object(soid, ctx);
 	} else {
 	  result = 0;
 	}
@@ -9852,9 +9893,10 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
 	m->has_flag(CEPH_OSD_FLAG_FULL_FORCE)) {
       dout(20) << __func__ << " full, but proceeding due to FULL_FORCE or MDS"
 	       << dendl;
-    } else if (m->has_flag(CEPH_OSD_FLAG_FULL_TRY)) {
+    } else if (m->has_flag(CEPH_OSD_FLAG_FULL_TRY) ||
+	       !client_resends_when_full(*m)) {
       // they tried, they failed.
-      dout(20) << __func__ << " full, replying to FULL_TRY op" << dendl;
+      dout(20) << __func__ << " full, replying with an error" << dendl;
       return pool.info.has_flag(pg_pool_t::FLAG_FULL_QUOTA) ? -EDQUOT : -ENOSPC;
     } else {
       // drop request
@@ -10229,6 +10271,29 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
  result = pgbackend->objects_read_sync(
    oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl,
    oi.size, ctx->op->coro_handles);
+	// whole object?  can we verify the checksum?
+	if (result >= 0 && cursor.data_offset == 0 &&
+	    (uint64_t)result == oi.size && oi.is_data_digest()) {
+	  uint32_t crc = bl.crc32c(-1);
+	  if (oi.data_digest != crc) {
+	    osd->clog->error() << info.pgid << std::hex
+			       << " full-object read crc 0x" << crc
+			       << " != expected 0x" << oi.data_digest
+			       << std::dec << " on " << soid;
+	    result = -EIO;
+	  }
+	}
+	if (result == -EIO &&
+	    (!is_primary() ||
+	     (is_clean() && !osd->check_failsafe_full(get_dpp())))) {
+	  // As a read does: repair the object, then run this op again.  A read
+	  // in a PG that is not clean first waits until it is, and on an OSD
+	  // without space it waits for that.  This op must not: the target of
+	  // the copy stays locked until the copy ends, which can keep this PG
+	  // from becoming clean, and so can the copy itself if it is part of a
+	  // pool migration.
+	  result = rep_repair_primary_object(soid, ctx);
+	}
 	if (result < 0)
 	  return result;
       }
@@ -10244,6 +10309,16 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
 
   // omap
   uint32_t omap_keys = 0;
+  auto omap_error = [&](int r) {
+    if (async_read_started) {
+      // forget the read of the data, or the op would run again after it and
+      // take what cb returns, which has no omap and no cursor
+      ctx->pending_async_reads.pop_back();
+      ctx->op_finishers.erase(ctx->current_osd_subop_num);
+    }
+    delete cb;
+    return r;
+  };
   dout(20) << __func__ << " omap section start - cursor.omap_offset='" << cursor.omap_offset
            << "' left=" << left << " cursor.omap_complete=" << cursor.omap_complete
            << " supports_omap=" << pool.info.supports_omap()
@@ -10260,7 +10335,7 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
           ghobject_t(oi.soid, ghobject_t::NO_GEN, whoami_shard().shard),
           &reply_obj.omap_header, false);
         if (r < 0) {
-          ceph_abort();
+          return omap_error(r);
         }
         dout(20) << __func__ << " omap_get_header result=" << r
                  << " header_length=" << reply_obj.omap_header.length() << dendl;
@@ -10291,7 +10366,7 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
         });
       dout(20) << __func__ << " omap_iterate result=" << result << " omap_keys=" << omap_keys << dendl;
       if (result < 0) {
-        ceph_abort();
+        return omap_error(result);
       } else if (const auto more = static_cast<bool>(result); !more) {
         cursor.omap_complete = true;
         dout(20) << __func__ << " omap_complete set to true (no more keys, omap_iterate returned !more)" << dendl;
@@ -11832,7 +11907,20 @@ int PrimaryLogPG::do_cdc(const object_info_t& oi,
   if (bl.length() != oi.size) {
     dout(0) << __func__ << " bl.length: " << bl.length() << " != oi.size: "
 	    << oi.size << " during chunking " << dendl;
-    return -EIO;
+    // not EIO: a repair may not help, and the op would then run without end
+    return -EINVAL;
+  }
+  // This is the whole object.  Its chunks may soon be the only copy of the
+  // data, see TIER_EVICT, so do not make any from data that is wrong.
+  if (oi.is_data_digest()) {
+    uint32_t crc = bl.crc32c(-1);
+    if (oi.data_digest != crc) {
+      osd->clog->error() << info.pgid << std::hex
+			 << " full-object read crc 0x" << crc
+			 << " != expected 0x" << oi.data_digest
+			 << std::dec << " on " << oi.soid;
+      return -EIO;
+    }
   }
 
   dout(10) << __func__ << " oid: " << oi.soid << " len: " << bl.length() 
@@ -11905,8 +11993,7 @@ int PrimaryLogPG::finish_set_dedup(hobject_t oid, int r, ceph_tid_t tid, uint64_
   ManifestOpRef mop = p->second;
   mop->results[offset] = r;
   if (r < 0) {
-    // if any failure occurs, put a mark on the results to recognize the failure
-    mop->results[0] = r;
+    mop->error = r;
   }
   if (mop->num_chunks != mop->results.size()) {
     // there are on-going works
@@ -11917,11 +12004,9 @@ int PrimaryLogPG::finish_set_dedup(hobject_t oid, int r, ceph_tid_t tid, uint64_
   ceph_assert(obc->is_blocked());
   obc->stop_block();
   kick_object_context_blocked(obc);
-  if (mop->results[0] < 0) {
-    // check if the previous op returns fail
-    ceph_assert(mop->num_chunks == mop->results.size());
+  if (mop->error < 0) {
     manifest_ops.erase(oid);
-    osd->reply_op_error(mop->op, mop->results[0]);
+    osd->reply_op_error(mop->op, mop->error);
     return -EIO;
   }
 
@@ -12009,8 +12094,7 @@ int PrimaryLogPG::finish_set_manifest_refcount(hobject_t oid, int r, ceph_tid_t 
   ManifestOpRef mop = p->second;
   mop->results[offset] = r;
   if (r < 0) {
-    // if any failure occurs, put a mark on the results to recognize the failure
-    mop->results[0] = r;
+    mop->error = r;
   }
   if (mop->num_chunks != mop->results.size()) {
     // there are on-going works
@@ -12018,7 +12102,7 @@ int PrimaryLogPG::finish_set_manifest_refcount(hobject_t oid, int r, ceph_tid_t 
   }
 
   if (mop->cb) {
-    mop->cb->complete(r);
+    mop->cb->complete(mop->error);
   }
 
   manifest_ops.erase(p);
@@ -18706,6 +18790,28 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
     return -EAGAIN;
   }
 
+  // on_local_recover() takes the read lock of the object and must get it.  So
+  // the object can only be repaired if that works once this op has dropped its
+  // own lock.  It does not while a write is waiting for its commit, and that
+  // happens if this op shares the write lock (TIER_FLUSH, a class method that
+  // reads and writes) or takes none (the COPY_GET of a cache flush, an op with
+  // SKIPRWLOCKS).
+  const RWState& rw = ctx->obc->rwstate;
+  const bool locked = ctx->lock_type != RWState::RWNONE;
+  if (rw.count > (locked ? 1 : 0) &&
+      (rw.state != RWState::RWREAD || rw.waiters > 0)) {
+    dout(10) << __func__ << " " << soid << " is in use: " << rw << dendl;
+    if (!locked) {
+      // this op was told not to wait for locks
+      return -EIO;
+    }
+    // run the op again when the others are done
+    const bool got = ctx->obc->get_lock_type(op, RWState::RWREAD);
+    ceph_assert(!got);
+    op->mark_delayed("waiting for rw locks");
+    return -EAGAIN;
+  }
+
   ceph_assert(!recovery_state.get_pg_log().get_missing().is_missing(soid));
   auto& oi = ctx->new_obs.oi;
   eversion_t v = oi.version;
@@ -18733,6 +18839,10 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
 	get_osdmap_epoch(),
 	get_osdmap_epoch(),
 	PeeringState::DoRecovery())));
+
+  // Start with this object now, as for any op that finds it missing.
+  // DoRecovery has to wait for a reservation, and recovery may be paused.
+  maybe_kick_recovery(soid);
 
   return -EAGAIN;
 }

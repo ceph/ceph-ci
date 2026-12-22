@@ -288,7 +288,8 @@ public:
     RefCountCallback *cb = nullptr;
     ceph_tid_t objecter_tid = 0;
     OpRequestRef op;
-    std::map<uint64_t, int> results;
+    std::map<uint64_t, int> results; ///< by offset of the chunk
+    int error = 0;                   ///< of a chunk that failed
     std::map<uint64_t, ceph_tid_t> tids; 
     std::map<hobject_t, std::pair<uint64_t, uint64_t>> chunks;
     uint64_t num_chunks = 0;

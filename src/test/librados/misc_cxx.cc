@@ -1747,6 +1747,197 @@ TEST_P(LibRadosMiscECPP, ExtendAndRead) {
   check_extend_and_read(ioctx);
 }
 
+// An update of a tmap: add key with this value
+static bufferlist tmap_set(const std::string& key, const std::string& val)
+{
+  bufferlist bl;
+  encode((__u8)CEPH_OSD_TMAP_SET, bl);
+  encode(key, bl);
+  encode(bl_of(val), bl);
+  return bl;
+}
+
+// The write of the changed tmap fails
+TEST_P(LibRadosMiscPP, TmapUpdateTooLarge) {
+  SKIP_IF_CRIMSON();
+  std::string max;
+  ASSERT_EQ(0, cluster.conf_get("osd_max_object_size", max));
+  const size_t len = std::stoull(max) * 5 / 8;
+  bufferlist set = tmap_set("a", std::string(len, '1'));
+  ASSERT_EQ(0, ioctx.tmap_update("foo", set));
+  uint64_t size;
+  ASSERT_EQ(0, ioctx.stat("foo", &size, nullptr));
+  ASSERT_LT(len, size);
+
+  set = tmap_set("b", std::string(len, '2'));
+  ASSERT_EQ(-EFBIG, ioctx.tmap_update("foo", set));
+  // Keys out of order take another way through the code
+  set = tmap_set("c", std::string(len, '3'));
+  set.append(tmap_set("b", "4"));
+  ASSERT_EQ(-EFBIG, ioctx.tmap_update("foo", set));
+  uint64_t size_after;
+  ASSERT_EQ(0, ioctx.stat("foo", &size_after, nullptr));
+  ASSERT_EQ(size, size_after);
+}
+
+// An ordered read that comes after a write sees it, so it must be answered
+// after it: a write that is not committed can still be lost.
+static void check_ordered_read_waits_for_commit(const std::string& pool_name)
+{
+  // Of its own, with one thread, so that completions keep their order
+  Rados cluster;
+  ASSERT_EQ("", connect_cluster_pp(cluster, {{"librados_thread_count", "1"}}));
+  IoCtx ioctx;
+  ASSERT_EQ(0, cluster.ioctx_create(pool_name.c_str(), ioctx));
+
+  const uint64_t len = 16384;
+  for (int i = 0; i < 100; ++i) {
+    bufferlist bl = bl_of(std::string(len, 'a' + i % 26));
+    auto write = std::unique_ptr<AioCompletion>{
+      Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_write("foo", write.get(), bl, len, i * len));
+
+    uint64_t size = 0;
+    ObjectReadOperation op;
+    bufferlist in, out;
+    if (i % 2) {
+      op.stat(&size, nullptr, nullptr);
+    } else {
+      op.exec(cls::version::method::read, in, &out, nullptr);
+    }
+    auto read = std::unique_ptr<AioCompletion>{
+      Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_operate("foo", read.get(), &op,
+				   OPERATION_ORDER_READS_WRITES, nullptr));
+    read->wait_for_complete();
+    ASSERT_EQ(0, read->get_return_value());
+    ASSERT_TRUE(write->is_complete()) << "op " << i;
+    ASSERT_EQ(0, write->get_return_value());
+    if (i % 2) {
+      ASSERT_EQ((i + 1) * len, size);
+    }
+  }
+  ASSERT_EQ(0, ioctx.remove("foo"));
+}
+
+TEST_P(LibRadosMiscPP, OrderedReadWaitsForCommit) {
+  SKIP_IF_CRIMSON();
+  check_ordered_read_waits_for_commit(pool_name);
+}
+
+TEST_P(LibRadosMiscECPP, OrderedReadWaitsForCommit) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_ordered_read_waits_for_commit(pool_name);
+}
+
+static void check_object(IoCtx& ioctx, const std::string& oid,
+                         const std::string& data)
+{
+  bufferlist bl;
+  ASSERT_EQ((int)data.size(), ioctx.read(oid, bl, 0, 0));
+  ASSERT_EQ(data, bl.to_str());
+}
+
+// The copy gets the truncate_seq and truncate_size given to copy_from2(), so a
+// write from before that truncate cannot make it larger.
+static void check_copy_from2_truncate_seq(IoCtx& ioctx)
+{
+  const std::string data(8192, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("src", bl));
+  ObjectWriteOperation copy;
+  copy.copy_from2("src", ioctx, 0, 5, data.size(), 0);
+  ASSERT_EQ(0, ioctx.operate("dst", &copy));
+  // librados writes with a truncate_seq of 0
+  ASSERT_EQ(0, ioctx.write("dst", bl, bl.length(), data.size()));
+  check_object(ioctx, "dst", data);
+}
+
+TEST_P(LibRadosMiscPP, CopyFrom2TruncateSeq) {
+  SKIP_IF_CRIMSON();
+  check_copy_from2_truncate_seq(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFrom2TruncateSeq) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from2_truncate_seq(ioctx);
+}
+
+// A copy that fails says so in the result of its own op too
+static void check_copy_error_of_op(IoCtx& ioctx)
+{
+  RawWriteOperation copy;
+  copy.create(false);
+  copy.copy_from("nosuch", ioctx, 0, 0);
+  int rval[2] = {1, 1};
+  copy.raw().out_rval[0] = &rval[0];
+  copy.raw().out_rval[1] = &rval[1];
+  ASSERT_EQ(-ENOENT, ioctx.operate("dst", &copy));
+  ASSERT_EQ(0, rval[0]);
+  ASSERT_EQ(-ENOENT, rval[1]);
+}
+
+TEST_P(LibRadosMiscPP, CopyErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  check_copy_error_of_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  check_copy_error_of_op(ioctx);
+}
+
+// The same goes for an op that waits for a reference count to change
+TEST_P(LibRadosMiscPP, ReferenceErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  const std::string data = "hi there";
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  bufferlist bad = bl_of("not a reference count");
+  ASSERT_EQ(0, ioctx.setxattr("target", CHUNK_REFCOUNT_ATTR, bad));
+
+  RawWriteOperation op;
+  op.set_redirect("target", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  int rval = 1;
+  op.raw().out_rval[0] = &rval;
+  ASSERT_EQ(-EIO, ioctx.operate("foo", &op));
+  ASSERT_EQ(-EIO, rval);
+  check_object(ioctx, "foo", data);
+}
+
+// A chunk that does not start at 0, with a target whose reference count cannot
+// be changed
+TEST_P(LibRadosMiscPP, SetChunkReferenceError) {
+  SKIP_IF_CRIMSON();
+  const std::string data = "hi there";
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  bufferlist bad = bl_of("not a reference count");
+  ASSERT_EQ(0, ioctx.setxattr("target", CHUNK_REFCOUNT_ATTR, bad));
+
+  ObjectReadOperation op;
+  op.set_chunk(2, 2, ioctx, "target", 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  auto completion = std::unique_ptr<AioCompletion>{
+    Rados::aio_create_completion()};
+  ASSERT_EQ(0, ioctx.aio_operate("foo", completion.get(), &op,
+				 OPERATION_NOFLAG, nullptr));
+  for (int i = 0; i < 30 && !completion->is_complete(); ++i) {
+    sleep(1);
+  }
+  if (!completion->is_complete()) {
+    ioctx.aio_cancel(completion.get());
+    completion->wait_for_complete();
+    FAIL() << "no answer";
+  }
+  ASSERT_EQ(-EIO, completion->get_return_value());
+  // foo is not blocked
+  check_object(ioctx, "foo", data);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

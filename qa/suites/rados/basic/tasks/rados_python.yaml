@@ -8,6 +8,10 @@ overrides:
     - \(OSD_
     - \(OBJECT_
     - \(POOL_APP_NOT_ENABLED\)
+    - reached quota
+    - running out of quota
+    - POOL_FULL
+    - pool\(s\) full
     - do not have an application enabled
     - POOL_APP_NOT_ENABLED
     - application not enabled

@@ -177,6 +177,344 @@ function TEST_rados_get_with_eio() {
     delete_pool $poolname
 }
 
+# The source of a copy_from has a bad copy on the primary
+function TEST_rados_copy_with_eio() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    # one PG, so that the source and the target of a copy share it
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    local objname=obj-copy-$$
+    local pgid=$(get_pg $poolname $objname)
+    local object_osds=($(get_osds $poolname $objname))
+    local primary=${object_osds[0]}
+    local replica=${object_osds[1]}
+
+    rados_put $dir $poolname $objname || return 1
+    # copy in more than one step
+    set_config osd $primary osd_copyfrom_max_chunk 1024 || return 1
+
+    # The object is repaired, and the copy goes on.  With recovery paused this
+    # only works if the op that finds the error starts the repair: nothing else
+    # does, and no other op may touch the object before the copy is done.
+    ceph osd set norecover || return 1
+    inject_eio rep data $poolname $objname $dir 0 || return 1
+    timeout 60 rados --pool $poolname cp $objname $objname-1 || return 1
+    ceph osd unset norecover || return 1
+    rados_get $dir $poolname $objname-1 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+
+    # A PG that is not clean cannot repair the object.  The copy must fail
+    # then: it must not wait, with its target locked, for the PG to be clean.
+    ceph osd set noout || return 1
+    kill_daemons $dir TERM osd.$replica || return 1
+    ceph osd down $replica || return 1
+    for i in $(seq 1 60) ; do
+        get_state $pgid | grep -q undersized && break
+        sleep 1
+    done
+    get_state $pgid | grep -q undersized || return 1
+    inject_eio rep data $poolname $objname $dir 0 || return 1
+    timeout 60 rados --pool $poolname cp $objname $objname-2 2> $dir/cp.err
+    test $? = 1 || return 1
+    grep -q "Input/output error" $dir/cp.err || return 1
+
+    activate_osd $dir $replica || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+    timeout 60 rados --pool $poolname cp $objname $objname-2 || return 1
+    rados_get $dir $poolname $objname-2 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "2" || return 1
+
+    delete_pool $poolname
+}
+
+# An OSD that is over osd_failsafe_full_ratio must not get an object from
+# another one: it aborts when the data arrives.
+function TEST_rados_eio_failsafe_full() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    local objname=obj-full-$$
+    local primary=$(get_primary $poolname $objname)
+    rados_put $dir $poolname $objname || return 1
+    set_config osd $primary osd_recovery_retry_interval 2 || return 1
+
+    # A pool for the target of the copy.  A pool is full, so that clients cannot
+    # write to it, if its CRUSH rule can reach a full OSD, wherever its PGs are.
+    # So this one needs a rule of its own, for an OSD that does not get full.
+    local other=$(expr \( $primary + 1 \) % 4)
+    ceph osd crush rm-device-class osd.$other || return 1
+    ceph osd crush set-device-class other osd.$other || return 1
+    ceph osd crush rule create-replicated other default osd other || return 1
+    ceph config set global mon_allow_pool_size_one true || return 1
+    create_pool target 1 1 replicated other || return 1
+    ceph osd pool set target size 1 --yes-i-really-mean-it || return 1
+    wait_for_clean || return 1
+
+    inject_eio rep data $poolname $objname $dir 0 || return 1
+    ceph tell osd.$primary injectfull failsafe || return 1
+    # Recovery looks at the map to see which OSD is full
+    local is_full=".osds[] | select(.osd == $primary) | .state | index(\"full\")"
+    for i in $(seq 1 60) ; do
+        ceph osd dump --format=json | jq -e "$is_full" > /dev/null && break
+        sleep 1
+    done
+    ceph osd dump --format=json | jq -e "$is_full" > /dev/null || return 1
+
+    # the copy fails, and does not wait with its target locked
+    timeout 60 rados --pool $poolname --target-pool target \
+        cp $objname $objname 2> $dir/cp.err
+    test $? = 1 || return 1
+    grep -q "Input/output error" $dir/cp.err || return 1
+
+    # A read waits for space: the one that finds the error, and one that finds
+    # the object missing
+    rados_get $dir $poolname $objname hang || return 1
+    rados_get $dir $poolname $objname hang || return 1
+    kill -0 $(cat $dir/osd.$primary.pid) || return 1
+    # both have got to the OSD
+    COUNT=$(grep -c "object .*$objname.*, not recovering, out of space" \
+        $dir/osd.$primary.log)
+    test "$COUNT" -ge 2 || return 1
+
+    ceph tell osd.$primary injectfull none || return 1
+    rados_get $dir $poolname $objname || return 1
+    test "$(get_primary $poolname $objname)" = "$primary" || return 1
+    wait_for_clean || return 1
+}
+
+# The copy on the primary can be read, but it is not what was written
+function TEST_rados_copy_with_bad_digest() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    local objname=obj-digest-$$
+    local pgid=$(get_pg $poolname $objname)
+    local primary=$(get_primary $poolname $objname)
+
+    rados_put $dir $poolname $objname || return 1
+    printf "%*s" $(stat -c %s $dir/ORIGINAL) BAD > $dir/CORRUPT
+    objectstore_tool $dir $primary $objname set-bytes $dir/CORRUPT || return 1
+    test "$(get_primary $poolname $objname)" = "$primary" || return 1
+
+    timeout 60 rados --pool $poolname cp $objname $objname-1 || return 1
+    grep -q "full-object read crc .* on .*$objname" $dir/osd.$primary.log || return 1
+    rados_get $dir $poolname $objname-1 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+    rados_get $dir $poolname $objname || return 1
+
+    delete_pool $poolname
+}
+
+# Wait until an op on the object has an event with this text
+function wait_for_op_event() {
+    local osd=$1
+    local objname=$2
+    local text=$3
+
+    for i in $(seq 1 60) ; do
+        ceph tell osd.$osd dump_ops_in_flight | jq -e ".ops[] |
+            select(.description | contains(\"$objname\")) |
+            select(tostring | contains(\"$text\"))" > /dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# A cache flush reads the object from the cache pool without a lock.  While a
+# write of the object is not committed, the object cannot be repaired.
+function TEST_cache_flush_with_eio() {
+    local dir=$1
+    # The primary answers no reads once the lease from the stopped OSD is over.
+    # Make it 100 seconds long.
+    local -x CEPH_ARGS="$CEPH_ARGS --osd_pool_default_read_lease_ratio=5"
+
+    setup_osds 4 || return 1
+
+    ceph config set global mon_allow_pool_size_one true || return 1
+    create_pool base 8 8 || return 1
+    ceph osd pool set base size 1 --yes-i-really-mean-it || return 1
+    create_pool cache 1 1 || return 1
+    ceph osd tier add base cache || return 1
+    ceph osd tier cache-mode cache writeback || return 1
+    ceph osd tier set-overlay base cache || return 1
+    wait_for_clean || return 1
+
+    local cache_osds=($(get_osds cache obj))
+    local primary=${cache_osds[0]}
+    local replica=${cache_osds[1]}
+    local stopped=${cache_osds[2]}
+    # the base pool must work without the OSD that will be stopped
+    local objname
+    for i in $(seq 1 100) ; do
+        objname=obj-flush-$i
+        test "$(get_osds base $objname)" != "$stopped" && break
+    done
+    local pgid=$(get_pg cache $objname)
+
+    rados_put $dir cache $objname || return 1
+    inject_eio rep data cache $objname $dir 0 || return 1
+    # a repair would be done before the stopped OSD commits the write
+    set_config osd $primary osd_debug_feed_pullee $replica || return 1
+
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$stopped.pid) || return 1
+    timeout 120 rados --pool cache setxattr $objname key value &
+    local write_pid=$!
+    wait_for_op_event $primary $objname "waiting for subops" || return 1
+    timeout 60 rados --pool cache cache-try-flush $objname 2> $dir/flush.err
+    test $? = 1 || return 1
+    grep -q "Device or resource busy" $dir/flush.err || return 1
+
+    kill -CONT $(cat $dir/osd.$stopped.pid) || return 1
+    wait $write_pid || return 1
+    ceph osd unset nodown || return 1
+    grep -q "rep_repair_primary_object .*$objname.* is in use" $dir/osd.$primary.log || return 1
+
+    # now it can be repaired
+    timeout 60 rados --pool cache cache-flush $objname || return 1
+    rados_get $dir cache $objname || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+}
+
+# A pool with one PG whose objects can be flushed to the pool "chunks"
+function create_dedup_pool() {
+    local poolname=$1
+
+    create_pool chunks 8 8 || return 1
+    create_pool $poolname 1 1 || return 1
+    ceph osd pool set $poolname fingerprint_algorithm sha1 || return 1
+    ceph osd pool set $poolname dedup_chunk_algorithm fastcdc || return 1
+    ceph osd pool set $poolname dedup_cdc_chunk_size 4096 || return 1
+    ceph osd pool set $poolname dedup_tier chunks || return 1
+    wait_for_clean || return 1
+}
+
+# A dedup flush must not make chunks from a copy that can be read, but is not
+# what was written: once the object is evicted they are all that is left.
+function TEST_tier_flush_with_bad_digest() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_dedup_pool $poolname || return 1
+
+    local objname=obj-digest-$$
+    local pgid=$(get_pg $poolname $objname)
+    local primary=$(get_primary $poolname $objname)
+
+    rados_put $dir $poolname $objname || return 1
+    printf "%*s" $(stat -c %s $dir/ORIGINAL) BAD > $dir/CORRUPT
+    objectstore_tool $dir $primary $objname set-bytes $dir/CORRUPT || return 1
+    test "$(get_primary $poolname $objname)" = "$primary" || return 1
+
+    timeout 60 rados --pool $poolname tier-flush $objname || return 1
+    test -n "$(rados --pool chunks ls)" || return 1
+    timeout 60 rados --pool $poolname tier-evict $objname || return 1
+    # this gets the data from the chunks
+    rados_get $dir $poolname $objname || return 1
+
+    grep -q "full-object read crc .* on .*$objname" $dir/osd.$primary.log || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+
+    # If all copies are the same and only the digest does not match, a repair
+    # does not help.  No OSD sees that if it sends the object in pieces.  The
+    # flush must fail then, and not repair the object again and again.
+    local object_osds=($(get_osds $poolname $objname-2))
+    rados_put $dir $poolname $objname-2 || return 1
+    for osd in ${object_osds[@]} ; do
+        objectstore_tool $dir $osd $objname-2 set-bytes $dir/CORRUPT || return 1
+    done
+    for osd in ${object_osds[@]} ; do
+        set_config osd $osd osd_recovery_max_chunk 1024 || return 1
+    done
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    timeout 60 rados --pool $poolname tier-flush $objname-2 2> $dir/flush.err
+    test $? = 1 || return 1
+    grep -q "Input/output error" $dir/flush.err || return 1
+    wait_for_clean || return 1
+    test "$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')" = \
+        "$(expr $COUNT + 1)" || return 1
+}
+
+# A dedup flush reads the object to cut it into chunks
+function TEST_tier_flush_with_eio() {
+    local dir=$1
+    # as in TEST_cache_flush_with_eio
+    local -x CEPH_ARGS="$CEPH_ARGS --osd_pool_default_read_lease_ratio=5"
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_dedup_pool $poolname || return 1
+
+    local objname=obj-flush-$$
+    local pgid=$(get_pg $poolname $objname-1)
+    local object_osds=($(get_osds $poolname $objname-1))
+    local primary=${object_osds[0]}
+    local replica=${object_osds[1]}
+    local stopped=${object_osds[2]}
+
+    rados_put $dir $poolname $objname-1 || return 1
+    inject_eio rep data $poolname $objname-1 $dir 0 || return 1
+    timeout 60 rados --pool $poolname tier-flush $objname-1 || return 1
+    test -n "$(rados --pool chunks ls)" || return 1
+    rados_get $dir $poolname $objname-1 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+
+    # The flush shares the write lock with a write that is not committed yet.
+    # The repair has to wait for that.
+    rados_put $dir $poolname $objname-2 || return 1
+    inject_eio rep data $poolname $objname-2 $dir 0 || return 1
+    # a repair would be done before the stopped OSD commits the write
+    set_config osd $primary osd_debug_feed_pullee $replica || return 1
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$stopped.pid) || return 1
+    timeout 120 rados --pool $poolname setxattr $objname-2 key value &
+    local write_pid=$!
+    wait_for_op_event $primary $objname-2 "waiting for subops" || return 1
+    timeout 60 rados --pool $poolname tier-flush $objname-2 &
+    local flush_pid=$!
+    wait_for_op_event $primary $objname-2 "waiting for rw locks" || return 1
+    kill -CONT $(cat $dir/osd.$stopped.pid) || return 1
+    wait $write_pid || return 1
+    wait $flush_pid || return 1
+    ceph osd unset nodown || return 1
+    grep -q "rep_repair_primary_object .*$objname-2.* is in use" $dir/osd.$primary.log || return 1
+    rados_get $dir $poolname $objname-2 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "2" || return 1
+}
+
 function TEST_rados_repair_warning() {
     local dir=$1
     local OBJS=$(expr $warnings + 1)
