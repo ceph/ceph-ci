@@ -1010,7 +1010,7 @@ bool PrimaryLogPG::pgls_filter(const PGLSFilter& filter, const hobject_t& sobj)
       sobj,
       filter.get_xattr(),
       &bl);
-    dout(0) << "getattr (sobj=" << sobj << ", attr=" << filter.get_xattr() << ") returned " << ret << dendl;
+    dout(20) << "getattr (sobj=" << sobj << ", attr=" << filter.get_xattr() << ") returned " << ret << dendl;
     if (ret < 0) {
       if (ret != -ENODATA || filter.reject_empty_xattr()) {
         return false;
