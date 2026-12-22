@@ -1821,6 +1821,23 @@ void Objecter::handle_osd_map(MOSDMap *m)
        p != need_resend_linger.end(); ++p) {
     LingerOp *op = *p;
     ceph_assert(op->session);
+    if (op->session->is_homeless() && op->target.osd >= 0) {
+      // The target did not change, but close_session() took the op's session
+      // away: we skipped the maps in which the OSD was down. Without this,
+      // it would not get one before the PG has a new interval.
+      OSDSession *s = nullptr;
+      int r = _get_session(op->target.osd, &s, sul);
+      ceph_assert(r == 0);
+      {
+	std::unique_lock sl(homeless_session->lock);
+	_session_linger_op_remove(homeless_session, op);
+      }
+      {
+	std::unique_lock sl(s->lock);
+	_session_linger_op_assign(s, op);
+      }
+      put_session(s);
+    }
     if (!op->session->is_homeless()) {
       logger->inc(l_osdc_linger_resend);
       _send_linger(op, sul);
