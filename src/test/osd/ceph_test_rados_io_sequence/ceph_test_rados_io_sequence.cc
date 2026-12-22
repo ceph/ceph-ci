@@ -62,6 +62,17 @@ using SingleWriteTruncateOp = ceph::io_exerciser::SingleWriteTruncateOp;
 using DoubleWriteTruncateOp = ceph::io_exerciser::DoubleWriteTruncateOp;
 using SingleFailedWriteTruncateOp = ceph::io_exerciser::SingleFailedWriteTruncateOp;
 using DoubleFailedWriteTruncateOp = ceph::io_exerciser::DoubleFailedWriteTruncateOp;
+using ReadAllOp = ceph::io_exerciser::ReadAllOp;
+using ZeroOp = ceph::io_exerciser::ZeroOp;
+using ZeroWriteOp = ceph::io_exerciser::ZeroWriteOp;
+using WriteSameOp = ceph::io_exerciser::WriteSameOp;
+using WriteFullOp = ceph::io_exerciser::WriteFullOp;
+using CmpExtWriteOp = ceph::io_exerciser::CmpExtWriteOp;
+using FailedZeroOp = ceph::io_exerciser::FailedZeroOp;
+using FailedZeroWriteOp = ceph::io_exerciser::FailedZeroWriteOp;
+using FailedWriteSameOp = ceph::io_exerciser::FailedWriteSameOp;
+using FailedWriteFullOp = ceph::io_exerciser::FailedWriteFullOp;
+using FailedCmpExtWriteOp = ceph::io_exerciser::FailedCmpExtWriteOp;
 
 using GenerationType = ceph::io_exerciser::data_generation::GenerationType;
 
@@ -188,7 +199,17 @@ constexpr std::string_view usage[] = {
     "\t\t truncatewrite3 <size> <off> <len> <off> <len> <off> <len>",
     "\t\t writetruncate|failedwritetruncate <off> <len> <size>",
     "\t\t writetruncate2|failedwritetruncate2 <off> <len> <size1> <size2>",
+    "\t\t readall [balanced]",
+    "\t\t zero|failedzero <off> <len>",
+    "\t\t zerowrite|failedzerowrite <zero_off> <zero_len> <off> <len>",
+    "\t\t writesame|failedwritesame <off> <len> <pattern_len>",
+    "\t\t writefull|failedwritefull <len>",
+    "\t\t cmpextwrite <cmp_off> <cmp_len> <off> <len>",
+    "\t\t failedcmpextwrite <cmp_off> <cmp_len> <off> <len> <mismatch>",
+    "\t\t\t compared data differs from block <mismatch> of the <cmp_len>",
+    "\t\t\t blocks on",
     "\t\t injecterror <io_type> <shard> <type> <good_count> <fail_count>",
+    "\t\t\t needs --testrecovery, which lets the OSDs inject errors",
     "\t\t clearinject <io_type> <shard> <type>",
     "\t\t sleep",
     "\t\t done"};
@@ -1551,6 +1572,55 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       uint64_t size1 = get_numeric_token();
       uint64_t size2 = get_numeric_token();
       ioop = DoubleFailedWriteTruncateOp::generate(offset, length, size1, size2);
+    } else if (op == "readall") {
+      std::optional<std::string> token = get_optional_token();
+      ioop = ReadAllOp::generate(token == "-b" || token == "balanced");
+    } else if (op == "zero" || op == "failedzero") {
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      if (op == "zero") {
+        ioop = ZeroOp::generate(offset, length);
+      } else {
+        ioop = FailedZeroOp::generate(offset, length);
+      }
+    } else if (op == "zerowrite" || op == "failedzerowrite") {
+      uint64_t zero_offset = get_numeric_token();
+      uint64_t zero_length = get_numeric_token();
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      if (op == "zerowrite") {
+        ioop = ZeroWriteOp::generate(zero_offset, zero_length, offset, length);
+      } else {
+        ioop = FailedZeroWriteOp::generate(zero_offset, zero_length, offset,
+                                           length);
+      }
+    } else if (op == "writesame" || op == "failedwritesame") {
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      uint64_t pattern_length = get_numeric_token();
+      if (op == "writesame") {
+        ioop = WriteSameOp::generate(offset, length, pattern_length);
+      } else {
+        ioop = FailedWriteSameOp::generate(offset, length, pattern_length);
+      }
+    } else if (op == "writefull") {
+      ioop = WriteFullOp::generate(get_numeric_token());
+    } else if (op == "failedwritefull") {
+      ioop = FailedWriteFullOp::generate(get_numeric_token());
+    } else if (op == "cmpextwrite") {
+      uint64_t cmp_offset = get_numeric_token();
+      uint64_t cmp_length = get_numeric_token();
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      ioop = CmpExtWriteOp::generate(cmp_offset, cmp_length, offset, length);
+    } else if (op == "failedcmpextwrite") {
+      uint64_t cmp_offset = get_numeric_token();
+      uint64_t cmp_length = get_numeric_token();
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      uint64_t mismatch = get_numeric_token();
+      ioop = FailedCmpExtWriteOp::generate(cmp_offset, cmp_length, offset,
+                                           length, mismatch);
     } else if (op == "injecterror") {
       std::string inject_type = get_token();
       int shard = get_numeric_token();
