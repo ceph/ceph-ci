@@ -3474,6 +3474,25 @@ TEST(MOSDOpReply, v9_read_as_v8)
  * End:
  */
 
+// A locator has a key or a hash, but not both
+TEST(object_locator_t, decode_with_key_and_hash)
+{
+  bufferlist bl;
+  encode(object_locator_t(1, "nspace", "key"), bl);
+  object_locator_t oloc;
+  auto p = bl.cbegin();
+  decode(oloc, p);
+  EXPECT_EQ("key", oloc.key);
+  EXPECT_EQ(-1, oloc.hash);
+
+  // The hash is at the end
+  bufferlist hash;
+  encode((int64_t)5, hash);
+  bl.begin(bl.length() - hash.length()).copy_in(hash.length(), hash);
+  p = bl.cbegin();
+  EXPECT_THROW(decode(oloc, p), ceph::buffer::malformed_input);
+}
+
 // The lengths in an op come from the client, and may be more than its data
 TEST(OSDOp, print_with_too_little_data)
 {

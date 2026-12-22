@@ -3027,9 +3027,17 @@ void PrimaryLogPG::do_op(OpRequestRef& op, ThreadPool::TPHandle *handle)
   FUNCTRACE(cct);
   MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
   ceph_assert(m->get_type() == CEPH_MSG_OSD_OP);
-  if (m->finish_decode()) {
-    op->reset_desc();
-    m->clear_payload();
+  try {
+    if (m->finish_decode()) {
+      op->reset_desc();
+      m->clear_payload();
+    }
+  } catch (const ceph::buffer::error& e) {
+    // Without its ops there is nothing to answer
+    dout(0) << __func__ << ": dropping an op that cannot be decoded, "
+	    << m->get_reqid() << " from " << m->get_source_inst() << ": "
+	    << e.what() << dendl;
+    return;
   }
 
   if (coro_op_in_flight) {

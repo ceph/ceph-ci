@@ -363,11 +363,20 @@ seastar::future<> ClientRequest::with_pg(
   ShardServices &_shard_services, Ref<PG> pgref)
 {
   shard_services = &_shard_services;
-  pgref->client_request_orderer.add_request(*this);
 
-  if (m->finish_decode()) {
-    m->clear_payload();
+  try {
+    if (m->finish_decode()) {
+      m->clear_payload();
+    }
+  } catch (const ceph::buffer::error& e) {
+    LOG_PREFIX(ClientRequest::with_pg);
+    // Without its ops there is nothing to answer
+    WARNDPP("{}: dropping an op that cannot be decoded: {}",
+            *pgref, *this, e.what());
+    get_handle().exit();
+    return seastar::now();
   }
+  pgref->client_request_orderer.add_request(*this);
 
   auto ret = on_complete.get_future();
   std::ignore = with_pg_process(std::move(pgref));

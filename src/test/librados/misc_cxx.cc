@@ -2818,6 +2818,37 @@ TEST_P(LibRadosMiscECPP, TooLittleData) {
   check_too_little_data(cluster, ioctx, pool_name, nspace);
 }
 
+// The message says that an op has data, but has none. There is no answer to
+// one that cannot be decoded, but the OSD goes on.
+static void check_too_short_message(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of("data");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  RawReadOperation bad;
+  bad.stat(nullptr, nullptr, nullptr);
+  bad.raw().ops[0].op.payload_len = 100;
+  auto completion = std::unique_ptr<AioCompletion>{
+    Rados::aio_create_completion()};
+  ASSERT_EQ(0, ioctx.aio_operate("foo", completion.get(), &bad, nullptr));
+  // This one comes after it
+  check_object(ioctx, "foo", "data");
+  ASSERT_FALSE(completion->is_complete());
+  ASSERT_EQ(0, ioctx.aio_cancel(completion.get()));
+  completion->wait_for_complete();
+  ASSERT_EQ(-ECANCELED, completion->get_return_value());
+}
+
+TEST_P(LibRadosMiscPP, TooShortMessage) {
+  SKIP_IF_CRIMSON();
+  check_too_short_message(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, TooShortMessage) {
+  SKIP_IF_CRIMSON();
+  check_too_short_message(ioctx);
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

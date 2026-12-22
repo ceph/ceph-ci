@@ -307,7 +307,8 @@ void object_locator_t::decode(ceph::buffer::list::const_iterator& p)
     hash = -1;
   DECODE_FINISH(p);
   // verify that nobody's corrupted the locator
-  ceph_assert(hash == -1 || key.empty());
+  if (hash != -1 && !key.empty())
+    throw ceph::buffer::malformed_input("object_locator_t with key and hash");
 }
 
 void object_locator_t::dump(Formatter *f) const
