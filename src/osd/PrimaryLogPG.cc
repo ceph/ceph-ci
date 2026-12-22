@@ -6212,6 +6212,19 @@ struct C_ChecksumRead : public Context {
   }
 };
 
+/// The part of a read that is on disk. An op before it in the vector may have
+/// made the object, or made it larger, but a read does not see that.
+/// @return the length, or -ENOENT if there is no object
+static int64_t length_on_disk(const PrimaryLogPG::OpContext *ctx,
+			      uint64_t offset, uint64_t length)
+{
+  if (!ctx->obs->exists) {
+    return -ENOENT;
+  }
+  const uint64_t size = ctx->obs->oi.size;
+  return offset < size ? std::min(length, size - offset) : 0;
+}
+
 int PrimaryLogPG::do_checksum(OpContext *ctx, OSDOp& osd_op,
 			      bufferlist::const_iterator *bl_it)
 {
@@ -6280,19 +6293,32 @@ int PrimaryLogPG::do_checksum(OpContext *ctx, OSDOp& osd_op,
   *bl_it += csum_init_value_size;
 
   if (pool.info.is_erasure() && op.checksum.length > 0) {
+    const int64_t length = length_on_disk(ctx, op.checksum.offset,
+					  op.checksum.length);
+    if (length < 0) {
+      return length;
+    }
+    if (static_cast<uint64_t>(length) != op.checksum.length) {
+      // what finish_checksum() returns for a short read
+      dout(10) << __func__ << ": only " << length << " bytes are on disk"
+	       << dendl;
+      return -EINVAL;
+    }
+
     // If there is a data digest and it is possible we are reading
     // entire object, pass the digest.
     std::optional<uint32_t> maybe_crc;
-    if (oi.is_data_digest() && op.checksum.offset == 0 &&
-        op.checksum.length >= oi.size) {
-      maybe_crc = oi.data_digest;
+    const object_info_t& disk_oi = ctx->obs->oi;
+    if (disk_oi.is_data_digest() && op.checksum.offset == 0 &&
+        op.checksum.length >= disk_oi.size) {
+      maybe_crc = disk_oi.data_digest;
     }
 
     // async read
     auto& soid = oi.soid;
     auto checksum_ctx = new C_ChecksumRead(this, osd_op, csum_type,
 					   std::move(init_value_bl), maybe_crc,
-					   oi.size, osd, soid, op.flags);
+					   disk_oi.size, osd, soid, op.flags);
 
     ctx->pending_async_reads.push_back({
       {op.checksum.offset, op.checksum.length, op.flags},
@@ -6452,18 +6478,28 @@ int PrimaryLogPG::do_extent_cmp(OpContext *ctx, OSDOp& osd_op)
     dout(20) << __func__ << " object DNE" << dendl;
     return finish_extent_cmp(osd_op, {});
   } else if (pool.info.is_erasure()) {
+    // What is not on disk compares as zeros
+    const int64_t length = length_on_disk(ctx, op.extent.offset,
+					  op.extent.length);
+    if (length <= 0) {
+      return finish_extent_cmp(osd_op, {});
+    }
+    op.extent.length = length;
+
     // If there is a data digest and it is possible we are reading
     // entire object, pass the digest.
     std::optional<uint32_t> maybe_crc;
-    if (oi.is_data_digest() && op.checksum.offset == 0 &&
-        op.checksum.length >= oi.size) {
-      maybe_crc = oi.data_digest;
+    const object_info_t& disk_oi = ctx->obs->oi;
+    if (disk_oi.is_data_digest() && op.extent.offset == 0 &&
+        op.extent.length >= disk_oi.size) {
+      maybe_crc = disk_oi.data_digest;
     }
 
     // async read
     auto& soid = oi.soid;
-    auto extent_cmp_ctx = new C_ExtentCmpRead(this, osd_op, maybe_crc, oi.size,
-					      osd, soid, op.flags);
+    auto extent_cmp_ctx = new C_ExtentCmpRead(this, osd_op, maybe_crc,
+					      disk_oi.size, osd, soid,
+					      op.flags);
     ctx->pending_async_reads.push_back({
       {op.extent.offset, op.extent.length, op.flags},
       {&extent_cmp_ctx->read_bl, extent_cmp_ctx}});
@@ -6512,19 +6548,6 @@ int PrimaryLogPG::finish_extent_cmp(OSDOp& osd_op, const bufferlist &read_bl)
   }
 
   return 0;
-}
-
-/// The part of a read that is on disk. An op before it in the vector may have
-/// made the object, or made it larger, but a read does not see that.
-/// @return the length, or -ENOENT if there is no object
-static int64_t length_on_disk(const PrimaryLogPG::OpContext *ctx,
-			      uint64_t offset, uint64_t length)
-{
-  if (!ctx->obs->exists) {
-    return -ENOENT;
-  }
-  const uint64_t size = ctx->obs->oi.size;
-  return offset < size ? std::min(length, size - offset) : 0;
 }
 
 int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
@@ -6585,16 +6608,16 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
         result = r;
       }
       dout(20) << " EC local read for " << soid << " result=" << result << dendl;
-    } else if (ctx->op->ec_sync_read()) {
-      result = pgbackend->objects_read_sync(
-        soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
-        oi.size, ctx->op->coro_handles);
-      dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
     } else if (const int64_t length = length_on_disk(ctx, op.extent.offset,
 						     op.extent.length);
 	       length <= 0) {
       result = length;
       op.extent.length = 0;
+    } else if (ctx->op->ec_sync_read()) {
+      result = pgbackend->objects_read_sync(
+        soid, op.extent.offset, length, op.flags, &osd_op.outdata,
+        ctx->obs->oi.size, ctx->op->coro_handles);
+      dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
     } else {
       // The initialisation below is required to silence a false positive
       // -Wmaybe-uninitialized warning

@@ -2271,6 +2271,112 @@ TEST_P(LibRadosMiscECPP, ExtendAndRead) {
   check_extend_and_read(ioctx);
 }
 
+// The same for the other ops that read, and for a class method
+static void check_extend_and_compare(IoCtx& ioctx, bool class_can_read)
+{
+  const std::string before(30, 'a');
+  const std::string and_zeros = before + std::string(50000 - 30, '\0');
+  bufferlist crc, in, out;
+  encode(static_cast<uint32_t>(-1), crc);
+  using AddRead = std::function<void(RawWriteOperation&)>;
+  auto compare = [] (uint64_t off, const std::string& with) -> AddRead {
+    return [=] (auto& op) { op.cmpext(off, bl_of(with), nullptr); };
+  };
+  auto checksum = [&] (uint64_t off, uint64_t len) -> AddRead {
+    return [&crc, &out, off, len] (auto& op) {
+      op.raw().checksum(CEPH_OSD_CHECKSUM_OP_TYPE_CRC32C, crc, off, len, 0,
+                        &out, nullptr, nullptr);
+    };
+  };
+  struct Case {
+    std::string name;
+    bool exists;
+    AddRead add_read;
+    int result;
+  };
+  std::vector<Case> cases{
+    {"compare new", false, compare(0, std::string(50, '\0')), 0},
+    {"compare behind", true, compare(65536, std::string(50, '\0')), 0},
+    {"compare over", true, compare(0, and_zeros), 0},
+    {"compare written", true, compare(65536, std::string(50, 'b')),
+     -MAX_ERRNO},
+    {"checksum new", false, checksum(0, 50), -ENOENT},
+    {"checksum behind", true, checksum(65536, 50), -EINVAL},
+    {"checksum over", true, checksum(0, 50000), -EINVAL}};
+  if (class_can_read) {
+    // It reads more than the object had before
+    AddRead call = [&] (auto& op) {
+      op.raw().call("hello", "replay", in, &out, nullptr, nullptr); };
+    cases.push_back({"class new", false, call, -ENOENT});
+    cases.push_back({"class over", true, call, 0});
+  }
+  bufferlist before_bl = bl_of(before);
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (c.exists) {
+      ASSERT_EQ(0, ioctx.write_full(c.name, before_bl));
+    }
+    RawWriteOperation op;
+    op.write_full(bl_of(std::string(100000, 'b')));
+    out.clear();
+    c.add_read(op);
+    ASSERT_EQ(c.result, ioctx.operate(c.name, &op, OPERATION_RETURNVEC));
+    uint64_t size = 0;
+    const int r = ioctx.stat(c.name, &size, nullptr);
+    if (c.result == 0) {
+      ASSERT_EQ(0, r);
+      ASSERT_EQ(100000u, size);
+    } else if (c.exists) {
+      ASSERT_EQ(0, r);
+      ASSERT_EQ(30u, size);
+    } else {
+      ASSERT_EQ(-ENOENT, r);
+    }
+    if (c.name == "class over") {
+      ASSERT_EQ(before, out.to_str());
+    }
+  }
+
+  // New data of the same size has another checksum
+  ASSERT_EQ(0, ioctx.write_full("same size", before_bl));
+  bufferlist expected;
+  RawReadOperation read;
+  read.raw().checksum(CEPH_OSD_CHECKSUM_OP_TYPE_CRC32C, crc, 0, 30, 0,
+                      &expected, nullptr, nullptr);
+  ASSERT_EQ(0, ioctx.operate("same size", &read, nullptr));
+  for (const auto& add_read : {checksum(0, 30), compare(0, before)}) {
+    ASSERT_EQ(0, ioctx.write_full("same size", before_bl));
+    RawWriteOperation op;
+    op.write_full(bl_of(std::string(30, 'b')));
+    out.clear();
+    add_read(op);
+    ASSERT_EQ(0, ioctx.operate("same size", &op, OPERATION_RETURNVEC));
+    if (out.length()) {
+      ASSERT_TRUE(expected.contents_equal(out));
+    }
+  }
+
+  // A client that knows of a newer truncate, to more than the object has
+  ASSERT_EQ(0, ioctx.write_full("truncate", before_bl));
+  RawReadOperation newer;
+  bufferlist and_zeros_bl = bl_of(and_zeros);
+  newer.raw().cmpext(0, and_zeros_bl, nullptr);
+  newer.raw().ops[0].op.extent.truncate_size = 40000;
+  newer.raw().ops[0].op.extent.truncate_seq = 1;
+  ASSERT_EQ(0, ioctx.operate("truncate", &newer, nullptr));
+}
+
+TEST_P(LibRadosMiscPP, ExtendAndCompare) {
+  SKIP_IF_CRIMSON();
+  check_extend_and_compare(ioctx, true);
+}
+
+TEST_P(LibRadosMiscECPP, ExtendAndCompare) {
+  SKIP_IF_CRIMSON();
+  // the other EC pools do not let a class read data
+  check_extend_and_compare(ioctx, fast_ec);
+}
+
 // An update of a tmap: add key with this value
 static bufferlist tmap_set(const std::string& key, const std::string& val)
 {
