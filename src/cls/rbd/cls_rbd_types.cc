@@ -626,14 +626,13 @@ int GroupImageSpec::from_key(const std::string &image_key,
   if (std::string::npos == p) {
     return -EIO;
   }
-  data_string[p] = ' ';
 
-  istringstream iss(data_string);
-  uint64_t pool_id;
-  string image_id;
-  iss >> std::hex >> pool_id >> image_id;
+  istringstream iss(data_string.substr(0, p));
+  uint64_t pool_id = 0;
+  iss >> std::hex >> pool_id;
 
-  spec->image_id = image_id;
+  // all of the rest: an image id can have a space
+  spec->image_id = data_string.substr(p + 1);
   spec->pool_id = pool_id;
   return 0;
 }

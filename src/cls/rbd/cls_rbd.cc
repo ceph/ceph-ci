@@ -7031,6 +7031,11 @@ int snap_list(cls_method_context_t hctx, cls::rbd::GroupSnapshot start_after,
 	CLS_ERR("error decoding snapshot: %s", it->first.c_str());
 	return -EIO;
       }
+      // the callers use the id to ask for the next page
+      if (it->first != snap_key(snap.id)) {
+	CLS_ERR("snapshot id mismatched: %s", it->first.c_str());
+	return -EIO;
+      }
       CLS_LOG(20, "Discovered snapshot %s %s",
 	      snap.name.c_str(),
 	      snap.id.c_str());
@@ -7352,8 +7357,10 @@ int group_image_list(cls_method_context_t hctx,
 					         (int)state);
       res.push_back(cls::rbd::GroupImageStatus(spec, state));
     }
-    if (res.size() > 0) {
-      last_read = res.rbegin()->spec.image_key();
+    // the key that was read, not one that is made from what was parsed: a
+    // smaller key would give the same page again
+    if (!vals.empty()) {
+      last_read = vals.rbegin()->first;
     }
 
   } while (more && (res.size() < max_return));

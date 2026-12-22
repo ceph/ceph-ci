@@ -2511,6 +2511,39 @@ TEST_P(TestClsRbd, group_image_list) {
   ASSERT_EQ(0U, images.size());
 }
 
+TEST_P(TestClsRbd, group_image_list_max_read) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string group_id = "group_id_image_list_max_read";
+  ASSERT_EQ(0, ioctx.create(group_id, true));
+
+  // 2 * RBD_MAX_KEYS_READ + a few. The next page must start behind the last
+  // key, also if the image ids have a space in them
+  std::set<std::string> expected_ids;
+  for (int i = 0; i < 150; ++i) {
+    cls::rbd::GroupImageStatus st("image " + stringify(i), ioctx.get_id(),
+                                  cls::rbd::GROUP_IMAGE_LINK_STATE_INCOMPLETE);
+    ASSERT_EQ(0, group_image_set(&ioctx, group_id, st));
+    expected_ids.insert(st.spec.image_id);
+  }
+
+  // all at once, and in two calls
+  for (uint64_t max_return : {500, 100}) {
+    std::set<std::string> ids;
+    cls::rbd::GroupImageSpec start_after;
+    vector<cls::rbd::GroupImageStatus> images;
+    do {
+      ASSERT_EQ(0, group_image_list(&ioctx, group_id, start_after, max_return,
+                                    &images));
+      for (auto& image : images) {
+        ASSERT_EQ(ioctx.get_id(), image.spec.pool_id);
+        ASSERT_TRUE(ids.insert(image.spec.image_id).second);
+        start_after = image.spec;
+      }
+    } while (images.size() == max_return);
+    ASSERT_EQ(expected_ids, ids);
+  }
+}
+
 TEST_P(TestClsRbd, group_image_clean) {
   SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id3";
@@ -2789,6 +2822,22 @@ TEST_P(TestClsRbd, group_snap_list_max_read) {
     string snap_id = "snap_id" + hexify(i);
     ASSERT_EQ(snap_id, snapshots[i].id);
   }
+}
+
+TEST_P(TestClsRbd, group_snap_list_mismatch) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string group_id = "group_id_snap_list_mismatch";
+  ASSERT_EQ(0, ioctx.create(group_id, true));
+
+  cls::rbd::GroupSnapshot snap = {"snap_id2", "test_snapshot",
+                                  cls::rbd::GROUP_SNAPSHOT_STATE_INCOMPLETE};
+  bufferlist bl;
+  encode(snap, bl);
+  ASSERT_EQ(0, ioctx.omap_set(group_id, {{"snapshot_snap_id1", bl}}));
+
+  std::vector<cls::rbd::GroupSnapshot> snapshots;
+  ASSERT_EQ(-EIO, group_snap_list(&ioctx, group_id, cls::rbd::GroupSnapshot(),
+                                  10, &snapshots));
 }
 
 TEST_P(TestClsRbd, group_snap_remove) {

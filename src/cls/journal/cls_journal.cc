@@ -247,6 +247,11 @@ int get_client_list_range(cls_method_context_t hctx,
 
       cls::journal::Client client;
       decode(client, iter);
+      // the callers use the id to ask for the next page
+      if (it->first != key_from_client_id(client.id)) {
+        CLS_ERR("client id mismatched: %s", it->first.c_str());
+        return -EIO;
+      }
       clients->insert(client);
     } catch (const ceph::buffer::error &err) {
       CLS_ERR("could not decode client '%s': %s", it->first.c_str(),
