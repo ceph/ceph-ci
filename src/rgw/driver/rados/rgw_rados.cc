@@ -851,8 +851,8 @@ int RGWRados::get_max_chunk_size(const rgw_placement_rule& placement_rule, const
   if (r < 0) {
     ldpp_dout(dpp, -1) << "ERROR: failed writing data log" << dendl;
   }
-  // DataLog error *is* fatal so that if we fail to write to the
-  // semaphore set we return an error.
+  // An entry that could not be written is not an error here: add_entry() leaves
+  // it to the next renew cycle.
   return r;
 }
 

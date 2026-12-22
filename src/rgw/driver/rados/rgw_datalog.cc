@@ -787,6 +787,10 @@ RGWDataChangesLog::renew_entries(const DoutPrefixProvider* dpp)
       push_failed = true;
       ldpp_dout(dpp, 5) << "RGWDataChangesLog::renew_entries(): Backend push failed "
 			<< "with exception: " << e.what() << dendl;
+      // Try again in the next cycle. A cycle without a failure decrements all
+      // the semaphores, so these entries have to be pushed by then.
+      std::scoped_lock rl{lock};
+      cur_cycle.insert(buckets.begin(), buckets.end());
     }
 
     auto expiration = now;
@@ -931,6 +935,25 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
   rgw_bucket_shard bs(bucket, shard_id);
 
   int index = choose_oid(bs);
+
+  // Leave an entry to the next renew cycle. The semaphore is for recovery, in
+  // case this process ends before that. The cycle doesn't need it, so a failure
+  // is only logged. The caller has changed its object by now, and can't undo it.
+  auto renew_later = [&] {
+    auto bg = BucketGen{bs, gen.gen};
+    auto key = bg.get_key();
+    auto need_sem_set = register_renew(std::move(bg));
+    if (need_sem_set) try {
+      using neorados::WriteOp;
+      rados->execute(get_sem_set_oid(index), loc,
+		     WriteOp{}.exec(ss::increment(std::move(key))), y);
+    } catch (const std::exception& e) {
+      ldpp_dout(dpp, 0) << "ERROR: RGWDataChangesLog::add_entry(): Incrementing "
+			<< "the semaphore of " << bs << " failed with exception: "
+			<< e.what() << dendl;
+    }
+  };
+
   if (!(watchcookie && rados->check_watch(watchcookie))) {
     auto now = real_clock::now();
     ldpp_dout(dpp, 2) << "RGWDataChangesLog::add_entry(): "
@@ -948,8 +971,18 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
     encode(change, bl);
 
     auto be = bes->head();
-    // Failure on push is fatal if we're bypassing semaphores.
-    be->push(dpp, index, now, change.key, std::move(bl), y);
+    // Failure on push isn't fatal.
+    auto push_failed = false;
+    try {
+      be->push(dpp, index, now, change.key, std::move(bl), y);
+    } catch (const std::exception& e) {
+      push_failed = true;
+      ldpp_dout(dpp, 0) << "ERROR: RGWDataChangesLog::add_entry(): Backend push "
+			<< "failed with exception: " << e.what() << dendl;
+    }
+    if (push_failed) {
+      renew_later();
+    }
     return;
   }
 
@@ -968,18 +1001,10 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
 		     << " shard_id=" << shard_id << " now=" << now
 		     << " cur_expiration=" << status->cur_expiration << dendl;
 
-
   if (now < status->cur_expiration) {
     /* no need to send, recently completed */
     sl.unlock();
-    auto bg = BucketGen{bs, gen.gen};
-    auto key = bg.get_key();
-    auto need_sem_set = register_renew(std::move(bg));
-    if (need_sem_set) {
-      using neorados::WriteOp;
-      rados->execute(get_sem_set_oid(index), loc,
-		     WriteOp{}.exec(ss::increment(std::move(key))), y);
-    }
+    renew_later();
     return;
   }
 
@@ -1012,9 +1037,11 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
 
   auto be = bes->head();
   // Failure on push isn't fatal.
+  auto push_failed = false;
   try {
     be->push(dpp, index, now, change.key, std::move(bl), y);
   } catch (const std::exception& e) {
+    push_failed = true;
     ldpp_dout(dpp, 5) << "RGWDataChangesLog::add_entry(): Backend push failed "
 		      << "with exception: " << e.what() << dendl;
   }
@@ -1030,6 +1057,10 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
   status->cur_expiration += make_timespan(cct->_conf->rgw_data_log_window);
   status->cond.notify(sl);
   sl.unlock();
+
+  if (push_failed) {
+    renew_later();
+  }
 
   return;
 }
