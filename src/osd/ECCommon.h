@@ -469,12 +469,14 @@ struct ECCommon {
         bool want_omap_keys);
 
     /**
-     * Ensures a primary-capable shard with clean omap is present in shard_reads.
+     * Ensures that shard_reads has a primary-capable shard if the attributes or
+     * the omap are wanted: other shards do not have them. If the omap is wanted,
+     * the shard has a clean omap.
      *
      * @param error_shards Optional set of shards with errors to exclude
      * @return 0 on success, -EIO if no suitable shard found
      */
-    int ensure_primary_shard_for_omap(
+    int ensure_primary_shard_for_attrs(
         const hobject_t &hoid,
         read_request_t &read_request,
         bool for_recovery,

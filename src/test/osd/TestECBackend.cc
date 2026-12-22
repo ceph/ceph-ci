@@ -2152,7 +2152,7 @@ TEST(ECCommon, get_readable_writable_shard_id_sets_returns_relative_shards) {
   EXPECT_FALSE(readable.contains(shard_id_t(5)));
 }
 
-// Reproduces a bug in ECCommon::ReadPipeline::ensure_primary_shard_for_omap():
+// Reproduces a bug in ECCommon::ReadPipeline::ensure_primary_shard_for_attrs():
 // it looks for a primary-capable shard to satisfy an omap read by calling
 // get_all_avail_shards() with a hard-coded local_zone of 0 and a literal 0
 // (rather than a bool) for allow_remote_zone, and never retries with a
@@ -2161,7 +2161,7 @@ TEST(ECCommon, get_readable_writable_shard_id_sets_returns_relative_shards) {
 // lives in a non-zero zone and zone 0 is entirely down, the hard-coded scan
 // of zone 0 finds nothing, even though the primary's own zone has a
 // perfectly good primary-capable shard.
-TEST(ECCommon, ensure_primary_shard_for_omap_zone1_primary_zone0_down) {
+TEST(ECCommon, ensure_primary_shard_for_attrs_zone1_primary_zone0_down) {
   const uint64_t align_size = EC_ALIGN_SIZE;
   const uint64_t swidth = 64 * align_size;
   const unsigned int k = 4;
@@ -2229,6 +2229,61 @@ TEST(ECCommon, ensure_primary_shard_for_omap_zone1_primary_zone0_down) {
          "omap read";
   EXPECT_EQ(read_request.shard_reads[shard_id_t(0)].pg_shard,
             pg_shard_t(6, shard_id_t(6)));
+}
+
+// The shard that was asked for the attributes of an object gives an error, and
+// the only shard that is left to read cannot be primary and has no attributes.
+// The attributes must then come from a shard whose data was read already. The
+// pool does not support omap, as before require_osd_release is umbrella.
+TEST(ECCommon, ensure_primary_shard_for_attrs_without_omap) {
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const unsigned int k = 2;
+  const unsigned int m = 1;
+  const uint64_t swidth = k * align_size;
+  const uint64_t object_size = swidth;
+
+  pg_pool_t pool;
+  pool.size = k + m;
+  pool.nonprimary_shards.insert(shard_id_t(1));
+
+  ECUtil::stripe_info_t s(k, m, swidth, &pool);
+  ECListenerStub listenerStub;
+  listenerStub.pg_pool.size = k + m;
+  ASSERT_FALSE(listenerStub.pg_pool.supports_omap());
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+
+  // Shards 0 and 2 are recovered. Their old OSDs, 10 and 12, have the object.
+  hobject_t hoid;
+  listenerStub.acting_shards.insert(pg_shard_t(1, shard_id_t(1)));
+  listenerStub.missing_loc_shards[hoid].insert(pg_shard_t(10, shard_id_t(0)));
+  listenerStub.missing_loc_shards[hoid].insert(pg_shard_t(12, shard_id_t(2)));
+
+  ECUtil::shard_extent_set_t want_to_read(s.get_k_plus_m());
+  want_to_read[shard_id_t(0)].insert(0, align_size);
+  want_to_read[shard_id_t(2)].insert(0, align_size);
+  ECCommon::read_request_t read_request(
+      want_to_read, ECCommon::WantAttrs::Yes, ECCommon::WantOmapHeader::No,
+      ECCommon::WantOmapKeys::No, "", 0, object_size);
+
+  // OSD 10 gave an error, OSD 12 has sent its data.
+  ECCommon::read_result_t read_result(&s);
+  read_result.errors.emplace(pg_shard_t(10, shard_id_t(0)), -EIO);
+  read_result.processed_read_requests[shard_id_t(2)].insert(0, align_size);
+
+  int r = pipeline.get_remaining_shards(
+      hoid, read_result, read_request, /*for_recovery=*/true,
+      /*want_attrs=*/true, /*want_omap_header=*/false,
+      /*want_omap_keys=*/false);
+  ASSERT_EQ(r, 0);
+
+  ECCommon::read_request_t ref(
+      want_to_read, ECCommon::WantAttrs::Yes, ECCommon::WantOmapHeader::No,
+      ECCommon::WantOmapKeys::No, "", 0, object_size);
+  ref.shard_reads[shard_id_t(1)].pg_shard = pg_shard_t(1, shard_id_t(1));
+  ref.shard_reads[shard_id_t(1)].extents.insert(0, align_size);
+  ref.shard_reads[shard_id_t(2)].pg_shard = pg_shard_t(12, shard_id_t(2));
+  ASSERT_EQ(read_request, ref);
 }
 // get_all_avail_shards()'s acting/backfill passes guard have.insert(rel_shard)
 // with "if (have.contains(rel_shard)) { ceph_assert(allow_remote_zone); ... }"

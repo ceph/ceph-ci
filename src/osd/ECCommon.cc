@@ -504,7 +504,7 @@ int ECCommon::ReadPipeline::get_remaining_shards(
   }
 
   if (need_attr_request) {
-    int r = ensure_primary_shard_for_omap(hoid, read_request, for_recovery, error_shards);
+    int r = ensure_primary_shard_for_attrs(hoid, read_request, for_recovery, error_shards);
     if (r != 0) {
       return r;
     }
@@ -519,16 +519,16 @@ int ECCommon::ReadPipeline::get_remaining_shards(
   return 0;
 }
 
-int ECCommon::ReadPipeline::ensure_primary_shard_for_omap(
+int ECCommon::ReadPipeline::ensure_primary_shard_for_attrs(
     const hobject_t &hoid,
     read_request_t &read_request,
     const bool for_recovery,
     const std::optional<std::set<pg_shard_t>> &error_shards) {
   
-  if (!get_parent()->get_pool().supports_omap()) {
-    return 0;
-  }
-  if (!read_request.want_omap_header && !read_request.want_omap_keys) {
+  // The omap is only wanted if the pool supports it, the attributes in any pool.
+  const bool want_omap =
+      read_request.want_omap_header || read_request.want_omap_keys;
+  if (!read_request.want_attrs && !want_omap) {
     return 0;
   }
 
@@ -536,7 +536,7 @@ int ECCommon::ReadPipeline::ensure_primary_shard_for_omap(
   for (auto &[shard_id, shard_read] : read_request.shard_reads) {
     if (!sinfo.is_nonprimary_shard(shard_id)) {
       // Found a primary-capable shard, verify it has clean omap
-      if (for_recovery) {
+      if (want_omap && for_recovery) {
         const pg_missing_t &missing = get_parent()->get_shard_missing(shard_read.pg_shard);
         auto miter = missing.get_items().find(hoid);
         if (miter != missing.get_items().end() && miter->second.clean_regions.omap_is_dirty()) {
@@ -545,7 +545,7 @@ int ECCommon::ReadPipeline::ensure_primary_shard_for_omap(
         }
       }
       dout(20) << __func__ << ": existing shard " << shard_id
-               << " can handle omap read for " << hoid << dendl;
+               << " can handle attr/omap read for " << hoid << dendl;
       return 0;
     }
   }
@@ -553,8 +553,8 @@ int ECCommon::ReadPipeline::ensure_primary_shard_for_omap(
   // No suitable shard exists in shard_reads, need to add one. Mirror the
   // local-zone-first, remote-zone-fallback pattern used by
   // select_shards_for_read()/get_min_avail_to_read_shards(): try the
-  // primary's own zone first, and only if that has no primary-capable
-  // shard with clean omap, retry allowing remote zones.
+  // primary's own zone first, and only if that has no suitable shard, retry
+  // allowing remote zones.
   const int local_zone = sinfo.get_shard_zone(get_parent()->whoami_shard().shard);
   for (bool allow_remote_zone : {false, true}) {
     shard_id_set have;
@@ -564,7 +564,7 @@ int ECCommon::ReadPipeline::ensure_primary_shard_for_omap(
     for (auto shard : have) {
       if (!sinfo.is_nonprimary_shard(shard)) {
         // Check if this shard has clean omap
-        if (for_recovery) {
+        if (want_omap && for_recovery) {
           const pg_missing_t &missing = get_parent()->get_shard_missing(pg_shards[shard]);
           auto miter = missing.get_items().find(hoid);
           if (miter != missing.get_items().end() && miter->second.clean_regions.omap_is_dirty()) {
@@ -579,14 +579,15 @@ int ECCommon::ReadPipeline::ensure_primary_shard_for_omap(
         shard_read.pg_shard = pg_shards[shard];
         read_request.shard_reads.insert(shard, shard_read);
         dout(20) << __func__ << ": added shard " << shard
-                 << " for omap read of " << hoid << dendl;
+                 << " for attr/omap read of " << hoid << dendl;
         return 0;
       }
     }
   }
 
   // No suitable shard found
-  dout(0) << __func__ << " no primary-capable shard with clean omap available for "
+  dout(0) << __func__ << " no primary-capable shard"
+          << (want_omap ? " with clean omap" : "") << " available for "
           << hoid << dendl;
   return -EIO;
 }
@@ -1833,7 +1834,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         recovery_ops.erase(op.hoid);
         return;
       }
-      int r2 = read_pipeline.ensure_primary_shard_for_omap(
+      int r2 = read_pipeline.ensure_primary_shard_for_attrs(
         op.hoid, read_request, true, {});
       if (r2 != 0) {
         get_parent()->cancel_pull(op.hoid);
