@@ -1,0 +1,39 @@
+teuthology:
+  requires:
+    # for the copy-from of sequence 15, and injectecreaderr
+    - client-ops
+roles:
+- - mon.a
+  - mgr.x
+  - osd.0
+  - osd.1
+  - osd.2
+  - client.0
+- - osd.3
+  - osd.4
+  - osd.5
+openstack:
+  - volumes: # attached to each instance
+      count: 3
+      size: 10 # GB
+tasks:
+- install:
+- ceph:
+    pre-mgr-commands:
+      - sudo ceph config set mgr mgr_pool false --force
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+      - \(OSDMAP_FLAGS\)
+      - \(OSD_
+      - \(PG_
+      - \(OBJECT_
+      - \(SLOW_OPS\)
+      - overall HEALTH_
+      - slow request
+      - but it is still running
+      - Error -5 reading object
+      - enough copies available
+- workunit:
+    clients:
+      client.0:
+        - rados/test_ec_io_sequence_errors.sh
