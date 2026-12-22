@@ -16,6 +16,7 @@
 #include <seastar/core/thread.hh>
 
 #include "common/snap_fmt.h"
+#include "crimson/common/exception.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/exceptions.h"
 #include "crimson/osd/pg.h"
@@ -103,10 +104,26 @@ OpsExecuter::call_ierrorator::future<> OpsExecuter::do_op_call(OSDOp& osd_op)
   const auto prev_rd = num_read;
   const auto prev_wr = num_write;
   return interruptor::async(
-    [this, method, indata=std::move(indata)]() mutable {
+    [this, method, cname, mname, prev_wr,
+     indata=std::move(indata)]() mutable {
       ceph::bufferlist outdata;
+      int ret = 0;
       auto cls_context = reinterpret_cast<cls_method_context_t>(this);
-      const auto ret = method->exec(cls_context, indata, outdata);
+      try {
+        ret = method->exec(cls_context, indata, outdata);
+      } catch (const crimson::common::interruption&) {
+        // the interval changed while the method waited: not its fault
+        throw;
+      } catch (const std::exception& e) {
+        // The method did not expect its input or the data of the object.
+        // That is a bug of the class: fail the op, so that the client gets
+        // a reply.
+        logger().error("method {}.{} on {} threw an exception: {}",
+                       cname, mname, get_target(), e.what());
+        outdata.clear();
+        ret = -EIO;
+        must_fail = num_write > prev_wr;
+      }
       return std::make_pair(ret, std::move(outdata));
     }
   ).then_interruptible(
@@ -121,11 +138,13 @@ OpsExecuter::call_ierrorator::future<> OpsExecuter::do_op_call(OSDOp& osd_op)
       if (num_read > prev_rd && !(flags & CLS_METHOD_RD)) {
         logger().error("method tried to read object but is not marked RD");
         osd_op.rval = -EIO;
+        must_fail = num_write > prev_wr;
         return crimson::ct_error::input_output_error::make();
       }
       if (num_write > prev_wr && !(flags & CLS_METHOD_WR)) {
         logger().error("method tried to update object but is not marked WR");
         osd_op.rval = -EIO;
+        must_fail = true;
         return crimson::ct_error::input_output_error::make();
       }
       // ceph-osd has this implemented in `PrimaryLogPG::execute_ctx`,
@@ -593,14 +612,14 @@ OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
 OpsExecuter::execute_op(OSDOp& osd_op)
 {
   return do_execute_op(osd_op).handle_error_interruptible(
-    osd_op_errorator::all_same_way([&osd_op](auto e, auto&& e_raw)
+    osd_op_errorator::all_same_way([this, &osd_op](auto e, auto&& e_raw)
       -> OpsExecuter::osd_op_errorator::future<> {
         // All ops except for CMPEXT should have rval set to -e.value(),
         // CMPEXT sets rval itself and shouldn't be overridden.
         if (e.value() != ct_error::cmp_fail_error_value) {
           osd_op.rval = -e.value();
         }
-        if ((osd_op.op.flags & CEPH_OSD_OP_FLAG_FAILOK) &&
+        if (!must_fail && (osd_op.op.flags & CEPH_OSD_OP_FLAG_FAILOK) &&
 	  e.value() != EAGAIN && e.value() != EINPROGRESS) {
           return osd_op_errorator::now();
         } else {

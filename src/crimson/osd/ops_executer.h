@@ -196,6 +196,9 @@ private:
 
   size_t num_read = 0;    ///< count read ops
   size_t num_write = 0;   ///< count update ops
+  /// An op failed, and what it added to txn must not be committed: FAILOK
+  /// does not apply. Nothing resets it, because the whole request fails.
+  bool must_fail = false;
   bool initial_obs_dirty = false; ///< FLAG_DIRTY on the object before this op
 
   /// obc->obs.exists as it was before the first op of this request.

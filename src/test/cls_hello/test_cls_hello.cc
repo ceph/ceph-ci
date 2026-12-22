@@ -21,7 +21,6 @@
 #include "cls/hello/cls_hello_ops.h"
 #include "include/rados/librados.hpp"
 #include "include/encoding.h"
-#include "test/librados/crimson_utils.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
 #include "gtest/gtest.h"
@@ -246,8 +245,6 @@ TEST_P(TestClsHello, BadMethods) {
 }
 
 TEST_P(TestClsHello, BadMethodsFailOK) {
-  SKIP_IF_CRIMSON();
-
   bufferlist in, out, data;
   data.append("data");
   ASSERT_EQ(0, ioctx.write_full("myobject", data));
@@ -301,8 +298,6 @@ TEST_P(TestClsHello, BadMethodsFailOK) {
 // dropped, and the OSD goes on. The error in the cluster log is expected (see
 // log-ignorelist in rados_cls_all.yaml).
 TEST_P(TestClsHello, BadMethodThrows) {
-  SKIP_IF_CRIMSON();
-
   bufferlist data, attr;
   data.append("data");
   attr.append("value");
