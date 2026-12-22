@@ -1885,7 +1885,12 @@ public:
 	        auto bl_it = checksums[i].cbegin();
 	        uint32_t csum_count;
 	        decode(csum_count, bl_it);
-	        decode(checksum, bl_it);
+	        if (csum_count == 0 && results[i].length() == 0) {
+	          // the OSD gives no checksum for an empty object
+	          checksum = results[i].crc32c(-1);
+	        } else {
+	          decode(checksum, bl_it);
+	        }
 	      } catch (const buffer::error &err) {
 	        checksum_retvals[i] = -EBADMSG;
 	      }
