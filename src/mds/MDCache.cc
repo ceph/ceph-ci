@@ -2864,6 +2864,38 @@ std::shared_ptr<SubtreeMapCkpt> MDCache::build_subtree_map_ckpt(
 }
 
 /*
+ * An import stays open in the journal until its EImportFinish is logged.
+ * In resolve, a peer's claim gives an ambiguous import of ours back to its
+ * exporter in cache (handle_resolve()) before disambiguate_my_imports()
+ * logs the EImportFinish that cancels it, and a map journaled in between
+ * would leave it out.  Replay has it as ours and ambiguous there, from its
+ * EImportStart, so journal it that way, with the bounds it was imported
+ * with.
+ */
+void MDCache::_add_claimed_ambiguous_imports(
+  std::map<dirfrag_t, std::vector<dirfrag_t>>& out, std::set<dirfrag_t>& ambig,
+  const std::function<void(CDir*)>& add_dir)
+{
+  for (const auto& [df, bounds] : my_ambiguous_imports) {
+    if (out.count(df))
+      continue;
+    CDir *dir = get_dirfrag(df);
+    if (!dir)
+      continue;
+    dout(15) << " ambig subtree claimed by a peer " << *dir << dendl;
+    ambig.insert(df);
+    add_dir(dir);
+    auto& lbounds = out[df];
+    lbounds.clear();
+    for (const auto& b : bounds) {
+      if (CDir *bound = get_dirfrag(b))
+        add_dir(bound);
+      lbounds.push_back(b);
+    }
+  }
+}
+
+/*
  * The subtree map as journaled: every auth subtree with its bounds, minus
  * the auth subtrees nested in another one (folded into it, with their
  * bounds), and adjusted for projected renames.
@@ -2915,32 +2947,8 @@ void MDCache::_create_subtree_list_slow(
     }
   }
 
-  /*
-   * An import stays open in the journal until its EImportFinish is logged.
-   * In resolve, a peer's claim gives an ambiguous import of ours back to its
-   * exporter in cache (handle_resolve()) before disambiguate_my_imports()
-   * logs the EImportFinish that cancels it, and a map journaled in between
-   * would leave it out.  Replay has it as ours and ambiguous there, from its
-   * EImportStart, so journal it that way, with the bounds it was imported
-   * with.
-   */
-  for (const auto& [df, bounds] : my_ambiguous_imports) {
-    if (le->subtrees.count(df))
-      continue;
-    CDir *dir = get_dirfrag(df);
-    if (!dir)
-      continue;
-    dout(15) << " ambig subtree claimed by a peer " << *dir << dendl;
-    le->ambiguous_subtrees.insert(df);
-    dirs_to_add[df] = dir;
-    auto& lbounds = le->subtrees[df];
-    lbounds.clear();
-    for (const auto& b : bounds) {
-      if (CDir *bound = get_dirfrag(b))
-        dirs_to_add[b] = bound;
-      lbounds.push_back(b);
-    }
-  }
+  _add_claimed_ambiguous_imports(out, ambig,
+				 [&](CDir *d) { dirs_to_add[d->dirfrag()] = d; });
 
   // apply projected renames
   for (const auto& [diri, renames] : projected_subtree_renames) {
@@ -3108,6 +3116,9 @@ void MDCache::_create_subtree_list(
       dirs.push_back(b);
     }
   }
+
+  _add_claimed_ambiguous_imports(out, ambig,
+				 [&](CDir *d) { dirs.push_back(d); });
 }
 
 /*
