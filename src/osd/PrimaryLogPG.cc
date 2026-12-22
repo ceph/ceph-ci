@@ -666,6 +666,13 @@ void PrimaryLogPG::maybe_kick_recovery(
     dout(7) << "object " << soid << " v " << v << ", already recovering." << dendl;
   } else if (recovery_state.get_missing_loc().is_unfound(soid)) {
     dout(7) << "object " << soid << " v " << v << ", is unfound." << dendl;
+  } else if (is_missing_object(soid) &&
+	     !recovery_state.get_missing_loc().is_deleted(soid) &&
+	     osd->check_failsafe_full(get_dpp())) {
+    // The OSD would abort when it gets the data.  DoRecovery is tried again
+    // until there is space.
+    dout(7) << "object " << soid << " v " << v
+	    << ", not recovering, out of space (failsafe)." << dendl;
   } else {
     dout(7) << "object " << soid << " v " << v << ", recovering." << dendl;
     PGBackend::RecoveryHandle *h = pgbackend->open_recovery_op();
@@ -10257,6 +10264,17 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
  result = pgbackend->objects_read_sync(
    oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl,
    oi.size, ctx->op->coro_handles);
+	if (result == -EIO &&
+	    (!is_primary() ||
+	     (is_clean() && !osd->check_failsafe_full(get_dpp())))) {
+	  // As a read does: repair the object, then run this op again.  A read
+	  // in a PG that is not clean first waits until it is, and on an OSD
+	  // without space it waits for that.  This op must not: the target of
+	  // the copy stays locked until the copy ends, which can keep this PG
+	  // from becoming clean, and so can the copy itself if it is part of a
+	  // pool migration.
+	  result = rep_repair_primary_object(soid, ctx);
+	}
 	if (result < 0)
 	  return result;
       }
@@ -18730,6 +18748,28 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
     return -EAGAIN;
   }
 
+  // on_local_recover() takes the read lock of the object and must get it.  So
+  // the object can only be repaired if that works once this op has dropped its
+  // own lock.  It does not while a write is waiting for its commit, and that
+  // happens if this op shares the write lock (TIER_FLUSH, a class method that
+  // reads and writes) or takes none (the COPY_GET of a cache flush, an op with
+  // SKIPRWLOCKS).
+  const RWState& rw = ctx->obc->rwstate;
+  const bool locked = ctx->lock_type != RWState::RWNONE;
+  if (rw.count > (locked ? 1 : 0) &&
+      (rw.state != RWState::RWREAD || rw.waiters > 0)) {
+    dout(10) << __func__ << " " << soid << " is in use: " << rw << dendl;
+    if (!locked) {
+      // this op was told not to wait for locks
+      return -EIO;
+    }
+    // run the op again when the others are done
+    const bool got = ctx->obc->get_lock_type(op, RWState::RWREAD);
+    ceph_assert(!got);
+    op->mark_delayed("waiting for rw locks");
+    return -EAGAIN;
+  }
+
   ceph_assert(!recovery_state.get_pg_log().get_missing().is_missing(soid));
   auto& oi = ctx->new_obs.oi;
   eversion_t v = oi.version;
@@ -18757,6 +18797,10 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
 	get_osdmap_epoch(),
 	get_osdmap_epoch(),
 	PeeringState::DoRecovery())));
+
+  // Start with this object now, as for any op that finds it missing.
+  // DoRecovery has to wait for a reservation, and recovery may be paused.
+  maybe_kick_recovery(soid);
 
   return -EAGAIN;
 }
