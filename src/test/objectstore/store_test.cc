@@ -4147,6 +4147,87 @@ TEST_P(StoreTest, OmapSimple) {
   }
 }
 
+// One transaction may set keys and then clear the omap, or remove a range of it.
+// An EC pool does it when it rolls several log entries forward at once.
+TEST_P(StoreTest, OmapSetThenRemoveInOneTransaction) {
+  const coll_t cid;
+  auto ch = store->create_new_collection(cid);
+  const ghobject_t hoid(hobject_t(sobject_t("omap_obj", CEPH_NOSNAP),
+			          "key", 123, -1, ""));
+  const ghobject_t copy(hobject_t(sobject_t("omap_copy", CEPH_NOSNAP),
+			          "key", 123, -1, ""));
+  auto kv = [] (std::initializer_list<string> keys) {
+    map<string,bufferlist> m;
+    for (auto& k : keys) {
+      m[k].append("value of " + k);
+    }
+    return m;
+  };
+  auto keys = [&] (const ghobject_t& oid) {
+    bufferlist header;
+    map<string,bufferlist> m;
+    EXPECT_EQ(0, store->omap_get(ch, oid, &header, &m));
+    set<string> r;
+    for (auto& [k, v] : m) {
+      r.insert(k);
+    }
+    return r;
+  };
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    t.touch(cid, hoid);
+    t.omap_setkeys(cid, hoid, kv({"a", "b"}));
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  {
+    ObjectStore::Transaction t;
+    t.omap_setkeys(cid, hoid, kv({"b", "c", "d"}));
+    t.omap_clear(cid, hoid);
+    t.omap_setkeys(cid, hoid, kv({"d", "e", "f", "g"}));
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  EXPECT_EQ((set<string>{"d", "e", "f", "g"}), keys(hoid));
+  {
+    ObjectStore::Transaction t;
+    t.omap_setkeys(cid, hoid, kv({"d1", "f1", "h"}));
+    t.omap_rmkeyrange(cid, hoid, "d1", "g");
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  EXPECT_EQ((set<string>{"d", "g", "h"}), keys(hoid));
+  {
+    ObjectStore::Transaction t;
+    t.clone(cid, hoid, copy);
+    t.omap_clear(cid, copy);
+    t.omap_setkeys(cid, copy, kv({"x"}));
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  EXPECT_EQ((set<string>{"x"}), keys(copy));
+  {
+    ObjectStore::Transaction t;
+    t.omap_setkeys(cid, hoid, kv({"i"}));
+    t.remove(cid, hoid);
+    t.touch(cid, hoid);
+    t.omap_setkeys(cid, hoid, kv({"j"}));
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  EXPECT_EQ((set<string>{"j"}), keys(hoid));
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, hoid);
+    t.remove(cid, copy);
+    t.remove_collection(cid);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  if (string(GetParam()) == "bluestore") {
+    // it did not leave the keys of the removed objects in the DB
+    ch.reset();
+    ASSERT_EQ(0, store->umount());
+    EXPECT_EQ(0, store->fsck(false));
+    ASSERT_EQ(0, store->mount());
+  }
+}
+
 TEST_P(StoreTest, OmapCloneTest) {
   int r;
   coll_t cid;

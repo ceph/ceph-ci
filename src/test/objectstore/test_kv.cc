@@ -663,6 +663,63 @@ TEST_P(KVTest, ShardingRMRangeSameTransaction) {
   fini();
 }
 
+// A range delete also removes what the same transaction has set before, and
+// nothing that it sets later.
+TEST_P(KVTest, RMRangeAfterSetInOneTransaction) {
+  const bool rocksdb = string(GetParam()) == "rocksdb";
+  if (rocksdb) {
+    ASSERT_EQ(0, db->create_and_open(cout, "O(7)="));
+  } else {
+    ASSERT_EQ(0, db->create_and_open(cout));
+  }
+  bufferlist value;
+  value.append("value");
+  // "O" is sharded, "prefix" is in the default column family
+  for (const string prefix : {"O", "prefix"}) {
+    auto exists = [&] (const string& key) {
+      bufferlist bl;
+      return db->get(prefix, key, &bl) == 0;
+    };
+    {
+      KeyValueDB::Transaction t = db->get_transaction();
+      t->set(prefix, "key3", value);
+      db->submit_transaction_sync(t);
+    }
+    {
+      KeyValueDB::Transaction t = db->get_transaction();
+      for (int i = 1; i < 10; ++i) {
+        t->set(prefix, "key" + stringify(i), value);
+      }
+      t->set("other" + prefix, "key4", value);
+      t->rm_range_keys(prefix, "key2", "key7");
+      t->set(prefix, "key5", value);
+      db->submit_transaction_sync(t);
+    }
+    for (int i = 1; i < 10; ++i) {
+      EXPECT_EQ(i < 2 || i == 5 || i >= 7, exists("key" + stringify(i))) << prefix << " key" << i;
+    }
+    {
+      bufferlist bl;
+      EXPECT_EQ(0, db->get("other" + prefix, "key4", &bl));
+    }
+    {
+      KeyValueDB::Transaction t = db->get_transaction();
+      t->set(prefix, "key2", value);
+      t->rmkeys_by_prefix(prefix);
+      t->set(prefix, "key8", value);
+      db->submit_transaction_sync(t);
+    }
+    for (int i = 1; i < 10; ++i) {
+      EXPECT_EQ(i == 8, exists("key" + stringify(i))) << prefix << " key" << i;
+    }
+    {
+      bufferlist bl;
+      EXPECT_EQ(0, db->get("other" + prefix, "key4", &bl));
+    }
+  }
+  fini();
+}
+
 TEST_P(KVTest, RMRangeUsesDeleteRangeAfterWritesUnderPrefix) {
   if(string(GetParam()) != "rocksdb")
     return;
