@@ -6534,7 +6534,18 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     // a read operation of 0 bytes does *not* do nothing, this is why
     // the trimmed_read boolean is needed
   } else if (pool.info.is_erasure()) {
-    if (ctx->op->ec_direct_read()) {
+    // A direct read returns only the chunks of this shard. That is right for
+    // the reads of the client, which knows the layout, but a class method (it
+    // reads with SYNC_READ) needs the object's data, which the primary can get.
+    const bool whole_object_read =
+      op.op == CEPH_OSD_OP_SYNC_READ && is_primary();
+
+    if (ctx->op->ec_direct_read() && !whole_object_read) {
+      if (get_local_missing().is_missing(soid)) {
+        // An earlier op of this request released the PG lock while it was
+        // reading, and a repair has found this shard bad in the meantime.
+        return rep_repair_primary_object(soid, ctx);
+      }
       int r = pgbackend->objects_read_local(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
       if (r == -EIO) {
@@ -6554,6 +6565,9 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
       result = pgbackend->objects_read_sync(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
         oi.size, ctx->op->coro_handles);
+      if (result >= 0) {
+        bytes_read = osd_op.outdata.length();
+      }
       dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
     } else if (const int64_t length = length_on_disk(ctx, op.extent.offset,
 						     op.extent.length);
@@ -6684,6 +6698,10 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
       encode(data_bl, osd_op.outdata);
     }
   } else {
+    if (ctx->op->ec_direct_read() && get_local_missing().is_missing(soid)) {
+      // see do_read()
+      return rep_repair_primary_object(soid, ctx);
+    }
     // read into a buffer
     map<uint64_t, uint64_t> m;
     auto [shard_offset, shard_length] = pgbackend->extent_to_shard_extent(offset, length);
