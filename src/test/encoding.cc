@@ -420,6 +420,27 @@ TEST(EncodingException, Macros) {
 }
 
 
+TEST(EncodingException, BytesLeftOver) {
+  bufferlist bl;
+  encode(uint32_t(1), bl);
+  uint32_t v = 0;
+  ASSERT_NO_THROW(decode(v, bl));
+  ASSERT_EQ(1u, v);
+
+  bufferlist longer = bl;
+  longer.append('x');
+  ASSERT_THROW(decode(v, longer), buffer::malformed_input);
+
+  bufferlist shorter;
+  shorter.substr_of(bl, 0, bl.length() - 1);
+  ASSERT_THROW(decode(v, shorter), buffer::end_of_buffer);
+
+  // an iterator can go on behind the value
+  auto p = longer.cbegin();
+  ASSERT_NO_THROW(decode(v, p));
+  ASSERT_EQ(1u, p.get_remaining());
+}
+
 TEST(small_encoding, varint) {
   uint32_t v[][4] = {
     /* value, varint bytes, signed varint bytes, signed varint bytes (neg) */
