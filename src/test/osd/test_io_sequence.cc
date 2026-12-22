@@ -8,9 +8,11 @@
 #include <new>
 #include <vector>
 
+#include "common/io_exerciser/EcIoSequence.h"
 #include "common/io_exerciser/IoOp.h"
 #include "common/io_exerciser/IoSequence.h"
 
+using ceph::io_exerciser::EcIoSequence;
 using ceph::io_exerciser::IoSequence;
 using ceph::io_exerciser::OpType;
 using ceph::io_exerciser::Seq15;
@@ -57,6 +59,20 @@ static std::vector<OpType> run_sequence(Sequence seq, int seed,
     return {};
   }
   return run_sequence(*sequence);
+}
+
+// The id of a sequence says which one runs next. With --testrecovery the tool
+// goes through all of them, so each must exist and have its own id.
+TEST(IoSequence, EcSequencesHaveTheirOwnId) {
+  for (int s = static_cast<int>(Sequence::SEQUENCE_BEGIN);
+       s < static_cast<int>(Sequence::SEQUENCE_END); s++) {
+    const Sequence seq = static_cast<Sequence>(s);
+    auto sequence = EcIoSequence::generate_sequence(
+        seq, {1, 32}, std::make_pair(2, 2), std::nullopt, 1, false);
+    ASSERT_TRUE(sequence) << seq;
+    EXPECT_EQ(sequence->get_id(), seq);
+    EXPECT_EQ(static_cast<int>(sequence->getNextSupportedSequenceId()), s + 1);
+  }
 }
 
 // A sequence asked not to check consistency must never issue a Consistency

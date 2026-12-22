@@ -131,7 +131,7 @@ std::unique_ptr<IoSequence> IoSequence::generate_sequence(
       return std::make_unique<Seq18>(obj_size_range, seed, check_consistency);
     case Sequence::SEQUENCE_SEQ19:
       ceph_abort_msg(
-          "Sequence 18 only supported for erasure coded pools "
+          "Sequence 19 only supported for erasure coded pools "
           "through the EcIoSequence interface");
       return nullptr;
     default:
