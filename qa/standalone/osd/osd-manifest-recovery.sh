@@ -235,6 +235,93 @@ function TEST_revert_of_clone_that_rollback_waits_for() {
     test "$(cat $dir/got)" = 'at s1---later---end' || return 1
 }
 
+# A write waits for the clone. A rollback, which does not look at the clone at
+# that point, and another write are sent behind it and must not overtake it.
+# On the second object the rollback is the oldest op.
+function TEST_rollback_among_writes_that_wait_for_clone() {
+    local dir=$1
+    local primary replica
+
+    setup_objects $dir three two || return 1
+
+    # All ops wait for the head. When that is recovered, the writes wait for the
+    # clone and the rollback for the lock of the head.
+    timeout 300 python3 - $primary $(cat $dir/osd.$primary.pid) \
+        $(cat $dir/osd.$replica.pid) <<'EOP' || return 1
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import rados
+
+primary, primary_pid, replica_pid = [int(arg) for arg in sys.argv[1:]]
+
+def wait_for_waiters(count):
+    for _ in range(300):
+        ret, out, err = cluster.osd_command(
+            primary, json.dumps({'prefix': 'dump_ops_in_flight'}), b'')
+        if ret:
+            sys.exit(err)
+        if sum('waiting for missing object' in json.dumps(op)
+               for op in json.loads(out)['ops']) == count:
+            return
+        time.sleep(.1)
+    sys.exit('there are not %d ops that wait' % count)
+
+def rollback(oid):
+    thread = threading.Thread(
+        target=ioctx.snap_rollback, args=(oid, 's1'), daemon=True)
+    thread.start()
+    return thread
+
+def wait(done):
+    for _ in range(600):
+        if done():
+            return
+        try:
+            os.kill(primary_pid, 0)
+        except ProcessLookupError:
+            sys.exit('the primary died')
+        time.sleep(.1)
+    sys.exit('an op does not complete')
+
+cluster = rados.Rados()
+cluster.conf_parse_env()
+cluster.connect()
+ioctx = cluster.open_ioctx('manifest')
+os.kill(replica_pid, signal.SIGSTOP)
+try:
+    ops = [ioctx.aio_append('three', b'old')]
+    wait_for_waiters(1)
+    threads = [rollback('three')]
+    wait_for_waiters(2)
+    ops.append(ioctx.aio_append('three', b'new'))
+    wait_for_waiters(3)
+    threads.append(rollback('two'))
+    wait_for_waiters(4)
+    ops.append(ioctx.aio_append('two', b'new'))
+    wait_for_waiters(5)
+finally:
+    os.kill(replica_pid, signal.SIGCONT)
+for op in ops:
+    wait(op.is_complete)
+for thread in threads:
+    wait(lambda: not thread.is_alive())
+for oid in 'three', 'two':
+    got = ioctx.read(oid)
+    if got != b'at s1---new':
+        sys.exit('%s: got %s' % (oid, got))
+ioctx.close()
+cluster.shutdown()
+EOP
+    ! grep "bad op order" $dir/osd.*.log || return 1
+    ceph osd unset norecover || return 1
+    ceph osd unset nodown || return 1
+    wait_for_clean || return 1
+}
+
 main osd-manifest-recovery "$@"
 
 # Local Variables:
