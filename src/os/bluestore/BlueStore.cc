@@ -10724,17 +10724,18 @@ int BlueStore::omap_iterate(
   }
 
   // seek the iterator
+  int r = 0;
   {
     auto start = ceph::mono_clock::now();
     if (start_from.seek_type == omap_iter_seek_t::LOWER_BOUND) {
-      it->lower_bound(seek_key);
+      r = it->lower_bound(seek_key);
       c->store->log_latency(
         __func__,
         l_bluestore_omap_lower_bound_lat,
         ceph::mono_clock::now() - start,
         c->store->cct->_conf->bluestore_log_omap_iterator_age);
     } else {
-      it->upper_bound(seek_key);
+      r = it->upper_bound(seek_key);
       c->store->log_latency(
         __func__,
         l_bluestore_omap_upper_bound_lat,
@@ -10746,7 +10747,7 @@ int BlueStore::omap_iterate(
   // iterate!
   bool more = false;
   ceph::timespan next_lat_acc{0};
-  while (it->valid()) {
+  while (r >= 0 && it->valid()) {
     const auto& db_key = it->raw_key_as_sv().second;
     if (db_key >= tail) {
       break;
@@ -10758,7 +10759,7 @@ int BlueStore::omap_iterate(
       break;
     } else if (ret == omap_iter_ret_t::NEXT) {
       ceph::time_guard<ceph::mono_clock> measure_next{next_lat_acc};
-      it->next();
+      r = it->next();
     } else {
       ceph_abort();
     }
@@ -10768,6 +10769,12 @@ int BlueStore::omap_iterate(
     l_bluestore_omap_next_lat,
     next_lat_acc,
     c->store->cct->_conf->bluestore_log_omap_iterator_age);
+  if (r < 0) {
+    // The iterator is not valid after an error, as at the end of the omap
+    derr << __func__ << " " << c->get_cid() << " " << oid
+	 << " cannot read the omap" << dendl;
+    return -EIO;
+  }
   return more;
 }
 
