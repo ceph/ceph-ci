@@ -1255,16 +1255,15 @@ void ECBackendL::handle_sub_read_reply(
   }
   ReadOp &rop = iter->second;
   if (cct->_conf->bluestore_debug_inject_read_err) {
-    for (auto i = op.buffers_read.begin();
-	 i != op.buffers_read.end();
-	 ++i) {
+    for (auto i = op.buffers_read.begin(); i != op.buffers_read.end(); ) {
       if (ECInject::test_read_error0(ghobject_t(i->first, ghobject_t::NO_GEN, op.from.shard))) {
 	dout(0) << __func__ << " Error inject - EIO error for shard " << op.from.shard << dendl;
-	op.buffers_read.erase(i->first);
 	op.attrs_read.erase(i->first);
 	op.errors[i->first] = -EIO;
+	i = op.buffers_read.erase(i);
+      } else {
+	++i;
       }
-
     }
   }
   for (auto i = op.buffers_read.begin();

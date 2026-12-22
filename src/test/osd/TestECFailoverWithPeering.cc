@@ -17,6 +17,7 @@
 #include <gtest/gtest-spi.h>
 #include <cstring>
 #include "test/osd/ECPeeringTestFixture.h"
+#include "osd/ECInject.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/PrimaryLogPG.h"
 #include "messages/MOSDECSubOpRead.h"
@@ -4425,6 +4426,58 @@ TEST_P(TestECFailoverWithPeering, ExtentCacheGrowthHoleErasedByLineDeath) {
   expected_y.replace(stripe_unit, y_data.size(), y_data);
   verify_object("Y", expected_y, 0, sw);
 }
+
+/**
+ * Recovery reads of a pool that allows omap: the shard that is asked for the
+ * attributes and the omap of an object returns an error.
+ */
+class TestECRecoveryReadError : public TestECFailoverWithPeering {
+public:
+  TestECRecoveryReadError() {
+    pool_flags |= pg_pool_t::FLAG_OMAP;
+  }
+
+  /**
+   * Recover the primary's shard of an object, after break_shard made that
+   * shard fail. The primary has to ask another one.
+   */
+  void recover_with_broken_shard(
+    std::function<void(MockStore&, TestPG*, const ghobject_t&)> break_shard)
+  {
+    if (m < 2) {
+      GTEST_SKIP() << "requires another shard to ask";
+    }
+    const std::string data(stripe_unit * k, 'a');
+    const int primary = get_primary_shard_from_osdmap();
+    mark_osd_down(primary);
+    ASSERT_EQ(0, create_and_write("obj", data));
+    mark_osd_up(primary);
+    ASSERT_EQ(primary, get_primary_shard_from_osdmap());
+
+    // Of the k shards that are read first, only this one can be a primary
+    TestPG* pg = get_test_pg_by_shard(get_shard(k));
+    MockStore& store = *get_osd_fixture(pg->pg_whoami.osd)->store;
+    break_shard(store, pg, ghobject_t(make_test_object("obj"),
+                                      ghobject_t::NO_GEN, pg->pg_whoami.shard));
+    run_recovery("obj", true, data);
+  }
+};
+
+TEST_P(TestECRecoveryReadError, InjectedError) {
+  set_config("bluestore_debug_inject_read_err", "true");
+  recover_with_broken_shard([](MockStore&, TestPG*, const ghobject_t& oid) {
+    ECInject::read_error(oid, 0, 0, 1);
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECRecoveryReadError,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
 
 // ---------------------------------------------------------------------------
 // Partial-page writes queued behind a rollback
