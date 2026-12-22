@@ -71,7 +71,7 @@ add_library(cls_lock_client STATIC ${cls_lock_client_srcs})
 if (WITH_RADOSGW)
   set(cls_otp_srcs otp/cls_otp.cc)
   add_library(cls_otp SHARED ${cls_otp_srcs})
-  target_link_libraries(cls_otp OATH::OATH)
+  target_link_libraries(cls_otp OATH::OATH OpenSSL::Crypto)
   target_include_directories(cls_otp
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados"
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw")

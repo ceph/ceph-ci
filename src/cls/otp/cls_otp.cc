@@ -8,6 +8,7 @@
  *
  */
 
+#include <algorithm>
 #include <cerrno>
 #include <list>
 
@@ -16,6 +17,8 @@
 #include <boost/container/small_vector.hpp>
 
 #include <liboath/oath.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 
 #include "objclass/objclass.h"
 
@@ -37,6 +40,10 @@ CLS_VER(1,0)
 CLS_NAME(otp)
 
 #define ATTEMPTS_PER_WINDOW 5
+
+// How many tokens to try before and after the current one, at most. With steps
+// of 30 seconds these are more than three days
+static constexpr uint32_t MAX_WINDOW = 10000;
 
 static string otp_header_key = "header";
 static string otp_key_prefix = "otp/";
@@ -138,8 +145,28 @@ bool otp_instance::verify(const ceph::real_time& timestamp, const string& val)
 {
   uint64_t index;
   uint32_t secs = (uint32_t)ceph::real_clock::to_time_t(timestamp);
-  int result = oath_totp_validate2(otp.seed_bin.c_str(), otp.seed_bin.length(),
-                                   secs, otp.step_size, otp.time_ofs, otp.window,
+  const uint32_t window = std::min(otp.window, MAX_WINDOW);
+  if (window != otp.window) {
+    CLS_LOG(1, "otp check with a window of %u, not %u", window, otp.window);
+  }
+  /*
+   * HMAC-SHA1 uses the SHA1 of a key that is longer than one block instead of
+   * the key. liboath would calculate that anew for each token that it tries.
+   * Do it once: the tokens are the same.
+   */
+  const char *secret = otp.seed_bin.c_str();
+  size_t secret_length = otp.seed_bin.length();
+  unsigned char digest[SHA_DIGEST_LENGTH];
+  if (secret_length > SHA_CBLOCK) {
+    if (EVP_Digest(secret, secret_length, digest, nullptr, EVP_sha1(), nullptr) != 1) {
+      CLS_ERR("ERROR: failed to hash the seed of otp %s", otp.id.c_str());
+      return false;
+    }
+    secret = reinterpret_cast<const char *>(digest);
+    secret_length = sizeof(digest);
+  }
+  int result = oath_totp_validate2(secret, secret_length,
+                                   secs, otp.step_size, otp.time_ofs, window,
                                    nullptr /* otp pos */,
                                    val.c_str());
   if (result == OATH_INVALID_OTP ||

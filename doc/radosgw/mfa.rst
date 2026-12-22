@@ -35,7 +35,10 @@ Terminology
 
 -``totp seconds``: the time resolution that is being used for TOTP generation
 
--``totp window``: the number of TOTP tokens that are checked before and after the current token when validating token
+-``totp window``: the number of TOTP tokens that are checked before and after the current token when validating token.
+At most 10000 tokens are checked on each side, even if the window is larger. Do not use a larger window than that:
+a re-sync moves the time offset of the token by half of the window, and if the window is 19999 or more, the current
+token may not be found any more then.
 
 -``totp pin``: the valid value of a TOTP token at a certain time
 
