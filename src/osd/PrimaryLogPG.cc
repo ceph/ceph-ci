@@ -10309,6 +10309,16 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
 
   // omap
   uint32_t omap_keys = 0;
+  auto omap_error = [&](int r) {
+    if (async_read_started) {
+      // forget the read of the data, or the op would run again after it and
+      // take what cb returns, which has no omap and no cursor
+      ctx->pending_async_reads.pop_back();
+      ctx->op_finishers.erase(ctx->current_osd_subop_num);
+    }
+    delete cb;
+    return r;
+  };
   dout(20) << __func__ << " omap section start - cursor.omap_offset='" << cursor.omap_offset
            << "' left=" << left << " cursor.omap_complete=" << cursor.omap_complete
            << " supports_omap=" << pool.info.supports_omap()
@@ -10325,7 +10335,7 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
           ghobject_t(oi.soid, ghobject_t::NO_GEN, whoami_shard().shard),
           &reply_obj.omap_header, false);
         if (r < 0) {
-          ceph_abort();
+          return omap_error(r);
         }
         dout(20) << __func__ << " omap_get_header result=" << r
                  << " header_length=" << reply_obj.omap_header.length() << dendl;
@@ -10356,7 +10366,7 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
         });
       dout(20) << __func__ << " omap_iterate result=" << result << " omap_keys=" << omap_keys << dendl;
       if (result < 0) {
-        ceph_abort();
+        return omap_error(result);
       } else if (const auto more = static_cast<bool>(result); !more) {
         cursor.omap_complete = true;
         dout(20) << __func__ << " omap_complete set to true (no more keys, omap_iterate returned !more)" << dendl;
