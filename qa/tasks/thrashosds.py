@@ -126,6 +126,22 @@ def task(ctx, config):
     disable_objectstore_tool_tests: (false) disable ceph_objectstore_tool based
                                     tests
 
+    chance_inject_ec_read_errors: (0) chance to make reads of one shard of an
+        erasure coded pool fail for a while.
+    chance_inject_ec_write_interrupts: (0) chance to have an OSD marked down
+        when one of its writes to an erasure coded pool has been committed by
+        all shards but one.
+    chance_inject_data_errors: (0) chance to make reads of a few objects of
+        replicated pools fail on the primary. A copy_from of such an object
+        fails with EIO if its PG is not clean, so this is not for a job that
+        also takes OSDs down or out or moves PGs: set the chances for all of
+        that to 0.
+    inject_errors_time: (15) for how many seconds each of these three waits
+        for requests that meet the error.
+        All three do nothing while a PG is not clean or an OSD is dead, and
+        need "bluestore debug inject read err: true" for the OSDs. The job
+        fails if that is off.
+
     chance_thrash_cluster_full: .05
 
     chance_thrash_pg_upmap: 1.0

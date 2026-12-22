@@ -358,3 +358,7 @@ add_executable(unittest_io_sequence
   )
 add_ceph_unittest(unittest_io_sequence)
 target_link_libraries(unittest_io_sequence object_io_exerciser global)
+
+if(WITH_RADOSGW AND WITH_RBD)
+  add_subdirectory(client_ops)
+endif()
