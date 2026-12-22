@@ -4560,6 +4560,45 @@ TEST_P(TestECRecoveryReadError, OneOfTwoObjectsFails) {
   run_recovery("bad", true, data);
 }
 
+// One of the OSDs that recovery reads from goes down, and then another one
+// returns an error for the object. If the first one is not in the acting set,
+// the interval goes on, so only the reads are cancelled.
+TEST_P(TestECRecoveryReadError, ErrorAfterCancel) {
+  if (num_zones > 1) {
+    GTEST_SKIP() << "the reads may go to another zone";
+  }
+  const std::string data(stripe_unit * k, 'a');
+  const int primary = get_primary_shard_from_osdmap();
+  mark_osd_down(primary);
+  ASSERT_EQ(0, create_and_write("obj", data));
+  mark_osd_up(primary);
+  ASSERT_EQ(primary, get_primary_shard_from_osdmap());
+
+  const int goes_down = get_shard(1);
+  const int has_error = get_shard(2);
+  event_loop->suspend_from_to_osd(goes_down, primary);
+  event_loop->suspend_from_to_osd(has_error, primary);
+  inject_read_error_for_shard("obj", has_error, -EIO);
+  start_parallel_recovery({"obj"}, true);
+  event_loop->run_until_idle();
+
+  auto map = std::make_shared<OSDMap>();
+  map->deepish_copy_from(*osdmap);
+  OSDMapTestHelpers::mark_osd_down(map, goes_down);
+  TestPG* pg = get_primary_test_pg();
+  event_loop->run_in_pg(primary, pg, [&] {
+    pg->get_backend()->check_recovery_sources(map);
+  });
+  event_loop->unsuspend_from_to_osd(has_error, primary);
+  event_loop->run_until_idle();
+  event_loop->unsuspend_from_to_osd(goes_down, primary);
+  event_loop->run_until_idle();
+  EXPECT_TRUE(
+    get_primary_listener()->recovery_tracker.on_local_recover_objects.empty());
+
+  run_recovery("obj", true, data);
+}
+
 TEST_P(TestECRecoveryReadError, OmapError) {
   recover_with_broken_shard(
     [this](MockStore& store, TestPG* pg, const ghobject_t& oid) {

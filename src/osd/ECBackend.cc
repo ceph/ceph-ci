@@ -890,6 +890,11 @@ void ECBackend::handle_sub_read_reply(
     }
   }
   for (auto &&[hoid, err]: op.errors) {
+    if (!rop.to_read.contains(hoid)) {
+      // We canceled this read! @see filter_read_op
+      dout(20) << __func__ << " to_read skipping" << dendl;
+      continue;
+    }
     if (!rop.complete.contains(hoid)) {
       rop.complete.emplace(hoid, &sinfo);
     }

@@ -1322,6 +1322,11 @@ void ECBackendL::handle_sub_read_reply(
   for (auto i = op.errors.begin();
        i != op.errors.end();
        ++i) {
+    if (!rop.to_read.count(i->first)) {
+      // We canceled this read! @see filter_read_op
+      dout(20) << __func__ << " to_read skipping" << dendl;
+      continue;
+    }
     rop.complete[i->first].errors.insert(
       make_pair(
 	from,
