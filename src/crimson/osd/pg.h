@@ -603,6 +603,12 @@ public:
   std::pair<ghobject_t, bool>
   do_delete_work(ceph::os::Transaction &t, ghobject_t _next) final;
 
+  /// Remove the rollback objects in [begin, end) that a build without EC
+  /// rollback left behind: those before last_rollback_info_trimmed_to_applied,
+  /// as the classic PG::_scan_rollback_obs(). Peering needs none of these.
+  interruptible_future<> remove_obsolete_rollback_objs(
+    const hobject_t begin, const hobject_t end);
+
   // Per-PG rendezvous used to collect source PGs converging on this PG
   // during a merge. Producers (source-side coroutines on other shards)
   // push entries via add_merge_source(); the target-side coroutine waits
