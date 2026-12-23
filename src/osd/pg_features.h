@@ -3,8 +3,9 @@
 
 #pragma once
 
-/* This feature set defines a set of features supported by OSDs once a PG has
- * gone active.
+/* These are the features that an OSD reports for a PG in an interval. Once the
+ * PG has gone active, the primary has the set that all acting OSDs reported.
+ * Some can differ for each PG and interval, such as CAN_MERGE.
  * Mechanically, pretty much the same as include/ceph_features.h */
 
 using pg_feature_vec_t = uint64_t;
@@ -19,9 +20,12 @@ static constexpr pg_feature_vec_t PG_FEATURE_INCARNATION_1 = 0ull;
   (((x) & (PG_FEATUREMASK_##name)) == (PG_FEATUREMASK_##name))
 
 DEFINE_PG_FEATURE(0, 1, PCT)
+/* The OSD can do the pending merge of the PG, see crimson's PG::can_merge() */
+DEFINE_PG_FEATURE(1, 1, CAN_MERGE)
 
 static constexpr pg_feature_vec_t PG_FEATURE_NONE = 0ull;
 static constexpr pg_feature_vec_t PG_FEATURE_CRIMSON_ALL =
-  PG_FEATURE_PCT;
+  PG_FEATURE_PCT |
+  PG_FEATURE_CAN_MERGE;
 static constexpr pg_feature_vec_t PG_FEATURE_CLASSIC_ALL =
   PG_FEATURE_PCT;

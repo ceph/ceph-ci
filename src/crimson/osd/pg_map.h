@@ -54,6 +54,20 @@ public:
       std::make_optional(iter->second);
   }
 
+  /// Whether two pgs are in different shards of the store, with any number of
+  /// cores. False if a pg has no mapping.
+  bool in_different_stores(spg_t a, spg_t b) const {
+    const auto a_iter = pg_to_core.find(a);
+    const auto b_iter = pg_to_core.find(b);
+    if (a_iter == pg_to_core.end() || b_iter == pg_to_core.end()) {
+      return false;
+    }
+    const auto &[a_core, a_index] = a_iter->second;
+    const auto &[b_core, b_index] = b_iter->second;
+    return a_core % store_shard_nums != b_core % store_shard_nums ||
+      a_index != b_index;
+  }
+
   /// Returns mapping for pgid, creates new one if it doesn't already exist.
   /// is_primary only matters for a new one: with NULL_CORE as core_expected it
   /// goes to the core with the fewest primary PGs.
