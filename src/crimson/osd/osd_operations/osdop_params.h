@@ -22,6 +22,11 @@ struct osd_op_params_t {
   // When populated on the pure-data-write fast path, ReplicatedBackend
   // applies these directly to obc->attr_cache instead of decoding txn.
   std::optional<crimson::osd::pending_meta_attrs_t> pending_meta_attrs;
+  /// The temp object that the transaction creates, and the one that it
+  /// removes or renames. ReplicatedBackend tells the replicas; ECTransaction
+  /// finds out by itself.
+  hobject_t new_temp_oid;
+  hobject_t discard_temp_oid;
   /// What the op changes in the stats of the PG. The backend adds it when it
   /// sends the op: until then an interval change can drop the op, and the
   /// client's request is then executed again.
