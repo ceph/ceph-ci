@@ -402,14 +402,17 @@ function write_after_read_test() {
     [ $result = 0 ] || return 1
 
     local held=$(($(writes_held $dir $frozen) - before))
+    # With 0 the reads of step 3 may have been done before the writes came. Then
+    # good data proves nothing. SeaStore must hold some of the writes, unless
+    # the reads are of something else.
+    echo "$store: $held of $OBJECTS writes of step 2 waited for a read of step 3"
     if [ -n "$apart" ]; then
         if [ $held != 0 ]; then
             echo "WRONG $held writes waited for reads of something else"
             result=1
         fi
     elif [ $store = seastore ] && [ $held = 0 ]; then
-        # Good data proves nothing if each read was done before the write came.
-        echo "WRONG no write of step 2 waited for a read of step 3"
+        echo "SETUP FAILED: no write of step 2 met a read of step 3"
         result=1
     fi
 
