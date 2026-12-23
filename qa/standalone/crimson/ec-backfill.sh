@@ -569,4 +569,142 @@ function TEST_backfill_of_an_old_primary() {
     backfill_of_an_old_shard $1 0
 }
 
+# The backfill scans the PG once, queues the pushes of all objects, and then does
+# 10 of them in a second, see
+# TEST_backfill_with_rollback_to_a_missing_clone().
+SLOW_BACKFILL="$SHORT_PG_LOG --osd-backfill-scan-min=1000 --osd-backfill-scan-max=1000 \
+--osd-op-queue=mclock_scheduler --osd-mclock-profile=custom \
+--osd-mclock-scheduler-background-best-effort-lim=1 \
+--osd-mclock-max-capacity-iops-hdd=10 --osd-mclock-max-capacity-iops-ssd=10"
+
+QUEUED=$(seq -f queued%g 1 24)
+
+# Clients overwrite each of these objects at the same time, always with the same
+# length: an old shard then has wrong data, and not too little of it.
+function put_new_data() {
+    local dir=$1
+    shift
+    local -a clients=()
+    local result=0
+    local oid client
+    for oid in "$@"; do
+        make_file $dir/$oid 40
+        timeout 120 rados -p $POOL put $oid $dir/$oid &
+        clients+=($!)
+    done
+    for client in ${clients[@]}; do
+        wait $client || result=1
+    done
+    if [ $result != 0 ]; then
+        echo "a write failed"
+        no_osd_crashed $dir
+    fi
+    return $result
+}
+
+# objects that are neither changed nor looked at. The pushes of the others are
+# somewhere between theirs.
+function put_cold_objects() {
+    timeout 300 rados -p $POOL bench 120 write -b 4096 -t 16 \
+        --max-objects 200 --no-cleanup --run-name cold > /dev/null
+}
+
+# until the backfill has queued all pushes, of the cold objects and of $QUEUED
+function wait_for_queued_pushes() {
+    local dir=$1
+    local queued i
+    for ((i = 0; i < 120; i++)); do
+        queued=$(count_in_logs $dir 'PGRecovery::enqueue_push: obj=')
+        [ $queued -ge 224 ] && return 0
+        sleep 0.5
+    done
+    echo "SETUP FAILED: $queued pushes are queued, not 224"
+    return 1
+}
+
+# wait_for_clean() waits long for a PG that has lost its primary
+function wait_for_clean_or_crash() {
+    local dir=$1
+    local i
+    for ((i = 0; i < 150; i++)); do
+        no_osd_crashed $dir || return 1
+        [[ "$(pg_state)" == *clean* ]] && break
+        sleep 2
+    done
+    wait_for_clean || return 1
+}
+
+# $dir/<object>.last says whether the last change deleted the object
+function check_queued() {
+    local dir=$1
+    local result=0
+    local oid
+    for oid in $QUEUED; do
+        if grep -qs deleted $dir/$oid.last; then
+            is_gone $oid || result=1
+        else
+            same_data $dir/$oid $oid || result=1
+        fi
+    done
+    return $result
+}
+
+# A backfill has two targets. One was down for a while and has most objects. The
+# other one is new, and its push of an object is queued when a client overwrites
+# the object. Only the new one can wait for the push, the other one needs the
+# write.
+function TEST_backfill_with_writes_that_one_target_has_to_get() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local OSD_ARGS=$SLOW_BACKFILL
+    setup_cluster $dir || return 1
+    put_cold_objects || return 1
+    put_new_data $dir $QUEUED || return 1
+
+    local -a acting=($(get_osds $POOL obj))
+    local back=${acting[1]}
+    local id new
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || new=$id
+    done
+    echo "acting ${acting[*]}: osd.$back misses some writes, osd.$new is new"
+    ceph osd set noout || return 1
+    ceph osd set nobackfill || return 1
+    kill_osd $dir $back || return 1
+    wait_for_peered || return 1
+    # more than the PG log keeps, also when it is not trimmed for some writes
+    put_new_data $dir $(seq -f other%g 1 20) || return 1
+    move_shard 2 || return 1
+    start_osd $back || return 1
+    local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
+    local expected=$(jq -nc --arg a "$back(1)" --arg b "$new(2)" '[$a, $b] | sort')
+    local targets i
+    for ((i = 0; i < 60; i++)); do
+        targets=$(timeout 60 ceph pg $pgid query | jq -c '.backfill_targets | sort')
+        [ "$targets" = "$expected" ] && break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "SETUP FAILED: the backfill targets are $targets, not $expected"
+        return 1
+    fi
+    ceph osd unset nobackfill || return 1
+    wait_for_queued_pushes $dir || return 1
+
+    put_new_data $dir $QUEUED || return 1
+    local waiting=$(count_in_logs $dir \
+        "shipping empty opt to osd\.$new(2), object .*:::queued")
+    echo "$waiting writes before the push of their object to osd.$new"
+    if [ $waiting = 0 ]; then
+        echo "SETUP FAILED: all objects were pushed before the writes"
+        return 1
+    fi
+    wait_for_clean_or_crash $dir || return 1
+    local result=0
+    check_on_every_shard $dir check_queued || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main ec-backfill "$@"
