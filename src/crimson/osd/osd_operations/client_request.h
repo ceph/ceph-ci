@@ -96,6 +96,7 @@ public:
     std::optional<ObjectContextLoader::Orderer> obc_orderer;
     PipelineHandle handle;
     seastar::abort_source admission_abort;
+    /// held until this leaves the process stage of the object, or ends
     std::optional<RequestOrderer<hobject_t>::Turn> admission_turn;
     seastar::shared_future<> admission_ready;
 

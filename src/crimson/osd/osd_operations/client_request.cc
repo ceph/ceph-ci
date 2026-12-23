@@ -230,7 +230,6 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
   // The shard pipeline has been released, so there is no exit barrier
   // to drain and entering OrderedConcurrent wait_pg_ready cannot block.
   ihref.enter_stage_sync(client_pp(pg).wait_pg_ready, *this);
-  ihref.admission_turn.reset();
 
   if (pg.can_discard_op(*m)) {
     co_await interruptor::make_interruptible(
@@ -478,6 +477,14 @@ ClientRequest::process_op(
   auto obc_manager = pg->obc_loader.get_obc_manager(
     *(ihref.obc_orderer),
     m->get_hobj());
+
+  // The process stage may be taken for long: by a request that waits for the
+  // recovery of the object, or for a lock that a write holds until all shards
+  // have it. All requests of the PG go through get_obc, so do not keep it
+  // meanwhile. The requests for one object stay in order, as they come here
+  // one at a time: the next one gets its turn when this one leaves the
+  // process stage.
+  co_await interruptor::make_interruptible(ihref.handle.complete());
   co_await ihref.enter_stage<interruptor>(
     ihref.obc_orderer->obc_pp().process, *this);
 
@@ -709,6 +716,7 @@ ClientRequest::do_process(
     }
     co_await ihref.enter_stage<interruptor>(
       ihref.obc_orderer->obc_pp().wait_repop, *this);
+    ihref.admission_turn.reset();
 
     co_await std::move(all_completed);
   }
