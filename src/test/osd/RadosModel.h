@@ -977,6 +977,7 @@ public:
   std::string oid;
   librados::ObjectWriteOperation op;
   librados::AioCompletion *comp;
+  bool deleted = false;
   RemoveAttrsOp(int n, RadosTestContext *context,
 	       const std::string &oid,
 	       TestOpStat *stat)
@@ -995,6 +996,7 @@ public:
 	done = true;
 	return;
       }
+      deleted = obj.deleted();
       cont = ContDesc(context->seq_num, context->current_snap,
 		      context->seq_num, "");
       context->oid_in_use.insert(oid);
@@ -1010,14 +1012,7 @@ public:
 	    op.rmxattr(i->first.c_str());
 	  }
 	}
-	if (to_remove.empty()) {
-	  context->kick();
-	  context->oid_in_use.erase(oid);
-	  context->oid_not_in_use.insert(oid);
-	  done = true;
-	  return;
-	}
-	if (!context->no_omap) {
+	if (!context->no_omap && !to_remove.empty()) {
 	  op.omap_rm_keys(to_remove);
 	}
       } else {
@@ -1031,6 +1026,13 @@ public:
 	  to_remove.insert(i->first);
 	}
 	context->remove_object_header(oid);
+      }
+      if (!op.size()) {
+	context->kick();
+	context->oid_in_use.erase(oid);
+	context->oid_not_in_use.insert(oid);
+	done = true;
+	return;
       }
       context->rm_object_attrs(oid, to_remove);
     }
@@ -1046,6 +1048,11 @@ public:
   void _finish(CallbackInfo *info) override
   {
     std::lock_guard l{context->state_lock};
+    int r = comp->get_return_value();
+    if (r && !(r == -ENOENT && deleted)) {
+      std::cerr << "Error: oid " << oid << " rmattr returned error code " << r << std::endl;
+      ceph_abort();
+    }
     done = true;
     context->update_object_version(oid, comp->get_version64());
     context->oid_in_use.erase(oid);
