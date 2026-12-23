@@ -446,6 +446,8 @@ class SelectErasurePool : public ProgramOptionReader<std::string> {
   void waitForErrorInjection();
 
  void setApplication(const std::string& pool_name);
+
+  void requireAllShards(const std::string& pool_name);
 };
 
 class TestObject {
