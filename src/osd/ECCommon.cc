@@ -960,6 +960,7 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct_for_rmw(
 
   map<hobject_t, read_request_t> for_read_op;
   for (auto &&[hoid, read_request]: to_read) {
+    read_request.overlaps_writes = true;
     const int r =
         get_min_avail_to_read_shards(hoid, false, false, read_request);
     ceph_assert(r == 0);
@@ -1007,7 +1008,20 @@ int ECCommon::ReadPipeline::send_all_remaining_reads(
   read_request_t &read_request = rop.to_read.at(hoid);
   // reset the old shard reads, we are going to read them again.
   read_request.shard_reads.clear();
-  return get_remaining_shards(hoid, rop.complete.at(hoid), read_request,
+  read_result_t &read_result = rop.complete.at(hoid);
+  if (read_request.overlaps_writes &&
+      read_result.errors.size() > read_request.started_over_for) {
+    // An earlier write of the object may have gone to the shards since they
+    // answered. It does not change the extents that this read is for (see
+    // do_not_read in the extent cache), but it can change the others, which
+    // are read to decode a missing shard: data and parity from before and
+    // after a write do not decode to anything useful. So do not keep the
+    // answers, and ask all shards again except those that failed.
+    read_request.started_over_for = read_result.errors.size();
+    read_result.buffers_read.clear();
+    read_result.processed_read_requests.clear();
+  }
+  return get_remaining_shards(hoid, read_result, read_request,
                               rop.for_recovery, want_attrs, want_omap_header,
                               want_omap_keys);
 }

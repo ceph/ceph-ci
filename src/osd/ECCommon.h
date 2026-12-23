@@ -185,6 +185,11 @@ struct ECCommon {
     std::string omap_read_from;
     uint64_t omap_max_bytes = 0;
     uint64_t object_size;
+    // Other writes of the object can go to the shards while this read runs.
+    // Only so for the read of a partial write: every other read has a lock.
+    bool overlaps_writes = false;
+    // The number of failed shards when it was started over because of that
+    size_t started_over_for = 0;
 
     read_request_t(
         const std::list<ec_align_t> &to_read,
@@ -229,6 +234,7 @@ struct ECCommon {
           << ", want_omap_keys=" << want_omap_keys
           << ", omap_read_from=" << omap_read_from
           << ", omap_max_bytes=" << omap_max_bytes
+          << ", overlaps_writes=" << overlaps_writes
           << ")";
     }
   };
