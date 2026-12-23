@@ -320,8 +320,11 @@ struct LBALeafNode
 
   std::ostream &print_detail(std::ostream &out) const final;
 
+  // Hands what a rewrite has changed in this leaf over to pending_version. old
+  // is the content before the rewrite, it has the same keys.
   std::map<laddr_t, lba_map_val_t> merge_content_to(
     Transaction &t,
+    const node_layout_t &old,
     LBALeafNode &pending_version,
     iterator &iter)
   {
@@ -370,6 +373,17 @@ struct LBALeafNode
       auto stable_key = iter->get_key();
       auto stable_end = stable_key + v1.len;
       if (pending_key < stable_end && pending_key >= stable_key) {
+        auto off = pending_key.get_byte_distance<extent_len_t>(stable_key);
+        auto old_iter = old.iter_idx(iter->get_offset());
+        assert(old_iter->get_key() == stable_key);
+        if (is_valid_child_ptr(child) &&
+            v2.pladdr.get_paddr() !=
+              old_iter->get_val().pladdr.get_paddr() + off) {
+          // An extent that was moved here. If it is the rewritten one, see
+          // BtreeLBAManager::update_paddr_sync()
+          it++;
+          continue;
+        }
         auto pending_end = pending_key + v2.len;
         assert(pending_end <= stable_end);
         if (pending_key != stable_key) {
@@ -379,7 +393,6 @@ struct LBALeafNode
         }
         if (v2.pladdr != v1.pladdr) {
           auto m_v2 = v2;
-          auto off = pending_key.get_byte_distance<extent_len_t>(stable_key);
           auto paddr = v1.pladdr.get_paddr();
           paddr = paddr + off;
           SUBTRACET(seastore_lba, "merging to {}, paddr: {} -> {}",
@@ -424,23 +437,30 @@ struct LBALeafNode
   }
 
   template <template <typename...> typename Container, typename... T>
-  void merge_content_to(Transaction &t, Container<T...> &container) {
+  void merge_content_to(
+    Transaction &t,
+    const node_layout_t &old,
+    Container<T...> &container)
+  {
     auto iter = this->begin();
     for (auto &copy_dest : container) {
       auto &pending_version = static_cast<LBALeafNode&>(*copy_dest);
-      std::ignore = this->merge_content_to(t, pending_version, iter);
+      std::ignore = this->merge_content_to(t, old, pending_version, iter);
     }
   }
 
-  void merge_content_to_pending_versions(Transaction &t) {
-    this->for_each_copy_dest_set(t, [this, &t](auto &copy_dests) {
+  void merge_content_to_pending_versions(
+    Transaction &t,
+    const node_layout_t &old)
+  {
+    this->for_each_copy_dest_set(t, [this, &t, &old](auto &copy_dests) {
 #ifndef NDEBUG
       for (auto &copy_dest : copy_dests.dests_by_key) {
         auto &pending_version = static_cast<LBALeafNode&>(*copy_dest);
         assert(pending_version.is_pending());
       }
 #endif
-      this->merge_content_to(t, copy_dests.dests_by_key);
+      this->merge_content_to(t, old, copy_dests.dests_by_key);
     });
   }
 
