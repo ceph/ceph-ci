@@ -266,6 +266,15 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     co_return;
   }
 
+  // Only the primary can order a read with the writes, so a client must not
+  // leave it open where the read goes. Refuse it wherever it went.
+  if (m->has_flag(CEPH_OSD_FLAGS_DIRECT_READ) && op_info.rwordered()) {
+    DEBUGDPP("{}.{}: balanced or localized read with rwordered",
+	     pg, *this, this_instance_id);
+    co_await reply_op_error(pgref, -EINVAL);
+    co_return;
+  }
+
   if (pg.is_primary()) {
     co_await wait_for_readable(ihref, pg);
   } else {
@@ -880,10 +889,6 @@ bool ClientRequest::is_misdirected_replica_read(const PG& pg) const
   if (const int flags = m->get_flags();
       flags & CEPH_OSD_FLAG_BALANCE_READS ||
       flags & CEPH_OSD_FLAG_LOCALIZE_READS) {
-    if (op_info.rwordered()) {
-      DEBUGDPP("dropping - reordered with balanced/localize read {}", pg, *this);
-      return true;
-    }
     if (!op_info.may_read()) {
       DEBUGDPP("{}: dropping - no read found with balanced/localize read", pg, *this);
       return true;
