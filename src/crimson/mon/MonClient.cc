@@ -184,6 +184,8 @@ void Connection::_wipe_secrets_and_tickets() {
   logger().info("{}: wiping rotating secrets and invalidating tickets", __func__);
   rotating_keyring->wipe();
   auth->invalidate_all_tickets();
+  // renew_rotating_keyring() must not find that it is too early for that
+  last_rotating_renew_sent = {};
 }
 
 seastar::future<> Connection::renew_rotating_keyring()
