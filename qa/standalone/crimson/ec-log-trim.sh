@@ -53,6 +53,7 @@ function TEST_ec_log_trim_removes_generation_objects() {
         crush-failure-domain=osd || return 1
     # one PG, so that each write rolls the log forward for the earlier ones
     create_pool ecpool 1 1 erasure ecprofile || return 1
+    ceph osd pool set ecpool allow_ec_overwrites true || return 1
     wait_for_clean || return 1
     ceph osd pool ls detail
 
