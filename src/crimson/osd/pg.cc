@@ -603,13 +603,14 @@ PG::do_delete_work(ceph::os::Transaction &t, ghobject_t _next)
      * about to disappear.
      */
     peering_state.set_delete_complete();
-    shard_services.track_pg_change(
+    removal.emplace(
       crimson::os::with_store_do_transaction(
         shard_services.get_store(store_index),
         coll_ref,
         t.claim_and_reset()).then([this] {
         return shard_services.remove_pg(pgid);
       }));
+    shard_services.track_pg_change(removal->get_future());
     return {next, false};
   } else {
     DEBUGDPP("pg {}, removing {} objects in this batch",
