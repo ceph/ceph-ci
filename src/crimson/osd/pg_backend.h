@@ -568,12 +568,11 @@ public:
 
   /// Does a write need check_rmw_reads()? See ECCommon::RMWPipeline.
   virtual bool rmw_reads_must_be_checked() const { return false; }
-  /// Check that everything can be read that txn has to read first. The
-  /// objects are those that submit_transaction() will get.
-  /// @return 0 or a negative error
+  /// Check that all that txn has to read first can be read: 0 or a negative
+  /// error. The objects are those for submit_transaction(), without a new
+  /// clone, which needs no read.
   virtual interruptible_future<int> check_rmw_reads(
     crimson::osd::ObjectContextRef obc,
-    crimson::osd::ObjectContextRef new_clone,
     crimson::osd::ObjectContextRef rollback_to,
     const ceph::os::Transaction& txn) {
     return interruptor::make_ready_future<int>(0);
