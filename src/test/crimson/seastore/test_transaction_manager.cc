@@ -819,6 +819,22 @@ struct transaction_manager_test_t :
     return *epm->background_process.trimmer;
   }
 
+  // Updates the backref tree like the trimmer does, in a transaction that is
+  // not committed. It aborts if one of the previous transactions has taken space
+  // that was in use, which check_usage() doesn't see.
+  void check_backrefs() {
+    auto t = tm->create_transaction(
+      Transaction::src_t::TRIM_ALLOC,
+      "test_check_backrefs",
+      CACHE_HINT_NOCACHE);
+    std::ignore = with_trans_intr(*t, [&](auto& trans) {
+      return tm->get_backref_manager()->merge_cached_backrefs(
+	trans,
+	get_journal_trimmer().get_journal_head(),
+	std::numeric_limits<uint64_t>::max());
+    }).unsafe_get();
+  }
+
   segment_seq_t get_segment_seq(paddr_t paddr) {
     auto &cleaner = static_cast<SegmentCleaner&>(
       *epm->background_process.main_cleaner);
@@ -3835,11 +3851,13 @@ TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
       expect_promoted(dst);
       check();
       EXPECT_TRUE(check_usage());
+      check_backrefs();
 
       auto t2 = create_transaction();
       demote(t2, dst);
       check();
       EXPECT_TRUE(check_usage());
+      check_backrefs();
     }
     {
       auto src = get_addr(1);
@@ -3853,6 +3871,7 @@ TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
       submit_transaction(std::move(t));
       check();
       EXPECT_TRUE(check_usage());
+      check_backrefs();
     }
     {
       // removed again after it was moved and demoted
@@ -3866,6 +3885,7 @@ TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
       submit_transaction(std::move(t));
       check();
       EXPECT_TRUE(check_usage());
+      check_backrefs();
     }
     {
       // only a part of the extent stays mapped
@@ -3880,6 +3900,7 @@ TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
       submit_transaction(std::move(t));
       check();
       EXPECT_TRUE(check_usage());
+      check_backrefs();
     }
     replay();
     check();
@@ -3986,6 +4007,7 @@ TEST_P(tm_multi_tier_device_test_t, promote_moved_extent)
       promote(t, src, dst);
       submit_and_demote(std::move(t), dst, BLOCK * 2);
     }
+    check_backrefs();
     replay();
     check();
     enable_max_extent_size();
@@ -4054,6 +4076,7 @@ TEST_P(tm_multi_tier_device_test_t, remove_demoted_extents)
     }
     check();
     EXPECT_TRUE(check_usage());
+    check_backrefs();
     replay();
     check();
     enable_max_extent_size();
@@ -4093,6 +4116,7 @@ TEST_P(tm_multi_tier_device_test_t, demote_rewritten_extent)
     demote();
     check();
     EXPECT_TRUE(check_usage());
+    check_backrefs();
     replay();
     check();
     enable_max_extent_size();
@@ -4141,6 +4165,7 @@ TEST_P(tm_multi_tier_device_test_t, demote_and_split_extent)
       }
     }
     check();
+    check_backrefs();
     replay();
     check();
   });
@@ -4230,6 +4255,7 @@ TEST_P(tm_multi_tier_device_test_t, move_changed_promoted_extent)
       EXPECT_FALSE(has_shadow(dst));
       EXPECT_TRUE(read_data_extent(dst, SIZE) == contents);
       EXPECT_TRUE(check_usage());
+      check_backrefs();
     }
     replay();
     for (unsigned i : {0, 2}) {
