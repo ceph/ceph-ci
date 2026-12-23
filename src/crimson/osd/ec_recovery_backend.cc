@@ -95,36 +95,6 @@ ECRecoveryBackend::recover_object(
   }));
 }
 
-void ECRecoveryBackend::on_load_failure(
-  const hobject_t& soid,
-  eversion_t need)
-{
-  hobject_t bad = soid;
-  if (soid.is_snap()) {
-    // The clone is only loaded if its head could be. The recovery of another
-    // clone may have been here before us.
-    const auto head = pg.obc_registry.maybe_get_cached_obc(soid.get_head());
-    if (!head || !head->is_loaded() ||
-	pg.is_missing_object(soid.get_head())) {
-      bad = soid.get_head();
-      const auto& objects = pg.get_log().get_log().objects;
-      if (auto it = objects.find(bad); it != objects.end()) {
-	need = it->second->version;
-      }
-    }
-  }
-  // The primary has no copy from now on. Without this the obc would fail for
-  // the rest of the interval.
-  if (auto obc = pg.obc_registry.get_cached_obc(bad).first; !obc->is_loaded()) {
-    obc->set_does_not_exist();
-  }
-  if (!pg.is_missing_object(bad)) {
-    pg.get_peering_state().force_object_missing(
-      pg.get_pg_whoami(), bad, need);
-  }
-  pg.get_recovery_handler()->abandon_recovery(soid);
-}
-
 void ECRecoveryBackend::check_recovery_sources(const OSDMapRef& newmap)
 {
   // the sources can be outside of the acting set: no new interval then

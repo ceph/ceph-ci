@@ -330,6 +330,11 @@ protected:
    */
   std::map<hobject_t, crimson::osd::ObjectContextRef> replica_push_targets;
 
+  /// Mark soid, or its head if that is to blame, as missing; end the recovery
+  void on_load_failure(
+    const hobject_t& soid,
+    eversion_t need);
+
   /// Submit txn together with the change of the missing set, wait for commit
   interruptible_future<> on_local_recover_persist(
     hobject_t soid,
