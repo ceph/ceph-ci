@@ -29,5 +29,4 @@ tasks:
       setattr: 25
       rmattr: 25
       rollback: 50
-      # TODO: CEPH_OSD_OP_COPY_FROM
-      copy_from: 0
+      copy_from: 50
