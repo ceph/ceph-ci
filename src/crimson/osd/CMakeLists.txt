@@ -11,6 +11,7 @@ add_executable(crimson-osd
   pgo_dump.cc
   osd.cc
   osd_meta.cc
+  osd_objecter.cc
   pg.cc
   pg_backend.cc
   pg_meta.cc
