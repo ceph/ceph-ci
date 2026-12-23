@@ -736,6 +736,14 @@ public:
   void remove_maybe_snapmapped_object(
     ceph::os::Transaction &t,
     const hobject_t &soid);
+  // These read the snap mapper, so call them in a seastar thread
+  void pgb_set_object_snap_mapping(
+    const hobject_t &soid,
+    const std::set<snapid_t> &snaps,
+    ceph::os::Transaction *t);
+  void pgb_clear_object_snap_mapping(
+    const hobject_t &soid,
+    ceph::os::Transaction *t);
 
   struct PGLogEntryHandler : public PGLog::LogEntryHandler {
     PG *pg;
@@ -743,13 +751,11 @@ public:
     PGLogEntryHandler(PG *pg, ceph::os::Transaction *t) : pg(pg), t(t) {}
 
     // LogEntryHandler
+    // Only rollback(), remove() and trim_after_remove() may wait for the store:
+    // the others are also called when a sub-write is logged.
     void remove(const hobject_t &soid) override;
-    void try_stash(const hobject_t &hoid, version_t v) override {
-      // TODO
-    }
-    void rollback(const pg_log_entry_t &entry) override {
-      // TODO
-    }
+    void try_stash(const hobject_t &hoid, version_t v) override;
+    void rollback(const pg_log_entry_t &entry) override;
     void rollforward(const pg_log_entry_t &entry) override;
     void trim(const pg_log_entry_t &entry) override;
     void trim_after_remove(const pg_log_entry_t &entry) override;
@@ -758,7 +764,7 @@ public:
                        const pg_log_entry_t &entry
       ) override;
 
-    // the backend interface of the visitors in osd/PGLogTrimmer.h
+    // for the visitors in osd/PGLogTrimmer.h and osd/PGLogRollback.h
     PG *get_parent() {
       return pg;
     }
@@ -775,6 +781,7 @@ public:
       const hobject_t &hoid,
       const version_t version);
     bool object_exists(const ghobject_t &oid);
+    uint64_t object_size_to_shard_size(uint64_t size, shard_id_t shard);
   };
   PGLog::LogEntryHandlerRef get_log_handler(
     ceph::os::Transaction &t) final {
