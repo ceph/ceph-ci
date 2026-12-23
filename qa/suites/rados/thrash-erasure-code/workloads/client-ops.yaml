@@ -28,3 +28,4 @@ tasks:
       meta_pool: true
       program_args:
         runtime: 900
+        require-coverage: true

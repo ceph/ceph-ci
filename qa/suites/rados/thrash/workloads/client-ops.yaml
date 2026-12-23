@@ -17,3 +17,4 @@ tasks:
       program: ceph_test_rados_client_ops
       program_args:
         runtime: 900
+        require-coverage: true
