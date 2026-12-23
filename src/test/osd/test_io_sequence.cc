@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <new>
+#include <utility>
 #include <vector>
 
 #include "common/io_exerciser/EcIoSequence.h"
@@ -17,6 +18,7 @@ using ceph::io_exerciser::EcIoSequence;
 using ceph::io_exerciser::IoSequence;
 using ceph::io_exerciser::ObjectModel;
 using ceph::io_exerciser::OpType;
+using ceph::io_exerciser::ReadInjectSequence;
 using ceph::io_exerciser::Seq15;
 using ceph::io_exerciser::Sequence;
 
@@ -75,6 +77,64 @@ TEST(IoSequence, EcSequencesHaveTheirOwnId) {
     EXPECT_EQ(sequence->get_id(), seq);
     EXPECT_EQ(static_cast<int>(sequence->getNextSupportedSequenceId()), s + 1);
   }
+}
+
+// The consistency check reads all shards, so no read error may be active then.
+// All other ops of an object, before and after a check, run with the error.
+TEST(IoSequence, NoReadErrorDuringConsistencyCheck) {
+  int sequences = 0;
+  for (int s = static_cast<int>(Sequence::SEQUENCE_BEGIN);
+       s < static_cast<int>(Sequence::SEQUENCE_END); s++) {
+    const Sequence seq = static_cast<Sequence>(s);
+    // The seed decides on the type of the error
+    for (int seed = 1; seed <= 6; seed++) {
+      auto sequence = EcIoSequence::generate_sequence(
+          seq, {1, 32}, std::make_pair(2, 2), std::nullopt, seed, true);
+      ASSERT_TRUE(sequence) << seq;
+      if (!dynamic_cast<ReadInjectSequence*>(sequence.get())) {
+        break;
+      }
+      sequences += seed == 1;
+      auto ops = run_sequence(*sequence);
+      // Of the object that the ops go to and of the one that Swap changes to
+      bool injected = false;
+      bool other_injected = false;
+      int checks = 0;
+      for (size_t step = 0; step < ops.size(); step++) {
+        SCOPED_TRACE(testing::Message()
+                     << seq << " seed " << seed << " step " << step << " "
+                     << fmt::format("{}", ops[step]));
+        switch (ops[step]) {
+          case OpType::InjectReadError:
+            ASSERT_FALSE(injected);
+            injected = true;
+            break;
+          case OpType::ClearReadErrorInject:
+            ASSERT_TRUE(injected);
+            injected = false;
+            break;
+          case OpType::Consistency:
+            ASSERT_FALSE(injected);
+            checks++;
+            break;
+          case OpType::Create:
+          case OpType::Remove:
+            ASSERT_FALSE(injected);
+            break;
+          case OpType::Swap:
+            std::swap(injected, other_injected);
+            break;
+          case OpType::Barrier:
+            break;
+          default:
+            ASSERT_TRUE(injected);
+            break;
+        }
+      }
+      EXPECT_GT(checks, 0) << seq << " seed " << seed;
+    }
+  }
+  EXPECT_GT(sequences, 0);
 }
 
 // A sequence asked not to check consistency must never issue a Consistency

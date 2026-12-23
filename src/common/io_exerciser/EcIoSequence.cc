@@ -217,12 +217,49 @@ std::string ceph::io_exerciser::ReadInjectSequence::get_name() const {
          " running with read errors injected on shard " + injected_shard;
 }
 
+std::unique_ptr<IoOp> ReadInjectSequence::generate_inject() const {
+  constexpr uint64_t forever = std::numeric_limits<uint64_t>::max();
+  ceph_assert(shard_to_inject.has_value());
+  switch (inject_op_type) {
+    case InjectOpType::ReadEIO:
+      return InjectReadErrorOp::generate(*shard_to_inject, 0, 0, forever);
+    case InjectOpType::ReadMissingShard:
+      return InjectReadErrorOp::generate(*shard_to_inject, 1, 0, forever);
+    case InjectOpType::WriteFailAndRollback:
+      return InjectWriteErrorOp::generate(*shard_to_inject, 0, 0, forever);
+    case InjectOpType::WriteOSDAbort:
+      return InjectWriteErrorOp::generate(*shard_to_inject, 3, 0, forever);
+    case InjectOpType::None:
+      [[fallthrough]];
+    default:
+      ceph_abort_msg("Unsupported operation");
+  }
+}
+
+std::unique_ptr<IoOp> ReadInjectSequence::generate_clear_inject() const {
+  ceph_assert(shard_to_inject.has_value());
+  switch (inject_op_type) {
+    case InjectOpType::ReadEIO:
+      return ClearReadErrorInjectOp::generate(*shard_to_inject, 0);
+    case InjectOpType::ReadMissingShard:
+      return ClearReadErrorInjectOp::generate(*shard_to_inject, 1);
+    case InjectOpType::WriteFailAndRollback:
+      return ClearWriteErrorInjectOp::generate(*shard_to_inject, 0);
+    case InjectOpType::WriteOSDAbort:
+      return ClearWriteErrorInjectOp::generate(*shard_to_inject, 3);
+    case InjectOpType::None:
+      [[fallthrough]];
+    default:
+      ceph_abort_msg("Unsupported operation");
+  }
+}
+
 std::unique_ptr<IoOp> ReadInjectSequence::next() {
   step++;
 
-  if (next_op) {
-    std::unique_ptr<IoOp> ret_op = nullptr;
-    next_op.swap(ret_op);
+  if (!next_ops.empty()) {
+    std::unique_ptr<IoOp> ret_op = std::move(next_ops.front());
+    next_ops.pop_front();
     return ret_op;
   }
 
@@ -230,47 +267,17 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
 
   switch (child_op->getOpType()) {
     case OpType::Remove:
-      next_op.swap(child_op);
-      ceph_assert(shard_to_inject.has_value());
-      switch (inject_op_type) {
-        case InjectOpType::ReadEIO:
-          return ClearReadErrorInjectOp::generate(*shard_to_inject, 0);
-        case InjectOpType::ReadMissingShard:
-          return ClearReadErrorInjectOp::generate(*shard_to_inject, 1);
-        case InjectOpType::WriteFailAndRollback:
-          return ClearWriteErrorInjectOp::generate(*shard_to_inject, 0);
-        case InjectOpType::WriteOSDAbort:
-          return ClearWriteErrorInjectOp::generate(*shard_to_inject, 3);
-        case InjectOpType::None:
-          [[fallthrough]];
-        default:
-          ceph_abort_msg("Unsupported operation");
-      }
-      break;
+      next_ops.push_back(std::move(child_op));
+      return generate_clear_inject();
     case OpType::Create:
-      switch (inject_op_type) {
-        case InjectOpType::ReadEIO:
-          next_op = InjectReadErrorOp::generate(
-              *shard_to_inject, 0, 0, std::numeric_limits<uint64_t>::max());
-          break;
-        case InjectOpType::ReadMissingShard:
-          next_op = InjectReadErrorOp::generate(
-              *shard_to_inject, 1, 0, std::numeric_limits<uint64_t>::max());
-          break;
-        case InjectOpType::WriteFailAndRollback:
-          next_op = InjectWriteErrorOp::generate(
-              *shard_to_inject, 0, 0, std::numeric_limits<uint64_t>::max());
-          break;
-        case InjectOpType::WriteOSDAbort:
-          next_op = InjectWriteErrorOp::generate(
-              *shard_to_inject, 3, 0, std::numeric_limits<uint64_t>::max());
-          break;
-        case InjectOpType::None:
-          [[fallthrough]];
-        default:
-          ceph_abort_msg("Unsupported operation");
-      }
+      next_ops.push_back(generate_inject());
       break;
+    case OpType::Consistency:
+      // The check compares the parity that is stored with the parity of the
+      // data. It needs all shards for that, so it cannot run with an error.
+      next_ops.push_back(std::move(child_op));
+      next_ops.push_back(generate_inject());
+      return generate_clear_inject();
     default:
       // Do nothing in default case
       break;

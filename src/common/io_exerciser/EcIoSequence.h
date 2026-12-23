@@ -1,5 +1,7 @@
 #pragma once
 
+#include <list>
+
 #include "IoSequence.h"
 
 namespace ceph {
@@ -61,7 +63,10 @@ class ReadInjectSequence : public EcIoSequence {
 
  private:
   std::unique_ptr<IoSequence> child_sequence;
-  std::unique_ptr<IoOp> next_op;
+  std::list<std::unique_ptr<IoOp>> next_ops;
+
+  std::unique_ptr<IoOp> generate_inject() const;
+  std::unique_ptr<IoOp> generate_clear_inject() const;
 };
 
 class Seq10 : public EcIoSequence {
