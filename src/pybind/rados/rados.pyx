@@ -3266,7 +3266,7 @@ returned %d, but should return zero on success." % (self.name, ret))
 
         :param obj: the name of the object to notify
         :param msg: optional message to send in the notification
-        :param timeout_ms: notify timeout (in ms)
+        :param timeout_ms: notify timeout (in ms), rounded up to whole seconds
 
         :raises: :class:`TypeError`
         :raises: :class:`Error`
@@ -3295,6 +3295,11 @@ returned %d, but should return zero on success." % (self.name, ret))
                    msg: str = '', timeout_ms: int = 5000) -> Completion:
         """
         Asynchronously send a rados notification to an object
+
+        :param obj: the name of the object to notify
+        :param oncomplete: what to do when the notify is complete
+        :param msg: optional message to send in the notification
+        :param timeout_ms: notify timeout (in ms), rounded up to whole seconds
         """
         self.require_ioctx_open()
 
