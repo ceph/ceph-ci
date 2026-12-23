@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <utility>
+
 #include <fmt/format.h>
 
 #include "crimson/common/coroutine.h"
@@ -69,6 +71,12 @@ void RecoveryBackend::clean_up(ceph::os::Transaction& t,
     recovery_waiter->interrupt(why);
   }
   recovering.clear();
+
+  // Client requests wait for these, and are started again in the new interval.
+  for (auto& [soid, promise] : std::exchange(unfound, {})) {
+    promise.set_exception(
+      crimson::common::actingset_changed(pg.is_primary()));
+  }
 }
 
 void RecoveryBackend::WaitForObjectRecovery::interrupt(interrupt_cause_t why) {
