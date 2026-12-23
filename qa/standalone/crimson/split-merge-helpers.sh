@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Functions for the tests that split and merge the PGs of crimson OSDs:
-# snap-trim-split.sh, pg-split-stop.sh and pg-merge.sh. ec-shared-osd.sh uses
-# some of them, too.
+# snap-trim-split.sh, pg-split-stop.sh and pg-merge.sh. ec-shared-osd.sh and
+# objectstore-tool.sh use some of them, too.
 
 POOL=trimpool
 OBJECTS=32
@@ -96,6 +96,11 @@ function create_test_pool() {
 function get_pool_id() {
     ceph osd pool ls detail -f json |
         jq ".[] | select(.pool_name == \"$POOL\") | .pool_id"
+}
+
+# the primary of all PGs, if pgp_num is 1
+function get_pool_primary() {
+    ceph pg ls-by-pool $POOL -f json | jq '.pg_stats[0].acting_primary'
 }
 
 function save_command_lines() {
