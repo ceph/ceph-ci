@@ -57,6 +57,8 @@ public:
     recovery_ops.clear();
   }
 
+  void check_recovery_sources(const OSDMapRef& newmap) final;
+
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 
@@ -68,6 +70,9 @@ public:
     ceph::os::Transaction& t);
 
 private:
+  /// Complete the read tid, which lost its last source, in a later task
+  void finish_read_later(ceph_tid_t tid);
+
   /// from on_local_recover() to commit_txn_send_replies(), in the same step
   std::optional<eversion_t> recovered_version;
 

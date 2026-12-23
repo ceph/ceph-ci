@@ -7,6 +7,7 @@
 #include <fmt/ostream.h>
 #include <seastar/core/future.hh>
 #include <seastar/core/do_with.hh>
+#include <seastar/util/later.hh>
 
 #include "crimson/common/coroutine.h"
 #include "crimson/osd/ec_backend.h"
@@ -122,6 +123,41 @@ void ECRecoveryBackend::on_load_failure(
       pg.get_pg_whoami(), bad, need);
   }
   pg.get_recovery_handler()->abandon_recovery(soid);
+}
+
+void ECRecoveryBackend::check_recovery_sources(const OSDMapRef& newmap)
+{
+  // the sources can be outside of the acting set: no new interval then
+  read_pipeline.check_recovery_sources(
+    newmap,
+    [this](const hobject_t& soid) {
+      // cancel_pull() has ended the attempt, and it is made again
+      recovery_ops.erase(soid);
+    },
+    [this](const ECCommon::ReadOp& op) {
+      finish_read_later(op.tid);
+    });
+}
+
+void ECRecoveryBackend::finish_read_later(ceph_tid_t tid)
+{
+  const epoch_t epoch = pg.get_osdmap_epoch();
+  // The caller goes through the reads, and handles a new osdmap.
+  std::ignore = seastar::yield().then(
+    [tid, epoch, pgref=Ref<PG>{&pg}, this]() mutable {
+    return interruptor::with_interruption([tid, epoch, this]
+      -> interruptible_future<> {
+      auto& reads = read_pipeline.tid_to_read_map;
+      if (auto it = reads.find(tid);
+	  !pg.has_reset_since(epoch) && it != reads.end()) {
+	// the objects of this read that do not need the lost source
+	read_pipeline.complete_read_op(std::move(it->second));
+      }
+      return seastar::now();
+    }, [](std::exception_ptr) {
+      return seastar::now();
+    }, pgref, epoch).finally([pgref] {});
+  });
 }
 
 void ECRecoveryBackend::commit_txn_send_replies(
