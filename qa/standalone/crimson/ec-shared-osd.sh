@@ -32,13 +32,8 @@ EC_PROFILE="k=2 m=1"
 RULE=shared
 
 # Adds two rules. "shared" chooses the same two OSDs twice: the third shard of a
-# PG is on the OSD that has the first. "pairs" puts the first two shards on
-# osd.0 and the next two on osd.1.
-#
-# The first shard that an OSD has must be able to be the primary, so it must not
-# be shard 1. OSDMap::get_primary_shard() takes the first one, and if that can
-# not be the primary, the PG never finishes peering. The classic OSD uses the
-# same code.
+# PG is on the OSD that has the first, and the fourth with the second. "pairs"
+# puts the first two shards on osd.0 and the next two on osd.1.
 function add_shared_rules() {
     local dir=$1
     ceph osd getcrushmap -o $dir/crush || return 1
@@ -258,10 +253,14 @@ function list_damage() {
 }
 
 # With k=2 m=2 each OSD has two shards of a PG, which are enough to write.
+# Shards 0 and 3 are on different OSDs with both rules.
+#
+# Without the OSD of shard 0, the first shard left with "shared" is shard 1,
+# which may not be the primary. Shard 3 on the same OSD has to be the primary.
 function two_shards_each_test() {
     local dir=$1
+    local RULE=$2
     local EC_PROFILE="k=2 m=2"
-    local RULE=pairs
 
     setup_cluster $dir || return 1
     write_objects $dir old 1 $OBJECTS || return 1
@@ -275,9 +274,9 @@ function two_shards_each_test() {
 
     # Recovery has to rebuild both shards of the OSD that was stopped. The
     # next round reads them, as the other OSD is stopped then. The primary is
-    # shard 0, so in the second round it pushes shard 1 to its own OSD.
+    # shard 0, so in the second round it pushes a shard to its own OSD.
     local shard
-    for shard in 2 0 2; do
+    for shard in 3 0 3; do
         stop_osd $dir ${ACTING[$shard]} || return 1
         wait_for_peered || return 1
         check_all $dir || return 1
@@ -315,20 +314,29 @@ function two_shards_each_test() {
     done
     wait_for_clean || return 1
     scrub_is_clean $dir || return 1
-    # read the shard that was rebuilt
-    stop_osd $dir ${ACTING[0]} || return 1
+    # read the shard that was rebuilt: stop the other OSD
+    stop_osd $dir $((1 - ACTING[2])) || return 1
     wait_for_peered || return 1
     check_all $dir || return 1
     check_no_crash $dir || return 1
 }
 
 function TEST_two_shards_each_bluestore() {
-    two_shards_each_test $1
+    two_shards_each_test $1 pairs
 }
 
 function TEST_two_shards_each_seastore() {
     local STORE=seastore
-    two_shards_each_test $1
+    two_shards_each_test $1 pairs
+}
+
+function TEST_shared_primary_bluestore() {
+    two_shards_each_test $1 shared
+}
+
+function TEST_shared_primary_seastore() {
+    local STORE=seastore
+    two_shards_each_test $1 shared
 }
 
 main ec-shared-osd "$@"
