@@ -57,18 +57,32 @@ struct overloaded : Ts... { using Ts::operator()...; };
 template<class... Ts>
 overloaded(Ts...) -> overloaded<Ts...>;
 
+ECRepRequest::interruptible_future<bool>
+ECRepRequest::wait_and_check_stale(Ref<PG> pg)
+{
+  // with_interruption() drops a message from before the interval of the PG, but
+  // not one from an osd that is down, or from before a peering reset.
+  co_await interruptor::make_interruptible(this->template with_blocking_event<
+    PG_OSDMapGate::OSDMapBlocker::BlockingEvent
+    >([this, pg](auto &&trigger) {
+      return pg->osdmap_gate.wait_for_map(std::move(trigger), get_epoch());
+    }));
+  const bool stale = std::visit([&pg](const auto& m) {
+    return pg->can_discard_replica_op(*m);
+  }, req);
+  if (stale) {
+    logger().debug("{}: dropping a message of epoch {}, from before the "
+		   "last peering reset or from an osd that is down",
+		   *this, get_epoch_sent_at());
+  }
+  co_return stale;
+}
+
 ECRepRequest::interruptible_future<>
 ECRepRequest::with_pg_interruptible(
   ShardServices &shard_services, Ref<PG> pg,
   ECBackend *ec_backend)
 {
-  if (std::visit([&pg](const auto& m) {
-        return pg->can_discard_replica_op(*m);
-      }, req)) {
-    logger().debug("{}: discarding stale EC op", __func__);
-    co_return;
-  }
-
   // only throttle write/read ops -- replies must never be throttled
   // to avoid deadlock with the ops waiting for those replies
   int cost = 1; // irrelevant for immediate class
@@ -79,7 +93,11 @@ ECRepRequest::with_pg_interruptible(
   if (auto* write = std::get_if<Ref<MOSDECSubOpWrite>>(&req)) {
     co_await with_write(shard_services, pg, *write);
     co_return;
-  } else if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
+  }
+  if (co_await wait_and_check_stale(pg)) {
+    co_return;
+  }
+  if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
     // EC reads: distinguish client vs recovery generated via priority
     // matching classic: priority_to_scheduler_class for recovery EC reads
     cost = std::max<int>((*read)->get_cost(), 1);
@@ -137,6 +155,9 @@ ECRepRequest::with_write(
   // Hold process until the sub-write is in the log, as RepRequest does, so
   // writes reach the log in arrival order; the throttle comes after it.
   co_await this->template enter_stage<interruptor>(pg->repop_pipeline.process);
+  if (co_await wait_and_check_stale(pg)) {
+    co_return;
+  }
   // classic OSD uses SchedulerClass::immediate for EC write sub-ops
   // immediate bypasses mClock and goes directly to high_priority queue
   auto throttle = co_await interruptor::make_interruptible(
@@ -167,6 +188,8 @@ seastar::future<> ECRepRequest::with_pg(
   logger().debug("{}: ECRepRequest::with_pg", *this);
 
   IRef ref = this;
+  // The epoch of the message, not that of the PG: entering the interval of the
+  // message must not interrupt the wait in wait_and_check_stale().
   return interruptor::with_interruption(
     [this, pg, ec_backend=dynamic_cast<ECBackend*>(&pg->get_backend()), &shard_services] {
     assert(ec_backend);
@@ -174,7 +197,7 @@ seastar::future<> ECRepRequest::with_pg(
   }, [ref, this](std::exception_ptr) {
     logger().debug("{}: ECRepRequest::exception handling", *this);
     return seastar::now();
-  }, pg, pg->get_osdmap_epoch()
+  }, pg, get_epoch_sent_at()
   ).finally([this, pg, ref]() mutable {
     // leave the PG's pipeline stages while the PG is still alive
     return handle.complete().finally([ref, pg=std::move(pg)] {});
