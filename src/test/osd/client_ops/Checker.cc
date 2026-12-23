@@ -137,7 +137,7 @@ Checker::Match Checker::match(int record, const World& before, const Chance& cha
   std::optional<World> gone;
   if (chance.trimmed) {
     gone = before;
-    gone->finish_trim();
+    gone->finish_trim(chance.trimmed);
   }
   const World& state = gone ? *gone : before;
   const Record& r = records[record];
@@ -312,8 +312,8 @@ Checker::Match Checker::match_reader(int record, const World& state, Learned& le
   const auto version = records[record].version;
   // Of a write that sets a time and a read right after it that compares, the
   // write was no later than the read
-  for (bool trimmed : {false, true}) {
-    if (trimmed && (first->ok || !state.may_be_gone())) {
+  for (int trimmed = 0; trimmed <= state.trim_steps(); ++trimmed) {
+    if (trimmed && first->ok) {
       break;
     }
     const auto all = times(record, state, !records[record].may_write);
@@ -568,7 +568,7 @@ bool Checker::apply(int w, uint64_t version, Chance chance, Match *match_out)
       return bad("took effect after a later write:\n", records[made_by[i]]);
     }
   }
-  trimming |= cur.may_be_gone();
+  trimming |= cur.trim_steps() > 0;
   states.push_back(std::move(next));
   made_by.push_back(w);
   seen.emplace_back();
@@ -745,13 +745,13 @@ bool Checker::solve(vector<int> writers, vector<int> unknown, vector<int> copies
       }
       // A list has the keys in the order of their names
       for (uint64_t random = 1; m.random_name && random < 6; ++random) {
-        chances.push_back({likely.now, {}, false, random});
+        chances.push_back({likely.now, {}, 0, random});
       }
     }
-    if (cur.may_be_gone()) {
-      // From here on nothing is left to be trimmed, so this is not tried again
+    // From here on nothing is left to be trimmed, so this is not tried again
+    for (int trimmed = 1; trimmed <= cur.trim_steps(); ++trimmed) {
       Match m;
-      if (apply(w, version, {likely.now, {}, true}, &m)) {
+      if (apply(w, version, {likely.now, {}, trimmed}, &m)) {
         if (solve(writers, unknown, copies)) {
           return true;
         }
@@ -1191,12 +1191,9 @@ void adopt_map(Cow<ValueMap>& model, const std::map<string, bufferlist>& real)
 static string compare_snaps(World& state, const Record& list)
 {
   string why;
-  for (bool trimmed : {false, true}) {
+  for (int trimmed = 0, steps = state.trim_steps(); trimmed <= steps; ++trimmed) {
     if (trimmed) {
-      if (!state.may_be_gone()) {
-        break;
-      }
-      state.finish_trim();
+      state.finish_trim(1);
     }
     const auto result = run_model(state, list.ops, list.env, 0, nullptr);
     Learned learned;
@@ -1205,16 +1202,17 @@ static string compare_snaps(World& state, const Record& list)
       : result.rc < 0 ? string()
       : compare_out(result.outs[0], list.outs[0], state, list.env, learned);
     if (bad.empty()) {
-      std::set<snapid_t> listed;
+      state.trimming.clear();
       if (list.rc >= 0) {
         obj_list_snap_response_t reply;
         auto p = list.outs[0].cbegin();
         reply.decode(p);
         for (auto& c : reply.clones) {
-          listed.insert(c.cloneid);
+          if (c.cloneid != CEPH_NOSNAP && !state.clones.count(c.cloneid)) {
+            state.trimming.insert(c.cloneid);
+          }
         }
       }
-      std::erase_if(state.trimming, [&] (snapid_t c) { return !listed.count(c); });
       return {};
     }
     if (why.empty()) {

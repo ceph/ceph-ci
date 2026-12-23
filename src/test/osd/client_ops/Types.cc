@@ -956,18 +956,24 @@ void World::remove_snap(snapid_t snap)
   }
 }
 
-void World::finish_trim()
+void World::finish_trim(int steps)
 {
-  if (may_be_gone()) {
+  if (trim_steps() == 2 && steps) {
     reset_object();
+    --steps;
+  }
+  if (trim_steps() == 1 && steps) {
+    ss.seq = 0;
   }
   trimming.clear();
 }
 
 void World::reset_object()
 {
+  const snapid_t seq = ss.seq;
   head = Obj();
   ss = SnapSet();
+  ss.seq = seq;
   clones.clear();
   trimming.clear();
   soft = false;

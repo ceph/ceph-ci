@@ -2287,6 +2287,7 @@ TEST_F(ClientOpsUnknowns, DeletedSnapshotInTheContextForANewObject)
   // An OSD forgets it when the monitors have told all that it is purged
   for (bool ignored : {true, false}) {
     start_with(gone);
+    osd.finish_trim();
     if (!ignored) {
       osd.removed_snaps.clear();
     }
@@ -2295,6 +2296,7 @@ TEST_F(ClientOpsUnknowns, DeletedSnapshotInTheContextForANewObject)
     EXPECT_EQ(ignored, osd.clones.empty());
     EXPECT_EQ("", wrong());
     EXPECT_TRUE(after.clones.empty());
+    EXPECT_EQ(ignored, after.trimming.empty());
   }
 }
 
@@ -2357,13 +2359,14 @@ TEST_F(ClientOpsUnknowns, DeleteBeforeItsLastCloneIsTrimmed)
   guard.write(0, bl("x"));
   ROp list;
   list.list_snaps(nullptr, nullptr);
-  for (int trimmed_after : {0, 1, 2, 9}) {
-    SCOPED_TRACE(trimmed_after);
+  // With 1 step the OSD has the seq of the whiteout in memory
+  for (auto [trimmed_after, steps] : {std::pair(0, 2), {1, 1}, {1, 2}, {2, 2}, {9, 2}}) {
+    SCOPED_TRACE(fmt::format("trimmed after {} steps {}", trimmed_after, steps));
     start_with(start);
     int n = 0;
     auto step = [&] (WOp& op, std::chrono::milliseconds t, SnapContext snapc) {
       if (n++ == trimmed_after) {
-        osd.finish_trim();
+        osd.finish_trim(steps);
       }
       EXPECT_EQ(0, run(op, {t, t + 5ms, t + 1ms}, 0, snapc).rc);
     };
@@ -2373,12 +2376,12 @@ TEST_F(ClientOpsUnknowns, DeleteBeforeItsLastCloneIsTrimmed)
     EXPECT_EQ("", wrong());
     step(more, 10ms, SnapContext());
     // and it kept the seq
+    const bool clone = trimmed_after < steps;
     run(list, {16ms, 17ms, 17ms}, 0, {}, CEPH_SNAPDIR);
-    EXPECT_EQ(trimmed_after < 2 ? 0u : 2u, osd.ss.seq);
+    EXPECT_EQ(clone ? 0u : 2u, osd.ss.seq);
     EXPECT_EQ("", wrong());
     step(last, 20ms, SnapContext(2, {1}));
     // so the last write makes no clone; else it does
-    const bool clone = trimmed_after < 2;
     EXPECT_EQ(clone, osd.at_snap(1) != nullptr);
     EXPECT_EQ("", wrong(audit({1})));
     EXPECT_EQ(clone, after.at_snap(1) != nullptr);
@@ -2404,6 +2407,77 @@ TEST_F(ClientOpsUnknowns, DeleteBeforeItsLastCloneIsTrimmed)
       EXPECT_NE("", wrong(audit({1})));
     }
   }
+}
+
+/// The last clone was seen to be gone. The seq of the next object is that of the
+/// old one, if the OSD has it in memory, or 0.
+TEST_F(ClientOpsUnknowns, SeqOfAnObjectThatWasTrimmed)
+{
+  auto make = write_op(0, "aaaa"), again = write_op(0, "bb"), more = write_op(2, "cc");
+  WOp del;
+  del.remove();
+  auto list_with_seq = [&] (uint64_t seq) {
+    auto a = audit();
+    obj_list_snap_response_t list;
+    auto p = a.snaps.outs[0].cbegin();
+    list.decode(p);
+    list.seq = seq;
+    a.snaps.outs[0].clear();
+    list.encode(a.snaps.outs[0]);
+    return a;
+  };
+  run(make, {0ms, 1ms, 1ms});
+  run(del, {2ms, 3ms, 3ms}, 0, SnapContext(5, {5}));
+  ASSERT_EQ("", wrong(audit({5})));
+  next_burst();
+  for (auto w : {&base, &osd}) {
+    ASSERT_TRUE(w->head.whiteout);
+    w->remove_snap(5);
+    w->reset_object();
+  }
+  const auto gone = base;
+  for (bool forgets : {false, true}) {
+    SCOPED_TRACE(forgets);
+    const uint64_t seq = forgets ? 0 : 5;
+    auto start = [&] {
+      start_with(gone);
+      if (forgets) {
+        osd.finish_trim();
+      }
+    };
+    start();
+    EXPECT_EQ("", wrong());
+    EXPECT_EQ(-ENOENT, run(del, {4ms, 9ms, 5ms}, 1, SnapContext(7, {7, 6})).rc);
+    run(again, {4ms, 9ms, 6ms});
+    run(more, {4ms, 9ms, 7ms});
+    EXPECT_EQ(seq, osd.ss.seq);
+    EXPECT_EQ("", wrong());
+    EXPECT_EQ(seq, after.ss.seq);
+    for (uint64_t other : {4, 6, 7}) {
+      EXPECT_NE("", wrong(list_with_seq(other)));
+    }
+    // From then on it is known
+    next_burst();
+    EXPECT_EQ("", wrong());
+    EXPECT_NE("", wrong(list_with_seq(5 - seq)));
+
+    // A client that sends an older context finds out, too
+    start();
+    run(again, {4ms, 5ms, 5ms});
+    run(more, {6ms, 7ms, 7ms}, 0, SnapContext(4, {4}));
+    EXPECT_EQ(forgets, osd.at_snap(4) != nullptr);
+    EXPECT_EQ("", wrong(audit({4})));
+    EXPECT_EQ(forgets, after.at_snap(4) != nullptr);
+  }
+
+  // Only the trimming leaves it: not a delete when there is no clone
+  start_with({});
+  run(make, {0ms, 1ms, 1ms}, 0, SnapContext(5, {5}));
+  run(del, {2ms, 3ms, 3ms}, 0, SnapContext(5, {5}));
+  EXPECT_FALSE(osd.head.exists);
+  run(again, {4ms, 5ms, 5ms});
+  EXPECT_EQ("", wrong());
+  EXPECT_NE("", wrong(list_with_seq(5)));
 }
 
 TEST(ClientOpsSame, OnlyWhatWasMadeUpMayDiffer)

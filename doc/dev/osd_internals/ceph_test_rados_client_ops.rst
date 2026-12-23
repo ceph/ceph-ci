@@ -128,7 +128,8 @@ Whether a clone is gone
   object is deleted before that, a whiteout stays, with its version and the
   sequence number of the snapset. If it is deleted later, nothing is left. An
   OSD that does not know yet that the snapshot was deleted even makes a new
-  clone for it.
+  clone for it. The whiteout goes with the clone, but the next object of that
+  name may still get the sequence number, if the OSD has it in memory.
 
 Which write came first
   The version of a ``COPY_FROM`` does not say whether it ran before or after a

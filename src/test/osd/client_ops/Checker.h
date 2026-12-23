@@ -133,8 +133,8 @@ public:
 
   /// The replies fit another state as well. Only an audit can tell whether a
   /// write of a blocklisted client got in, when one ran that asked for the time,
-  /// whether the last clone was gone when one made the object again, or which
-  /// was first of two writes that nothing puts in order.
+  /// whether the last clone was gone when one made the object again, and its seq
+  /// with it, or which was first of two writes that nothing puts in order.
   bool open() const { return has_unknown || timed || trimming || raced; }
 
 private:
@@ -168,7 +168,7 @@ private:
   struct Chance {
     Time now;
     std::optional<uint64_t> cls_version;        ///< else the likely one
-    bool trimmed = false;               ///< the last clone had gone
+    int trimmed = 0;                    ///< steps, see World::trim_steps()
     uint64_t random = 0;                ///< other random numbers
   };
   // A write that asks for the time is taken to have run at the first of its

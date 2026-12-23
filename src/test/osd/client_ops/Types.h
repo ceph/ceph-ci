@@ -266,14 +266,19 @@ struct World {
   void learn_clock(const Learned& learned);
   /// What a read at a snapshot sees; null when there was no object
   const Obj *at_snap(snapid_t snap, bool *is_head = nullptr) const;
-  /// Whether the last clone of a whiteout may have been removed by now. The
-  /// whiteout goes with it, and the seq.
-  bool may_be_gone() const {
-    return !trimming.empty() && head.exists && head.whiteout && ss.clones.empty();
+  /// How many steps an OSD may have taken by now that no reply tells of. First it
+  /// removes the last clone of a whiteout, and the whiteout with it. What comes
+  /// after that is a new object, but it may begin with the seq of the old one, as
+  /// long as the OSD has that in memory. Then the seq is gone, too.
+  int trim_steps() const {
+    if (!head.exists) {
+      return ss.seq ? 1 : 0;
+    }
+    return !trimming.empty() && head.whiteout && ss.clones.empty() ? 2 : 0;
   }
-  void finish_trim();
-  /// It has been. What comes after it is a new object, but the OSDs still ignore
-  /// the deleted snapshots in the context of a write.
+  void finish_trim(int steps = 2);
+  /// The first of them is done. The OSDs still ignore the deleted snapshots in the
+  /// context of a write.
   void reset_object();
   /// A snapshot is about to be deleted
   void remove_snap(snapid_t snap);
