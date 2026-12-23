@@ -51,12 +51,26 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
     case Sequence::SEQUENCE_SEQ16:
       [[fallthrough]];
     case Sequence::SEQUENCE_SEQ17:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ18:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ20:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ21:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ22:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ23:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ24:
       return std::make_unique<ReadInjectSequence>(obj_size_range, seed,
                                                   sequence, km, mappinglayers, check_consistency);
     case Sequence::SEQUENCE_SEQ10:
       return std::make_unique<Seq10>(obj_size_range, seed, km, mappinglayers, check_consistency);
     case Sequence::SEQUENCE_SEQ19:
       return std::make_unique<Seq19>(obj_size_range, seed, km, mappinglayers, check_consistency);
+    case Sequence::SEQUENCE_SEQ25:
+      return std::make_unique<Seq25>(obj_size_range, seed, km, mappinglayers, check_consistency);
     default:
       ceph_abort_msg("Unrecognised sequence");
   }
@@ -410,7 +424,7 @@ ceph::io_exerciser::Seq19::Seq19(
 }
 
 Sequence ceph::io_exerciser::Seq19::get_id() const {
-  return Sequence::SEQUENCE_SEQ18;
+  return Sequence::SEQUENCE_SEQ19;
 }
 
 std::string ceph::io_exerciser::Seq19::get_name() const {
@@ -453,6 +467,80 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq19::_next() {
       stage = Stage::RESET;
       consistency = check_consistency;
       return SingleReadOp::generate(0, c.final_size());
+    case Stage::RESET:
+    default:
+      stage = Stage::INJECT_ERROR;
+      case_idx++;
+      remove = true;
+      if (case_idx >= cases.size()) {
+        done = true;
+      } else {
+        create = true;
+      }
+      return BarrierOp::generate();
+  }
+}
+
+// Each case works on a new object of 24 blocks, as in Seq19. There are few of
+// them, because each failed write takes an OSD down and up again. They stay
+// inside of the object, truncate it, or make it larger.
+ceph::io_exerciser::Seq25::Seq25(
+    std::pair<int, int> obj_size_range, int seed,
+    std::optional<std::pair<int, int>> km,
+    std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
+    bool check_consistency)
+    : EcIoSequence(
+          std::make_pair(static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE),
+                         static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE)),
+          seed, check_consistency) {
+  add_case<FailedZeroOp, ZeroOp>(3, 6);
+  add_case<FailedZeroOp, ZeroOp>(13, 11);
+  add_case<FailedZeroWriteOp, ZeroWriteOp>(5, 4, 7, 5);
+  add_case<FailedZeroWriteOp, ZeroWriteOp>(10, 14, 20, 8);
+  add_case<FailedWriteSameOp, WriteSameOp>(3, 9, 3);
+  add_case<FailedWriteSameOp, WriteSameOp>(20, 8, 2);
+  add_case<FailedWriteFullOp, WriteFullOp>(10);
+  add_case<FailedWriteFullOp, WriteFullOp>(30);
+
+  select_random_shard_to_inject_write_error(km, mappinglayers);
+  // We inject specifically as part of our sequence in this sequence
+  setup_inject = false;
+}
+
+Sequence ceph::io_exerciser::Seq25::get_id() const {
+  return Sequence::SEQUENCE_SEQ25;
+}
+
+std::string ceph::io_exerciser::Seq25::get_name() const {
+  return "Zero, ZeroWrite, WriteSame and WriteFull operations on objects of "
+         "fixed size, first injecting a failed write and reading it to ensure "
+         "it rolls back, then successfully writing the data and reading it to "
+         "ensure it is applied";
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq25::_next() {
+  barrier = true;
+  switch (stage) {
+    case Stage::INJECT_ERROR:
+      stage = Stage::FAILED_WRITE;
+      return InjectWriteErrorOp::generate(*shard_to_inject, 0, 0,
+                                          std::numeric_limits<uint64_t>::max());
+    case Stage::FAILED_WRITE:
+      stage = Stage::READ_AFTER_FAILURE;
+      return std::move(cases[case_idx].failed_write);
+    case Stage::READ_AFTER_FAILURE:
+      stage = Stage::CLEAR_INJECT;
+      return ReadAllOp::generate();
+    case Stage::CLEAR_INJECT:
+      stage = Stage::WRITE;
+      return ClearWriteErrorInjectOp::generate(*shard_to_inject, 0);
+    case Stage::WRITE:
+      stage = Stage::READ_AFTER_SUCCESS;
+      consistency = check_consistency;
+      return std::move(cases[case_idx].write);
+    case Stage::READ_AFTER_SUCCESS:
+      stage = Stage::RESET;
+      return ReadAllOp::generate();
     case Stage::RESET:
     default:
       stage = Stage::INJECT_ERROR;

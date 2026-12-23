@@ -55,9 +55,17 @@ enum class Sequence {
   SEQUENCE_SEQ17,
   SEQUENCE_SEQ18,
   SEQUENCE_SEQ19,
+  SEQUENCE_SEQ20,
+  SEQUENCE_SEQ21,
+  SEQUENCE_SEQ22,
+  SEQUENCE_SEQ23,
+  SEQUENCE_SEQ24,
+  SEQUENCE_SEQ25,
 
   SEQUENCE_END,
-  SEQUENCE_BEGIN = SEQUENCE_SEQ0
+  SEQUENCE_BEGIN = SEQUENCE_SEQ0,
+  // A test that is not told which sequences to run stops before this one
+  SEQUENCE_DEFAULT_END = SEQUENCE_SEQ20
 };
 
 inline Sequence operator++(Sequence& s) {
@@ -428,6 +436,103 @@ class Seq18 : public IoSequence {
   Sequence get_id() const override;
   std::string get_name() const override;
   std::unique_ptr<IoOp> _next() override;
+};
+
+// Base of sequences 20 to 24. They send one write at a time, and after it read
+// the whole object, which also checks its size.
+class CheckedWriteSequence : public IoSequence {
+ public:
+  std::unique_ptr<IoOp> _next() override;
+
+ protected:
+  // With all_sizes the writes are done for each object size in the range,
+  // otherwise for one that is chosen at random
+  CheckedWriteSequence(std::pair<int, int> obj_size_range, int seed,
+                       bool check_consistency, bool all_sizes);
+
+  // Adds the writes for an object of obj_size blocks. Constructors must call
+  // it for the first object.
+  virtual void setup_writes() = 0;
+
+  // leaves_empty: the object has no data after this write
+  void add_write(std::unique_ptr<IoOp> op, bool leaves_empty = false);
+  // Adds a write of the whole object, for a next write that needs it to have
+  // obj_size blocks with data. It is not followed by a read.
+  void add_restore();
+
+ private:
+  struct Write {
+    std::unique_ptr<IoOp> op;
+    bool check_data;
+    bool check_parity;
+  };
+
+  const bool all_sizes;
+  std::vector<Write> writes;
+  size_t write_index = 0;
+  bool doneread = true;
+};
+
+// Seq20: Zero of each offset and length, up to one block past the end
+class Seq20 : public CheckedWriteSequence {
+ public:
+  Seq20(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+
+ private:
+  void setup_writes() override;
+};
+
+// Seq21: WriteFull that changes the size from each to each other
+class Seq21 : public CheckedWriteSequence {
+ public:
+  Seq21(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+
+ private:
+  void setup_writes() override;
+};
+
+// Seq22: WriteSame of each offset and length with patterns of 1 to 3 blocks
+class Seq22 : public CheckedWriteSequence {
+ public:
+  Seq22(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+
+ private:
+  void setup_writes() override;
+};
+
+// Seq23: compare + write, first with data that does not match and then with
+// data that does
+class Seq23 : public CheckedWriteSequence {
+ public:
+  Seq23(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+
+ private:
+  void setup_writes() override;
+};
+
+// Seq24: Zero + write in one op, with the write in each position relative to
+// the zeroed range and the end of the object
+class Seq24 : public CheckedWriteSequence {
+ public:
+  Seq24(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+
+ private:
+  void setup_writes() override;
 };
 }  // namespace io_exerciser
 }  // namespace ceph

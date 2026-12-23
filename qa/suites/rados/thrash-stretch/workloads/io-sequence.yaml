@@ -1,0 +1,40 @@
+# Every combination of offset and length of the I/O to small objects, first in blocks
+# of 4K, then in blocks of 16K
+teuthology:
+  requires:
+    # for the copy-from of sequence 15
+    - client-ops
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+tasks:
+- full_sequential:
+    - rados:
+        use-pool-config: true
+        clients: [client.0]
+        program: ceph_test_rados_io_sequence
+        program_args:
+          sequence: "0,24"
+          parallel: 4
+          blocksize: 4096
+          balanced_read_percentage: 50
+          allow_pool_autoscaling: true
+          allow_pool_balancer: true
+          allow_pool_scrubbing: true
+          allow_pool_deep_scrubbing: true
+    - rados:
+        use-pool-config: true
+        clients: [client.0]
+        program: ceph_test_rados_io_sequence
+        program_args:
+          sequence: "0,24"
+          parallel: 4
+          blocksize: 16384
+          objectsize: "1,20"
+          threads: 4
+          balanced_read_percentage: 50
+          allow_pool_autoscaling: true
+          allow_pool_balancer: true
+          allow_pool_scrubbing: true
+          allow_pool_deep_scrubbing: true

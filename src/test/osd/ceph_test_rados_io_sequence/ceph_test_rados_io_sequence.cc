@@ -1,8 +1,11 @@
 #include "ceph_test_rados_io_sequence.h"
 
 #include <boost/asio/io_context.hpp>
+#include <chrono>
 #include <iostream>
 #include <random>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include "common/Formatter.h"
@@ -62,6 +65,17 @@ using SingleWriteTruncateOp = ceph::io_exerciser::SingleWriteTruncateOp;
 using DoubleWriteTruncateOp = ceph::io_exerciser::DoubleWriteTruncateOp;
 using SingleFailedWriteTruncateOp = ceph::io_exerciser::SingleFailedWriteTruncateOp;
 using DoubleFailedWriteTruncateOp = ceph::io_exerciser::DoubleFailedWriteTruncateOp;
+using ReadAllOp = ceph::io_exerciser::ReadAllOp;
+using ZeroOp = ceph::io_exerciser::ZeroOp;
+using ZeroWriteOp = ceph::io_exerciser::ZeroWriteOp;
+using WriteSameOp = ceph::io_exerciser::WriteSameOp;
+using WriteFullOp = ceph::io_exerciser::WriteFullOp;
+using CmpExtWriteOp = ceph::io_exerciser::CmpExtWriteOp;
+using FailedZeroOp = ceph::io_exerciser::FailedZeroOp;
+using FailedZeroWriteOp = ceph::io_exerciser::FailedZeroWriteOp;
+using FailedWriteSameOp = ceph::io_exerciser::FailedWriteSameOp;
+using FailedWriteFullOp = ceph::io_exerciser::FailedWriteFullOp;
+using FailedCmpExtWriteOp = ceph::io_exerciser::FailedCmpExtWriteOp;
 
 using GenerationType = ceph::io_exerciser::data_generation::GenerationType;
 
@@ -151,7 +165,8 @@ constexpr std::string_view usage[] = {
     "\t Replicated/EC configuration",
     "",
     "ceph_test_rados_io_sequence --listsequence",
-    "\t Display list of supported I/O sequences",
+    "\t Display list of supported I/O sequences. Sequences 20 and up only",
+    "\t run if --sequence asks for them",
     "",
     "ceph_test_rados_io_sequence --dryrun --sequence <n>",
     "\t Show I/O that will be generated for a sequence, validate",
@@ -188,7 +203,17 @@ constexpr std::string_view usage[] = {
     "\t\t truncatewrite3 <size> <off> <len> <off> <len> <off> <len>",
     "\t\t writetruncate|failedwritetruncate <off> <len> <size>",
     "\t\t writetruncate2|failedwritetruncate2 <off> <len> <size1> <size2>",
+    "\t\t readall [balanced]",
+    "\t\t zero|failedzero <off> <len>",
+    "\t\t zerowrite|failedzerowrite <zero_off> <zero_len> <off> <len>",
+    "\t\t writesame|failedwritesame <off> <len> <pattern_len>",
+    "\t\t writefull|failedwritefull <len>",
+    "\t\t cmpextwrite <cmp_off> <cmp_len> <off> <len>",
+    "\t\t failedcmpextwrite <cmp_off> <cmp_len> <off> <len> <mismatch>",
+    "\t\t\t compared data differs from block <mismatch> of the <cmp_len>",
+    "\t\t\t blocks on",
     "\t\t injecterror <io_type> <shard> <type> <good_count> <fail_count>",
+    "\t\t\t needs --testrecovery, which lets the OSDs inject errors",
     "\t\t clearinject <io_type> <shard> <type>",
     "\t\t sleep",
     "\t\t done"};
@@ -210,7 +235,7 @@ po::options_description get_options_description() {
       "object_copy", po::value<std::string>()->default_value("test_copy"), "secondary object name")(
       "plugin", po::value<PluginString>(), "EC plugin")(
       "chunksize,c", po::value<Size>(), "chunk size (default 4096)")(
-      "km", po::value<Pair>(), "k,m EC pool profile (default 2,2)")(
+      "km", po::value<Pair>(), "k,m EC pool profile (default 2,1)")(
       "technique", po::value<std::string>(), "EC profile technique")(
       "packetsize", po::value<uint64_t>(), "Jerasure EC profile packetsize")(
       "w", po::value<uint64_t>(), "Jerasure EC profile w value")(
@@ -338,7 +363,7 @@ ceph::io_sequence::tester::SelectSeqRange::select() {
     return *force_value;
   } else {
     return std::make_pair(ceph::io_exerciser::Sequence::SEQUENCE_BEGIN,
-                          ceph::io_exerciser::Sequence::SEQUENCE_END);
+                          ceph::io_exerciser::Sequence::SEQUENCE_DEFAULT_END);
   }
 }
 
@@ -833,7 +858,7 @@ ceph::io_sequence::tester::SelectErasureProfile::selectExistingProfile(
   profile.name = profile_name;
   profile.plugin = reply.plugin;
   profile.km = {reply.k, reply.m};
-  profile.technique = reply.technique->c_str();
+  profile.technique = reply.technique;
   profile.packet_size = reply.packetsize;
   profile.c = reply.c;
   profile.w = reply.w;
@@ -1061,18 +1086,59 @@ void ceph::io_sequence::tester::SelectErasurePool::configureServices(
     }
   }
 
-  if (test_recovery) {
+  // The consistency checker reads the parity with an injected error
+  if (test_recovery || check_consistency) {
     ceph::messaging::config::ConfigSetRequest bluestore_debug_request{
         "global", "bluestore_debug_inject_read_err", "true", std::nullopt};
     rc = send_mon_command(bluestore_debug_request, rados,
                           "ConfigSetRequest", {}, &outbl, formatter.get());
     ceph_assert(rc == 0);
 
+    waitForErrorInjection();
+  }
+
+  if (test_recovery) {
     ceph::messaging::config::ConfigSetRequest max_markdown_request{
         "global", "osd_max_markdown_count", "99999999", std::nullopt};
     rc = send_mon_command(max_markdown_request, rados,
                           "ConfigSetRequest", {}, &outbl, formatter.get());
     ceph_assert(rc == 0);
+  }
+}
+
+// The monitor replies to a config set before the OSDs have the new value. Until
+// an OSD has it, it ignores injected errors.
+void ceph::io_sequence::tester::SelectErasurePool::waitForErrorInjection() {
+  constexpr std::string_view option = "bluestore_debug_inject_read_err";
+  constexpr auto timeout = std::chrono::seconds(60);
+  const auto start = std::chrono::steady_clock::now();
+
+  bufferlist outbl;
+  int rc = rados.mon_command(R"({"prefix": "osd ls", "format": "json"})",
+                             bufferlist(), &outbl, nullptr);
+  ceph_assert(rc == 0);
+  JSONParser p;
+  bool success = p.parse(outbl.c_str(), outbl.length());
+  ceph_assert(success);
+  std::vector<int> osds;
+  decode_json_obj(osds, &p);
+
+  for (int osd : osds) {
+    while (true) {
+      outbl.clear();
+      rc = rados.osd_command(
+          osd, fmt::format(R"({{"prefix": "config get", "var": "{}"}})", option),
+          bufferlist(), &outbl, nullptr);
+      // An OSD that is down gets the value when it starts
+      if (rc < 0 || outbl.to_str().find("true") != std::string::npos) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() - start > timeout) {
+        throw std::runtime_error(
+            fmt::format("osd.{} did not get the value of {}", osd, option));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
   }
 }
 
@@ -1551,6 +1617,55 @@ bool ceph::io_sequence::tester::TestRunner::run_interactive_test() {
       uint64_t size1 = get_numeric_token();
       uint64_t size2 = get_numeric_token();
       ioop = DoubleFailedWriteTruncateOp::generate(offset, length, size1, size2);
+    } else if (op == "readall") {
+      std::optional<std::string> token = get_optional_token();
+      ioop = ReadAllOp::generate(token == "-b" || token == "balanced");
+    } else if (op == "zero" || op == "failedzero") {
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      if (op == "zero") {
+        ioop = ZeroOp::generate(offset, length);
+      } else {
+        ioop = FailedZeroOp::generate(offset, length);
+      }
+    } else if (op == "zerowrite" || op == "failedzerowrite") {
+      uint64_t zero_offset = get_numeric_token();
+      uint64_t zero_length = get_numeric_token();
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      if (op == "zerowrite") {
+        ioop = ZeroWriteOp::generate(zero_offset, zero_length, offset, length);
+      } else {
+        ioop = FailedZeroWriteOp::generate(zero_offset, zero_length, offset,
+                                           length);
+      }
+    } else if (op == "writesame" || op == "failedwritesame") {
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      uint64_t pattern_length = get_numeric_token();
+      if (op == "writesame") {
+        ioop = WriteSameOp::generate(offset, length, pattern_length);
+      } else {
+        ioop = FailedWriteSameOp::generate(offset, length, pattern_length);
+      }
+    } else if (op == "writefull") {
+      ioop = WriteFullOp::generate(get_numeric_token());
+    } else if (op == "failedwritefull") {
+      ioop = FailedWriteFullOp::generate(get_numeric_token());
+    } else if (op == "cmpextwrite") {
+      uint64_t cmp_offset = get_numeric_token();
+      uint64_t cmp_length = get_numeric_token();
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      ioop = CmpExtWriteOp::generate(cmp_offset, cmp_length, offset, length);
+    } else if (op == "failedcmpextwrite") {
+      uint64_t cmp_offset = get_numeric_token();
+      uint64_t cmp_length = get_numeric_token();
+      uint64_t offset = get_numeric_token();
+      uint64_t length = get_numeric_token();
+      uint64_t mismatch = get_numeric_token();
+      ioop = FailedCmpExtWriteOp::generate(cmp_offset, cmp_length, offset,
+                                           length, mismatch);
     } else if (op == "injecterror") {
       std::string inject_type = get_token();
       int shard = get_numeric_token();

@@ -3,6 +3,9 @@
 #include <fmt/format.h>
 #include <json_spirit/json_spirit.h>
 
+#include <algorithm>
+#include <functional>
+#include <optional>
 #include <ranges>
 
 #include "DataGenerator.h"
@@ -10,6 +13,7 @@
 #include "common/ceph_json.h"
 #include "common/io_exerciser/IoSequence.h"
 #include "common/json/OSDStructures.h"
+#include "include/err.h"
 #include "librados/librados_asio.h"
 
 #include <boost/asio/io_context.hpp>
@@ -118,6 +122,16 @@ bool RadosIo::readyForIoOp(IoOp& op) {
 }
 
 void RadosIo::applyIoOp(IoOp& op) {
+  // The compared data must be read and checked before the op changes the model
+  bufferlist cmp_bl;
+  if (op.getOpType() == OpType::CmpExtWrite) {
+    CmpExtWriteOp& cmpWriteOp = static_cast<CmpExtWriteOp&>(op);
+    cmp_bl = read_for_compare(cmpWriteOp.cmp_offset, cmpWriteOp.cmp_length);
+  } else if (op.getOpType() == OpType::FailedCmpExtWrite) {
+    FailedCmpExtWriteOp& cmpWriteOp = static_cast<FailedCmpExtWriteOp&>(op);
+    cmp_bl = read_for_compare(cmpWriteOp.cmp_offset, cmpWriteOp.cmp_length);
+  }
+
   om->applyIoOp(op);
 
   // If there are thread concurrent I/Os in flight then wait for
@@ -207,7 +221,9 @@ void RadosIo::applyIoOp(IoOp& op) {
       start_io();
       auto op_info = std::make_shared<AsyncOpInfo<0>>();
       librados::ObjectWriteOperation wop;
-      wop.copy_from(primary_oid.c_str(), io, io.get_last_version(), 0);
+      // Version 0 copies the object whatever its version is. The last version
+      // of io does not help: no read sets it to the version of the object.
+      wop.copy_from(primary_oid.c_str(), io, 0, 0);
       auto write_cb = [this](boost::system::error_code ec, version_t ver) {
         ceph_assert(ec == boost::system::errc::success);
         finish_io();
@@ -255,6 +271,30 @@ void RadosIo::applyIoOp(IoOp& op) {
       [[fallthrough]];
     case OpType::FailedWriteTruncate2:
       applyWriteTruncateOp(op);
+      break;
+    case OpType::ReadAll:
+      applyReadAllOp(op);
+      break;
+    case OpType::Zero:
+      [[fallthrough]];
+    case OpType::ZeroWrite:
+      [[fallthrough]];
+    case OpType::WriteSame:
+      [[fallthrough]];
+    case OpType::WriteFull:
+      [[fallthrough]];
+    case OpType::CmpExtWrite:
+      [[fallthrough]];
+    case OpType::FailedZero:
+      [[fallthrough]];
+    case OpType::FailedZeroWrite:
+      [[fallthrough]];
+    case OpType::FailedWriteSame:
+      [[fallthrough]];
+    case OpType::FailedWriteFull:
+      [[fallthrough]];
+    case OpType::FailedCmpExtWrite:
+      applyWholeObjectWriteOp(op, std::move(cmp_bl));
       break;
     case OpType::InjectReadError:
       [[fallthrough]];
@@ -582,6 +622,169 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
           fmt::format("Unsupported WriteTruncate operation ({})", op.getOpType()));
       break;
   }
+}
+
+void RadosIo::applyReadAllOp(IoOp& op) {
+  start_io();
+  ReadAllOp& readOp = static_cast<ReadAllOp&>(op);
+  auto op_info = std::make_shared<AsyncOpInfo<1>>(
+      std::array<uint64_t, 1>{0}, std::array<uint64_t, 1>{readOp.length});
+
+  librados::ObjectReadOperation rop;
+  rop.read(0, (readOp.length + 1) * block_size, &op_info->bufferlist[0],
+           nullptr);
+  auto read_cb = [this, op_info](boost::system::error_code ec, version_t ver,
+                                 bufferlist bl) {
+    ceph_assert(ec == boost::system::errc::success);
+    const uint64_t expected_size = op_info->length[0] * block_size;
+    const uint64_t read_size = op_info->bufferlist[0].length();
+    if (read_size != expected_size) {
+      std::cerr << fmt::format(
+                       "Size mismatch for oid={} pool={}: expected {} bytes "
+                       "but read {} bytes",
+                       primary_oid, pool, expected_size, read_size)
+                << std::endl;
+    }
+    ceph_assert(db->validate(op_info->bufferlist[0], 0, op_info->length[0],
+                             pool, seq ? seq->get_id() : Sequence::SEQUENCE_END,
+                             seq ? seq->get_step() : -1));
+    ceph_assert(read_size == expected_size);
+    finish_io();
+  };
+
+  int flags = 0;
+  if (readOp.balanced_read.has_value()) {
+    if (*readOp.balanced_read) {
+      flags = librados::OPERATION_BALANCE_READS;
+    }
+  } else if (static_cast<int>(rng() % 100) < balanced_read_percentage) {
+    flags = librados::OPERATION_BALANCE_READS;
+  }
+  librados::async_operate(asio.get_executor(), io, primary_oid, std::move(rop),
+                          flags, nullptr, read_cb);
+  num_io++;
+}
+
+// Returns what the object has in an extent, for a cmpext op to compare with.
+// The model alone cannot give it: a block can hold the time it was written at.
+// What is past the end of the object compares as zeros.
+bufferlist RadosIo::read_for_compare(uint64_t offset, uint64_t length) {
+  uint64_t blocks_in_object = 0;
+  if (offset < om->get_size()) {
+    blocks_in_object = std::min(length, om->get_size() - offset);
+  }
+
+  bufferlist bl;
+  if (blocks_in_object > 0) {
+    int rc = io.read(primary_oid, bl, blocks_in_object * block_size,
+                     offset * block_size);
+    ceph_assert(rc >= 0);
+    ceph_assert(db->validate(bl, offset, blocks_in_object, pool,
+                             seq ? seq->get_id() : Sequence::SEQUENCE_END,
+                             seq ? seq->get_step() : -1));
+  }
+  bl.append_zero((length - blocks_in_object) * block_size);
+  return bl;
+}
+
+void RadosIo::applyWholeObjectWriteOp(IoOp& op, bufferlist&& cmp_bl) {
+  start_io();
+  librados::ObjectWriteOperation wop;
+  // Unset when any error will do, as an injected error can give several
+  std::optional<int> expected_error = 0;
+
+  auto add_zero_write = [this, &wop](auto& zeroWriteOp) {
+    wop.zero(zeroWriteOp.zero_offset * block_size,
+             zeroWriteOp.zero_length * block_size);
+    wop.write(zeroWriteOp.offset * block_size,
+              db->generate_data(zeroWriteOp.offset, zeroWriteOp.length));
+  };
+  auto add_write_same = [this, &wop](auto& writeSameOp) {
+    wop.writesame(writeSameOp.offset * block_size,
+                  writeSameOp.length * block_size,
+                  db->generate_data(writeSameOp.offset,
+                                    writeSameOp.pattern_length));
+  };
+  auto add_cmpext_write = [this, &wop, &cmp_bl](auto& cmpWriteOp) {
+    wop.cmpext(cmpWriteOp.cmp_offset * block_size, cmp_bl, nullptr);
+    wop.write(cmpWriteOp.offset * block_size,
+              db->generate_data(cmpWriteOp.offset, cmpWriteOp.length));
+  };
+
+  switch (op.getOpType()) {
+    case OpType::Zero: {
+      ZeroOp& zeroOp = static_cast<ZeroOp&>(op);
+      wop.zero(zeroOp.offset * block_size, zeroOp.length * block_size);
+      break;
+    }
+    case OpType::ZeroWrite:
+      add_zero_write(static_cast<ZeroWriteOp&>(op));
+      break;
+    case OpType::WriteSame:
+      add_write_same(static_cast<WriteSameOp&>(op));
+      break;
+    case OpType::WriteFull:
+      wop.write_full(db->generate_data(0, static_cast<WriteFullOp&>(op).size));
+      break;
+    case OpType::CmpExtWrite:
+      add_cmpext_write(static_cast<CmpExtWriteOp&>(op));
+      break;
+    case OpType::FailedZero: {
+      FailedZeroOp& zeroOp = static_cast<FailedZeroOp&>(op);
+      wop.zero(zeroOp.offset * block_size, zeroOp.length * block_size);
+      expected_error.reset();
+      break;
+    }
+    case OpType::FailedZeroWrite:
+      add_zero_write(static_cast<FailedZeroWriteOp&>(op));
+      expected_error.reset();
+      break;
+    case OpType::FailedWriteSame:
+      add_write_same(static_cast<FailedWriteSameOp&>(op));
+      expected_error.reset();
+      break;
+    case OpType::FailedWriteFull:
+      wop.write_full(
+          db->generate_data(0, static_cast<FailedWriteFullOp&>(op).size));
+      expected_error.reset();
+      break;
+    case OpType::FailedCmpExtWrite: {
+      FailedCmpExtWriteOp& cmpWriteOp = static_cast<FailedCmpExtWriteOp&>(op);
+      const uint64_t mismatch = cmpWriteOp.mismatch * block_size;
+      char* const data = cmp_bl.c_str();
+      std::transform(data + mismatch, data + cmp_bl.length(), data + mismatch,
+                     std::bit_not<char>());
+      // The data was received from the OSD, and has a CRC that is sent with it
+      cmp_bl.invalidate_crc();
+      add_cmpext_write(cmpWriteOp);
+      // The error says where the first difference is
+      expected_error = MAX_ERRNO + mismatch;
+      break;
+    }
+    default:
+      ceph_abort_msg(
+          fmt::format("Unsupported write operation ({})", op.getOpType()));
+      break;
+  }
+
+  auto write_cb = [this, expected_error](boost::system::error_code ec,
+                                         version_t ver) {
+    if (expected_error) {
+      if (ec.value() != *expected_error) {
+        std::cerr << fmt::format(
+                         "Write to oid={} pool={} returned {} instead of {}",
+                         primary_oid, pool, -ec.value(), -*expected_error)
+                  << std::endl;
+      }
+      ceph_assert(ec.value() == *expected_error);
+    } else {
+      ceph_assert(ec != boost::system::errc::success);
+    }
+    finish_io();
+  };
+  librados::async_operate(asio.get_executor(), io, primary_oid, std::move(wop),
+                          0, nullptr, write_cb);
+  num_io++;
 }
 
 void RadosIo::applyInjectOp(IoOp& op) {
