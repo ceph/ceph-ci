@@ -912,6 +912,30 @@ PrimaryLogPG::get_blocking_copy_from(const hobject_t& head) const
   return cb ? cb->ctx : nullptr;
 }
 
+/// Can the op that blocks the head read this object? A clone is an object of
+/// its own, so it can, and if there is no clone then it gets the usual answer.
+/// But the chunks or the redirect of a clone can lead back to the head.
+bool PrimaryLogPG::is_readable_by_own_op(const hobject_t& head,
+					 const MOSDOp& m)
+{
+  if (!m.get_hobj().is_snap()) {
+    return false;
+  }
+  if (auto copy = get_blocking_copy_from(head);
+      copy && copy->snapc.seq < m.get_snapid()) {
+    // The client has sent no snapshots with the copy, as CephFS kernel clients
+    // do, or not all. If a newer one is still the head, then nobody has told
+    // the OSD: the copy would overwrite the data of that snapshot.
+    return false;
+  }
+  ObjectContextRef obc;
+  hobject_t missing;
+  find_object_context(m.get_hobj(), &obc, false,
+		      m.has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE), &missing);
+  return !obc ||
+    (obc->obs.oi.soid.is_snap() && !obc->obs.oi.has_manifest());
+}
+
 void PrimaryLogPG::wait_for_blocked_object(const hobject_t& soid, OpRequestRef op)
 {
   dout(10) << __func__ << " " << soid << " " << *op->get_req() << dendl;
@@ -2602,7 +2626,9 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
   }
 
-  if (!m->has_flag(CEPH_OSD_FLAG_FLUSH) && is_sent_by_own_op(head, *m)) {
+  const bool sent_by_own_op =
+    !m->has_flag(CEPH_OSD_FLAG_FLUSH) && is_sent_by_own_op(head, *m);
+  if (sent_by_own_op && !is_readable_by_own_op(head, *m)) {
     // A copy blocks the object until it has read its source. SET_CHUNK,
     // SET_REDIRECT, ROLLBACK and TIER_FLUSH do until they have the references
     // that they need. The two would wait for each other.
@@ -2809,8 +2835,9 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
   }
 
-  // io blocked on obc?
-  if (!m->has_flag(CEPH_OSD_FLAG_FLUSH) &&
+  // io blocked on obc?  A copy from a clone to its head has blocked the head
+  // itself, and its read of the clone must not wait for that.
+  if (!m->has_flag(CEPH_OSD_FLAG_FLUSH) && !sent_by_own_op &&
       maybe_await_blocked_head(oid, op)) {
     return;
   }
@@ -7070,6 +7097,24 @@ static int check_wait_for_object(const PrimaryLogPG::OpContext *ctx,
   return 0;
 }
 
+/// Is the source of a COPY_FROM a snapshot of the object itself that is still
+/// the head? Then the object is a copy of it already, unless an op before this
+/// one has changed its data, xattrs or omap. As for a clone, the client must
+/// have sent the snapshot with the copy, see is_readable_by_own_op().
+bool PrimaryLogPG::is_copy_of_unchanged_head(const OpContext *ctx,
+					     const hobject_t& src) const
+{
+  const hobject_t& soid = ctx->obs->oi.soid;
+  hobject_t src_head = src.get_head();
+  if (src_head.pool == get_osdmap()->get_pool_migration_root(soid.pool)) {
+    // Clients still use the id of the pool that this one replaces
+    src_head.pool = soid.pool;
+  }
+  return src.is_snap() && src_head == soid &&
+    src.snap > ctx->obc->ssc->snapset.seq && src.snap <= ctx->snapc.seq &&
+    !ctx->obs->oi.has_manifest() && ctx->op_t->empty();
+}
+
 /// Does the transaction rename a temp object to this one? That is so after a
 /// COPY_FROM that took more than one read of the source. The rename cannot be
 /// undone in the same transaction.
@@ -9409,6 +9454,30 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    break;
 	  }
 	  if (result = check_wait_for_object(ctx); result < 0) {
+	    break;
+	  }
+	  if (is_copy_of_unchanged_head(ctx, src)) {
+	    // A read of the source would wait for this op. There is nothing to
+	    // copy: as for a ROLLBACK, make_writeable() makes the clone.
+	    dout(20) << __func__ << " COPY_FROM " << src << " is the head"
+		     << dendl;
+	    const object_info_t& src_oi = ctx->obs->oi;
+	    if (!ctx->obs->exists || src_oi.is_whiteout()) {
+	      result = -ENOENT;
+	    } else if (src_version && src_version != src_oi.user_version) {
+	      // as ASSERT_VER does for the read
+	      result = src_version < src_oi.user_version ? -ERANGE : -EOVERFLOW;
+	    } else {
+	      if (have_truncate) {
+		oi.truncate_seq = truncate_seq;
+		oi.truncate_size = truncate_size;
+	      }
+	      // the copy has the mtime and the user_version of its source
+	      ctx->mtime = utime_t();
+	      ctx->modify = true;
+	      ctx->delta_stats.num_wr++;
+	      osd->logger->inc(l_osd_copyfrom);
+	    }
 	    break;
 	  }
 	  dout(20) << __func__ << " COPY_FROM operation starting on OSD "

@@ -3332,28 +3332,6 @@ static void check_copy_in_a_circle(IoCtx& ioctx)
   ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", copy_from_redirect));
   check_object(ioctx, "foo", data);
   ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
-
-  // The CephFS client makes an ordinary copy only if it gets EXDEV
-  uint64_t snap;
-  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
-  std::vector<uint64_t> snaps{snap};
-  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
-  IoCtx at_snap;
-  at_snap.dup(ioctx);
-  at_snap.snap_set_read(snap);
-  ObjectWriteOperation copy_from_head;
-  copy_from_head.copy_from("foo", at_snap, 0, 0);
-  ASSERT_EQ(-EXDEV, operate_with_limit(ioctx, "foo", copy_from_head));
-  check_object(ioctx, "foo", data);
-  const std::string newer(8192, 'n');
-  bufferlist newer_bl = bl_of(newer);
-  ASSERT_EQ(0, ioctx.write_full("foo", newer_bl));
-  ObjectWriteOperation copy_from_clone;
-  copy_from_clone.copy_from("foo", at_snap, 0, 0);
-  ASSERT_EQ(-EXDEV, operate_with_limit(ioctx, "foo", copy_from_clone));
-  check_object(ioctx, "foo", newer);
-  check_object(at_snap, "foo", data);
-  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
 }
 
 TEST_P(LibRadosMiscPP, CopyInACircle) {
@@ -3365,6 +3343,212 @@ TEST_P(LibRadosMiscECPP, CopyInACircle) {
   SKIP_IF_CRIMSON();
   set_allow_ec_overwrites();
   check_copy_in_a_circle(ioctx);
+}
+
+// A CephFS client restores a file from its snapshot with copy_file_range():
+// each object is copied from a snapshot of itself. If the file was truncated
+// before, then the MDS truncates the objects, before or after the copy. If not,
+// then the snapshot can still be the head. The OSD only makes the copy if the
+// client sends the snapshots of the object with it.
+static void check_copy_from_own_snap(Rados& cluster, IoCtx& ioctx)
+{
+  const uint32_t truncate_seq = 5;
+  std::string chunk;
+  ASSERT_EQ(0, cluster.conf_get("osd_copyfrom_max_chunk", chunk));
+  const std::string more(4096, 'w');
+  bufferlist attr = bl_of("value"), other_attr = bl_of("other");
+  // CephFS kernel clients send no snapshots with the copy, and read and write
+  // instead if they get EXDEV
+  IoCtx no_snaps;
+  no_snaps.dup(ioctx);
+
+  const auto truncate = [&] (const std::string& oid) {
+    RawWriteOperation op;
+    op.raw().add_op(CEPH_OSD_OP_TRIMTRUNC);
+    set_truncate(op, truncate_seq, 0);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  };
+  int n = 0;
+  for (const size_t size : {size_t(8192), size_t(std::stoull(chunk) + 12345)}) {
+    for (const bool has_clone : {false, true}) {
+      const std::string oid = "foo" + stringify(n++);
+      SCOPED_TRACE(oid + ", size " + stringify(size) +
+		   (has_clone ? ", has a clone" : ", is the head"));
+      const std::string data(size, 'o');
+      bufferlist bl = bl_of(data);
+      ASSERT_EQ(0, ioctx.write_full(oid, bl));
+      ASSERT_EQ(0, ioctx.setxattr(oid, "attr", attr));
+      uint64_t snap;
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+      std::vector<uint64_t> snaps{snap};
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+      IoCtx at_snap;
+      at_snap.dup(ioctx);
+      at_snap.snap_set_read(snap);
+      if (has_clone) {
+	ASSERT_NO_FATAL_FAILURE(truncate(oid));
+	ASSERT_EQ(0, ioctx.setxattr(oid, "attr", other_attr));
+	check_object(ioctx, oid, "");
+      }
+
+      ObjectWriteOperation copy_without_snaps, copy;
+      copy_without_snaps.copy_from2(oid, at_snap, 0, truncate_seq, 0, 0);
+      ASSERT_EQ(-EXDEV,
+		operate_with_limit(no_snaps, oid, copy_without_snaps));
+      check_object(ioctx, oid, has_clone ? "" : data);
+      copy.copy_from2(oid, at_snap, 0, truncate_seq, 0, 0);
+      ASSERT_EQ(0, operate_with_limit(ioctx, oid, copy));
+      check_object(ioctx, oid, data);
+      check_object(at_snap, oid, data);
+      bufferlist now;
+      ASSERT_EQ((int)attr.length(), ioctx.getxattr(oid, "attr", now));
+      ASSERT_TRUE(attr.contents_equal(now));
+
+      // The object has the truncate_seq of the copy: a truncate with the same
+      // one has been done, and an older write cannot make the object larger
+      ASSERT_NO_FATAL_FAILURE(truncate(oid));
+      bufferlist more_bl = bl_of(more);
+      ASSERT_EQ(0, ioctx.write(oid, more_bl, more.size(), size));
+      check_object(ioctx, oid, data);
+
+      RawWriteOperation write;
+      write.raw().write(4096, more_bl, 0, truncate_seq);
+      ASSERT_EQ(0, ioctx.operate(oid, &write));
+      std::string newer = data;
+      newer.replace(4096, more.size(), more);
+      check_object(ioctx, oid, newer);
+      check_object(at_snap, oid, data);
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, CopyFromOwnSnap) {
+  SKIP_IF_CRIMSON();
+  check_copy_from_own_snap(cluster, ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFromOwnSnap) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from_own_snap(cluster, ioctx);
+}
+
+// An object is copied from its older snapshot while the newer one is still the
+// head. The data of the newer one must not be lost, also if the client does not
+// send the snapshots.
+static void check_copy_from_older_own_snap(IoCtx& ioctx)
+{
+  const std::string older(8192, 'o'), newer(8192, 'n');
+  bufferlist older_bl = bl_of(older), newer_bl = bl_of(newer);
+  IoCtx no_snaps;
+  no_snaps.dup(ioctx);
+  uint64_t older_snap, newer_snap;
+  ASSERT_EQ(0, ioctx.write_full("foo", older_bl));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&older_snap));
+  std::vector<uint64_t> snaps{older_snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(older_snap, snaps));
+  IoCtx at_older;
+  at_older.dup(ioctx);
+  at_older.snap_set_read(older_snap);
+  ASSERT_EQ(0, ioctx.write_full("foo", newer_bl));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&newer_snap));
+  snaps.insert(snaps.begin(), newer_snap);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(newer_snap, snaps));
+  IoCtx at_newer;
+  at_newer.dup(ioctx);
+  at_newer.snap_set_read(newer_snap);
+
+  ObjectWriteOperation copy_without_snaps, copy;
+  copy_without_snaps.copy_from("foo", at_older, 0, 0);
+  ASSERT_EQ(-EXDEV, operate_with_limit(no_snaps, "foo", copy_without_snaps));
+  check_object(ioctx, "foo", newer);
+  check_object(at_newer, "foo", newer);
+  copy.copy_from("foo", at_older, 0, 0);
+  ASSERT_EQ(0, operate_with_limit(ioctx, "foo", copy));
+  check_object(ioctx, "foo", older);
+  check_object(at_older, "foo", older);
+  check_object(at_newer, "foo", newer);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(newer_snap));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(older_snap));
+}
+
+TEST_P(LibRadosMiscPP, CopyFromOlderOwnSnap) {
+  SKIP_IF_CRIMSON();
+  check_copy_from_older_own_snap(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFromOlderOwnSnap) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from_older_own_snap(ioctx);
+}
+
+// The other ways in which such a copy is like one from another object, and
+// what it cannot do
+static void check_copy_from_own_snap_in_op(IoCtx& ioctx)
+{
+  const std::string data(8192, 'o'), newer(8192, 'n');
+  bufferlist bl = bl_of(data), newer_bl = bl_of(newer), attr = bl_of("value");
+  for (const bool has_clone : {false, true}) {
+    SCOPED_TRACE(has_clone ? "has a clone" : "is the head");
+    const std::string oid = has_clone ? "clone" : "head";
+    const std::string now = has_clone ? newer : data;
+    ASSERT_EQ(0, ioctx.write_full(oid, newer_bl));
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+    const uint64_t version = ioctx.get_last_version();
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+    std::vector<uint64_t> snaps{snap};
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    if (has_clone) {
+      ASSERT_EQ(0, ioctx.write_full(oid, newer_bl));
+    }
+    IoCtx at_snap;
+    at_snap.dup(ioctx);
+    at_snap.snap_set_read(snap);
+
+    ObjectWriteOperation older, later, same;
+    older.copy_from(oid, at_snap, version - 1, 0);
+    ASSERT_EQ(-ERANGE, operate_with_limit(ioctx, oid, older));
+    later.copy_from(oid, at_snap, version + 1, 0);
+    ASSERT_EQ(-EOVERFLOW, operate_with_limit(ioctx, oid, later));
+    check_object(ioctx, oid, now);
+
+    // Without a clone, nothing has the state from before the first op any more
+    ObjectWriteOperation change_and_copy;
+    change_and_copy.setxattr("attr", attr);
+    change_and_copy.copy_from(oid, at_snap, 0, 0);
+    ASSERT_EQ(has_clone ? 0 : -EXDEV,
+	      operate_with_limit(ioctx, oid, change_and_copy));
+    check_object(ioctx, oid, data);
+    bufferlist out;
+    ASSERT_EQ(-ENODATA, ioctx.getxattr(oid, "attr", out));
+
+    same.copy_from(oid, at_snap, version, 0);
+    same.setxattr("attr", attr);
+    ASSERT_EQ(0, operate_with_limit(ioctx, oid, same));
+    check_object(ioctx, oid, data);
+    check_object(at_snap, oid, data);
+    ASSERT_EQ((int)attr.length(), ioctx.getxattr(oid, "attr", out));
+    ASSERT_EQ(-ENODATA, at_snap.getxattr(oid, "attr", out));
+
+    ObjectWriteOperation copy_from_head;
+    copy_from_head.copy_from(oid, ioctx, 0, 0);
+    ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, oid, copy_from_head));
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
+TEST_P(LibRadosMiscPP, CopyFromOwnSnapInOp) {
+  SKIP_IF_CRIMSON();
+  check_copy_from_own_snap_in_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFromOwnSnapInOp) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from_own_snap_in_op(ioctx);
 }
 
 // An object is blocked while it gets a reference to its target. That can lead
@@ -3485,6 +3669,12 @@ TEST_P(LibRadosMiscPP, PromoteChunksInACircle) {
   ObjectWriteOperation rollback;
   rollback.selfmanaged_snap_rollback(snap);
   ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", rollback));
+  check_object(ioctx, "foo", newer + data.substr(newer.size()));
+
+  // So does a copy from the clone
+  ObjectWriteOperation copy;
+  copy.copy_from("foo", at_snap, 0, 0);
+  ASSERT_EQ(-EXDEV, operate_with_limit(ioctx, "foo", copy));
   check_object(ioctx, "foo", newer + data.substr(newer.size()));
 
   ObjectWriteOperation unset_bar;

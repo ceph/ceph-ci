@@ -496,6 +496,9 @@ inline namespace v14_2_0 {
      * the copy either succeeds in its entirety or fails (e.g., because the
      * source object was modified while the copy was in progress).
      *
+     * The source can be a snapshot of the object itself if the snapshot context
+     * of this write has that snapshot. If not, the result is -EXDEV.
+     *
      * @param src source object name
      * @param src_ioctx ioctx for the source object
      * @param src_version current version of the source object
@@ -512,6 +515,9 @@ inline namespace v14_2_0 {
      * source object was modified while the copy was in progress).  Instead of
      * copying truncate_seq and truncate_size from the source object it receives
      * these values as parameters.
+     *
+     * The source can be a snapshot of the object itself if the snapshot context
+     * of this write has that snapshot. If not, the result is -EXDEV.
      *
      * @param src source object name
      * @param src_ioctx ioctx for the source object

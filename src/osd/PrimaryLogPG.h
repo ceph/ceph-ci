@@ -1522,6 +1522,8 @@ protected:
   // -- copyfrom --
   std::map<hobject_t, CopyOpRef> copy_ops;
 
+  bool is_copy_of_unchanged_head(const OpContext *ctx,
+				 const hobject_t& src) const;
   int do_copy_get(OpContext *ctx, ceph::buffer::list::const_iterator& bp, OSDOp& op,
 		  ObjectContextRef& obc);
   int finish_copy_get();
@@ -2125,6 +2127,7 @@ public:
 
   bool is_sent_by_own_op(const hobject_t& head, const MOSDOp& m) const;
   const OpContext* get_blocking_copy_from(const hobject_t& head) const;
+  bool is_readable_by_own_op(const hobject_t& head, const MOSDOp& m);
   bool maybe_await_blocked_head(const hobject_t &soid, OpRequestRef op);
   void wait_for_blocked_object(const hobject_t& soid, OpRequestRef op);
   void kick_object_context_blocked(ObjectContextRef obc);
