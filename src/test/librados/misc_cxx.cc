@@ -3806,6 +3806,37 @@ TEST_P(LibRadosMiscPP, NoVer) {
   ASSERT_EQ(version, ioctx.get_last_version());
 }
 
+// The data of an evicted chunk is only in the object of the chunk. A read that
+// needs more than that must get the rest too.
+TEST_P(LibRadosMiscPP, ReadPastEvictedChunk) {
+  SKIP_IF_CRIMSON();
+  const std::string a(4096, 'a'), b(4096, 'b'), c(4096, 'c'), d(4096, 'd');
+  bufferlist data, chunk;
+  data.append(a + b + c + d);
+  chunk.append(a + b);
+  ASSERT_EQ(0, ioctx.write_full("foo", data));
+  ASSERT_EQ(0, ioctx.write_full("chunk", chunk));
+
+  ObjectReadOperation set, evict;
+  set.set_chunk(0, chunk.length(), ioctx, "chunk", 0,
+                CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set, nullptr));
+  evict.tier_evict();
+  ASSERT_EQ(0, ioctx.operate("foo", &evict, nullptr));
+
+  bufferlist to_the_end_of_the_chunk;
+  ASSERT_EQ(4096, ioctx.read("foo", to_the_end_of_the_chunk, 4096, 4096));
+  ASSERT_EQ(b, to_the_end_of_the_chunk.to_str());
+
+  bufferlist past_the_chunk;
+  ASSERT_EQ(8192, ioctx.read("foo", past_the_chunk, 8192, 4096));
+  ASSERT_EQ(b + c, past_the_chunk.to_str());
+
+  bufferlist all;
+  ASSERT_EQ(16384, ioctx.read("foo", all, 16384, 0));
+  ASSERT_EQ(data.to_str(), all.to_str());
+}
+
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosMiscPP);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosTwoPoolsECPP);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosMiscECPP);

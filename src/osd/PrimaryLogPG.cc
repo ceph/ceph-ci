@@ -4593,13 +4593,15 @@ bool PrimaryLogPG::can_proxy_chunked_read(OpRequestRef op, ObjectContextRef obc)
 	    if (!p.second.is_missing()) {
 	      return false;
 	    }
-	    if (p.second.length >= remain) {
+	    // the read may start in the middle of the chunk
+	    uint64_t in_chunk = p.first + p.second.length - cursor;
+	    if (in_chunk >= remain) {
 	      remain = 0;
 	      break;
 	    } else {
-	      remain = remain - p.second.length;
+	      remain = remain - in_chunk;
 	    }
-	    cursor += p.second.length;
+	    cursor += in_chunk;
 	  }
 	}
 
