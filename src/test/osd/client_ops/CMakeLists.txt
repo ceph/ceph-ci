@@ -71,6 +71,10 @@ add_executable(unittest_client_ops_model
   ../test_client_ops_model.cc
   )
 add_ceph_unittest(unittest_client_ops_model)
+target_include_directories(unittest_client_ops_model PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/rgw
+  ${CMAKE_SOURCE_DIR}/src/rgw/driver/rados
+  )
 add_dependencies(unittest_client_ops_model
   cls_lock
   cls_log

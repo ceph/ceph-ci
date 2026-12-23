@@ -596,9 +596,9 @@ CORO_TEST_F(DataLogBulky, BrokenSemaphore, DataLogBulky) {
 			     asio::use_awaitable);
   }
   co_await break_semaphore(broken, *datalog);
-  for (const auto& bg : {missing, shared, broken}) {
-    add_to_semaphores(bg);
-  }
+  add_to_semaphores(missing);
+  add_to_semaphores(shared);
+  add_to_semaphores(broken);
 
   for (auto i = 0; i < 2; ++i) {
     auto failed = false;
@@ -610,10 +610,11 @@ CORO_TEST_F(DataLogBulky, BrokenSemaphore, DataLogBulky) {
     EXPECT_TRUE(failed);
   }
 
+  // GCC 13 cannot compile a list in braces in the expression that is awaited
+  boost::container::flat_set<std::string> keys;
+  keys.insert("CLS_SEM_SET_" + broken.get_key());
   co_await rados().execute(sem_set_oid(broken), loc(),
-			   WriteOp{}.rm_omap_keys(
-			     {"CLS_SEM_SET_" + broken.get_key()}),
-			   asio::use_awaitable);
+			   WriteOp{}.rm_omap_keys(keys), asio::use_awaitable);
   auto sems = co_await read_all_sems_all_shards();
   EXPECT_EQ(1, sems[shared.get_key()]);
   co_return;
