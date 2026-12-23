@@ -660,6 +660,9 @@ public:
   OstreamTemp clog_error() override { return osd->clog->error(); }
   OstreamTemp clog_warn() override { return osd->clog->warn(); }
 
+  // Not yet: the writes wait for the next interval.
+  void request_new_interval() override {}
+
   /**
    * a scrub-map arrived from a replica
    */
