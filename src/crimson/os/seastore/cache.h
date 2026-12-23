@@ -1914,6 +1914,14 @@ public:
       read_extent_futs, [](auto &fut) { return std::move(fut); });
   }
 
+  /// Compares the device with pin_crc for a loaded extent, which stays good.
+  /// EIO if they differ, unless the extent was moved or rewritten in place
+  /// since pin_paddr and pin_crc were read from the LBA leaf.
+  get_extent_ertr::future<> check_on_device(
+    CachedExtentRef extent,
+    paddr_t pin_paddr,
+    uint32_t pin_crc);
+
   /// whether all new data is checked against the LBA leaf when it is read
   bool is_new_data_checked() const {
     return !delta_based_overwrite_enabled &&
