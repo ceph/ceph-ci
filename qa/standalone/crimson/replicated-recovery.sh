@@ -992,4 +992,59 @@ function TEST_backfill_of_located_objects_to_another_store() {
     backfill_of_located_objects $1 $store || return 1
 }
 
+# The primary finds out during the backfill that its copy of an object is
+# damaged: a clone, which comes first, cannot be pushed without the snap set of
+# its head. From then on it misses the head, until it has got that from the third
+# OSD. The scan comes to the head in that time, and must not take it for an
+# object that is gone, which the target has to remove.
+function TEST_backfill_finds_heads_missing() {
+    local dir=$1
+
+    local SIZE=3
+    # one object in each scan, so that the head is not listed with its clone
+    local OSD_ARGS="$SHORT_PG_LOG --osd-backfill-scan-min=1 --osd-backfill-scan-max=1"
+    setup_cluster $dir || return 1
+    local names=$(seq -f snapped%g 1 15)
+    put_objects $dir $names || return 1
+    timeout 120 rados -p $POOL mksnap snap || return 1
+    local name
+    for name in $names; do
+        cp $dir/$name.data $dir/$name.at.snap
+    done
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} other=${acting[1]} target=${acting[2]}
+    echo "acting ${acting[*]}: osd.$p has the damage, osd.$target the backfill"
+    # the target has the old objects, and no clones
+    stop_osd $dir $target || return 1
+    wait_for_peered || return 1
+    put_objects $dir $names || return 1
+    # these move the log on
+    put_objects $dir $(seq -f obj%g 1 10) || return 1
+    sleep 5
+    stop_osd $dir $p || return 1
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    local head
+    for name in $names; do
+        # the name alone could be the clone as well
+        head=$(store_tool $dir $p --head --op list $name) || return 1
+        store_tool $dir $p "$head" set-attr snapset $dir/garbage || return 1
+    done
+    start_osd $p || return 1
+    wait_for_peered || return 1
+    start_osd $target || return 1
+    wait_for_clean || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.$p.log; then
+        echo "SETUP FAILED: there was no backfill"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+
+    # what the target has got
+    stop_osd $dir $p || return 1
+    stop_osd $dir $other || return 1
+    wait_for_peered || return 1
+    check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 main replicated-recovery "$@"
