@@ -187,6 +187,7 @@ class PGMap {
   std::map<spg_t, PGCreationState> pgs_creating;
   using pgs_t = std::map<spg_t, Ref<PG>>;
   pgs_t pgs;
+  bool stopping = false;
 
 public:
   // Keep the lookup and wait paths in one ordering domain. A published PG
@@ -220,6 +221,9 @@ public:
    * if the pg exists or is already being created.
    */
   bool try_set_creating(spg_t pgid);
+
+  /// For a shutdown: drop those who wait for any pg, now and from now on
+  void stop_waits();
 
   /**
    * Set newly created pg

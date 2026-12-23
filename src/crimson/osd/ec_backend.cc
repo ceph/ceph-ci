@@ -907,6 +907,7 @@ ECBackend::handle_sub_write(
 ECBackend::ll_read_ierrorator::future<>
 ECBackend::local_sub_read(ECSubRead op)
 {
+  const auto in_progress = local_ops.hold();
   auto read = handle_rep_read_op(op);
   const bool ready = read.available();
   auto reply = co_await std::move(read);
@@ -950,6 +951,7 @@ ECBackend::handle_local_sub_write(
   crimson::osd::PG& pg)
 {
   LOG_PREFIX(ECBackend::handle_local_sub_write);
+  const auto in_progress = local_ops.hold();
   const auto tid = op.tid;
   std::optional<seastar::semaphore_units<>> in_order;
   if (!updates_snap_map(op)) {
