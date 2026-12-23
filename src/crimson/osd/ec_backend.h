@@ -11,6 +11,7 @@
 #include <boost/intrusive/list.hpp>
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/gate.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/shared_future.hh>
 #include "crimson/common/exception.h"
@@ -104,7 +105,7 @@ public:
 	    DoutPrefixProvider &dpp,
 	    ECListener &eclistener);
   seastar::future<> stop() final {
-    return seastar::now();
+    return local_ops.close();
   }
   void on_actingset_changed(bool same_primary) final;
   bool auto_repair_supported() const final { return true; }
@@ -216,6 +217,10 @@ private:
   // keeps the primary's own sub-writes, which can wait for the snap
   // mapper, in order in the log
   seastar::semaphore local_log_order{1};
+  // The primary's own sub-reads and sub-writes. The request or the recovery
+  // that they are for does not wait for them once it is interrupted, but they
+  // use the store and the PG until they are done, so stop() has to wait.
+  seastar::gate local_ops;
 
   void handle_sub_write(
     pg_shard_t from,
