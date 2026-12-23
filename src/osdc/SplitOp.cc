@@ -571,34 +571,35 @@ void ReplicaSplitOp::init_read(OSDOp &op, bool sparse, int ops_index, bool singl
 /**
  * @brief Assemble the final return code from all sub-operations.
  *
- * Returns the first non-EAGAIN error encountered, or EAGAIN if any
- * sub-operation returned EAGAIN or if version mismatch is detected.
- * Otherwise returns the reference sub-operation's return code.
+ * The version of the object and the results of all ops but the reads come from
+ * one sub-read. If that one fails, the operation returns its error. If only
+ * others fail, the object was for example deleted between these and that one.
+ * As with a version mismatch, one OSD then has to do all of the operation.
  *
- * @return Combined return code for the operation
+ * @return The result of the operation, or -EAGAIN to send it again without
+ *         splitting it
  */
 int SplitOp::assemble_rc() const {
-  int rc = 0;
-  bool eagain = false;
-
   // Sub-reads which use a single op should re-use original op.
   ceph_assert(sub_reads.size() > 1);
 
-  // Pick the first bad RC, otherwise return 0.
+  // Without a version to return, any of them will do.
+  const int main_key = sub_reads.contains(version_sub_read_key) ?
+    version_sub_read_key : (*sub_reads.begin()).first;
+  const int rc = sub_reads.at(main_key).rc;
+  bool other_failed = false;
   for (auto & [index, sub_read] : sub_reads) {
-    if (sub_read.rc == -EAGAIN) {
-      eagain = true;
-    } else if (sub_read.rc < 0) {
+    if (sub_read.rc < 0 && sub_read.rc != -EAGAIN && !sub_read.reply_epoch) {
+      // cancelled or timed out
       return sub_read.rc;
     }
-
-    // The non-reference indices only get reads, which only ever have zero RCs.
-    if (index == reference_sub_read_key) {
-      rc = sub_read.rc;
-    }
+    other_failed |= sub_read.rc < 0;
   }
 
-  if (eagain || version_mismatch()) {
+  if (rc < 0) {
+    return rc;
+  }
+  if (other_failed || version_mismatch()) {
     return -EAGAIN;
   }
   return rc;
