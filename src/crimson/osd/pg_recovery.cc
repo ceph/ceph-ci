@@ -822,7 +822,7 @@ PGRecovery::push_for_backfill(hobject_t obj)
       }
       hobject_t soid = obj;
       eversion_t need = it->second.version;
-      if (obj.is_snap() &&
+      if (obj.is_snap() && !missing_loc.is_deleted(obj) &&
           peering_state.get_pg_log().get_missing().is_missing(obj.get_head())) {
         // the snaps of a clone come from the snap set of its head
         soid = obj.get_head();
