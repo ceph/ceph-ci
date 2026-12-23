@@ -72,6 +72,18 @@ def _validate_pool_config(config):
             "erasure_code_crush specified but ec_pool is not true"
         )
 
+def io_sequence_pool_args(pool_dump):
+    """
+    --disable_pool_ec_optimizations for an erasure coded pool without EC
+    optimizations: ceph_test_rados_io_sequence turns allow_ec_optimizations
+    on for the pool unless told not to, which would undo a legacy EC facet.
+    """
+    flags = pool_dump.get('flags_names', '').split(',')
+    if pool_dump.get('erasure_code_profile') and 'ec_optimizations' not in flags:
+        return ['--disable_pool_ec_optimizations']
+    return []
+
+
 @contextlib.contextmanager
 def task(ctx, config):
     """
@@ -482,10 +494,13 @@ def task(ctx, config):
                         manager.raw_cluster_cmd(
                             'osd', 'pool', 'set', pool, 'min_size', str(min_size))
 
+                pool_args = ["--pool", pool]
+                if io_sequence is not None:
+                    pool_args += io_sequence_pool_args(manager.get_pool_dump(pool))
                 (remote,) = ctx.cluster.only(role).remotes.keys()
                 proc = remote.run(
                     args=["CEPH_CLIENT_ID={id_}".format(id_=id_)] + args +
-                    ["--pool", pool],
+                    pool_args,
                     logger=log.getChild("rados.{id}".format(id=id_)),
                     stdin=run.PIPE,
                     wait=False
