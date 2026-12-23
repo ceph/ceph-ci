@@ -16,6 +16,7 @@
 #include "ECCommon.h"
 #include "osd_perf_counters.h"
 
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 #include <ranges>
@@ -689,6 +690,15 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
   }
   ceph_assert(reads_sent);
 
+#ifdef WITH_CRIMSON
+  const bool read_own_shard_now = true;
+#else
+  // All shards must do the read before the writes that go out after it. The
+  // primary does its own part of a write at once, see cache_ready(), so a
+  // message to itself would be too late.
+  const bool read_own_shard_now = std::ranges::any_of(
+    rop.to_read, [](const auto &r) { return r.second.overlaps_writes; });
+#endif
   std::optional<ECSubRead> local_read_op;
   std::vector<std::pair<int, Message*>> m;
   m.reserve(messages.size());
@@ -698,12 +708,10 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
     rop.in_progress.insert(pg_shard);
     shard_to_read_map[pg_shard].insert(rop.tid);
     read.tid = tid;
-#ifdef WITH_CRIMSON // crimson only
-    if (pg_shard == get_parent()->whoami_shard()) {
+    if (read_own_shard_now && pg_shard == get_parent()->whoami_shard()) {
       local_read_op = std::move(read);
       continue;
     }
-#endif
     auto *msg = new MOSDECSubOpRead;
     msg->set_priority(priority);
     msg->pgid = spg_t(get_info().pgid.pgid, pg_shard.shard);
@@ -740,7 +748,6 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
 
   dout(10) << __func__ << ": started " << rop << dendl;
 
-#if WITH_CRIMSON
   if (local_read_op) {
     dout(10) << __func__ << ": doing local read for " << rop << dendl;
     handle_sub_read_n_reply(
@@ -748,7 +755,6 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
       *local_read_op,
       rop.trace);
   }
-#endif
 }
 
 void ECCommon::ReadPipeline::get_want_to_read_shards(
