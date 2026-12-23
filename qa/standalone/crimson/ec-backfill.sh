@@ -707,4 +707,80 @@ function TEST_backfill_with_writes_that_one_target_has_to_get() {
     return $result
 }
 
+# change_queued <dir> <object> <change>...: one after the other. The file that
+# has the data of the object is changed, too, and $dir/<object>.last says what
+# the last change was, for check_queued().
+function change_queued() {
+    local dir=$1
+    local oid=$2
+    local change
+    shift 2
+    for change in "$@"; do
+        make_file $dir/$oid.write 40
+        case $change in
+            put)
+                timeout 120 rados -p $POOL put $oid $dir/$oid.write || return 1
+                cp $dir/$oid.write $dir/$oid
+                echo written > $dir/$oid.last
+                ;;
+            append)
+                timeout 120 rados -p $POOL append $oid $dir/$oid.write || return 1
+                cat $dir/$oid.write >> $dir/$oid
+                echo written > $dir/$oid.last
+                ;;
+            delete)
+                timeout 120 rados -p $POOL rm $oid || return 1
+                echo deleted > $dir/$oid.last
+                ;;
+        esac
+    done
+}
+
+# Clients delete objects, and create some of them again, while the push of these
+# is queued. The push then finds the last one of these changes. There is no
+# snapshot, with which a deleted object would leave a whiteout to push.
+function TEST_backfill_with_deletes_and_creates() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local OSD_ARGS=$SLOW_BACKFILL
+    setup_cluster $dir || return 1
+    put_cold_objects || return 1
+    put_new_data $dir $QUEUED || return 1
+    move_shard 1 || return 1
+    wait_for_queued_pushes $dir || return 1
+
+    local -a clients=()
+    local n client
+    for n in $(seq 1 4 24); do
+        change_queued $dir queued$n delete &
+        clients+=($!)
+        change_queued $dir queued$((n + 1)) delete put &
+        clients+=($!)
+        change_queued $dir queued$((n + 2)) delete put delete &
+        clients+=($!)
+        change_queued $dir queued$((n + 3)) delete put append &
+        clients+=($!)
+    done
+    local result=0
+    for client in ${clients[@]}; do
+        wait $client || result=1
+    done
+    if [ $result != 0 ]; then
+        echo "a write failed"
+        no_osd_crashed $dir
+        return 1
+    fi
+    wait_for_clean_or_crash $dir || return 1
+    local deleted=$(count_in_logs $dir 'recover_object: .*:::queued.* has been deleted')
+    echo "$deleted pushes found that the object had been deleted"
+    if [ $deleted = 0 ]; then
+        echo "SETUP FAILED: all objects were pushed before they were deleted"
+        return 1
+    fi
+    check_on_every_shard $dir check_queued || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main ec-backfill "$@"
