@@ -8,7 +8,9 @@
  * See doc/dev/osd_internals/ceph_test_rados_client_ops.rst.
  */
 
+#include <algorithm>
 #include <iostream>
+#include <string_view>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/program_options.hpp>
@@ -59,8 +61,13 @@ int main(int argc, const char **argv)
     ("verbose", "print every op");
 
   auto args = argv_to_vec(argc, argv);
+  // These need no cluster: do not wait for a monitor
+  const bool only_text = std::ranges::any_of(args, [] (std::string_view arg) {
+    return arg == "--help" || arg == "-h" || arg == "--list-actors";
+  });
   auto cct = global_init(nullptr, args, CEPH_ENTITY_TYPE_CLIENT,
-                         CODE_ENVIRONMENT_UTILITY, 0);
+                         CODE_ENVIRONMENT_UTILITY,
+                         only_text ? CINIT_FLAG_NO_MON_CONFIG : 0);
 
   po::variables_map vm;
   try {
