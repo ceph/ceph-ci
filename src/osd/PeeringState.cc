@@ -6536,10 +6536,15 @@ boost::statechart::result
 PeeringState::Backfilling::react(const UnfoundBackfill &c)
 {
   DECLARE_LOCALS;
-  psdout(10) << "backfill has unfound, can't continue" << dendl;
+  psdout(10) << "backfill has unfound, can't continue"
+	     << (try_again ? ", trying again" : "") << dendl;
   ps->state_set(PG_STATE_BACKFILL_UNFOUND);
   ps->state_clear(PG_STATE_BACKFILLING);
   suspend_backfill();
+  if (try_again) {
+    // For NotBackfilling. A new Backfilling starts without it: no endless loop.
+    post_event(DoRecovery());
+  }
   return transit<NotBackfilling>();
 }
 
@@ -6764,6 +6769,20 @@ boost::statechart::result PeeringState::NotBackfilling::react(const QueryUnfound
 
   ps->query_unfound(q.f, "NotBackfilling");
   return discard_event();
+}
+
+boost::statechart::result
+PeeringState::NotBackfilling::react(const DoRecovery &evt)
+{
+  DECLARE_LOCALS;
+  if (!ps->is_backfill_unfound()) {
+    // backfill waits for something else, and a RequestBackfill is on its way
+    return discard_event();
+  }
+  // Do not leave this to a RequestBackfill: two of them would crash us.
+  psdout(10) << "backfill was stopped by unfound objects, trying again"
+	     << dendl;
+  return transit<WaitLocalBackfillReserved>();
 }
 
 boost::statechart::result
@@ -7903,11 +7922,16 @@ boost::statechart::result
 PeeringState::Recovering::react(const UnfoundRecovery &evt)
 {
   DECLARE_LOCALS;
-  psdout(10) << "recovery has unfound, can't continue" << dendl;
+  psdout(10) << "recovery has unfound, can't continue"
+	     << (try_again ? ", trying again" : "") << dendl;
   ps->state_set(PG_STATE_RECOVERY_UNFOUND);
   pl->cancel_local_background_io_reservation();
   release_reservations(true);
   pl->on_recovery_cancelled();
+  if (try_again) {
+    // see Backfilling::react(const UnfoundBackfill &)
+    post_event(DoRecovery());
+  }
   return transit<NotRecovering>();
 }
 
@@ -8294,8 +8318,9 @@ boost::statechart::result PeeringState::Active::react(const MLogRec& logevt)
     ps->peer_missing[logevt.from],
     logevt.from,
     context< PeeringMachine >().get_recovery_ctx());
-  // If there are missing AND we are "fully" active then start recovery now
-  if (got_missing && ps->state_test(PG_STATE_ACTIVE)) {
+  // If there are missing then start recovery now, or the backfill that stopped
+  // at an unfound object, also in a PG with too few OSDs for client IO.
+  if (got_missing && ps->is_peered()) {
     post_event(DoRecovery());
   }
   return discard_event();
