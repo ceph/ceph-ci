@@ -1285,10 +1285,18 @@ seastar::future<bool> Client::reopen_session(int rank)
       // As in the classic MonClient, another monitor may still accept us: a
       // new key does not reach all of them at the same moment.
       *refused = ep;
+      if (mc->is_closed()) {
+        // by a newer hunt, or by stop()
+        return;
+      }
       // The messenger would go on trying, and nobody waits any more for this
       // monitor to accept us.
       mc->close();
       std::erase(pending_conns, mc);
+      if (pending_conns.empty()) {
+        // no monitor is left that may accept us
+        handle_auth_failure();
+      }
     });
   }).then([this, refused] {
     if (!active_con) {
