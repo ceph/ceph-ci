@@ -343,12 +343,12 @@ static void check_watch_ends(IoCtx& ioctx, const std::string& oid,
 {
   bufferlist bl;
   bl.append("ceph");
-  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ASSERT_EQ(0, write_full_copy(ioctx, oid, bl));
   uint64_t handle;
   IgnoringWatchCtx ctx;
   ASSERT_EQ(0, ioctx.watch2(oid, &handle, &ctx));
   EXPECT_EQ(0, remove());
-  EXPECT_EQ(0, ioctx.write_full(oid, bl));
+  EXPECT_EQ(0, write_full_copy(ioctx, oid, bl));
   std::list<obj_watch_t> watches;
   EXPECT_EQ(0, ioctx.list_watchers(oid, &watches));
   EXPECT_TRUE(watches.empty());
@@ -389,7 +389,7 @@ TEST_P(LibRadosWatchNotifyPP, RollbackOfWatchedObject) {
   bufferlist bl;
   bl.append("ceph");
   ASSERT_EQ(0, ioctx.snap_create("snap"));
-  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ASSERT_EQ(0, write_full_copy(ioctx, oid, bl));
   uint64_t handle;
   IgnoringWatchCtx ctx;
   ASSERT_EQ(0, ioctx.watch2(oid, &handle, &ctx));
