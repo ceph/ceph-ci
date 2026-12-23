@@ -392,6 +392,10 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
   using crimson::common::local_conf;
   auto &entry = ret.objects[obj.hobj];
   obj_scrub_progress_t progress;
+  if (!pg.get_pool().supports_omap()) {
+    progress.header_done = true;
+    progress.keys_done = true;
+  }
 
   // Note: a loop, and not a coroutine lambda passed to interruptor::repeat().
   // repeat() moves the lambda once it is suspended, while the suspended
