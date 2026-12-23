@@ -1383,6 +1383,30 @@ TEST_P(LibRadosMiscECPP, TrimTrunc) {
   check_trimtrunc(ioctx);
 }
 
+// WRITESAME has no truncate_seq, so it counts as older than any truncate that
+// has one, as a write by librados does.
+TEST_P(LibRadosMiscPP, WriteSameAfterTrimTrunc) {
+  const std::string oid = "writesame_trimtrunc";
+  std::string data(8192, 'x');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  CephFSWriteOperation trunc;
+  trunc.trimtrunc(2, 5000);
+  ASSERT_EQ(0, ioctx.operate(oid, &trunc));
+  data.resize(5000);
+
+  ObjectWriteOperation behind_end;
+  behind_end.writesame(8192, 4096, bl_of(std::string(512, 'y')));
+  ASSERT_EQ(0, ioctx.operate(oid, &behind_end));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+
+  ObjectWriteOperation across_end;
+  across_end.writesame(4096, 4096, bl_of(std::string(512, 'y')));
+  ASSERT_EQ(0, ioctx.operate(oid, &across_end));
+  data.replace(4096, 5000 - 4096, 5000 - 4096, 'y');
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
 TEST_P(LibRadosMiscECPP, TrimTruncWithoutOverwrites) {
   bufferlist bl = bl_of(std::string(alignment, 'x'));
   ASSERT_EQ(0, ioctx.write_full("foo", bl));
