@@ -1796,6 +1796,65 @@ TEST_F(TestECStretchBackend, FastReadZone1PrimaryWithReadsInFlight) {
   ASSERT_EQ(out.to_str(), data);
 }
 
+/*
+ * A copy_from of a large object writes all but the last part to a temp object,
+ * in transactions without a log entry.
+ */
+class TestECTempObject : public PGBackendTestFixture {
+public:
+  TestECTempObject() : PGBackendTestFixture(PGBackendTestFixture::EC) {
+    k = 2;
+    m = 1;
+    stripe_unit = 16384;
+    ec_plugin = "jerasure";
+  }
+
+  void SetUp() override {
+    PGBackendTestFixture::SetUp();
+    initialize_scrub_infra();
+  }
+
+  static hobject_t temp_for(const hobject_t& target) {
+    return target.make_temp_hobject("temp_copyfrom_" + target.oid.name);
+  }
+
+  void write_temp(const hobject_t& temp, const std::string& data) {
+    const int r = run_primary_op([&](std::shared_ptr<int> result) {
+      auto t = std::make_unique<PGTransaction>();
+      t->obc_map[temp] = make_object_context(temp, true);
+      t->create(temp);
+      bufferlist bl;
+      bl.append(data);
+      t->write(temp, 0, bl.length(), bl);
+      do_transaction(temp, std::move(t), object_stat_sum_t(), eversion_t(), {},
+                     [result](int r) { *result = r; });
+    });
+    ASSERT_EQ(r, 0);
+  }
+};
+
+TEST_F(TestECTempObject, FirstLoggedWriteOfInterval) {
+  const std::string obj = "obj";
+  const std::string data(2 * stripe_unit, 'a');
+  create_and_write_verify(obj, data);
+  get_primary_backend()->on_change();
+
+  ASSERT_NO_FATAL_FAILURE(
+    write_temp(temp_for(make_test_object("other")), data));
+  // The data is only in shard 0.
+  ASSERT_EQ(write(obj, 0, std::string(4096, 'b'), data.size()), 0);
+  const eversion_t first = read_shard_object_info(obj, 0).version;
+  for (int shard = 0; shard < k + m; shard++) {
+    EXPECT_EQ(read_shard_object_info(obj, shard).version, first)
+      << "shard " << shard;
+  }
+
+  // A later one like it leaves out shard 1.
+  ASSERT_EQ(write(obj, 0, std::string(4096, 'c'), data.size()), 0);
+  EXPECT_LT(first, read_shard_object_info(obj, 0).version);
+  EXPECT_EQ(read_shard_object_info(obj, 1).version, first);
+}
+
 // ---------------------------------------------------------------------------
 // TestECReadPastEnd: osd_ec_partial_reads=false must not round reads past the
 // end of the object. See: https://tracker.ceph.com/issues/84502
