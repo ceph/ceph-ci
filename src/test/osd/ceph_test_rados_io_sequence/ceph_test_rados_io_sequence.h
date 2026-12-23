@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "ProgramOptionReader.h"
+#include "common/json/OSDStructures.h"
 #include "common/io_exerciser/DataGenerator.h"
 #include "common/io_exerciser/IoOp.h"
 #include "common/io_exerciser/IoSequence.h"
@@ -407,6 +408,10 @@ class SelectErasurePool : public ProgramOptionReader<std::string> {
   inline bool get_allow_pool_ec_optimizations() {
     return allow_pool_ec_optimizations;
   }
+  /// what the pool of the last select() has, not what was asked for
+  inline bool get_pool_ec_optimizations() const {
+    return pool_ec_optimizations;
+  }
 
   inline bool is_replicated_pool() const { return pool_type
                                               == pg_pool_t::TYPE_REPLICATED; }
@@ -423,6 +428,7 @@ class SelectErasurePool : public ProgramOptionReader<std::string> {
   bool check_consistency;
   bool test_recovery;
   bool allow_pool_ec_optimizations;
+  bool pool_ec_optimizations;
 
   using PoolType = int;
   PoolType pool_type;
@@ -447,6 +453,7 @@ class SelectErasurePool : public ProgramOptionReader<std::string> {
 
  void setApplication(const std::string& pool_name);
 
+  ceph::messaging::osd::OSDPoolGetReply getPool(const std::string& pool_name);
   void requireAllShards(const std::string& pool_name);
 };
 
@@ -498,6 +505,7 @@ class TestObject {
   bool delete_objects;
   int balanced_read_percentage;
   GenerationType data_generation_type;
+  bool partial_writes;
 };
 
 class TestRunner {
