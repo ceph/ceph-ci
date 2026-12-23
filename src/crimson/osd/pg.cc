@@ -2319,12 +2319,7 @@ void PG::populate_obc_watchers(
 }
 
 void PG::update_stats(const pg_stat_t &stat) {
-  peering_state.update_stats(
-    [&stat] (auto& history, auto& stats) {
-      stats = stat;
-      return false;
-    }
-  );
+  peering_state.update_replica_stats(stat);
 }
 
 PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
@@ -2523,10 +2518,7 @@ PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
 {
   logger().debug("{}", __func__);
   if (!is_primary()) {
-    peering_state.update_stats([&new_stats=m->op.stats](auto&, auto &stats) {
-      stats = new_stats;
-      return false;
-    });
+    update_stats(m->op.stats);
   }
   // a chunk scan in progress is of no use if it covers the object written
   scrubber.maybe_preempt_replica_scrub(m->op.soid, m->op.at_version);
