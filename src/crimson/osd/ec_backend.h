@@ -6,6 +6,7 @@
 #include <boost/intrusive/list.hpp>
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/gate.hh>
 #include <seastar/core/semaphore.hh>
 #include "crimson/common/exception.h"
 #include "erasure-code/ErasureCodeInterface.h"
@@ -43,7 +44,7 @@ public:
 	    DoutPrefixProvider &dpp,
 	    ECListener &eclistener);
   seastar::future<> stop() final {
-    return seastar::now();
+    return local_ops.close();
   }
   void on_actingset_changed(bool same_primary) final;
   bool auto_repair_supported() const final { return true; }
@@ -208,6 +209,9 @@ private:
   // interval change drops a sub-write that is not in the log yet.
   std::map<ceph_tid_t, object_stat_sum_t> stats_not_logged;
   object_stat_sum_t get_stats_not_logged() const final;
+  // The primary's own sub-reads and sub-writes. stop() has to wait for them:
+  // they use the store and the PG, and an interrupted request does not wait.
+  seastar::gate local_ops;
 
   void handle_sub_write(
     pg_shard_t from,
