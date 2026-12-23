@@ -3061,6 +3061,26 @@ TEST(TestReplicatedRepair, OnlyCopyIsWrong) {
   }
 }
 
+// The same in a pool of size 1.
+TEST(TestReplicatedRepair, SingleCopyIsWrong) {
+  auto unreadable = make_copy(1, 1);
+  unreadable.digest_present = false;
+  unreadable.read_error = true;
+  auto wrong_omap = make_copy(1, 1);
+  wrong_omap.omap_digest_present = true;
+  wrong_omap.omap_digest = 9;
+  wrong_omap.mut_oi([](auto oi) {
+    oi->set_omap_digest(1);
+    return oi;
+  });
+  for (const auto &copy : {make_copy(9, 1), unreadable, wrong_omap}) {
+    const auto scrubbed = scrub_for_repair({copy});
+    EXPECT_TRUE(scrubbed.missing_digest.empty());
+    ASSERT_EQ(scrubbed.object_errors.size(), 1);
+    EXPECT_FALSE(get_replicated_repair(scrubbed.object_errors.front()));
+  }
+}
+
 // Two copies are the same, but the third one could be what the digest is of.
 TEST(TestReplicatedRepair, RecordedDigestIsWrongAndCopyIsUnreadable) {
   auto unreadable = make_copy(1, 1);

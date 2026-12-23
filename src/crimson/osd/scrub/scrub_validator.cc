@@ -761,6 +761,8 @@ object_evaluation_t evaluate_object(
 
   // In single-copy pools (maps.size() == 1), single-shard errors should be
   // reported as snapset errors, not object errors, matching classic OSD behavior.
+  // No snapset error says that the data or the omap is damaged, so an object
+  // with such an error (a deep one) is reported in these pools as well.
   // For replicated pools, snapset-only shard state should still surface as an
   // object inconsistency entry so list-inconsistent-obj reports it.
   bool is_single_copy = (maps.size() == 1);
@@ -786,6 +788,9 @@ object_evaluation_t evaluate_object(
         static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
       return (shard_errors & ~snapset_mask) != 0;
     });
+  bool has_deep_shard_errors = std::any_of(
+    shards.begin(), shards.end(),
+    [](const auto &cand) { return cand.shard_info.has_deep_errors(); });
   bool should_promote_snapset_only_error =
     !is_single_copy && has_snapset_shard_errors && !has_selected_auth &&
     !has_reportable_shard_errors;
@@ -811,6 +816,7 @@ object_evaluation_t evaluate_object(
   if (has_comparison_errors ||
       should_promote_snapset_only_error ||
       (has_reportable_shard_errors && !is_single_copy) ||
+      has_deep_shard_errors ||
       has_replica_snapset_shard_errors) {
     for (auto &eval : shards) {
       iow.shards.emplace(
