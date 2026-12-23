@@ -833,4 +833,102 @@ function TEST_rollback_waits_for_async_recovery() {
     no_osd_crashed $dir || return 1
 }
 
+function check_located_objects() {
+    local dir=$1
+    local result=0
+    local i
+    for i in $(seq 1 10); do
+        rm -f $dir/out
+        timeout 120 rados -p $POOL --object-locator key$i get located$i $dir/out
+        if ! cmp $dir/located$i $dir/out; then
+            echo "WRONG located$i: not the right data"
+            result=1
+        fi
+    done
+    return $result
+}
+
+# backfill_of_located_objects <dir> <store>
+#
+# Backfill objects with a locator key to a new OSD that has this store. RGW
+# uses such a key if the name of an object starts with an underscore. SeaStore
+# has no place for it in its index of the objects.
+function backfill_of_located_objects() {
+    local dir=$1
+    local store=$2
+
+    # trim the log, so that it is a backfill
+    local OSD_ARGS="--osd-min-pg-log-entries=5 --osd-max-pg-log-entries=10"
+    OSD_ARGS+=" --osd-pg-log-trim-min=1"
+    local OSDS="0 1"
+    setup_cluster $dir || return 1
+    local i
+    for i in $(seq 1 10); do
+        make_file $dir/located$i 64
+        timeout 120 rados -p $POOL --object-locator key$i \
+            put located$i $dir/located$i || return 1
+    done
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
+
+    STORE=$store run_store_osd $dir 2 $OSD_ARGS --debug-osd=20 || return 1
+    save_cmdline $dir 2 || return 1
+    ceph osd out 1 || return 1
+    for ((i = 0; i < 90; i++)); do
+        case "$(get_osds $POOL obj)" in
+            "0 2"|"2 0") break;;
+        esac
+        sleep 1
+    done
+    no_osd_crashed $dir || return 1
+    if [ $i = 90 ]; then
+        echo "osd.2 did not replace osd.1"
+        timeout 60 ceph pg ls-by-pool $POOL
+        return 1
+    fi
+    wait_for_clean || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.*.log; then
+        echo "there was no backfill: this test says nothing"
+        return 1
+    fi
+
+    local result=0
+    local listed=$(timeout 120 rados -p $POOL ls |
+        grep -c $'^located[0-9]*\tkey[0-9]*$')
+    if [ "$listed" != 10 ]; then
+        echo "WRONG: $listed of 10 objects are listed with their key"
+        result=1
+    fi
+    pg_deep_scrub $PG || return 1
+    timeout 120 rados list-inconsistent-obj $PG --format=json \
+        > $dir/inconsistent || return 1
+    if ! jq -e '.inconsistents == []' $dir/inconsistent; then
+        echo "WRONG: the scrub found differences"
+        cat $dir/inconsistent
+        result=1
+    fi
+    local id
+    for id in 0 2; do
+        echo "without osd.$id"
+        stop_osd $dir $id || return 1
+        wait_for_peered || return 1
+        check_located_objects $dir || result=1
+        check_objects $dir || result=1
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+    no_osd_crashed $dir || return 1
+    return $result
+}
+
+function TEST_backfill_of_located_objects() {
+    backfill_of_located_objects $1 $STORE || return 1
+}
+
+# The two OSDs have to agree about the name and the place of an object.
+function TEST_backfill_of_located_objects_to_another_store() {
+    local store=bluestore
+    [ $STORE = bluestore ] && store=seastore
+    backfill_of_located_objects $1 $store || return 1
+}
+
 main replicated-recovery "$@"
