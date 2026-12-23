@@ -261,6 +261,116 @@ function TEST_version_of_stalled_write() {
     return $result
 }
 
+# <pool> <object> <file>: two writes of one object. The second is sent when the
+# file appears. The replies must come in this order.
+function two_writes_client() {
+    cat > $1 <<'EOF_CLIENT'
+import os
+import sys
+import time
+import rados
+
+pool, obj, go = sys.argv[1:]
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.conf_set('ms_connection_idle_timeout', '2')
+cluster.connect()
+ioctx = cluster.open_ioctx(pool)
+
+done = []
+first, second = b'1' * 8192, b'2' * 8192
+ops = [ioctx.aio_write_full(obj, first,
+                            oncomplete=lambda _: done.append('first'))]
+while not os.path.exists(go):
+    time.sleep(0.1)
+ops.append(ioctx.aio_write_full(obj, second,
+                                oncomplete=lambda _: done.append('second')))
+for op in ops:
+    op.wait_for_complete_and_cb()
+results = [op.get_return_value() for op in ops]
+data = ioctx.read(obj, len(second))
+print(f'results {results} order {done}')
+
+failed = False
+if results != [0, 0]:
+    print('WRONG a write failed')
+    failed = True
+if data != second:
+    print('WRONG the object does not have the data of the second write')
+    failed = True
+if done != ['first', 'second']:
+    print('WRONG order of the replies')
+    failed = True
+sys.exit(failed)
+EOF_CLIENT
+}
+
+# how many requests for object $3 osd.$2 has begun to execute
+function executed() {
+    grep 'loaded and locked, calling do_process' $1/osd.$2.log | \
+        grep -c ":::$3:head"
+}
+
+# A client sends a write again while the first try waits for a shard. A write
+# that comes after it does not have to wait until that shard has the first one:
+# it can go to all shards right away.
+function TEST_write_after_resent_write() {
+    local dir=$1
+
+    if ! setup_cluster $dir replicated; then
+        echo "SETUP FAILED: this says nothing about resent writes"
+        return 1
+    fi
+    two_writes_client $dir/client.py
+    local -a acting=($(get_osds $POOL resent))
+    local primary=${acting[0]}
+    local frozen=${acting[2]}
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    timeout 240 python3 $dir/client.py $POOL resent $dir/go \
+        > $dir/client.out 2>&1 &
+    local client=$!
+    local i
+    for ((i = 0; i < 300; i++)); do
+        [ $(arrived $dir $primary resent) -ge 2 ] && break
+        sleep 0.2
+    done
+    if [ $i = 300 ]; then
+        cat $dir/client.out
+        echo "SETUP FAILED: the client did not send its write again in 60 seconds"
+        return 1
+    fi
+    # let that one get as far as it can
+    sleep 1
+    local result=0
+    if [ $(executed $dir $primary resent) != 1 ]; then
+        echo "SETUP FAILED: the first write was not executed once"
+        result=1
+    fi
+
+    touch $dir/go
+    for ((i = 0; i < 100; i++)); do
+        [ $(executed $dir $primary resent) -ge 2 ] && break
+        sleep 0.2
+    done
+    if [ $i = 100 ]; then
+        echo "WRONG the second write waits until all shards have the first one"
+        result=1
+    fi
+    if ! kill -0 $client; then
+        echo "WRONG the client got its replies, but one shard does not have the writes"
+        result=1
+    fi
+
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    wait $client || result=1
+    cat $dir/client.out
+    if grep 'Stopping all shards' $dir/osd.*.log; then
+        echo "WRONG an OSD crashed"
+        result=1
+    fi
+    return $result
+}
+
 # A write that returns something. The client loses its connection, so it gets
 # the reply to a resent request. python-rados has no way to ask for this.
 function returnvec_client() {
