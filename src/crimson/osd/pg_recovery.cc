@@ -46,6 +46,52 @@ void PGRecovery::start_pglogbased_recovery()
   pg->set_pglog_based_recovery_op(op.get());
 }
 
+bool PGRecovery::is_recovery_on_hold() const
+{
+  return pg->get_peering_state().get_osdmap()->test_flag(
+    CEPH_OSDMAP_NORECOVER);
+}
+
+bool PGRecovery::is_backfill_on_hold() const
+{
+  const auto& peering_state = pg->get_peering_state();
+  const auto& osdmap = peering_state.get_osdmap();
+  return osdmap->test_flag(CEPH_OSDMAP_NORECOVER) ||
+    osdmap->test_flag(CEPH_OSDMAP_NOBACKFILL) ||
+    (osdmap->test_flag(CEPH_OSDMAP_NOREBALANCE) &&
+     !peering_state.is_degraded());
+}
+
+void PGRecovery::on_active_actmap()
+{
+  LOG_PREFIX(PGRecovery::on_active_actmap);
+  if (pg->get_shard_services().is_stopping()) {
+    return;
+  }
+  if (!is_recovery_on_hold() &&
+      pg->is_recovering() && !pg->has_pglog_based_recovery_op()) {
+    DEBUGDPP("norecover is not set any more, resuming", *pg->get_dpp());
+    start_pglogbased_recovery();
+  }
+  // If nothing needs backfill, it only waits for the targets to confirm that.
+  if (pg->is_backfilling() && pg->get_peering_state().needs_backfill()) {
+    if (is_backfill_on_hold()) {
+      backfill_suspended();
+    } else if (!backfill_state || backfill_state->is_suspended()) {
+      DEBUGDPP("backfill is not on hold any more, resuming", *pg->get_dpp());
+      // Scans and pushes must be interruptible. Our caller PGAdvanceMap is not.
+      Ref<crimson::osd::PG> pg_ref = static_cast<crimson::osd::PG*>(pg);
+      std::ignore = interruptor::with_interruption(
+        [this]() -> interruptible_future<> {
+        on_backfill_reserved();
+        return seastar::now();
+      }, [](std::exception_ptr) {
+        // the PG is stopping
+      }, pg_ref, pg->get_osdmap_epoch());
+    }
+  }
+}
+
 PGRecovery::interruptible_future<seastar::stop_iteration>
 PGRecovery::start_recovery_ops(
   RecoveryBackend::RecoveryBlockingEvent::TriggerI& trigger,
@@ -64,6 +110,14 @@ PGRecovery::start_recovery_ops(
     co_return seastar::stop_iteration::yes;
   }
   ceph_assert(pg->is_recovering());
+
+  if (is_recovery_on_hold()) {
+    DEBUGDPP("norecover is set, pausing", *pg->get_dpp());
+    // The PG stays recovering and keeps its reservations, and UrgentRecovery
+    // still recovers what clients wait for. See on_active_actmap().
+    pg->reset_pglog_based_recovery_op();
+    co_return seastar::stop_iteration::yes;
+  }
 
   // in ceph-osd the do_recovery() path handles both the pg log-based
   // recovery and the backfill, albeit they are separated at the layer
@@ -929,6 +983,10 @@ PGRecovery::do_request_budget_retry()
   } else {
     backfill_state->process_event(
       BackfillState::BudgetAvailable{}.intrusive_from_this());
+    if (backfill_state && backfill_state->is_suspended()) {
+      // nothing is enqueued until backfill is resumed, which may be never
+      budget_retry_releaser.reset();
+    }
   }
 }
 
@@ -1000,6 +1058,10 @@ void PGRecovery::all_replicas_recovered()
 void PGRecovery::backfill_suspended()
 {
   LOG_PREFIX(PGRecovery::backfill_suspended);
+  if (!backfill_state || backfill_state->is_suspended()) {
+    DEBUGDPP("on hold already", *pg->get_dpp());
+    return;
+  }
   DEBUGDPP("", *pg->get_dpp());
   using BackfillState = crimson::osd::BackfillState;
   backfill_state->process_event(
@@ -1043,8 +1105,13 @@ void PGRecovery::on_activate_complete()
 void PGRecovery::on_backfill_reserved()
 {
   LOG_PREFIX(PGRecovery::on_backfill_reserved);
-  DEBUGDPP("", *pg->get_dpp());
   ceph_assert(pg->get_peering_state().is_backfilling());
+  if (is_backfill_on_hold() && pg->get_peering_state().needs_backfill()) {
+    // The PG stays backfilling with its reservations, see on_active_actmap().
+    DEBUGDPP("on hold because of an osdmap flag", *pg->get_dpp());
+    return;
+  }
+  DEBUGDPP("", *pg->get_dpp());
   // let's be lazy with creating the backfill stuff
   using BackfillState = crimson::osd::BackfillState;
   if (!backfill_state) {
