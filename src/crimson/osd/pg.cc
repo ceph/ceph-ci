@@ -3147,25 +3147,18 @@ void PG::reset_merge_rendezvous()
 seastar::future<> PG::remove_from_store()
 {
   LOG_PREFIX(PG::remove_from_store);
-  constexpr std::size_t max_commits = 16;
   const auto cid = coll_ref->get_cid();
   const auto snapmapper_oid = pgid.make_snapmapper_oid();
   const uint64_t max_objects = local_conf()->osd_target_transaction_size;
 
   std::size_t removed = 0;
-  std::vector<seastar::future<>> commits;
   ghobject_t next;
   while (true) {
     auto [objects, after] = co_await crimson::os::with_store<
       &crimson::os::FuturizedStore::Shard::list_objects>(
         shard_services.get_store(store_index),
         coll_ref, next, ghobject_t::get_max(), max_objects, 0);
-    const bool stopping = shard_services.is_stopping();
-    if (stopping || objects.empty() || commits.size() == max_commits) {
-      co_await seastar::when_all_succeed(commits.begin(), commits.end());
-      commits.clear();
-    }
-    if (stopping) {
+    if (shard_services.is_stopping()) {
       throw crimson::common::system_shutdown_exception();
     }
     if (objects.empty()) {
@@ -3180,8 +3173,8 @@ seastar::future<> PG::remove_from_store()
       }
     }
     if (!t.empty()) {
-      commits.push_back(crimson::os::with_store_do_transaction(
-        shard_services.get_store(store_index), coll_ref, std::move(t)));
+      co_await crimson::os::with_store_do_transaction(
+        shard_services.get_store(store_index), coll_ref, std::move(t));
     }
     next = after;
   }
@@ -3192,7 +3185,6 @@ seastar::future<> PG::remove_from_store()
   t.remove_collection(cid);
   co_await crimson::os::with_store_do_transaction(
     shard_services.get_store(store_index), coll_ref, std::move(t));
-  peering_state.set_delete_complete();
   INFODPP("removed the pg with {} objects", *this, removed);
 }
 

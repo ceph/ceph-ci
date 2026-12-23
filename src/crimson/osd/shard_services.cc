@@ -113,6 +113,9 @@ seastar::future<> PerShardState::stop_pgs()
     pg_map.get_pgs(),
     [](auto& p) {
       return p.second->stop();
+    }).then([this] {
+      // they give up when the OSD is shutting down
+      return pg_removal_gate.close();
     });
 }
 
@@ -241,6 +244,7 @@ ShardServices::map_new_pg(
   spg_t pgid, core_id_t core, store_index_t store_index)
 {
   LOG_PREFIX(ShardServices::map_new_pg);
+  co_await wait_for_pg_removal(pgid);
   // There is no such PG yet. If it is mapped already, then by an operation
   // that expected the PG here.
   core_id_t replaced_core = NULL_CORE;
@@ -287,6 +291,37 @@ seastar::future<Ref<PG>> ShardServices::extract_pg(spg_t pgid) {
   co_return pg;
 }
 
+seastar::future<> ShardServices::start_pg_removal(Ref<PG> pg)
+{
+  LOG_PREFIX(ShardServices::start_pg_removal);
+  const spg_t pgid = pg->get_pgid();
+  DEBUG("{}", pgid);
+  auto gate_holder = local_state.pg_removal_gate.hold();
+  pg->get_peering_state().set_delete_complete();
+  co_await with_singleton([pgid](auto &singleton) {
+    singleton.pg_removal_started(pgid);
+  });
+  (void)pg->remove_from_store(
+  ).then_wrapped([FNAME, this, pg, pgid](auto fut) {
+    const bool removed = !fut.failed();
+    if (!removed) {
+      // The OSD is shutting down. It goes on when it starts again.
+      const auto failure = fut.get_exception();
+      DEBUG("{}: stopped by {}", pgid, failure);
+    }
+    return with_singleton([pgid, removed](auto &singleton) {
+      singleton.pg_removal_done(pgid, removed);
+    });
+  }).finally([gate_holder=std::move(gate_holder)] {});
+}
+
+seastar::future<> ShardServices::remove_leftover_pg(spg_t pgid)
+{
+  auto pg = co_await extract_pg(pgid);
+  co_await pg->stop();
+  co_await start_pg_removal(std::move(pg));
+}
+
 seastar::future<> ShardServices::register_merge_source(
     epoch_t epoch,
     spg_t target,
@@ -297,6 +332,27 @@ seastar::future<> ShardServices::register_merge_source(
   core_id_t birth_shard = seastar::this_shard_id();
   const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
   ceph_assert(target_core != NULL_CORE);
+
+  // The target only gets past this epoch with the source, see
+  // PGAdvanceMap::merge_pg(). So this should not happen. But nothing would
+  // ever free a source that is handed over too late.
+  const bool too_late = co_await container().invoke_on(
+    target_core,
+    [epoch, target](ShardServices &target_svc) {
+      auto target_pg = target_svc.local_state.pg_map.get_pg(target);
+      return target_pg && target_pg->get_osdmap_epoch() >= epoch;
+    });
+  if (too_late) {
+    ERROR("{} has been through the merge in e{} without {}, removing that",
+          target, epoch, source);
+    auto pg = local_state.pg_map.get_pg(source);
+    ceph_assert(pg);
+    if (!pg->is_deleted()) {
+      co_await start_pg_removal(std::move(pg));
+    }
+    co_await remove_pg(source);
+    co_return;
+  }
 
   // Remove the source pg from pg_to_shard_mapping so that
   // it no longer receives any messages
@@ -645,6 +701,30 @@ void OSDSingletonState::prune_pg_created()
       ++i;
     }
   }
+}
+
+void OSDSingletonState::pg_removal_started(spg_t pgid)
+{
+  const bool inserted = pg_removals.try_emplace(pgid).second;
+  ceph_assert(inserted);
+}
+
+void OSDSingletonState::pg_removal_done(spg_t pgid, bool removed)
+{
+  auto node = pg_removals.extract(pgid);
+  ceph_assert(!node.empty());
+  if (removed) {
+    node.mapped().set_value();
+  } else {
+    node.mapped().set_exception(crimson::common::system_shutdown_exception());
+  }
+}
+
+seastar::future<> OSDSingletonState::wait_for_pg_removal(spg_t pgid)
+{
+  auto removal = pg_removals.find(pgid);
+  return removal == pg_removals.end() ?
+    seastar::now() : removal->second.get_shared_future();
 }
 
 seastar::future<> OSDSingletonState::set_ready_to_merge_source(pg_t pgid,
@@ -1291,7 +1371,9 @@ seastar::future<Ref<PG>> ShardServices::handle_pg_create_info(
     std::move(info),
     [store_index, to, this](auto &info)
     -> seastar::future<Ref<PG>> {
-      return get_map(info->epoch).then(
+      return wait_for_pg_removal(info->pgid).then([&info, this] {
+	return get_map(info->epoch);
+      }).then(
 	[&info, store_index, this](cached_map_t startmap)
 	-> seastar::future<std::tuple<Ref<PG>, cached_map_t>> {
 	  LOG_PREFIX(ShardServices::handle_pg_create_info);

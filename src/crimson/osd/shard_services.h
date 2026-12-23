@@ -12,6 +12,7 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/metrics.hh>
+#include <seastar/core/shared_future.hh>
 
 #include "include/common_fwd.h"
 #include "osd_operation.h"
@@ -173,6 +174,9 @@ class PerShardState {
   /// The PGs of this shard, at a time when none of them is being created or
   /// removed
   seastar::future<pg_locations_t> get_pg_locations();
+
+  /// for ShardServices::start_pg_removal()
+  seastar::gate pg_removal_gate;
 
   seastar::future<> stop_pgs();
   std::map<pg_t, pg_stat_t> get_pg_stats();
@@ -445,6 +449,13 @@ private:
   void clear_sent_ready_to_merge();
   void prune_pools_merge_stopped_reported();
   void prune_sent_ready_to_merge();
+
+  /// see ShardServices::start_pg_removal()
+  std::map<spg_t, seastar::shared_promise<>> pg_removals;
+  void pg_removal_started(spg_t pgid);
+  /// removed is false if the OSD is shutting down before the PG is gone
+  void pg_removal_done(spg_t pgid, bool removed);
+  seastar::future<> wait_for_pg_removal(spg_t pgid);
 };
 
 /**
@@ -878,6 +889,16 @@ public:
   // epoch is that of the map which merges them.
   seastar::future<> register_merge_source(
     epoch_t epoch, spg_t target, spg_t source);
+
+  /// Removes a stopped PG of this core, which does not exist any more after a
+  /// merge, from the store in the background. A merge takes it for missing from
+  /// now on. A PG with the same id is not created until its objects are gone:
+  /// map_new_pg() and handle_pg_create_info() wait for that. A split waits as
+  /// part of PGAdvanceMap, so then the OSD can not use the new map before that.
+  seastar::future<> start_pg_removal(Ref<PG> pg);
+  /// The same for a PG that the OSD has loaded
+  seastar::future<> remove_leftover_pg(spg_t pgid);
+  FORWARD_TO_OSD_SINGLETON(wait_for_pg_removal)
 
   static bool is_seastore_objectstore();
 
