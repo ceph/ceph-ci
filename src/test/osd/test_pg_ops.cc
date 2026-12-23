@@ -793,3 +793,77 @@ TEST_F(PGOpsTest, CopyOfUntruncated)
   ASSERT_EQ(1u, con->replies.size());
   EXPECT_EQ(0, con->replies[0]->get_result());
 }
+
+// A client that lost the connection sends a copy again. If it failed the first
+// time it must not run now: a newer write has changed the object since, and the
+// source may be there by now.
+TEST_F(PGOpsTest, FailedCopyIsNotRunAgain)
+{
+  let_objecter_wait();
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {copy_from("source")}));
+  }
+  pg->fail_copy(hoid("foo"), -ENOENT);
+  {
+    scoped_lock l{*pg};
+    pg->run(request(2, "foo", {write(0, "newer")}));
+  }
+  wait_for_commits();
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(-ENOENT, con->replies[0]->get_result());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+
+  scoped_lock l{*pg};
+  auto again = request(1, "foo", {copy_from("source")});
+  auto dup = pg->find_dup(again);
+  ASSERT_TRUE(dup) << "the copy would run again";
+  EXPECT_EQ(-ENOENT, dup->r);
+  pg->resend(again);
+  pg->run(request(3, "foo", {read(0, 0)}));
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 1, 3}), con->tids());
+  EXPECT_EQ(-ENOENT, con->replies[2]->get_result());
+  EXPECT_EQ("newer", con->replies[3]->get_ops()[0].outdata.to_str());
+}
+
+// Both replies to a copy that failed are the same: they have the output of the
+// other ops only if the client asked for it
+TEST_F(PGOpsTest, RepliesToFailedCopy)
+{
+  let_objecter_wait();
+  object_info_t oi(hoid("foo"));
+  oi.size = 10;
+  oi.version = eversion_t(1, 1);
+  put_object(oi);
+  ceph_tid_t tid = 0;
+  for (bool returnvec : {false, true}) {
+    auto copy = [&] {
+      return request(tid, "foo",
+                     {OSDOp(CEPH_OSD_OP_STAT), copy_from("source")},
+                     returnvec ? CEPH_OSD_FLAG_RETURNVEC : 0);
+    };
+    con->replies.clear();
+    ++tid;
+    {
+      scoped_lock l{*pg};
+      pg->run(copy());
+    }
+    pg->fail_copy(hoid("foo"), -ENOENT);
+    wait_for_commits();
+    {
+      scoped_lock l{*pg};
+      ASSERT_TRUE(pg->find_dup(copy()));
+      pg->resend(copy());
+    }
+    ASSERT_EQ(2u, con->replies.size());
+    for (auto &reply : con->replies) {
+      EXPECT_EQ(-ENOENT, reply->get_result());
+      auto &ops = reply->get_ops();
+      ASSERT_EQ(2u, ops.size());
+      EXPECT_EQ(0, ops[0].rval);
+      // size and mtime
+      EXPECT_EQ(returnvec ? 16u : 0u, ops[0].outdata.length());
+      EXPECT_EQ(-ENOENT, ops[1].rval);
+    }
+  }
+}
