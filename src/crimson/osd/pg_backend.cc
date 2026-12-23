@@ -430,14 +430,6 @@ PGBackend::checksum(const ObjectState& os, OSDOp& osd_op)
 {
   // sanity tests and normalize the argments
   auto& checksum = osd_op.op.checksum;
-  if (checksum.offset == 0 && checksum.length == 0) {
-    // zeroed offset+length implies checksum whole object
-    checksum.length = os.oi.size;
-  } else if (checksum.offset >= os.oi.size) {
-    // read size was trimmed to zero, do nothing,
-    // see PGBackend::read()
-    return checksum_errorator::now();
-  }
   if (checksum.chunk_size > 0) {
     if (checksum.length == 0) {
       logger().warn("{}: length required when chunk size provided", __func__);
@@ -447,7 +439,24 @@ PGBackend::checksum(const ObjectState& os, OSDOp& osd_op)
       logger().warn("{}: length not aligned to chunk size", __func__);
       return crimson::ct_error::invarg::make();
     }
-  } else {
+  }
+  if (checksum.offset == 0 && checksum.length == 0) {
+    // zeroed offset+length implies checksum whole object
+    checksum.length = os.oi.size;
+  } else if (checksum.offset >= os.oi.size) {
+    // read size was trimmed to zero, do nothing,
+    // see PGBackend::read()
+    return checksum_errorator::now();
+  } else if (checksum.length > os.oi.size - checksum.offset) {
+    // the part of the range that is in the object, as for a read
+    checksum.length = os.oi.size - checksum.offset;
+    if (checksum.chunk_size > 0 &&
+        checksum.length % checksum.chunk_size != 0) {
+      logger().warn("{}: trimmed length not aligned to chunk size", __func__);
+      return crimson::ct_error::invarg::make();
+    }
+  }
+  if (checksum.chunk_size == 0) {
     checksum.chunk_size = checksum.length;
   }
   if (checksum.length == 0) {
