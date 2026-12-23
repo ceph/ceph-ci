@@ -1130,6 +1130,24 @@ PGScrubber::ifut<> PGScrubber::wait_scrub(
   }
 }
 
+bool PGScrubber::has_running_copies(
+  const hobject_t &begin, const hobject_t &end) const
+{
+  auto it = running_copies.lower_bound(begin);
+  return it != running_copies.end() && *it < end;
+}
+
+PGScrubber::ifut<> PGScrubber::wait_for_running_copies(
+  hobject_t begin, hobject_t end)
+{
+  LOG_PREFIX(PGScrubber::wait_for_running_copies);
+  // A new interval ends the copies, and so this wait.
+  while (has_running_copies(begin, end)) {
+    DEBUGDPP("in {} .. {}", pg, begin, end);
+    co_await interruptor::make_interruptible(copy_done.wait());
+  }
+}
+
 void PGScrubber::notify_scrub_start(bool deep)
 {
   LOG_PREFIX(PGScrubber::notify_scrub_start);
