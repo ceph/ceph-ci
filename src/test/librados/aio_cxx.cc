@@ -209,6 +209,40 @@ TEST(LibRadosAio, PoolQuotaOrderPP) {
   ASSERT_TRUE(bl.contents_equal(waiting));
 }
 
+// A write that was refused for want of space is not applied when it is sent
+// again, although it would not make the object larger any more.
+TEST(LibRadosAio, PoolQuotaResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist first, refused, newer;
+  first.append(std::string(4096, 'f'));
+  refused.append(std::string(8192, 'r'));
+  newer.append(std::string(16384, 'n'));
+  ASSERT_NO_FATAL_FAILURE(write_and_fill_pool(test_data, first));
+
+  auto completion = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto completion2 = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op, op2;
+  op.write(0, refused);
+  op2.write_full(newer);
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, completion.get(), &op,
+                                 librados::OPERATION_FULL_TRY));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, completion2.get(), &op2,
+                                 librados::OPERATION_FULL_FORCE));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, completion->wait_for_complete());
+    ASSERT_EQ(0, completion2->wait_for_complete());
+  }
+  EXPECT_EQ(-EDQUOT, completion->get_return_value());
+  EXPECT_EQ(0, completion2->get_return_value());
+  bufferlist bl;
+  ASSERT_EQ(16384, ioctx.read(test_data.m_oid, bl, 16384, 0));
+  EXPECT_TRUE(bl.contents_equal(newer));
+}
+
 TEST(LibRadosAio, SimpleWritePP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
