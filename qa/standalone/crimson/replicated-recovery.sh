@@ -866,6 +866,11 @@ function TEST_recovery_after_digest_update() {
         return 1
     fi
 
+    # the primary puts up with it, but the store has the old version
+    if grep 'without the version of the digest update' $dir/osd.*.log; then
+        echo "WRONG otherdata: its object info has the version before the digest update"
+        return 1
+    fi
     check_every_copy $dir || return 1
     pg_deep_scrub $PG || return 1
     if [[ "$(pg_state)" == *inconsistent* ]]; then
