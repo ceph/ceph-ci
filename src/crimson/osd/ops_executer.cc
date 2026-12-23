@@ -739,8 +739,7 @@ ObjectContextLoader::load_obc_iertr::future<> OpsExecuter::read_own_clone(
   object_copy_data_t& chunk,
   int& result)
 {
-  // the clone, if this request makes one, counts as a write
-  const size_t num_earlier_writes = num_write - 1 - (cloning_ctx ? 1 : 0);
+  const size_t num_earlier_writes = num_write - 1;
   if (src == obc && num_earlier_writes > 0) {
     // The state is no longer that of the object in the store.
     result = -EINVAL;
@@ -1540,8 +1539,7 @@ OpsExecuter::interruptible_future<int> OpsExecuter::check_rmw_reads()
   if (txn.empty()) {
     return interruptor::make_ready_future<int>(0);
   }
-  return pg->get_backend().check_rmw_reads(
-    obc, cloning_ctx ? cloning_ctx->clone_obc : nullptr, rollback_to, txn);
+  return pg->get_backend().check_rmw_reads(obc, rollback_to, txn);
 }
 
 OpsExecuter::rep_op_fut_t
@@ -1558,11 +1556,9 @@ OpsExecuter::flush_changes_and_submit(
   auto submitted = interruptor::now();
   auto all_completed = interruptor::now();
 
-  if (cloning_ctx) {
-    ceph_assert(want_mutate);
-  }
-
   if (want_mutate) {
+    make_writeable();
+
     osd_op_params->at_version = pg->get_next_version();
     osd_op_params->pg_trim_to = pg->get_pg_trim_to();
     osd_op_params->pg_committed_to = pg->get_pg_committed_to();
@@ -1738,6 +1734,38 @@ version_t OpsExecuter::get_last_user_version() const
   return pg->get_last_user_version();
 }
 
+void OpsExecuter::update_snapc()
+{
+  if (internal) {
+    return;
+  }
+  // A request that has removed the object keeps its snapc: it has decided with
+  // that if a whiteout is needed, and a clone needs the head.
+  if (const auto& pool = pg->get_pgpool();
+      pool.info.is_pool_snaps_mode() && obc->obs.exists) {
+    snapc = pool.snapc;
+  }
+  pg->filter_snapc(snapc.snaps);
+}
+
+void OpsExecuter::make_writeable()
+{
+  update_snapc();
+  if (!initial_obs ||
+      !should_clone(*initial_obs, obc->ssc->snapset, snapc)) {
+    return;
+  }
+  ceph::os::Transaction clone_txn(txn.get_data_features());
+  prepare_cloning_ctx(
+    snapc,
+    *initial_obs,
+    obc->ssc->snapset,
+    pg->get_backend(),
+    clone_txn);
+  clone_txn.append(txn);
+  txn = std::move(clone_txn);
+}
+
 void OpsExecuter::prepare_cloning_ctx(
   const SnapContext& snapc,
   const ObjectState& initial_obs,
@@ -1905,15 +1933,10 @@ OpsExecuter::OpsExecuter(Ref<PG> _pg,
     initial_obs_exists(obc->obs.exists),
     snapc(_snapc)
 {
-  if (op_info.may_write() && should_clone(*obc, snapc)) {
-    do_write_op([this](auto& backend, auto& os, auto& txn) {
-      prepare_cloning_ctx(
-	std::as_const(snapc),
-	std::as_const(obc->obs),
-	std::as_const(obc->ssc->snapset),
-	backend,
-	txn);
-    }, modified_by::sys);
+  // The ops use it too: a removed object stays as a whiteout for its clones.
+  pg->filter_snapc(snapc.snaps);
+  if (op_info.may_write() && obc->obs.exists) {
+    initial_obs = obc->obs;
   }
 }
 
