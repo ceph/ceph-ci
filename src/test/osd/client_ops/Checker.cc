@@ -104,6 +104,15 @@ Checker::Checker(const World& base, const vector<Record>& records)
   }
 }
 
+static size_t length_of(const auto& buffers)
+{
+  size_t length = 0;
+  for (auto& bl : buffers) {
+    length += bl.length();
+  }
+  return length;
+}
+
 /// The same for two results of an op that differ in no more than what they made
 /// up: when something has expired, there is more or less of something
 static size_t outline(const OpResult& result, const Obj& next)
@@ -213,6 +222,7 @@ Checker::Match Checker::match(int record, const World& before, const Chance& cha
   m.why = why.str();
   if (m.used_clock) {
     m.outline = outline(result, next.head) * 2 + m.why.empty();
+    m.length = length_of(std::views::transform(result.outs, &Out::bl));
   }
   if (m.why.empty()) {
     m.ok = true;
@@ -242,9 +252,11 @@ vector<Checker::Time> Checker::times(int record, const World& state,
   const auto to = std::max(window.to + ahead, from);
   const auto span = to - from;
   // The PG may have moved to an OSD with an earlier clock. But if the time of
-  // the last write was made up, it can as well have been earlier itself.
-  const auto first = state.asked.empty() ? window.from - skew
-    : std::max(window.from - skew, after);
+  // the last write was made up, it can as well have been earlier itself. For a
+  // read that is not enough: a replica that answers it has a clock of its own,
+  // and what the primary has just stored may not have expired there.
+  const auto first = state.asked.empty() || !records[record].may_write
+    ? window.from - skew : std::max(window.from - skew, after);
   vector<Time> all{from, to, from + span / 2, from + span / 4, from + span * 3 / 4,
                    first, window.to + skew};
   if (latest_first) {
@@ -269,14 +281,30 @@ vector<Checker::Time> Checker::between(int record, const World& state, const Cha
                                        uint64_t version, vector<Time> tried)
 {
   constexpr size_t enough = 32;
-  auto look = [&] (Time now) {
+  auto run = [&] (Time now) {
     Learned learned;
     Chance c = chance;
     c.now = now;
-    return match(record, state, c, version, nullptr, learned).outline;
+    return match(record, state, c, version, nullptr, learned);
   };
+  auto look = [&] (Time now) { return run(now).outline; };
   std::ranges::sort(tried);
   vector<Time> found;
+  // The later, the longer is a list of what has expired. So the length of the
+  // reply tells where to look, however much expires in between.
+  if (const auto& r = records[record]; !r.may_write && !tried.empty()) {
+    const size_t length = length_of(r.outs);
+    constexpr std::chrono::nanoseconds resolution{100};
+    for (Time from = tried.front(), to = tried.back(); to - from > resolution; ) {
+      const Time middle = from + (to - from) / 2;
+      const size_t here = run(middle).length;
+      if (here == length) {
+        found.push_back(middle);
+        break;
+      }
+      (here < length ? from : to) = middle;
+    }
+  }
   std::optional<size_t> last;
   for (size_t i = 0; i < tried.size() && steps < max_steps; ++i) {
     const size_t here = look(tried[i]);

@@ -185,6 +185,7 @@ private:
     bool needs_space = false;   ///< a full pool refuses it
     bool no_space = false;      ///< and did
     size_t outline = 0;         ///< with the clock: the same if the result looks the same
+    size_t length = 0;          ///< and that of all the output
     std::string why;
   };
   struct Seen {                                 ///< of each state, by record

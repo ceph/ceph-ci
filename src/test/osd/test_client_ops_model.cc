@@ -1950,6 +1950,95 @@ TEST_F(ClientOpsUnknowns, MethodsThatTakeTheTime)
        init(), enqueue());
 }
 
+/// Another OSD may answer a read, and its clock may be behind that of the
+/// primary. What the primary has just stored may then not have expired yet.
+TEST_F(ClientOpsUnknowns, ListFromAnOsdWhoseClockIsBehind)
+{
+  cls_rgw_gc_list_op l;
+  l.max = 1000;
+  l.expired_only = true;
+  auto list = [&] (bool queue) {
+    ROp op;
+    op.call(queue ? "rgw_gc" : "rgw", queue ? RGW_GC_QUEUE_LIST_ENTRIES : RGW_GC_LIST, l);
+    return op;
+  };
+  auto add = [&] (bool queue, int i) {
+    cls_rgw_gc_set_entry_op entry;
+    entry.info.tag = fmt::format("tag{:03}", i);
+    WOp op;
+    op.call(queue ? "rgw_gc" : "rgw", queue ? RGW_GC_QUEUE_ENQUEUE : RGW_GC_SET_ENTRY, entry);
+    return op;
+  };
+  auto count = [] (const Record& r) {
+    cls_rgw_gc_list_ret ret;
+    auto p = r.outs[0].cbegin();
+    decode(ret, p);
+    return ret.entries.size();
+  };
+  constexpr auto most = clock_skew - 1ms;
+  for (bool queue : {true, false}) {
+    // Entries that expire at once, added one after the other or at the same time
+    for (bool in_flight : {false, true}) {
+      constexpr int entries = 60;
+      auto test = [&] (auto primary, auto replica, size_t listed) {
+        SCOPED_TRACE(fmt::format("queue {}, in flight {}, primary {} ms, replica {} ms", queue,
+                                 in_flight, primary.count(), replica.count()));
+        start_with({});
+        if (queue) {
+          auto init = gc_init(65536);
+          ASSERT_EQ(0, run(init, {500ms, 501ms, 501ms + primary}).rc);
+        }
+        for (int i = 0; i < entries; ++i) {
+          auto one = add(queue, i);
+          const auto ran = 1001ms + i * 2ms;
+          const When alone{ran - 1ms, ran, ran + primary};
+          const When together{1000ms, 1001ms + entries * 2ms, ran + primary};
+          ASSERT_EQ(0, run(one, in_flight ? together : alone).rc);
+        }
+        auto op = list(queue);
+        const auto sent = 1002ms + entries * 2ms;
+        auto& r = run(op, {sent, sent + 2ms, sent + 2ms + replica}, 1);
+        r.any_replica = true;
+        EXPECT_EQ(listed, count(r));
+        EXPECT_EQ("", wrong());
+      };
+      test(0ms, 0ms, entries);
+      test(0ms, -6ms, entries - 1);
+      test(0ms, -40ms, entries - 18);
+      test(40ms, 0ms, entries - 18);
+      test(60ms, 20ms, entries - 18);
+      test(0ms, -290ms, 0);
+      test(most, -most, 0);
+    }
+    // It is too late for that, or one is missing before the last
+    for (auto sent : {1010ms + 2 * clock_skew, 1006ms}) {
+      start_with({});
+      if (queue) {
+        auto init = gc_init(65536);
+        ASSERT_EQ(0, run(init, {500ms, 501ms, 501ms}).rc);
+      }
+      auto one = add(queue, 1), two = add(queue, 2);
+      ASSERT_EQ(0, run(one, {1000ms, 1001ms, 1001ms}).rc);
+      ASSERT_EQ(0, run(two, {1003ms, 1004ms, 1004ms}).rc);
+      auto op = list(queue);
+      auto& r = run(op, {sent, sent + 2ms, sent < 1100ms ? sent : 1002ms}, 1);
+      r.any_replica = true;
+      if (sent < 1100ms) {
+        ASSERT_EQ(2u, count(r));
+        cls_rgw_gc_list_ret ret;
+        auto p = r.outs[0].cbegin();
+        decode(ret, p);
+        ret.entries.pop_front();
+        r.outs[0].clear();
+        encode(ret, r.outs[0]);
+      } else {
+        ASSERT_EQ(1u, count(r));
+      }
+      EXPECT_NE("", wrong());
+    }
+  }
+}
+
 /// The model runs each op once more, a moment later, to find what it made up in
 /// the output. If something expires in that moment, there is more in it.
 TEST_F(ClientOpsUnknowns, ListOfWhatExpiresJustThen)
