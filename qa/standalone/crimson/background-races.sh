@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # What a PG of crimson OSDs does in the background, such as a scrub, a snap
 # trim or the delete of an old copy, while something changes: the scrub finds
-# damage, or the PG starts a new interval. Nothing may crash or hang.
+# damage, the PG starts a new interval, or the nosnaptrim flag is set. Nothing
+# may crash or hang.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/background-races.sh
@@ -121,17 +122,23 @@ function wait_for_log() {
 
 SNAPPED="snapped0 snapped1 snapped2 snapped3 snapped4 snapped5 snapped6 snapped7"
 
+# prints how many clones the objects in SNAPPED have
+function count_clones() {
+    local name snaps clones=0
+    for name in $SNAPPED; do
+        snaps=$(timeout 60 rados -p $POOL listsnaps $name) || return 1
+        # the lines that start with the id of a clone
+        clones=$((clones + $(grep -c '^[0-9]' <<< "$snaps")))
+    done
+    echo $clones
+}
+
 function wait_for_trim() {
     local dir=$1
-    local i name snaps clones
+    local i clones
     for ((i = 0; i < 60; i++)); do
         no_osd_crashed $dir || return 1
-        clones=0
-        for name in $SNAPPED; do
-            snaps=$(timeout 60 rados -p $POOL listsnaps $name) || return 1
-            # the lines that start with the id of a clone
-            clones=$((clones + $(grep -c '^[0-9]' <<< "$snaps")))
-        done
+        clones=$(count_clones) || return 1
         [ $clones = 0 ] && return 0
         sleep 2
     done
@@ -221,6 +228,87 @@ function TEST_trim_after_repair() {
 
 function TEST_trim_after_ec_repair() {
     trim_after_repair_test $1 erasure
+}
+
+function wait_for_trim_to_stop() {
+    local i state
+    for ((i = 0; i < 120; i++)); do
+        state=$(pg_state)
+        # no state: the query failed
+        [ -n "$state" ] && [[ "$state" != *snaptrim* ]] && return 0
+        sleep 0.5
+    done
+    echo "the PG is $state"
+    return 1
+}
+
+# A PG trims no snaps while the nosnaptrim flag is set. It stops if it was
+# trimming, and goes on once the flag is cleared.
+function TEST_nosnaptrim() {
+    local dir=$1
+    local pause=5
+
+    # one object at a time, with a pause after each
+    local OSD_ARGS="--osd_pg_max_concurrent_snap_trims=1"
+    OSD_ARGS+=" --osd_snap_trim_sleep=$pause"
+    setup_cluster $dir || return 1
+    make_file $dir/old 64
+    make_file $dir/new 64
+    local name
+    for name in $SNAPPED; do
+        timeout 120 rados -p $POOL put $name $dir/old || return 1
+    done
+    ceph osd pool mksnap $POOL snap1 || return 1
+    for name in $SNAPPED; do
+        timeout 120 rados -p $POOL put $name $dir/new || return 1
+    done
+    local all=$(count_clones)
+    [ "$all" = $(wc -w <<< "$SNAPPED") ] || return 1
+
+    # set before the snapshot goes: the trim does not start
+    local log=$dir/osd.${ACTING[0]}.log
+    local size=$(log_size $log)
+    ceph osd set nosnaptrim || return 1
+    ceph osd pool rmsnap $POOL snap1 || return 1
+    wait_for_log $log $size "new removed snaps" || return 1
+    sleep $pause
+    wait_for_trim_to_stop || return 1
+    local clones=$(count_clones)
+    if [ "$clones" != $all ]; then
+        echo "only $clones of $all clones are left"
+        return 1
+    fi
+
+    # set during the trim: it stops, with some of the clones left
+    ceph osd unset nosnaptrim || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        clones=$(count_clones) || return 1
+        [ $clones -lt $all ] && break
+        sleep 0.5
+    done
+    ceph osd set nosnaptrim || return 1
+    wait_for_trim_to_stop || return 1
+    clones=$(count_clones) || return 1
+    if [ $clones = 0 ] || [ $clones = $all ]; then
+        echo "$clones of $all clones are left"
+        return 1
+    fi
+    sleep $((2 * pause))
+    if [ "$(count_clones)" != $clones ]; then
+        echo "the PG goes on, it is $(pg_state)"
+        return 1
+    fi
+
+    ceph tell 'osd.*' config set osd_snap_trim_sleep 0 || return 1
+    ceph osd unset nosnaptrim || return 1
+    wait_for_trim $dir || return 1
+    wait_for_trim_to_stop || return 1
+    for name in $SNAPPED; do
+        timeout 120 rados -p $POOL get $name $dir/out || return 1
+        cmp $dir/new $dir/out || return 1
+    done
+    no_osd_crashed $dir || return 1
 }
 
 # write_parts <dir> <objects>: writes 4 KiB to each of obj0, obj1 ...

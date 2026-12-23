@@ -40,7 +40,7 @@ public:
   enum class result_t {
     more,    ///< there may be more objects to trim
     trimmed, ///< no object has the snap any more
-    stopped  ///< an error, or the PG has something to recover first
+    stopped  ///< an error, or see PG::can_trim_snaps()
   };
   using snap_trim_event_ret_t =
     snap_trim_iertr::future<result_t>;

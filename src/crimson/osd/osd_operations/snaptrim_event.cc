@@ -103,7 +103,7 @@ SnapTrimEvent::start()
     // more: a repair can have found something to recover. Then an empty
     // to_trim means nothing either, as recovery also changes the snap mapper.
     if (!pg->can_trim_snaps()) {
-      logger().debug("{}: the PG has to recover first, stopping", *this);
+      logger().debug("{}: the PG can not trim now, stopping", *this);
       co_return result_t::stopped;
     }
     if (to_trim.empty()) {
@@ -128,6 +128,11 @@ SnapTrimEvent::start()
     // it again and the trim operation would never finish.
     if (pg->get_peering_state().state_test(PG_STATE_SNAPTRIM_ERROR)) {
       logger().debug("{}: snaptrim_error set, stopping", *this);
+      co_return result_t::stopped;
+    }
+    // as the classic WaitRepops: do not sleep first
+    if (!pg->can_trim_snaps()) {
+      logger().debug("{}: the PG can not trim any more, stopping", *this);
       co_return result_t::stopped;
     }
   }
@@ -449,10 +454,10 @@ SnapTrimObjSubEvent::start()
   co_await enter_stage<interruptor>(
     obc_orderer->obc_pp().process);
 
-  // A repair can have found since that a copy of the object is missing. We are
-  // tried again after the recovery.
+  // A repair can have found since that a copy of the object is missing, or
+  // nosnaptrim was set. We are tried again after that.
   if (!pg->can_trim_snaps()) {
-    logger().debug("{}: the PG has to recover first", *this);
+    logger().debug("{}: the PG can not trim now", *this);
     co_return;
   }
 
@@ -502,7 +507,7 @@ SnapTrimObjSubEvent::start()
 
     // again, now that nothing is left to wait for
     if (!pg->can_trim_snaps()) {
-      logger().debug("{}: the PG has to recover first", *this);
+      logger().debug("{}: the PG can not trim now", *this);
       co_return;
     }
 
