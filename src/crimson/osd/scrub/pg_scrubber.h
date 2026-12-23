@@ -7,6 +7,7 @@
 
 #include <fmt/format.h>
 
+#include <seastar/core/condition-variable.hh>
 #include <seastar/core/shared_future.hh>
 
 #include "crimson/common/operation.h"
@@ -88,6 +89,10 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
   ScrubMachine machine;
 
   std::optional<blocked_range_t> blocked;
+
+  /// the targets of the running copy_froms, see running_copy_t
+  std::multiset<hobject_t> running_copies;
+  seastar::condition_variable copy_done;
 
   std::optional<eversion_t> waiting_for_update;
 
@@ -228,6 +233,35 @@ public:
   ifut<> wait_scrub(
     PGScrubber::BlockingEvent::TriggerI&& trigger,
     const hobject_t &hoid);
+  /// would wait_scrub() block?
+  bool is_blocked(const hobject_t &hoid) const {
+    return blocked && hoid >= blocked->begin && hoid < blocked->end;
+  }
+
+  /**
+   * running_copy_t
+   *
+   * Exists while a copy_from replaces an object. It has been past
+   * wait_scrub(), but it can read its source for a long time before it gets a
+   * version. A scrub cannot see it in the log, so it waits for it here before
+   * it blocks the range.
+   */
+  class running_copy_t {
+    PGScrubber &scrubber;
+    const std::multiset<hobject_t>::iterator it;
+  public:
+    /// hoid must not be blocked
+    running_copy_t(PGScrubber &scrubber, const hobject_t &hoid)
+      : scrubber(scrubber), it(scrubber.running_copies.insert(hoid)) {
+      ceph_assert(!scrubber.is_blocked(hoid));
+    }
+    running_copy_t(const running_copy_t&) = delete;
+    running_copy_t &operator=(const running_copy_t&) = delete;
+    ~running_copy_t() {
+      scrubber.running_copies.erase(it);
+      scrubber.copy_done.broadcast();
+    }
+  };
 
   /// Update scrub job scheduling (called when config changes or pool info changes)
   void update_scrub_job();
@@ -346,6 +380,11 @@ public:
   }
 
 private:
+  /// does a copy_from replace an object in [begin, end)?
+  bool has_running_copies(
+    const hobject_t &begin, const hobject_t &end) const;
+  ifut<> wait_for_running_copies(hobject_t begin, hobject_t end);
+
   DoutPrefixProvider &get_dpp() override { return dpp; }
 
   void schedule_scrub_with_osd() override;

@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <optional>
+
 #include "crimson/common/log.h"
 #include "crimson/common/coroutine.h"
 #include "crimson/osd/pg.h"
@@ -159,8 +161,17 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
       pg.background_process_lock.unlock();
     }
   });
-  auto throttle = co_await get_scrub_throttle(pg, scheduler::throttle_level_t::leaf);
   auto &scrubber = pg.scrubber;
+  // A copy_from can need the scrub of another PG to go on, so do not keep a
+  // slot while waiting for one.
+  std::optional<OperationThrottler::ThrottleReleaser> throttle;
+  do {
+    throttle.reset();
+    co_await scrubber.wait_for_running_copies(begin, end);
+    auto slot = co_await get_scrub_throttle(
+      pg, scheduler::throttle_level_t::leaf);
+    throttle.emplace(std::move(slot));
+  } while (scrubber.has_running_copies(begin, end));
   ceph_assert(!scrubber.blocked);
   scrubber.blocked = scrub::blocked_range_t{begin, end};
   blocked_set = true;
