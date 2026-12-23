@@ -49,8 +49,10 @@ public:
     laddr_hint_t hint;
     hint.addr = laddr_t::from_byte_offset(0);
     hint.addr.set_pool(1);
-    hint.condition = laddr_conflict_condition_t::all_at_object_content;
-    hint.policy = laddr_conflict_policy_t::linear_search;
+    // The first object gets this address, any other one a random address, as
+    // laddr_hint_t::create_fresh_object_data_hint() does it.
+    hint.condition = laddr_conflict_condition_t::object_prefix_at_object_id;
+    hint.policy = laddr_conflict_policy_t::gen_random;
     hint.block_size = laddr_t::UNIT_SIZE;
     return hint;
   }
@@ -1792,6 +1794,102 @@ TEST_P(object_data_handler_test_t, clone_range_device_error_onto_pending) {
       return; // the other device cannot fail
     }
     test_clone_range_bad_source(true, true);
+  });
+}
+
+// Two different objects do not share extents, so all of the data is copied.
+TEST_P(object_data_handler_test_t, clone_range_device_error_other_object) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    enable_max_extent_size();
+    const snapid_t src = 1;
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 32 << 10;
+    const extent_len_t piece = 8 << 10;
+    write(base, len, 'a', src);
+    write(base, len, 'b');
+    EXPECT_NE(get_laddr(0, src).get_object_prefix(),
+	      get_laddr(0).get_object_prefix());
+    restart();
+    get_segment_device()->set_unreadable(get_paddr(base + piece, src));
+    {
+      auto t = create_mutate_transaction();
+      if (!is_full_check()) {
+	// a read of a part of the copy would not find the damage
+	EXPECT_TRUE(clone_range_is_eio(*t, base, 2 * piece, src));
+	return;
+      }
+      clone_range(*t, base, 2 * piece, src);
+      submit_transaction(std::move(t));
+    }
+
+    auto check = [&, this] {
+      read(base, piece);
+      EXPECT_TRUE(batch_is_eio(base + piece, piece));
+      read(base + 2 * piece, len - 2 * piece);
+    };
+    check();
+    // the copy has zeros
+    get_segment_device()->clear_unreadable();
+    restart();
+    check();
+    read(base, len, src);
+  });
+}
+
+// A rename to another object copies what the object shares with its clones
+TEST_P(object_data_handler_test_t, rename_device_error) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    enable_max_extent_size();
+    const snapid_t snap = 1;
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 32 << 10;
+    const extent_len_t piece = 8 << 10;
+    write(base, len, 'a');
+    {
+      auto t = create_mutate_transaction();
+      clone(*t, snap);
+      submit_transaction(std::move(t));
+    }
+    restart();
+    get_segment_device()->set_unreadable(get_paddr(base + piece, snap));
+
+    test_object_t dst;
+    dst.reset();
+    {
+      auto t = create_mutate_transaction();
+      ObjectDataHandler objhandler(MAX_OBJECT_SIZE);
+      const bool eio = step_is_eio(*t, [&, this](auto &t) {
+	return objhandler.rename(
+	  ObjectDataHandler::context_t{*tm, t, *head.onode, &*dst.onode});
+      });
+      // a read of a part of the copy would not find the damage
+      EXPECT_EQ(eio, !is_full_check());
+      if (eio) {
+	return;
+      }
+      submit_transaction(std::move(t));
+    }
+    head.onode = dst.onode;
+    EXPECT_NE(get_laddr(0, snap).get_object_prefix(),
+	      get_laddr(0).get_object_prefix());
+
+    auto check = [&, this] {
+      read(base, piece);
+      EXPECT_TRUE(batch_is_eio(base + piece, piece));
+      read(base + 2 * piece, len - 2 * piece);
+    };
+    check();
+    // the copy has zeros
+    get_segment_device()->clear_unreadable();
+    restart();
+    check();
+    read(base, len, snap);
   });
 }
 
