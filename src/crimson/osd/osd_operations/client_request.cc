@@ -103,6 +103,20 @@ ConnectionPipeline &ClientRequest::get_connection_pipeline()
          ).client_request_conn_pipeline;
 }
 
+void ClientRequest::correct_shard(const OSDMap &osdmap)
+{
+  LOG_PREFIX(ClientRequest::correct_shard);
+  const auto &conn = get_local_connection();
+  auto pgid = m->get_spg();
+  if (!osdmap.correct_shard_from_peer(
+        conn.get_features(), conn.peer_is_client(), &pgid)) {
+    DEBUG("{}: {} is not in e{}", *this, pgid, osdmap.get_epoch());
+  } else if (pgid != m->get_spg()) {
+    DEBUG("{}: is for {}", *this, pgid);
+    m->set_spg(pgid);
+  }
+}
+
 PerShardPipeline &ClientRequest::get_pershard_pipeline(
     ShardServices &shard_services)
 {
