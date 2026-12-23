@@ -2852,6 +2852,11 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
 
   dout(25) << __func__ << " oi " << obc->obs.oi << dendl;
 
+  // If the op is executed again, e.g. after an interval change, drop the
+  // output of the first time: a class method appends to it.
+  for (auto &osd_op : m->ops) {
+    osd_op.outdata.clear();
+  }
   OpContext *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
 
   if (coro_op_in_flight && op == active_coro_op) {
