@@ -1914,6 +1914,12 @@ public:
       read_extent_futs, [](auto &fut) { return std::move(fut); });
   }
 
+  /// whether all new data is checked against the LBA leaf when it is read
+  bool is_new_data_checked() const {
+    return !delta_based_overwrite_enabled &&
+      epm.is_checksum_needed_everywhere();
+  }
+
   bool is_on_cold_tier(paddr_t paddr) const {
     return epm.is_cold_device(paddr.get_device_id());
   }
