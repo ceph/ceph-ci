@@ -59,9 +59,12 @@ public:
   ll_read_ierrorator::future<> handle_rep_read_reply(ECSubReadReply& mop);
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
   ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
+  void call_write_ordered(std::function<void()> &&cb) final {
+    rmw_pipeline.call_write_ordered(std::move(cb));
+  }
   // Resolves once every earlier local sub-write is in the log. Hold the
-  // units while adding log entries another way.
-  interruptible_future<seastar::semaphore_units<>> order_local_log();
+  // units while adding log entries another way, to keep the order.
+  seastar::future<seastar::semaphore_units<>> order_local_log();
 
   uint64_t object_size_to_shard_size(
     uint64_t size, shard_id_t shard) const final {

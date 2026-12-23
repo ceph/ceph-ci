@@ -1021,6 +1021,12 @@ public:
     ObjectContextRef obc,
     const std::error_code e,
     ceph_tid_t rep_tid);
+  void send_log_missing(
+    const mempool::osd_pglog::list<pg_log_entry_t> &log_entries,
+    ceph_tid_t rep_tid);
+  /// Resolves once committed, or if the interval changed before it was logged
+  seastar::future<> log_error_locally(
+    mempool::osd_pglog::list<pg_log_entry_t> log_entries);
   seastar::future<> clear_temp_objects();
 
   using handle_rep_write_op_ret = std::tuple<
