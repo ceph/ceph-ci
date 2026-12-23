@@ -963,9 +963,13 @@ public:
    * Whether the PG can trim snaps, unless it is being scrubbed. A repair marks
    * objects as missing while the PG is still clean. It stays clean until the
    * DoRecovery that follows, or all the time for the repair of one object.
+   * With the nosnaptrim flag the PG waits for the osdmap that clears it, see
+   * on_active_actmap().
    */
   bool can_trim_snaps() const {
-    return is_primary() && is_active_clean() && !peering_state.needs_recovery();
+    return is_primary() && is_active_clean() &&
+      !peering_state.needs_recovery() &&
+      !get_osdmap()->test_flag(CEPH_OSDMAP_NOSNAPTRIM);
   }
   bool is_primary() const final {
     return peering_state.is_primary();

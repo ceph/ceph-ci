@@ -764,7 +764,7 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
       })
     );
   }
-  // Trim failed (corrupt clone or ENOENT), or the PG is not clean any more.
+  // Trim failed (corrupt clone or ENOENT), or the PG can not trim any more.
   // Leave the snap queued and stop. Classic snap trimming goes to
   // NotTrimming and keeps the error.
   if (result == result_t::stopped) {
@@ -871,7 +871,8 @@ void PG::initiate_snap_trim()
     });
   } else {
     // A run that is in progress stops by itself, and clears PG_STATE_SNAPTRIM.
-    logger().debug("pg not clean, skipping snap trim");
+    logger().debug("{}: not clean or nosnaptrim is set, skipping snap trim",
+                   *this);
   }
 }
 
