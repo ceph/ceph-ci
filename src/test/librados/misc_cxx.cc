@@ -602,6 +602,34 @@ TEST_P(LibRadosMiscPP, CopyPP) {
   }
 }
 
+// A copy has the version of its source, which can be ahead of the PG of the
+// copy. The version must not go back with the next write.
+TEST_P(LibRadosMiscPP, VersionAfterCopyPP) {
+  bufferlist bl;
+  bl.append("hi there");
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_EQ(0, ioctx.write("foo", bl, bl.length(), 0));
+  }
+  const uint64_t version = ioctx.get_last_version();
+
+  // several, as one can be in the PG of the source
+  for (int i = 0; i < 16; ++i) {
+    const std::string oid = "foo.copy" + std::to_string(i);
+    ObjectWriteOperation copy;
+    copy.copy_from("foo", ioctx, version, 0);
+    ASSERT_EQ(0, ioctx.operate(oid, &copy));
+    ASSERT_EQ(0, ioctx.stat(oid, nullptr, nullptr));
+    ASSERT_EQ(version, ioctx.get_last_version());
+
+    ASSERT_EQ(0, ioctx.append(oid, bl, bl.length()));
+    ASSERT_LT(version, ioctx.get_last_version());
+    ObjectWriteOperation op;
+    op.assert_version(version);
+    op.write_full(bl);
+    ASSERT_EQ(-ERANGE, ioctx.operate(oid, &op));
+  }
+}
+
 // A change of the data after a copy_from in the same request. The source needs
 // more than one chunk, so the OSD collects the copy in a temporary object. EC
 // pools must refuse the change and leave the target as it is.
