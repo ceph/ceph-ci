@@ -351,6 +351,108 @@ function TEST_import_before_split() {
     check_pool $dir || return 1
 }
 
+# waits until osd.$1 has the current map of the cluster
+function wait_for_map() {
+    local epoch newest try
+    epoch=$(ceph osd dump -f json | jq '.epoch') || return 1
+    for try in $(seq 1 60); do
+        newest=$(CEPH_ARGS='' ceph daemon $(get_asok_path osd.$1) status |
+            jq -r .newest_map)
+        [ ${newest:-0} -ge $epoch ] && return 0
+        sleep 1
+    done
+    echo "osd.$1 does not have map $epoch"
+    return 1
+}
+
+# Exports a PG of a classic OSD, and imports it on osd.0, the only crimson OSD.
+# All OSDs are stopped then. Sets $pgid, and $osd to 0, see find_primary.
+function import_from_classic() {
+    local dir=$1
+    local type=$2
+    local id
+
+    # the PG can then go on with a single OSD
+    run_mon $dir a --osd_pool_default_crimson=true \
+        --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    ceph osd set noscrub || return 1
+    ceph osd set nodeep-scrub || return 1
+    create_osd $dir 0 || return 1
+    save_command_lines $dir
+    for id in 1 2 3; do
+        run_osd $dir $id --osd-objectstore=$STORE || return 1
+    done
+    # it has nothing of the pool, but knows it
+    ceph osd out 0 || return 1
+    create_test_pool $type 1 1 || return 1
+    write_objects $dir old 1 $OBJECTS || return 1
+    ceph osd pool mksnap $POOL snap1 || return 1
+    write_objects $dir new 1 $OBJECTS || return 1
+    wait_for_clean || return 1
+    find_primary $type || return 1
+    if [ $osd = 0 ]; then
+        echo "SETUP FAILED: the PG is not on a classic OSD"
+        return 1
+    fi
+
+    ceph osd set noout || return 1
+    for id in 1 2 3; do
+        kill_daemons $dir TERM osd.$id || return 1
+        ceph osd down $id || return 1
+        wait_for_osd down $id || return 1
+    done
+    wait_for_map 0 || return 1
+    kill_daemons $dir TERM osd.0 || return 1
+    # a monitor does not believe it of the last OSD (mon_osd_min_up_ratio)
+    ceph osd down 0 || return 1
+    wait_for_osd down 0 || return 1
+
+    store_op $dir $osd --pgid $pgid --op list > $dir/before || return 1
+    store_op $dir $osd --pgid $pgid --op export --file $dir/export || return 1
+    osd=0
+    # no --force: the PG is of the same cluster
+    store_op $dir $osd --op import --file $dir/export || return 1
+    # crimson has the snap mapper in the PG, a classic OSD does not
+    store_op $dir $osd --pgid $pgid --op list > $dir/all || return 1
+    grep -v '"namespace":".internal_pg_local"' $dir/all > $dir/after || return 1
+    if ! diff $dir/before $dir/after; then
+        echo "WRONG: the imported PG has other objects"
+        return 1
+    fi
+    list_mappings $dir $dir/mappings || return 1
+    check_mappings $dir/mappings $((2 * OBJECTS)) || return 1
+}
+
+# A crimson OSD goes on with the PG of a classic OSD that is gone.
+function TEST_import_from_classic() {
+    local dir=$1
+    # those that start again
+    local OSDS=0
+    local osd pgid id
+
+    import_from_classic $dir replicated || return 1
+
+    ceph osd in 0 || return 1
+    for id in 1 2 3; do
+        ceph osd out $id || return 1
+        ceph osd lost $id --yes-i-really-mean-it || return 1
+    done
+    start_osds 0 || return 1
+    check_pool $dir || return 1
+}
+
+# The import of an EC shard needs another feature of the OSD.
+function TEST_import_ec_shard_from_classic() {
+    local dir=$1
+    local OSDS=0
+    local osd pgid
+
+    import_from_classic $dir erasure || return 1
+    start_osds 0 || return 1
+    check_no_crash $dir || return 1
+}
+
 main objectstore-tool "$@"
 
 # Local Variables:
