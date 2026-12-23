@@ -180,6 +180,47 @@ must_be('the data', ioctx.read('obj', 16), bytes(16))
 EOF
 }
 
+# The output of a method that fails is for the client as well. It has to be in
+# the log for the case that the reply gets lost, unless it is too long.
+function TEST_output_of_failed_method() {
+    local dir=$1
+    # the class lua is not in the default lists
+    if ! setup_cluster $dir --osd_class_load_list='*' \
+            --osd_class_default_list='*'; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF' || return 1
+import json
+
+script = """
+function short(input, output)
+  output:append('data')
+  return -39
+end
+function long(input, output)
+  output:append(string.rep('data', 1000))
+  return -39
+end
+objclass.register(short)
+objclass.register(long)
+"""
+ioctx.write_full('obj', b'data')
+for handler in ('short', 'long'):
+    call = {'script': script, 'handler': handler, 'input': ''}
+    must_fail(f'the method {handler}', errno.ENOTEMPTY, ioctx.execute,
+              'obj', 'lua', 'eval_json', json.dumps(call).encode())
+EOF
+    local pgid=$(get_pg $POOL obj)
+    local logged=$(timeout 60 ceph pg $pgid log |
+        jq -c '[.. | objects | .op_returns? // empty | .[] |
+                [.rval, .bl_length]]')
+    if [ "$logged" != '[[-39,4],[-39,0]]' ]; then
+        echo "WRONG results in the log: $logged"
+        return 1
+    fi
+}
+
 # An object that was removed after a snapshot was taken: every read must say
 # that it does not exist.
 function TEST_removed_object_with_clone() {
