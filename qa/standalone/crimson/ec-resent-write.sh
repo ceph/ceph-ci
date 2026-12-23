@@ -8,8 +8,11 @@
 # its connection because it is told to drop connections that were idle for two
 # seconds, and nothing comes in while it waits for the write.
 #
-# The last tests are about the messages between the OSDs: what arrives after
-# the PG has got into a new interval must be ignored.
+# TEST_late_* are about the messages between the OSDs: what arrives after the PG
+# has got into a new interval must be ignored.
+#
+# TEST_failed_copy_runs_again is about a request that fails the first time, and
+# succeeds when the primary runs it again after a new interval.
 #
 # TEST_failed_copy_runs_again is about a request that fails the first time, and
 # succeeds when the primary runs it again after a new interval.
@@ -815,6 +818,106 @@ function TEST_late_writes_bluestore() {
 
 function TEST_late_writes_seastore() {
     late_writes_test $1 seastore
+}
+
+# how often osd.$2 has begun to read the source of a copy
+function copies_started() {
+    grep -c 'copy_from.* uv[0-9]* max_len [0-9]*' $1/osd.$2.log
+}
+
+# An object is copied that does not exist. The primary has logged the error,
+# but no other shard has, so the client does not know it yet. Then both shards
+# go down, and one of them comes back. Peering drops the error from the log,
+# and the primary runs the same request again. By now the source is there, so
+# the copy is done, and the client must not get the error of the first time.
+#
+# The client may not know that the shards were down: it would send the request
+# again, and ignore the reply to the first one.
+function failed_copy_runs_again_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about a request that runs again"
+        return 1
+    fi
+    make_file $dir/copied.data
+    timeout 120 rados -p $POOL put first $dir/copied.data || return 1
+    local -a acting=($(get_osds $POOL copied))
+    local primary=${acting[0]} back=${acting[1]} later=${acting[2]}
+
+    # the source has its only copy on the primary of the target
+    ceph config set mon mon_allow_pool_size_one true || return 1
+    create_pool srcpool 8 8 replicated || return 1
+    ceph osd pool set srcpool size 1 --yes-i-really-mean-it || return 1
+    wait_for_clean || return 1
+    local i source=
+    for ((i = 1; i <= 100; i++)); do
+        if [ "$(get_osds srcpool source$i)" = $primary ]; then
+            source=source$i
+            break
+        fi
+    done
+    if [ -z "$source" ]; then
+        echo "SETUP FAILED: osd.$primary has no PG of srcpool"
+        return 1
+    fi
+
+    local id
+    for id in $back $later; do
+        kill -STOP $(cat $dir/osd.$id.pid) || return 1
+    done
+    local errors=$(logged_errors $dir $primary)
+    local copies=$(copies_started $dir $primary)
+    (
+        timeout 400 rados --objecter-tick-interval=600 --objecter-timeout=600 \
+            -p srcpool --target-pool $POOL cp $source copied 2> $dir/copied.err
+        echo $? > $dir/copied.rc.new
+        mv $dir/copied.rc.new $dir/copied.rc
+    ) &
+    if ! wait_until 60 has_logged_errors $dir $primary $((errors + 1)); then
+        echo "SETUP FAILED: the error was not logged"
+        return 1
+    fi
+    timeout 120 rados -p srcpool put $source $dir/copied.data || return 1
+    local result=0
+    not_done_yet $dir copied || return 1
+
+    # Both go down in the same map: there may be no interval with one of them, or
+    # the PG waits for that one as it may have taken writes.
+    ceph osd set nodown || return 1
+    for id in $back $later; do
+        kill_daemons $dir KILL osd.$id || return 1
+    done
+    ceph osd down --definitely-dead $back $later || return 1
+    for id in $back $later; do
+        wait_for_osd down $id || return 1
+    done
+    ceph osd unset nodown || return 1
+    start_osds $back || return 1
+    wait_for_client $dir copied 0 || result=1
+    if [ $(($(copies_started $dir $primary) - copies)) -lt 2 ]; then
+        echo "SETUP FAILED: the request has not run a second time"
+        return 1
+    fi
+    check_data $dir copied $dir/copied.data || result=1
+    start_osds $later || return 1
+    # its PGs have a single copy, so they cannot peer without that OSD
+    delete_pool srcpool || return 1
+    wait_for_clean || return 1
+    no_osd_crashed $dir || result=1
+    [ $result = 0 ] || return 1
+    on_every_shard $dir check_data $dir copied $dir/copied.data || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_failed_copy_runs_again_bluestore() {
+    failed_copy_runs_again_test $1 bluestore
+}
+
+function TEST_failed_copy_runs_again_seastore() {
+    failed_copy_runs_again_test $1 seastore
 }
 
 main ec-resent-write "$@"
