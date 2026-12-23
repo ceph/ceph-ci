@@ -509,6 +509,12 @@ public:
       coll_t src_cid,
       OnodeRef &onode,
       OnodeRef &d_onode);
+    /// Moves an object to another collection, where it keeps its name
+    tm_ret _move_onode(
+      Transaction &t,
+      coll_t src_cid,
+      OnodeRef &onode,
+      OnodeRef &d_onode);
     tm_ret _clone_range(
       internal_context_t &ctx,
       OnodeRef &src_onode,
@@ -544,6 +550,24 @@ public:
     tm_ret _create_collection(
       internal_context_t &ctx,
       const coll_t& cid, int bits);
+    struct onode_move_t {
+      coll_t cid;
+      coll_t dest_cid;
+      /// they are in one of these: [first, second)
+      std::vector<std::pair<ghobject_t, ghobject_t>> ranges;
+    };
+    static onode_move_t make_split_move(
+      const coll_t &cid,
+      int bits,
+      int rem,
+      const coll_t &dest_cid);
+    static onode_move_t make_merge_move(
+      const coll_t &cid,
+      const coll_t &dest_cid);
+    /// Returns how many objects there were
+    tm_iertr::future<std::size_t> _move_onodes(
+      Transaction &t,
+      const onode_move_t &move);
     tm_ret _split_collection(
       internal_context_t &ctx,
       const coll_t cid, int bits, int rem, const coll_t dest_cid);
@@ -963,7 +987,7 @@ public:
   }
 
   static col_obj_ranges_t
-  get_objs_range(CollectionRef ch, unsigned bits);
+  get_objs_range(const coll_t &cid, unsigned bits);
 
 // for test
 public:
