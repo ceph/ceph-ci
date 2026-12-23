@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <errno.h>
+#include <functional>
 #include <string>
 
 #include "gtest/gtest.h"
@@ -8,6 +9,8 @@
 #include "include/rados/librados.hpp"
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
+
+#include "crimson_utils.h"
 
 using namespace librados;
 
@@ -882,6 +885,81 @@ TEST_P(LibRadosSnapshotsSelfManagedPP, Xattrs) {
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, Xattrs) {
   check_snap_xattrs(ioctx);
+}
+
+// A change of the data after a rollback in the same request. EC pools cannot
+// do that. They must refuse it and leave the object as it is.
+static void check_change_after_rollback(IoCtx& ioctx, bool erasure)
+{
+  const std::string snap_data(20000, 'a');
+  const std::string head_data(30000, 'b');
+  bufferlist a, b, c;
+  a.append(snap_data);
+  b.append(head_data);
+  c.append("cccc");
+
+  struct change_t {
+    std::string name;
+    std::function<void(ObjectWriteOperation&)> add;
+    std::string result;
+  };
+  const std::vector<change_t> changes = {
+    {"write", [&](ObjectWriteOperation& op) { op.write(100, c); },
+     std::string(snap_data).replace(100, 4, "cccc")},
+    {"append", [&](ObjectWriteOperation& op) { op.append(c); },
+     snap_data + "cccc"},
+    {"write_full", [&](ObjectWriteOperation& op) { op.write_full(c); },
+     "cccc"},
+    {"truncate", [](ObjectWriteOperation& op) { op.truncate(100); },
+     snap_data.substr(0, 100)},
+    {"zero", [](ObjectWriteOperation& op) { op.zero(100, 4); },
+     std::string(snap_data).replace(100, 4, std::string(4, '\0'))},
+  };
+
+  // write_full() takes the data out of the list
+  for (auto& change : changes) {
+    bufferlist data = a;
+    ASSERT_EQ(0, ioctx.write_full(change.name, data));
+  }
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+
+  for (auto& change : changes) {
+    SCOPED_TRACE(change.name);
+    bufferlist data = b;
+    ASSERT_EQ(0, ioctx.write_full(change.name, data));
+
+    ObjectWriteOperation op;
+    op.selfmanaged_snap_rollback(snap);
+    change.add(op);
+    ASSERT_EQ(erasure ? -EOPNOTSUPP : 0, ioctx.operate(change.name, &op));
+    const std::string& expected = erasure ? head_data : change.result;
+    bufferlist got;
+    ASSERT_EQ((int)expected.size(),
+	      ioctx.read(change.name, got, 2 * head_data.size(), 0));
+    ASSERT_TRUE(expected == got.to_str());
+
+    // the rollback alone
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_rollback(change.name, snap));
+    got.clear();
+    ASSERT_EQ((int)snap_data.size(),
+	      ioctx.read(change.name, got, 2 * head_data.size(), 0));
+    ASSERT_TRUE(snap_data == got.to_str());
+  }
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedPP, ChangeAfterRollback) {
+  check_change_after_rollback(ioctx, false);
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedECPP, ChangeAfterRollback) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_change_after_rollback(ioctx, true);
 }
 
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosSnapshotsPP);
