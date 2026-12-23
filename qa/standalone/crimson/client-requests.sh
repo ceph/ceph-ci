@@ -275,6 +275,64 @@ EOF
     return $result
 }
 
+# The data of an object does not match its digest. A read behind a write of the
+# same request gets the old data, so it has to find that as well.
+function TEST_damaged_data_behind_write() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    # hello.replay reads the whole object, if it is not larger than 1100 bytes
+    run_client $dir <<'EOF' || return 1
+ioctx.write_full('good', b'g' * 1024)
+ioctx.write_full('bad', b'b' * 1024)
+EOF
+    local id=$(get_primary $POOL bad)
+    local -a cmd
+    mapfile -d '' -t cmd < /proc/$(cat $dir/osd.$id.pid)/cmdline
+    kill_daemons $dir KILL osd.$id || return 1
+    ceph osd down $id || return 1
+    wait_for_osd down $id || return 1
+    printf 'x%.0s' {1..1024} > $dir/wrong
+    # the store takes it as good, and the digest in the object info stays
+    store_op $dir $id --force bad set-bytes $dir/wrong || return 1
+    "${cmd[@]}" &
+    wait_for_osd up $id || return 1
+    wait_for_clean || return 1
+    if [ "$(get_primary $POOL bad)" != $id ]; then
+        echo "SETUP FAILED: the damaged copy is not that of the primary"
+        return 1
+    fi
+
+    run_client $dir <<'EOF'
+NEW = b'n' * 1024
+
+
+def write_and_read(name):
+    with rados.WriteOpCtx() as op:
+        op.write_full(NEW)
+        op.execute('hello', 'replay', b'')
+        ioctx.operate_write_op(op, name)
+
+
+write_and_read('good')
+must_be('the good object', ioctx.read('good'), NEW)
+must_fail('a read of damaged data behind a write', errno.EIO,
+          write_and_read, 'bad')
+# The request did not change the object. A read can fail, or repair it.
+try:
+    data = ioctx.read('bad')
+except rados.Error as e:
+    must_be('the error of a read', e.errno, errno.EIO)
+else:
+    must_be('the damaged object', data, b'b' * 1024)
+# new data has a new digest
+ioctx.write_full('bad', NEW)
+must_be('the object with new data', ioctx.read('bad'), NEW)
+EOF
+}
+
 # A client older than Tentacle, and the kernel, give their requests the position
 # of the primary in the pg_temp as the shard. In an EC pool that is another one
 # than that of the primary, if the OSD of the first shard is down. The OSD has
