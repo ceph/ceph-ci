@@ -170,14 +170,8 @@ function TEST_replicated_merges_behind() {
     local REACTORS=2
 
     start_cluster $dir replicated 13 1 || return 1
-    local LOCATOR= i
-    for i in $(seq 1 200); do
-        if [[ $(ceph osd map $POOL key$i -f json | jq -r '.pgid') == *.c ]]; then
-            LOCATOR=key$i
-            break
-        fi
-    done
-    [ -n "$LOCATOR" ] || return 1
+    local LOCATOR
+    LOCATOR=$(find_locator c) || return 1
     make_bulk $dir || return 1
 
     local osd
