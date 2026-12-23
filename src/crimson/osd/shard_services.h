@@ -147,10 +147,9 @@ class PerShardState {
     stopping = true;
     break_merge_waits();
 
-    // The messengers are stopped, so what an operation waits for may never
-    // come: a map, an activation, or a new read lease.
-    fail_pg_waits();
     return osdmap_gate.stop().then([this] {
+      return interrupt_operations();
+    }).then([this] {
       // First throttler stop and then call registry stop
       return throttler.stop();
     }).then([this, &logger] {
@@ -163,8 +162,11 @@ class PerShardState {
   /// down, a source may have given up before it got to the merge.
   void break_merge_waits();
 
-  /// Fails the operations that wait for a PG to be ready for them
-  void fail_pg_waits();
+  /// Stops the PGs, which ends the operations on them. The messengers are
+  /// stopped, so what an operation waits for may never come: a map, an
+  /// activation, a read lease, the reply of another OSD, or an object that is
+  /// unfound. The registry would wait for it for ever.
+  seastar::future<> interrupt_operations();
 
   // PGMap state
   PGMap pg_map;
