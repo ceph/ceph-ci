@@ -367,6 +367,86 @@ function TEST_lost_write_seastore() {
     lost_write_test $1 seastore
 }
 
+# A client that writes an object only if it has the right data. There is no
+# object, which counts as zeros, so byte 5 is the first that differs. The
+# result tells the client where it was. python-rados has no way to ask for the
+# result of one op.
+function compare_client() {
+    cat > $1 <<'EOF_CLIENT'
+import ctypes
+import sys
+
+pool, obj = (arg.encode() for arg in sys.argv[1:])
+librados = ctypes.CDLL('librados.so.2')
+librados.rados_create_write_op.restype = ctypes.c_void_p
+
+
+def check(what, ret):
+    if ret < 0:
+        sys.exit(f'WRONG {what} failed with {ret}')
+
+
+cluster = ctypes.c_void_p()
+ioctx = ctypes.c_void_p()
+check('create', librados.rados_create(ctypes.byref(cluster), None))
+check('parse', librados.rados_conf_parse_env(cluster, None))
+check('set', librados.rados_conf_set(
+    cluster, b'ms_connection_idle_timeout', b'2'))
+check('connect', librados.rados_connect(cluster))
+check('ioctx', librados.rados_ioctx_create(cluster, pool,
+                                           ctypes.byref(ioctx)))
+op = ctypes.c_void_p(librados.rados_create_write_op())
+data = bytes(5) + b'data'
+compared = ctypes.c_int(-1)
+librados.rados_write_op_cmpext(op, data, ctypes.c_size_t(len(data)),
+                               ctypes.c_uint64(0), ctypes.byref(compared))
+librados.rados_write_op_write_full(op, data, ctypes.c_size_t(len(data)))
+result = librados.rados_write_op_operate(op, ioctx, obj, None, 0)
+print(f'result {result}, the comparison returned {compared.value}')
+MAX_ERRNO = 4095
+if result != -MAX_ERRNO - 5 or compared.value != result:
+    sys.exit(f'WRONG both should be {-MAX_ERRNO - 5}')
+EOF_CLIENT
+}
+
+# The reply to the resent request must tell where the comparison failed.
+function resent_compare_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about resent writes"
+        return 1
+    fi
+    local name=compared
+    compare_client $dir/compare.py
+    local -a acting=($(get_osds $POOL $name))
+    local primary=${acting[0]}
+    local frozen=${acting[1]}
+
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    (
+        timeout 240 python3 $dir/compare.py $POOL $name > $dir/$name.err 2>&1
+        echo $? > $dir/$name.rc.new
+        mv $dir/$name.rc.new $dir/$name.rc
+    ) &
+    wait_for_resends $dir $primary $name || return 1
+    local result=0
+    not_done_yet $dir $name || result=1
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    wait_for_client $dir $name 0 || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_resent_compare_bluestore() {
+    resent_compare_test $1 bluestore
+}
+
+function TEST_resent_compare_seastore() {
+    resent_compare_test $1 seastore
+}
+
 # An operation that fails is logged without a write. The shards must have that
 # log entry as well before the client gets the error.
 function resent_error_test() {
