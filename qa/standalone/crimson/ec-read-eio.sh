@@ -354,6 +354,26 @@ function write_test() {
         return 1
     fi
 
+    # FAILOK is for an error of the write itself, not of the request.
+    cat > $dir/failok.py <<'EOF'
+import sys
+import rados
+
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env('CEPH_ARGS')
+cluster.connect()
+ioctx = cluster.open_ioctx(sys.argv[1])
+with rados.WriteOpCtx() as op:
+    op.write(b'x' * 4096, 4096)
+    op.set_flags(rados.LIBRADOS_OP_FLAG_FAILOK)
+    try:
+        ioctx.operate_write_op(op, sys.argv[2])
+    except rados.Error as e:
+        sys.exit('(5) Input/output error' if e.errno == 5 else repr(e))
+EOF
+    expect_eio $dir "bad1, partial write with FAILOK" \
+        python3 $dir/failok.py $POOL bad1 || result=1
+
     # the other objects, and one with a single bad shard
     for name in good one_bad; do
         if ! timeout 60 rados -p $POOL put $name $dir/patch --offset 4096; then
