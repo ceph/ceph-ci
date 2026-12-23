@@ -174,6 +174,12 @@ public:
   size_t get_bytes_written() {
     return txn.get_num_bytes();
   }
+  /// Is there anything to write? If not, submitting this logs nothing, and
+  /// the caller has to do that with PG::submit_error_log().
+  bool has_changes() {
+    return !txn.empty();
+  }
+
 private:
   // with_effect can be used to schedule operations to be performed
   // at commit time.  effects will be discarded if the operation does

@@ -1685,7 +1685,7 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   Ref<MOSDOp> m,
   const OpInfo &op_info,
   ObjectContextRef obc,
-  const std::error_code e,
+  int result,
   ceph_tid_t rep_tid)
 {
   auto unlocker = seastar::defer([this] {
@@ -1695,8 +1695,8 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   // are atomic
   co_await interruptor::make_interruptible(submit_lock.lock());
   LOG_PREFIX(PG::submit_error_log);
-  DEBUGDPP("{} rep_tid: {} error: {}",
-	   *this, *m, rep_tid, e);
+  DEBUGDPP("{} rep_tid: {} result: {}",
+	   *this, *m, rep_tid, result);
   const osd_reqid_t &reqid = m->get_reqid();
   mempool::osd_pglog::list<pg_log_entry_t> log_entries;
   log_entries.push_back(pg_log_entry_t(pg_log_entry_t::ERROR,
@@ -1704,7 +1704,7 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
                                        get_next_version(),
                                        eversion_t(), 0,
                                        reqid, utime_t(),
-                                       -e.value()));
+                                       result));
   // for the reply to a resent request
   log_entries.back().set_op_returns(m->ops);
   if (!op_info.allows_returnvec()) {
