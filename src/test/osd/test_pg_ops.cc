@@ -1,0 +1,711 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Runs single ops in a PrimaryLogPG with a MemStore, without a cluster. The
+ * backend can hold back what an EC pool does later than a replicated one, so
+ * that a test decides what happens in between.
+ */
+
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+
+#include "cls/cephfs/cls_cephfs.h"
+#include "cls/version/cls_version_types.h"
+#include "common/Cond.h"
+#include "common/Finisher.h"
+#include "global/global_context.h"
+#include "include/Context.h"
+#include "messages/MOSDOp.h"
+#include "messages/MOSDOpReply.h"
+#include "mon/MonClient.h"
+#include "msg/Messenger.h"
+#include "os/ObjectStore.h"
+#include "osd/ClassHandler.h"
+#include "osd/OSD.h"
+#include "osd/PrimaryLogPG.h"
+#include "osd/ReplicatedBackend.h"
+#include "osd/scrubber/PrimaryLogScrub.h"
+#include "osd/scrubber/scrub_backend.h"
+#include "osdc/Objecter.h"
+#include "test/osd/MockConnection.h"
+#include "test/osd/OSDMapTestHelpers.h"
+
+using namespace std;
+
+struct TestOSD : public OSD {
+  using OSD::OSD;
+  OSDService &get_service() { return service; }
+};
+
+// Keeps the replies
+struct ClientConnection : public MockConnection {
+  vector<boost::intrusive_ptr<MOSDOpReply>> replies;
+
+  int send_msg(MessageRef &&m) override {
+    replies.push_back(boost::static_pointer_cast<MOSDOpReply>(std::move(m)));
+    return 0;
+  }
+  vector<ceph_tid_t> tids() const {
+    vector<ceph_tid_t> tids;
+    for (auto &reply : replies) {
+      tids.push_back(reply->get_tid());
+    }
+    return tids;
+  }
+};
+
+// Everything here needs the PG lock
+struct TestBackend : public ReplicatedBackend {
+  using ReplicatedBackend::ReplicatedBackend;
+
+  struct Write {
+    hobject_t oid;
+    object_stat_sum_t delta_stats;
+    eversion_t version;
+    PGTransactionUPtr t;
+    eversion_t trim_to;
+    eversion_t committed_to;
+    vector<pg_log_entry_t> log_entries;
+    optional<pg_hit_set_history_t> hset_history;
+    Context *on_all_commit;
+    ceph_tid_t tid;
+    osd_reqid_t reqid;
+    OpRequestRef op;
+  };
+  struct Read {
+    hobject_t oid;
+    list<pair<ec_align_t, pair<bufferlist*, Context*>>> extents;
+    Context *on_complete;
+  };
+
+  // Writes that are neither logged nor in the store yet
+  bool hold_writes = false;
+  list<Write> held_writes;
+  // Writes that are in the store, but the PG was not told that they are
+  // committed
+  bool hold_commits = false;
+  map<eversion_t, Context*> held_commits;
+  // Entries for the PG log that belong to no write, such as errors. An EC pool
+  // does not merge them before earlier writes have got that far.
+  bool hold_log_entries = false;
+  list<function<void()>> held_log_entries;
+  // Only a PG of an EC pool has these
+  list<Read> held_reads;
+
+  void submit_transaction(
+    const hobject_t &oid,
+    const object_stat_sum_t &delta_stats,
+    const eversion_t &version,
+    PGTransactionUPtr &&t,
+    const eversion_t &trim_to,
+    const eversion_t &committed_to,
+    vector<pg_log_entry_t> &&log_entries,
+    optional<pg_hit_set_history_t> &hset_history,
+    Context *on_all_commit,
+    ceph_tid_t tid,
+    osd_reqid_t reqid,
+    OpRequestRef op) override {
+    held_writes.push_back(Write{
+      oid, delta_stats, version, std::move(t), trim_to, committed_to,
+      std::move(log_entries), hset_history, on_all_commit, tid, reqid, op});
+    if (!hold_writes) {
+      submit_next();
+    }
+  }
+  void submit_next() {
+    Write write = std::move(held_writes.front());
+    held_writes.pop_front();
+    if (hold_commits) {
+      held_commits[write.version] = std::exchange(
+        write.on_all_commit, new LambdaContext([](int) {}));
+    }
+    ReplicatedBackend::submit_transaction(
+      write.oid, write.delta_stats, write.version, std::move(write.t),
+      write.trim_to, write.committed_to, std::move(write.log_entries),
+      write.hset_history, write.on_all_commit, write.tid, write.reqid,
+      write.op);
+  }
+  void commit(eversion_t version) {
+    held_commits.extract(version).mapped()->complete(0);
+  }
+
+  void call_write_ordered(function<void(void)> &&cb) override {
+    held_log_entries.push_back(std::move(cb));
+    if (!hold_log_entries) {
+      merge_next();
+    }
+  }
+  void merge_next() {
+    auto merge = std::move(held_log_entries.front());
+    held_log_entries.pop_front();
+    merge();
+  }
+
+  void objects_read_async(
+    const hobject_t &oid,
+    uint64_t object_size,
+    const list<pair<ec_align_t, pair<bufferlist*, Context*>>> &to_read,
+    Context *on_complete,
+    bool fast_read) override {
+    held_reads.push_back(Read{oid, to_read, on_complete});
+  }
+  void finish_read() {
+    Read read = std::move(held_reads.front());
+    held_reads.pop_front();
+    for (auto &[extent, out] : read.extents) {
+      out.second->complete(store->read(ch, ghobject_t(read.oid), extent.offset,
+                                       extent.size, *out.first));
+    }
+    read.on_complete->complete(0);
+  }
+
+  void on_change() override {
+    for (auto &write : held_writes) {
+      delete write.on_all_commit;
+    }
+    held_writes.clear();
+    for (auto &[version, on_all_commit] : held_commits) {
+      delete on_all_commit;
+    }
+    held_commits.clear();
+    held_log_entries.clear();
+    for (auto &read : held_reads) {
+      for (auto &[extent, out] : read.extents) {
+        delete out.second;
+      }
+      delete read.on_complete;
+    }
+    held_reads.clear();
+    ReplicatedBackend::on_change();
+  }
+};
+
+// Runs single steps of a scrub
+struct TestScrubber : public PrimaryLogScrub {
+  using PrimaryLogScrub::PrimaryLogScrub;
+
+  // [start, end) was selected, so that new writes to it have to wait
+  bool can_scrub(const hobject_t &start, const hobject_t &end) {
+    m_start = start;
+    m_end = end;
+    set_subset_last_update(search_log_for_updates());
+    return has_pg_marked_new_updates();
+  }
+
+  // A repair has compared the copies of an object that this OSD and another one
+  // have. The copy on one of them cannot be read. As there is no other OSD, its
+  // scrub map is made here. Returns the number of damaged objects.
+  int find_bad_copy(const hobject_t &oid, pg_shard_t bad, pg_shard_t other) {
+    ObjectStore *store = m_osds->store;
+    ScrubMap::object copy;
+    struct stat st;
+    ceph_assert(0 == store->stat(m_pg->ch, ghobject_t(oid), &st));
+    copy.size = st.st_size;
+    ceph_assert(0 <= store->getattrs(m_pg->ch, ghobject_t(oid), copy.attrs));
+
+    m_active_target.emplace(m_pg_id, scrub_level_t::deep);
+    m_active = true;
+    m_be = make_unique<ScrubBackend>(*this, *m_pg, m_pg_whoami, true,
+                                     scrub_level_t::deep,
+                                     set<pg_shard_t>{m_pg_whoami, other});
+    m_be->new_chunk();
+    copy.read_error = (bad == m_pg_whoami);
+    m_be->get_primary_scrubmap().objects[oid] = copy;
+    copy.read_error = (bad == other);
+    ScrubMap others;
+    others.objects[oid] = copy;
+    auto reply = ceph::make_message<MOSDRepScrubMap>(m_pg_id,
+                                                     get_osdmap_epoch(), other);
+    ::encode(others, reply->get_data());
+    m_be->decode_received_map(other, *reply);
+    m_be->scrub_compare_maps(true, get_snap_mapper_accessor());
+    // no writes wait for this chunk any more
+    m_start = m_end = hobject_t::get_max();
+    return m_be->authoritative_peers_count();
+  }
+
+  // The end of the repair, when all chunks are done
+  void repair_bad_copies() {
+    m_be->scrub_process_inconsistent();
+    m_active = false;
+    m_active_target.reset();
+    m_be.reset();
+  }
+};
+
+struct TestPG : public PrimaryLogPG {
+  TestBackend *const backend;
+  TestScrubber *const scrubber;
+
+  TestPG(OSDService *service, OSDMapRef osdmap, const PGPool &pool,
+         spg_t pgid, ECExtentCache::LRU &lru)
+    : PrimaryLogPG(service, osdmap, pool, map<string, string>(), pgid, lru),
+      backend(new TestBackend(this, coll, ch, service->store, cct)),
+      scrubber(new TestScrubber(this)) {
+    pgbackend.reset(backend);
+    m_scrubber.reset(scrubber);
+  }
+
+  using PrimaryLogPG::already_complete;
+  using PrimaryLogPG::close_op_ctx;
+  using PrimaryLogPG::get_object_context;
+  using PrimaryLogPG::projected_log;
+  using PrimaryLogPG::state_set;
+  using PrimaryLogPG::waiting_for_ondisk;
+
+  // The PG treats its pool as an erasure coded one from now on: a read is
+  // pending until the backend finishes it. Call this before object contexts are
+  // loaded, as these keep the xattrs then.
+  void make_pool_erasure() {
+    auto &info = const_cast<pg_pool_t&>(pool.info);
+    info.type = pg_pool_t::TYPE_ERASURE;
+    info.set_flag(pg_pool_t::FLAG_EC_OVERWRITES);
+  }
+
+  // What do_op() does with an op after its checks. Most of these are left out:
+  // they would stop it, as the PG does not get as far as being active. An op
+  // that has to wait for the writes before it, or for a missing object, is run
+  // again by run_requeued().
+  void run(const OpRequestRef &op) {
+    if (op->includes_pg_op()) {
+      do_pg_op(op);
+      return;
+    }
+    auto *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+    if (is_unreadable_object(m->get_hobj())) {
+      wait_for_unreadable_object(m->get_hobj(), op);
+      return;
+    }
+    auto obc = get_object_context(m->get_hobj(), op->may_write());
+    ceph_assert(obc);
+    auto *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
+    if (!get_rw_locks(op->rwordered(), ctx)) {
+      close_op_ctx(ctx);
+      return;
+    }
+    execute_ctx(ctx);
+  }
+
+  // Runs the ops that the PG has put back into the queue of the OSD. No other
+  // thread takes them, as the OSD was not init()ed.
+  void run_requeued(OSD &osd) {
+    list<OpRequestRef> ops;
+    for (auto *shard : osd.shards) {
+      scoped_lock l{shard->shard_lock};
+      while (!shard->scheduler->empty()) {
+        auto work = shard->scheduler->dequeue();
+        auto *item = std::get_if<ceph::osd::scheduler::OpSchedulerItem>(&work);
+        if (!item) {
+          // nothing left that is due, as an op that was put back always is
+          break;
+        }
+        if (auto op = item->maybe_get_op()) {
+          ops.push_back(*op);
+        }
+      }
+    }
+    for (auto &op : ops) {
+      run(op);
+    }
+  }
+
+  // Ends the copy that an op waits for, as if its first read of the source had
+  // got all of an object with this data
+  void finish_copy(const hobject_t &oid, const string &data) {
+    auto cop = copy_ops.at(oid);
+    const ceph_tid_t tid = cop->objecter_tid;
+    cop->data.append(data);
+    cop->cursor.data_offset = data.size();
+    cop->cursor.attr_complete = true;
+    cop->cursor.data_complete = true;
+    cop->cursor.omap_complete = true;
+    cop->results.object_size = data.size();
+    cop->results.user_version = 1;
+    cop->rval = 0;
+    process_copy_chunk(oid, tid, 0);
+    // it still has a reference to the PG
+    end_read_of_source(tid, -ECANCELED);
+  }
+
+  // Ends the copy with an error of its first read of the source. The caller
+  // must not have the PG lock, as the completion of the read takes it.
+  void fail_copy(const hobject_t &oid, int r) {
+    end_read_of_source(copy_ops.at(oid)->objecter_tid, r);
+  }
+
+  // The read itself never gets anywhere. It is completed in a thread that is
+  // not running, as the OSD was not init()ed.
+  void end_read_of_source(ceph_tid_t tid, int r) {
+    auto *finisher = osd->get_objecter_finisher(get_pg_shard());
+    finisher->start();
+    osd->objecter->op_cancel(tid, r);
+    finisher->wait_for_empty();
+    finisher->stop();
+  }
+
+  // The PG has to recover this version of the object, which the store does not
+  // have. Each object needs a version of its own.
+  void miss_object(const hobject_t &oid, eversion_t version) {
+    recovery_state.force_object_missing(pg_whoami, oid, version);
+  }
+
+  // The object is in the store now
+  void recover_object(const hobject_t &oid, eversion_t version) {
+    ObjectStore::Transaction t;
+    recovery_state.recover_got(oid, version, false, t);
+    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
+    requeue_object_waiters(waiting_for_unreadable_object,
+                           OpWaitingList::UNREADABLE_OBJECT);
+  }
+
+  // The objects that ops wait for, as they have to be recovered first
+  vector<hobject_t> waited_for() const {
+    vector<hobject_t> oids;
+    for (auto &[oid, ops] : waiting_for_unreadable_object) {
+      oids.push_back(oid);
+    }
+    return oids;
+  }
+
+  // Another OSD that has all objects of the PG, as far as the PG knows
+  void add_peer(pg_shard_t peer) {
+    const_cast<map<pg_shard_t, pg_info_t>&>(
+      recovery_state.get_peer_info())[peer] = info;
+  }
+
+  // As PgScrubber::scrub_finish(): _scrub_finish() drops the object contexts
+  // that are not in use, and then the bad copies are marked as missing
+  void end_repair() {
+    object_contexts.clear();
+    scrubber->repair_bad_copies();
+  }
+
+  bool has_context(const hobject_t &oid) {
+    return object_contexts.lookup(oid) != nullptr;
+  }
+
+  // The version of the object that this OSD has to recover, if any
+  eversion_t needed_version(pg_shard_t shard, const hobject_t &oid) const {
+    const auto *missing = maybe_get_shard_missing(shard);
+    pg_missing_item item;
+    if (missing && missing->is_missing(oid, &item)) {
+      return item.need;
+    }
+    return eversion_t();
+  }
+
+  // What recover_replicas() does for an object that another OSD misses
+  void recover_on_replica(const hobject_t &oid, eversion_t need) {
+    auto *h = pgbackend->open_recovery_op();
+    bool work_started = false;
+    prep_object_replica_pushes(oid, need, h, &work_started);
+    pgbackend->run_recovery_op(h, CEPH_MSG_PRIO_DEFAULT);
+  }
+
+  // The log gets a delete of the object that this OSD has not done yet.
+  // Returns the version of the delete.
+  eversion_t miss_delete(const hobject_t &oid, eversion_t prior_version) {
+    mempool::osd_pglog::list<pg_log_entry_t> entries;
+    entries.emplace_back(pg_log_entry_t::DELETE, oid, get_next_version(),
+                         prior_version, info.last_user_version + 1,
+                         osd_reqid_t(), utime_t(), 0);
+    ObjectStore::Transaction t;
+    recovery_state.merge_new_log_entries(entries, t, nullopt, nullopt);
+    write_if_dirty(t);
+    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
+    return entries.back().version;
+  }
+
+  // Writes the log and the missing set and loads them again. This is what
+  // read_state() does if osd_debug_verify_missing_on_start is set.
+  void check_stored_missing() {
+    ObjectStore::Transaction t;
+    write_if_dirty(t);
+    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
+    PGLog loaded(cct);
+    ostringstream errors;
+    loaded.read_log_and_missing(osd->store, ch, pgmeta_oid, info, errors, false,
+                                pool.info.allows_ecoptimizations(), true,
+                                &pool.info);
+  }
+
+  struct Dup {
+    eversion_t version;
+    version_t user_version = 0;
+    int r = 0;
+    vector<pg_log_op_return_item_t> op_returns;
+  };
+  // How do_op() finds out that it has seen an op before
+  optional<Dup> find_dup(const OpRequestRef &op) const {
+    Dup dup;
+    if (check_in_progress_op(op->get_req<MOSDOp>()->get_reqid(), &dup.version,
+                             &dup.user_version, &dup.r, &dup.op_returns)) {
+      return dup;
+    }
+    return nullopt;
+  }
+  // What do_op() does then
+  void resend(const OpRequestRef &op) {
+    auto dup = find_dup(op);
+    ceph_assert(dup);
+    if (already_complete(dup->version)) {
+      osd->reply_op_error(op, dup->r, dup->version, dup->user_version,
+                          dup->op_returns);
+    } else {
+      waiting_for_ondisk[dup->version].emplace_back(
+        op, dup->user_version, dup->r, dup->op_returns);
+    }
+  }
+};
+
+class PGOpsTest : public ::testing::Test {
+protected:
+  static constexpr int64_t pool_id = 1;
+
+  unique_ptr<ceph::async::io_context_pool> icp;
+  unique_ptr<MonClient> monc;
+  unique_ptr<OpTracker> tracker;
+  TestOSD *osd = nullptr;
+  ObjectStore *store = nullptr;
+  ECExtentCache::LRU lru{0};
+  shared_ptr<OSDMap> osdmap = make_shared<OSDMap>();
+  boost::intrusive_ptr<TestPG> pg;
+  ceph::ref_t<ClientConnection> con = ceph::make_ref<ClientConnection>();
+
+  void SetUp() override {
+    CephContext *cct = g_ceph_context;
+    icp = make_unique<ceph::async::io_context_pool>(1);
+    monc = make_unique<MonClient>(cct, *icp);
+    monc->build_initial_monmap();
+    tracker = make_unique<OpTracker>(cct, false, 1);
+    Messenger *ms = Messenger::create(cct, "async", entity_name_t::OSD(0),
+                                      "pg_ops", getpid());
+    ms->set_default_policy(Messenger::Policy::stateless_server(0));
+    // without a path it keeps everything in memory
+    auto memstore = ObjectStore::create(cct, "memstore", "", "");
+    ASSERT_EQ(0, memstore->mkfs());
+    ASSERT_EQ(0, memstore->mount());
+    store = memstore.get();
+    // as OSD::mkfs(). Each PG keeps the snaps of its clones in this object.
+    auto meta_ch = store->create_new_collection(coll_t::meta());
+    ObjectStore::Transaction meta;
+    meta.create_collection(coll_t::meta(), 0);
+    meta.touch(coll_t::meta(), OSD::make_snapmapper_oid());
+    ASSERT_EQ(0, store->queue_transaction(meta_ch, std::move(meta)));
+    osd = new TestOSD(cct, std::move(memstore), 0,
+                      ms, ms, ms, ms, ms, ms, ms, monc.get(), "", "", *icp);
+
+    uuid_d fsid;
+    ASSERT_EQ(0, osdmap->build_simple(cct, 1, fsid, 1));
+    pg_pool_t pool;
+    pool.type = pg_pool_t::TYPE_REPLICATED;
+    pool.size = 1;
+    pool.set_pg_num(1);
+    pool.set_pgp_num(1);
+    OSDMapTestHelpers::add_pool(osdmap, pool_id, pool, "p");
+    OSDMapTestHelpers::add_osd(osdmap, 0);
+    OSDMapTestHelpers::mark_osd_up(osdmap, 0);
+    osdmap->require_osd_release = ceph_release_t(CEPH_RELEASE);
+    // comes with the release: a missing set can have deletes
+    osdmap->set_flag(CEPH_OSDMAP_RECOVERY_DELETES);
+    osd->get_service().publish_map(osdmap);
+
+    spg_t pgid(pg_t(0, pool_id));
+    pg = new TestPG(
+      &osd->get_service(), osdmap,
+      PGPool(osdmap, pool_id, *osdmap->get_pg_pool(pool_id), "p"), pgid, lru);
+    pg->ch = store->create_new_collection(pg->get_coll());
+    PeeringCtx rctx;
+    create_pg_collection(rctx.transaction, pgid, 0);
+    init_pg_ondisk(rctx.transaction, pgid, osdmap->get_pg_pool(pool_id));
+    pg_history_t history;
+    history.epoch_created = history.epoch_pool_created =
+      history.same_interval_since = history.same_up_since =
+      history.same_primary_since = osdmap->get_epoch();
+    {
+      scoped_lock l{*pg};
+      pg->init(0, {0}, 0, {0}, 0, history, PastIntervals(), rctx.transaction);
+      // the PG gets as far as choosing the acting set
+      pg->handle_initialize(rctx);
+      pg->handle_activate_map(rctx, osdmap->get_epoch());
+      ASSERT_EQ(0, store->queue_transaction(pg->ch,
+                                            std::move(rctx.transaction)));
+    }
+    // there must be no object contexts before the flush of peering is done
+    wait_for_commits();
+  }
+
+  void TearDown() override {
+    if (pg) {
+      wait_for_commits();
+      // the object contexts have references to the PG
+      pg->shutdown();
+    }
+    if (store) {
+      store->umount();
+    }
+    pg.reset();
+    tracker.reset();
+    // as in unittest_osdscrub, the OSD was never init()ed and is not freed
+  }
+
+  // The PG knows of all commits of the store when this returns. These take the
+  // PG lock, so the caller must not have it.
+  void wait_for_commits() {
+    C_SaferCond done;
+    ObjectStore::Transaction t;
+    t.register_on_commit(&done);
+    ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+    done.wait();
+  }
+
+  // Puts the ops that are not finished back into the queue of the OSD, see
+  // run_requeued(). The caller has the PG lock.
+  void change_interval() {
+    ObjectStore::Transaction t;
+    pg->on_change(t);
+    ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+  }
+
+  static hobject_t hoid(const string &name, snapid_t snap = CEPH_NOSNAP) {
+    return hobject_t(object_t(name), "", snap, 0x1234, pool_id, "");
+  }
+
+  // An object that was there before the PG was loaded
+  void put_object(const object_info_t &oi, const SnapSet &snapset = SnapSet(),
+                  const map<string, string> &xattrs = {}) {
+    const coll_t coll = pg->get_coll();
+    const ghobject_t oid(oi.soid);
+    ObjectStore::Transaction t;
+    t.touch(coll, oid);
+    if (oi.size) {
+      bufferlist data;
+      data.append(string(oi.size, 'x'));
+      t.write(coll, oid, 0, oi.size, data);
+    }
+    bufferlist bl;
+    encode(oi, bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+    t.setattr(coll, oid, OI_ATTR, bl);
+    if (oi.soid.is_head()) {
+      bl.clear();
+      encode(snapset, bl);
+      t.setattr(coll, oid, SS_ATTR, bl);
+    }
+    for (auto &[name, value] : xattrs) {
+      bl.clear();
+      bl.append(value);
+      t.setattr(coll, oid, "_" + name, bl);
+    }
+    ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+  }
+
+  static OSDOp write(uint64_t offset, const string &data) {
+    OSDOp op(CEPH_OSD_OP_WRITE);
+    op.op.extent.offset = offset;
+    op.op.extent.length = data.size();
+    op.indata.append(data);
+    return op;
+  }
+
+  static OSDOp read(uint64_t offset, uint64_t length) {
+    OSDOp op(CEPH_OSD_OP_READ);
+    op.op.extent.offset = offset;
+    op.op.extent.length = length;
+    return op;
+  }
+
+  static OSDOp call(const string &cls, const string &method) {
+    OSDOp op(CEPH_OSD_OP_CALL);
+    op.op.cls.class_len = cls.size();
+    op.op.cls.method_len = method.size();
+    op.indata.append(cls + method);
+    return op;
+  }
+
+  static OSDOp cmpext(uint64_t offset, const string &data) {
+    OSDOp op(CEPH_OSD_OP_CMPEXT);
+    op.op.extent.offset = offset;
+    op.op.extent.length = data.size();
+    op.indata.append(data);
+    return op;
+  }
+
+  // The size in the output of a STAT
+  static uint64_t stat_size(const OSDOp &op) {
+    uint64_t size = 0;
+    utime_t mtime;
+    auto p = op.outdata.cbegin();
+    decode(size, p);
+    decode(mtime, p);
+    return size;
+  }
+
+  // Call let_objecter_wait() before one of these runs
+  static OSDOp copy_from(const string &source, uint32_t truncate_seq = 0,
+                         uint64_t truncate_size = 0) {
+    OSDOp op(CEPH_OSD_OP_COPY_FROM2);
+    op.op.copy_from.snapid = CEPH_NOSNAP;
+    op.op.copy_from.flags = CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ;
+    encode(object_t(source), op.indata);
+    encode(object_locator_t(pool_id), op.indata);
+    encode(truncate_seq, op.indata);
+    encode(truncate_size, op.indata);
+    return op;
+  }
+
+  // The Objecter has no map, and there is no mon that it could ask for one. Let
+  // it think that it has done so.
+  void let_objecter_wait() {
+    monc->sub_want("osdmap", 0, CEPH_SUBSCRIBE_ONETIME);
+  }
+
+  // The tids of different ops must rise, one with the same tid is a resend
+  OpRequestRef request(ceph_tid_t tid, const string &name,
+                       const vector<OSDOp> &ops, int flags = 0) {
+    for (auto &op : ops) {
+      flags |= ceph_osd_op_mode_modify(op.op.op) ? CEPH_OSD_FLAG_WRITE :
+        CEPH_OSD_FLAG_READ;
+    }
+    spg_t pgid = pg->pg_id;
+    auto *m = new MOSDOp(0, tid, hoid(name), pgid, osdmap->get_epoch(), flags,
+                         0);
+    m->set_src(entity_name_t::CLIENT(4795));
+    m->set_connection(con);
+    m->ops = ops;
+    auto op = tracker->create_request<OpRequest, Message*>(m);
+    ceph_assert(op->maybe_init_op_info(*osdmap) == 0);
+    return op;
+  }
+};
+
+TEST_F(PGOpsTest, WriteAndRead)
+{
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {write(0, "some data")}));
+  }
+  wait_for_commits();
+  ASSERT_EQ(1u, con->replies.size());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+
+  scoped_lock l{*pg};
+  pg->run(request(2, "foo", {read(5, 4)}));
+  ASSERT_EQ(2u, con->replies.size());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+  auto &ops = con->replies[1]->get_ops();
+  ASSERT_EQ(1u, ops.size());
+  EXPECT_EQ("data", ops[0].outdata.to_str());
+}
