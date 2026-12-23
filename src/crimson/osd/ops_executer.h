@@ -407,8 +407,7 @@ private:
   std::optional<copy_temp_t> copy_temp;
   void drop_copy_temp();
 
-  /// txn renames copy_temp to the target, and has only the last chunk of the
-  /// data
+  /// txn renames copy_temp to the target, or clones what a ROLLBACK goes to
   bool data_not_in_txn = false;
 
   /// of the source of a COPY_FROM: the target must not execute them again
