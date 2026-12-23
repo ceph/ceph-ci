@@ -11,6 +11,7 @@
 #include "test/crimson/seastore/transaction_manager_test_state.h"
 
 #include "crimson/os/seastore/cache.h"
+#include "crimson/os/seastore/object_data_handler.h"
 #include "crimson/os/seastore/transaction_manager.h"
 #include "crimson/os/seastore/segment_manager/ephemeral.h"
 #include "crimson/os/seastore/segment_manager.h"
@@ -876,19 +877,14 @@ struct transaction_manager_test_t :
     }).unsafe_get();
   }
 
-  // Gives the extent at addr, which is on the cold tier, a copy on the hot tier
-  // like ExtentPromoter does
-  void promote_extent(laddr_t addr, extent_len_t len) {
-    CachedExtentRef extent;
-    {
-      auto t = create_read_test_transaction();
-      extent = get_extent(t, addr, len);
-    }
+  // Gives the extent, which is on the cold tier, a copy on the hot tier like
+  // ExtentPromoter does
+  void promote(CachedExtentRef extent) {
     cache->get_extent_pinboard()->remove(*extent);
     extent->set_pin_state(extent_pin_state_t::Promoting);
     auto t = tm->create_transaction(
       Transaction::src_t::PROMOTE,
-      "test_promote_extent",
+      "test_promote",
       CACHE_HINT_NOCACHE);
     with_trans_intr(*t, [&](auto& trans) {
       trans.add_to_read_set(extent);
@@ -897,6 +893,15 @@ struct transaction_manager_test_t :
 	return tm->submit_transaction_direct(trans);
       });
     }).unsafe_get();
+  }
+
+  void promote_extent(laddr_t addr, extent_len_t len) {
+    CachedExtentRef extent;
+    {
+      auto t = create_read_test_transaction();
+      extent = get_extent(t, addr, len);
+    }
+    promote(extent);
     expect_promoted(addr);
   }
 
@@ -1107,6 +1112,112 @@ struct transaction_manager_test_t :
 	"Invalid error in SeaStore::list_collections"
       )
     );
+  }
+
+  // These are for extents with object data, which test_mappings doesn't know.
+  // Only such extents can be loaded in part.
+
+  LBAMapping lookup_pin(Transaction &t, laddr_t laddr) {
+    return with_trans_intr(t, [&](auto &trans) {
+      return tm->get_pin(trans, laddr);
+    }).unsafe_get();
+  }
+
+  void alloc_data_extent(laddr_t addr, extent_len_t len, char contents) {
+    auto t = create_transaction();
+    auto extents = with_trans_intr(*t.t, [&](auto &trans) {
+      return tm->alloc_data_extents<ObjectDataBlock>(
+	trans, laddr_hint_t::create_as_fixed(addr), len);
+    }).unsafe_get();
+    ASSERT_EQ(extents.size(), 1U);
+    auto &bptr = extents.front()->get_bptr();
+    std::fill_n(bptr.c_str(), bptr.length(), contents);
+    submit_transaction(std::move(t));
+  }
+
+  ObjectDataBlockRef load_data_extent(
+    Transaction &t, laddr_t addr, extent_len_t offset, extent_len_t len) {
+    auto pin = lookup_pin(t, addr);
+    return with_trans_intr(t, [&](auto &trans) {
+      return tm->read_pin_maybe_damaged<ObjectDataBlock>(
+	trans, std::move(pin), offset, len);
+    }).unsafe_get().extent;
+  }
+
+  ObjectDataBlockRef load_data_extent(
+    laddr_t addr, extent_len_t offset, extent_len_t len) {
+    auto t = create_read_transaction();
+    return load_data_extent(*t, addr, offset, len);
+  }
+
+  std::string read_data_extent(laddr_t addr, extent_len_t len) {
+    auto extent = load_data_extent(addr, 0, len);
+    EXPECT_FALSE(extent->is_damaged());
+    EXPECT_EQ(extent->get_length(), len);
+    return std::string(extent->get_bptr().c_str(), extent->get_length());
+  }
+
+  // Changes an extent without a new place on disk
+  void change_data_extent(
+    laddr_t addr, extent_len_t len, extent_len_t offset,
+    const std::string &contents) {
+    auto t = create_transaction();
+    auto extent = load_data_extent(*t.t, addr, 0, len);
+    bufferlist bl;
+    bl.append(contents);
+    tm->get_mutable_extent(*t.t, extent)->cast<ObjectDataBlock>()->overwrite(
+      offset, std::move(bl));
+    submit_transaction(std::move(t));
+  }
+
+  void promote_data_extent(ObjectDataBlockRef extent) {
+    promote(extent);
+  }
+
+  // Moves all extents of the clone of src to the clone of dst, like a rename
+  // does. next is the mapping after dst.
+  void move_clone(laddr_t src, laddr_t dst, laddr_t next) {
+    auto t = create_transaction();
+    auto src_pin = lookup_pin(*t.t, src);
+    auto next_pin = lookup_pin(*t.t, next);
+    with_trans_intr(*t.t, [&](auto &trans) {
+      return tm->move_region(
+	trans, std::move(src_pin), std::move(next_pin),
+	dst.get_metadata_prefix(), true);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+  }
+
+  paddr_t get_data_paddr(laddr_t addr) {
+    auto t = create_read_transaction();
+    return lookup_pin(*t, addr).get_val();
+  }
+
+  bool is_on_cold_tier(laddr_t addr) {
+    return tm->is_cold_device(get_data_paddr(addr).get_device_id());
+  }
+
+  bool has_shadow(laddr_t addr) {
+    auto t = create_read_transaction();
+    return lookup_pin(*t, addr).has_shadow_val();
+  }
+
+  // Damages a byte on one of the segmented data devices, or repairs it if it
+  // is damaged
+  void flip_byte(paddr_t paddr) {
+    for (auto dev : devices->get_data_devices()) {
+      if (dev->get_device_id() != paddr.get_device_id()) {
+	continue;
+      }
+      auto bptr = dev->read(paddr, dev->get_block_size()).unsafe_get();
+      bptr.c_str()[0] ^= 1;
+      bufferlist bl;
+      bl.append(bptr);
+      static_cast<segment_manager::EphemeralSegmentManager*>(dev)
+	->segment_write(paddr, std::move(bl), true).unsafe_get();
+      return;
+    }
+    FAIL() << "no data device has " << paddr;
   }
 
   void test_parallel_extent_read() {
@@ -3088,6 +3199,142 @@ TEST_P(tm_multi_tier_device_test_t, evict_many_small_objects)
     check();
     replay();
     check();
+  });
+}
+
+// An object has a promoted extent, and another one that is split when it is
+// rewritten to the cold tier.
+TEST_P(tm_multi_tier_device_test_t, demote_and_split_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t PIECE_SIZE = 8192; // see enable_max_extent_size()
+    constexpr unsigned NUM_PIECES = 8;
+    constexpr extent_len_t SIZE = PIECE_SIZE * NUM_PIECES;
+
+    auto promoted = get_laddr_hint(0);
+    auto hot = get_laddr_hint(SIZE);
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      alloc_extent(t, promoted, SIZE);
+      submit_transaction(std::move(t));
+    }
+    demote_region(promoted);
+    promote_extent(promoted, SIZE);
+    alloc_extent_of_pieces(hot, PIECE_SIZE, NUM_PIECES);
+    enable_max_extent_size();
+
+    auto res = demote_region(promoted);
+    EXPECT_EQ(res.demoted_size, SIZE);
+    EXPECT_EQ(res.evicted_size, SIZE);
+    EXPECT_TRUE(res.complete);
+
+    expect_split_into_pieces(hot, PIECE_SIZE, NUM_PIECES);
+    {
+      auto t = create_read_test_transaction();
+      expect_cold(t, promoted);
+      for (unsigned i = 0; i < NUM_PIECES; ++i) {
+	expect_cold(t, (hot + i * PIECE_SIZE).checked_to_laddr());
+      }
+    }
+    check();
+    check_backrefs();
+    replay();
+    check();
+  });
+}
+
+// A block of an extent on the cold tier is damaged, and only another block of
+// it has been read when the extent is promoted. The copy on the hot tier would
+// get a checksum that matches, so there must not be one.
+TEST_P(tm_multi_tier_device_test_t, promote_damaged_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t SIZE = 16 << 10;
+    constexpr extent_len_t BLOCK = 4 << 10;
+    auto addr = get_laddr_hint(0);
+    const std::string contents(SIZE, 'a');
+    disable_max_extent_size();
+    alloc_data_extent(addr, SIZE, 'a');
+    EXPECT_EQ(demote_region(addr).evicted_size, SIZE);
+    ASSERT_TRUE(is_on_cold_tier(addr));
+    replay();
+
+    auto damaged = get_data_paddr(addr) + BLOCK * 2;
+    flip_byte(damaged);
+    {
+      auto extent = load_data_extent(addr, 0, BLOCK);
+      EXPECT_FALSE(extent->is_fully_loaded());
+      EXPECT_FALSE(extent->is_damaged());
+      promote_data_extent(extent);
+    }
+    EXPECT_TRUE(load_data_extent(addr, 0, SIZE)->is_damaged());
+    ASSERT_TRUE(is_on_cold_tier(addr));
+    EXPECT_FALSE(has_shadow(addr));
+    EXPECT_TRUE(check_usage());
+
+    // the same without the damage
+    flip_byte(damaged);
+    replay();
+    {
+      auto extent = load_data_extent(addr, 0, BLOCK);
+      EXPECT_FALSE(extent->is_fully_loaded());
+      promote_data_extent(extent);
+    }
+    EXPECT_FALSE(is_on_cold_tier(addr));
+    EXPECT_TRUE(has_shadow(addr));
+    EXPECT_TRUE(read_data_extent(addr, SIZE) == contents);
+    replay();
+    EXPECT_TRUE(read_data_extent(addr, SIZE) == contents);
+    enable_max_extent_size();
+  });
+}
+
+// A promoted extent is changed and then moved to another object. It still has
+// its old copy on the cold tier, the new extent has none.
+TEST_P(tm_multi_tier_device_test_t, move_changed_promoted_extent)
+{
+  run_async([this] {
+    static constexpr extent_len_t SIZE = 16 << 10;
+    constexpr extent_len_t OFFSET = 5000;
+    const std::string change(100, 'b');
+    auto contents = std::string(SIZE, 'a').replace(
+      OFFSET, change.size(), change);
+    auto get_addr = [](unsigned i) {
+      return get_laddr_hint(0).with_local_clone_id((i + 1) * 10);
+    };
+    disable_max_extent_size();
+    // clones 1 and 3 are free
+    for (unsigned i : {0, 2, 4}) {
+      alloc_data_extent(get_addr(i), SIZE, 'a');
+    }
+    EXPECT_EQ(demote_region(get_addr(0)).evicted_size, SIZE * 3);
+
+    for (unsigned i : {0, 2}) {
+      auto src = get_addr(i);
+      auto dst = get_addr(i + 1);
+      promote_data_extent(load_data_extent(src, 0, SIZE));
+      change_data_extent(src, SIZE, OFFSET, change);
+      if (i > 0) {
+	// the copy on the cold tier is not in the cache
+	replay();
+      }
+      EXPECT_TRUE(load_data_extent(src, 0, SIZE)->is_stable_dirty());
+      ASSERT_FALSE(is_on_cold_tier(src));
+      ASSERT_TRUE(has_shadow(src));
+
+      move_clone(src, dst, get_addr(i + 2));
+      EXPECT_FALSE(is_on_cold_tier(dst));
+      EXPECT_FALSE(has_shadow(dst));
+      EXPECT_TRUE(read_data_extent(dst, SIZE) == contents);
+      EXPECT_TRUE(check_usage());
+      check_backrefs();
+    }
+    replay();
+    for (unsigned i : {0, 2}) {
+      EXPECT_TRUE(read_data_extent(get_addr(i + 1), SIZE) == contents);
+    }
+    enable_max_extent_size();
   });
 }
 
