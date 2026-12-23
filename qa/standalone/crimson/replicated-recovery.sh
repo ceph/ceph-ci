@@ -606,6 +606,77 @@ rot1 osd.${acting[1]} read_error"
     no_osd_crashed $dir || return 1
 }
 
+# Balanced reads of the object $1 as long as the file $2 exists
+function balanced_reads() {
+    while [ -e $2 ]; do
+        timeout 120 rados --rados-replica-read-policy=balance \
+            -p $POOL get $1 $2.$BASHPID > /dev/null 2>&1
+    done
+}
+
+# Only the primary knows that the copy of a replica is damaged. The replica
+# goes on to serve reads of it, so the repair has to wait for them.
+function TEST_repair_of_replica_with_balanced_reads() {
+    local dir=$1
+
+    local SIZE=3
+    setup_cluster $dir || return 1
+    put_objects $dir kept attrs || return 1
+    timeout 120 rados -p $POOL setxattr attrs colour green || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local r=${acting[1]}
+    echo "acting ${acting[*]}: osd.$r has the damage"
+    sleep 5
+    stop_osd $dir $r || return 1
+    store_tool $dir $r attrs rm-attr _colour || return 1
+    start_osd $r || return 1
+    wait_for_clean || return 1
+
+    # Each read has the object locked for some seconds, and another one waits.
+    local socket=$(get_asok_path osd.$r)
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $socket \
+        config set osd_debug_inject_dispatch_delay_duration 3 || return 1
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $socket \
+        config set osd_debug_inject_dispatch_delay_probability 1 || return 1
+    touch $dir/reads
+    local -a readers=()
+    local i
+    for i in 1 2 3 4; do
+        balanced_reads attrs $dir/reads &
+        readers+=($!)
+    done
+    sleep 5
+    local result=0
+    ceph pg repair $PG || result=1
+    for ((i = 0; i < 120; i++)); do
+        grep -q 'waiting for the reads of .*:attrs:head' $dir/osd.$r.log && break
+        sleep 1
+    done
+    rm $dir/reads
+    if [ $i = 120 ]; then
+        echo "WRONG: the repair of osd.$r did not wait for a read"
+        result=1
+    fi
+    wait ${readers[@]}
+    no_osd_crashed $dir || result=1
+    [ $result = 0 ] || return 1
+
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $socket \
+        config set osd_debug_inject_dispatch_delay_probability 0 || return 1
+    wait_for_pg_state active+clean || return 1
+    stop_osd $dir $r || return 1
+    store_tool $dir $r attrs list-attrs > $dir/names || return 1
+    if ! grep -q _colour $dir/names; then
+        echo "WRONG attrs: the copy of osd.$r was not repaired"
+        cat $dir/names
+        return 1
+    fi
+    start_osd $r || return 1
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # put_without_digest <dir> <object> <KiB>: with random data. The last write is of
 # a part of the object, which clears the digest in the object info. So only the
 # size and the data show whether a read got the right thing.
