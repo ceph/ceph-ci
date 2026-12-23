@@ -3,6 +3,7 @@
 # not come any more:
 #  - the reply of a replica or of another EC shard
 #  - an object that is unfound
+#  - the other shards, before unfound objects are given up
 #  - a PG that no other OSD tells it to create
 # See read-lease.sh for those that wait for the read lease or for an active PG,
 # and ec-shutdown.sh for the recovery.
@@ -227,20 +228,24 @@ function kill_osd() {
     wait_for_osd down $id || return 1
 }
 
-function wait_for_active() {
+# wait_for_state <pgid> <state>
+function wait_for_state() {
     local pgid=$1
     local i
     for ((i = 0; i < 60; i++)); do
         timeout 60 ceph pg $pgid query 2>/dev/null |
-            jq -e '.state | test("active")' >/dev/null && return 0
+            jq -e --arg state $2 '.state | test($state)' >/dev/null && return 0
         sleep 1
     done
-    echo "SETUP FAILED: $pgid did not become active"
+    echo "SETUP FAILED: $pgid did not become $2"
     return 1
 }
 
-# A read waits for an object that only the primary has a shard of.
-function TEST_unfound_object() {
+# Write obj so that only the primary has a shard of it, as in
+# ec-unfound-object.sh. Afterwards acting[1] is down.
+#
+# Sets pgid and acting of the caller
+function make_unfound() {
     local dir=$1
 
     if ! setup_cluster $dir erasure; then
@@ -248,18 +253,25 @@ function TEST_unfound_object() {
         return 1
     fi
     dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
-    local pgid=$(get_pg $POOL obj)
-    local -a acting=($(get_osds $POOL obj))
-    local primary=${acting[0]}
+    pgid=$(get_pg $POOL obj)
+    acting=($(get_osds $POOL obj))
 
-    # as in ec-unfound-object.sh
     kill_osd $dir ${acting[2]} || return 1
-    wait_for_active $pgid || return 1
+    wait_for_state $pgid active || return 1
     timeout 120 rados -p $POOL put obj $dir/data || return 1
     kill_osd $dir ${acting[1]} || return 1
     ceph osd lost ${acting[1]} --yes-i-really-mean-it || return 1
     start_osd ${acting[2]} || return 1
-    wait_for_active $pgid || return 1
+    wait_for_state $pgid active || return 1
+}
+
+# A read waits for an object that only the primary has a shard of.
+function TEST_unfound_object() {
+    local dir=$1
+    local pgid
+    local -a acting
+    make_unfound $dir || return 1
+    local primary=${acting[0]}
 
     timeout 600 rados -p $POOL get obj $dir/obj.out &
     local client=$!
@@ -279,6 +291,43 @@ function TEST_unfound_object() {
     fi
     wait_for_clean || return 1
     has_data $dir obj $dir/data || return 1
+}
+
+# The command waits until all shards have it in their log that the object is
+# deleted. It comes through the admin socket, which has to be closed as well.
+function TEST_mark_unfound_lost() {
+    local dir=$1
+    local pgid
+    local -a acting
+    make_unfound $dir || return 1
+    local primary=${acting[0]}
+    local frozen=${acting[2]}
+    wait_for_state $pgid recovery_unfound || return 1
+    local sent='sending log missing_request'
+    local before=$(grep -c "$sent" $dir/osd.$primary.log)
+
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    CEPH_ARGS='' timeout 300 ceph --admin-daemon \
+        $(get_asok_path osd.$primary) pg $pgid mark_unfound_lost delete &
+    local command=$!
+    wait_for_log $dir $primary "$sent" $((before + 1)) || return 1
+    all_wait $command || return 1
+
+    local result=0
+    stops_cleanly $dir $primary || result=1
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    [ $result = 0 ] || return 1
+    # it does not matter what it says
+    wait $command
+
+    ceph osd unset nodown || return 1
+    ceph osd down --definitely-dead $primary || return 1
+    wait_for_osd down $primary || return 1
+    start_osd $primary || return 1
+    start_osd ${acting[1]} || return 1
+    # the object is deleted, or it has two shards again
+    wait_for_clean || return 1
 }
 
 # The only OSD that has the PG hangs, and the PG is moved to another one, which
