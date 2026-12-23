@@ -340,6 +340,8 @@ public:
     const hobject_t &obj,
     const eversion_t &v,
     const std::vector<pg_shard_t> &peers);
+  /// enqueue_standalone_push() follows: do not move last_backfill past obj
+  void expect_standalone_push(const hobject_t &obj);
 
   void post_event(boost::intrusive_ptr<const sc::event_base> evt) {
     backfill_machine.post_event(*std::move(evt));
