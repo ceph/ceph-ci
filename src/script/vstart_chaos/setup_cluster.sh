@@ -18,6 +18,7 @@
 #   POOL       pool name (default chaos)
 #   OSD_SIZE   MiB of each OSD's device (default 4096); 5/32 of it on top for
 #              the DB and the WAL
+#   CEPH_ARGS  more options for the daemons and clients
 #   CEPH_PORT  first port of the cluster (default 30000)
 #   LOG_LEVELS    daemon log levels: low, default or high (run_chaos.sh -l)
 #   DEBUG_LEVELS  more levels, comma separated [osd:|mon:|mgr:]SUBSYS=LEVEL
@@ -29,7 +30,7 @@ case $POOL_TYPE in erasure|replicated) ;; *) echo "bad POOL_TYPE $POOL_TYPE"; ex
 case $ZONES in 1|2) ;; *) echo "ZONES must be 1 or 2"; exit 1 ;; esac
 die() { set +x; echo "setup_cluster.sh: $*" >&2; exit 1; }
 cd $CEPH_BUILD
-env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} CEPH_ARGS="--bluestore_block_size=$((OSD_SIZE << 20)) --bluestore_block_wal_size=$((OSD_SIZE << 15)) --bluestore_block_db_size=$((OSD_SIZE << 17))" MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
+env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} CEPH_ARGS="$CEPH_ARGS --bluestore_block_size=$((OSD_SIZE << 20)) --bluestore_block_wal_size=$((OSD_SIZE << 15)) --bluestore_block_db_size=$((OSD_SIZE << 17))" MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
     -o 'osd_pool_default_pg_autoscale_mode=off'
 # Daemon log levels go in the config database, so that restarted daemons
 # keep them. ceph.conf would override it, so its monitor debug lines go;
