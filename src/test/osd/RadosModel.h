@@ -3331,7 +3331,7 @@ public:
 						      &write_callback);
     context->state_lock.unlock();
 
-    op.cache_evict();
+    op.tier_evict();
     int r = context->io_ctx.aio_operate(context->prefix+oid, completion,
 					&op, librados::OPERATION_IGNORE_CACHE,
 					NULL);
