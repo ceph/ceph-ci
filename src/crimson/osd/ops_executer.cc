@@ -1644,6 +1644,10 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
       osd_op_params->at_version.version);
   }
 
+  // The result for a resent request. If the last op failed, it was allowed to.
+  const int32_t return_code = op_info.allows_returnvec() && !ops.empty() ?
+    std::max<int32_t>(ops.back().rval.code, 0) : 0;
+
   pg_log_entry_t ret{
     obc->obs.exists ?
       pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE,
@@ -1653,7 +1657,7 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
     user_version,
     osd_op_params->req_id,
     osd_op_params->mtime,
-    op_info.allows_returnvec() && !ops.empty() ? ops.back().rval.code : 0};
+    return_code};
 
   if (op_info.allows_returnvec()) {
     // also the per-op values are recorded in the pg log
