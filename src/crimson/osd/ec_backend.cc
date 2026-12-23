@@ -84,7 +84,11 @@ public:
     ceph_assert(results.count(hoid) == 1);
     auto& got = results.at(hoid);
     if (got.err < 0) {
-      ceph_abort_msg("implement error handling");
+      // Whatever the shards answered, the object exists: this is no ENOENT.
+      ERRORDPP("hoid={} {}~{} cannot be read, err={}",
+               dpp, hoid, off, len, got.err);
+      promise.set_exception(
+        crimson::ct_error::input_output_error::exception_ptr());
       return;
     }
     auto range = got.emap.get_containing_range(off, len);
