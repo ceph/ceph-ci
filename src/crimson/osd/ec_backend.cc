@@ -612,9 +612,22 @@ static bool updates_snap_map(const ECSubWrite &op)
     crimson::osd::PG::has_clone_entries(op.log_entries);
 }
 
+object_stat_sum_t ECBackend::get_stats_not_logged() const
+{
+  object_stat_sum_t sum;
+  for (const auto& [tid, stats] : stats_not_logged) {
+    sum.add(stats);
+  }
+  return sum;
+}
+
 void ECBackend::on_actingset_changed(bool same_primary)
 {
   crimson::common::actingset_changed e_actingset_changed{same_primary};
+  pg.get_peering_state().update_stats_wo_resched([this](auto&, auto& stats) {
+    stats.stats.sum.sub(get_stats_not_logged());
+  });
+  stats_not_logged.clear();
   for (auto& [tid, op] : rmw_pipeline.tid_to_op_map) {
     if (auto* cb = dynamic_cast<C_AllSubWritesCommited*>(op->on_all_commit)) {
       cb->cancel(e_actingset_changed);
@@ -674,7 +687,7 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
       std::move(txn), std::move(obc), std::move(new_clone),
       std::move(rollback_to), std::move(head_obc), pg_log, rmw_pipeline);
   op->hoid = hoid;
-  //op->delta_stats = delta_stats;
+  op->delta_stats = osd_op_p.delta_stats;
   op->version = osd_op_p.at_version;
   op->trim_to = osd_op_p.pg_trim_to;
   op->pg_committed_to = std::max(
@@ -794,6 +807,12 @@ ECBackend::handle_sub_write(
       pg.add_local_next_event(e);
     }
   }
+  // the stats get the write in the same step as the log
+  if (pg.pgb_is_primary()) {
+    stats_not_logged.erase(op.tid);
+  } else {
+    this->pg.update_stats(op.stats);
+  }
   pg.log_operation(
     std::move(op.log_entries),
     op.updated_hit_set_history,
@@ -889,6 +908,8 @@ ECBackend::handle_local_sub_write(
     // The snap mapper can wait; op is on the caller's stack, so take it
     ECSubWrite held;
     held.claim(op);
+    stats_not_logged.emplace(
+      tid, rmw_pipeline.tid_to_op_map.at(tid)->delta_stats);
     in_order = co_await interruptor::make_interruptible(
       seastar::get_units(local_log_order, 1));
     auto [committed] = co_await submit_sub_write(

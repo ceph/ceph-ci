@@ -519,6 +519,9 @@ void PG::prepare_write(pg_info_t &info,
   std::string key_to_remove;
   const eversion_t last_written = last_written_info.last_update;
   if (dirty_big_info || dirty_info) {
+    // After a crash the stats must fit the log.
+    const auto not_logged = backend->get_stats_not_logged();
+    info.stats.stats.sum.sub(not_logged);
     int ret = prepare_info_keymap(
       shard_services.get_cct(),
       &km,
@@ -533,6 +536,7 @@ void PG::prepare_write(pg_info_t &info,
       nullptr,
       this);
     ceph_assert(ret == 0);
+    info.stats.stats.sum.add(not_logged);
   }
   pglog.write_log_and_missing(
     t, &km, coll_ref->get_cid(), pgmeta_oid,
@@ -1882,7 +1886,6 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   auto p = req->logbl.cbegin();
   std::vector<pg_log_entry_t> log_entries;
   decode(log_entries, p);
-  update_stats(req->pg_stats);
 
   const eversion_t last_log_version =
     log_entries.empty() ? eversion_t{} : log_entries.rbegin()->version;
@@ -1906,6 +1909,8 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
 
   eversion_t lcod;
   auto submit = [&] {
+    // not earlier: an interval change can drop the write until now
+    update_stats(req->pg_stats);
     log_operation(std::move(log_entries),
                   req->updated_hit_set_history,
                   req->pg_trim_to,
@@ -2048,12 +2053,6 @@ PG::interruptible_future<PG::handle_rep_write_op_ret>
 PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
 {
   logger().debug("{}", __func__);
-  if (!is_primary()) {
-    peering_state.update_stats([&new_stats=m->op.stats](auto&, auto &stats) {
-      stats = new_stats;
-      return false;
-    });
-  }
   // a chunk scan in progress is of no use if it covers the object written
   scrubber.maybe_preempt_replica_scrub(m->op.soid, m->op.at_version);
 

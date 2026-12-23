@@ -201,6 +201,10 @@ private:
     crimson::osd::PG& pg);
   // keeps the primary's own sub-writes in order in the log
   seastar::semaphore local_log_order{1};
+  // The stats of those that wait. The PG has counted them already, but an
+  // interval change drops a sub-write that is not in the log yet.
+  std::map<ceph_tid_t, object_stat_sum_t> stats_not_logged;
+  object_stat_sum_t get_stats_not_logged() const final;
 
   void handle_sub_write(
     pg_shard_t from,
