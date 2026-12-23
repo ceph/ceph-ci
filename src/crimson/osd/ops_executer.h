@@ -177,6 +177,11 @@ public:
     return txn.get_num_bytes();
   }
 
+  /// If false, submitting this logs nothing: use PG::submit_error_log()
+  bool has_changes() {
+    return !txn.empty();
+  }
+
   struct copy_source_t {
     object_t oid;
     object_locator_t oloc;
