@@ -401,8 +401,9 @@ private:
 
     case TEST_OP_CHUNK_READ:
       oid = *(rand_choose(context.oid_not_in_use));
-      context.cout_prefix() << m_op << ": " << "chunk read oid " << oid << " target oid " << oid2 << std::endl;
-      return new ChunkReadOp(m_op, &context, oid, context.pool_name, false, m_stats);
+      context.cout_prefix() << m_op << ": " << "chunk read oid " << oid << std::endl;
+      return new ChunkReadOp(m_op, &context, oid, m_balance_reads, m_localize_reads,
+			     m_stats);
 
     case TEST_OP_TIER_PROMOTE:
       oid = *(rand_choose(context.oid_not_in_use));
@@ -737,6 +738,12 @@ int main(int argc, char **argv)
     if (chunk_algo == "" || chunk_size == "") {
       cerr << "Missing chunking algorithm: " << chunk_algo 
 	   << " or chunking size: " << chunk_size << std::endl;
+      exit(1);
+    }
+    if (op_weights.count(TEST_OP_CHUNK_READ)) {
+      // a flush makes other chunks, that the model does not know
+      cerr << "Error: cannot use op type chunk_read with --enable_dedup"
+	   << std::endl;
       exit(1);
     }
   }

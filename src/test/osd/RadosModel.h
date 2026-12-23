@@ -559,6 +559,8 @@ public:
     new_obj.flushed = false;
     new_obj.update(cont_gen,
 		   contents);
+    // the OSD drops the chunks that a write touches: do not count on any
+    new_obj.chunk_info.clear();
     pool_obj_cont[current_snap].insert_or_assign(oid, new_obj);
   }
 
@@ -2337,6 +2339,8 @@ public:
 	snap = -1;
       }
       context->find_object(oid_src, &src_value, snap);
+      // the copy gets the data, but not the chunks
+      src_value.chunk_info.clear();
       if (!src_value.deleted())
 	context->update_object_full(oid, src_value);
     }
@@ -2426,10 +2430,9 @@ public:
 class ChunkReadOp : public TestOp {
 public:
   std::vector<librados::AioCompletion *> completions;
-  librados::ObjectReadOperation op;
+  librados::ObjectReadOperation op, tgt_op;
   std::string oid;
   ObjectDesc old_value;
-  ObjectDesc tgt_value;
   int snap;
   bool balance_reads;
   bool localize_reads;
@@ -2438,7 +2441,6 @@ public:
 
   std::vector<bufferlist> results;
   std::vector<int> retvals;
-  std::vector<bool> is_sparse_read;
   uint64_t waiting_on;
 
   std::vector<bufferlist> checksums;
@@ -2446,13 +2448,11 @@ public:
   uint32_t offset = 0;
   uint32_t length = 0;
   std::string tgt_oid;
-  std::string tgt_pool_name;
   uint32_t tgt_offset = 0;
 
   ChunkReadOp(int n,
 	 RadosTestContext *context,
 	 const std::string &oid,
-	 const std::string &tgt_pool_name,
 	 bool balance_reads,
 	 bool localize_reads,
 	 TestOpStat *stat = 0)
@@ -2466,8 +2466,7 @@ public:
       retvals(2),
       waiting_on(0),
       checksums(2),
-      checksum_retvals(2),
-      tgt_pool_name(tgt_pool_name)
+      checksum_retvals(2)
   {}
 
   void _do_read(librados::ObjectReadOperation& read_op, uint32_t offset, uint32_t length, int index) {
@@ -2490,9 +2489,6 @@ public:
     context->state_lock.lock();
     context->cout_prefix() << num << ": chunk read oid " << oid << " snap " << snap << std::endl;
     done = 0;
-    for (uint32_t i = 0; i < 2; i++) {
-      completions[i] = context->rados.aio_create_completion((void *) this, &read_callback);
-    }
 
     context->find_object(oid, &old_value);
 
@@ -2504,13 +2500,14 @@ public:
       return;
     }
 
+    for (uint32_t i = 0; i < 2; i++) {
+      completions[i] = context->rados.aio_create_completion((void *) this, &read_callback);
+    }
+
     context->oid_in_use.insert(oid);
     context->oid_not_in_use.erase(oid);
-    if (old_value.deleted()) {
-      context->cout_prefix() << num << ":  expect deleted" << std::endl;
-    } else {
-      context->cout_prefix() << num << ":  expect " << old_value.most_recent() << std::endl;
-    }
+    ceph_assert(!old_value.deleted());
+    context->cout_prefix() << num << ":  expect " << old_value.most_recent() << std::endl;
 
     int rand_index = rand() % old_value.chunk_info.size();
     auto iter = old_value.chunk_info.begin();
@@ -2519,11 +2516,8 @@ public:
     }
     offset = iter->first;
     offset += (rand() % iter->second.length)/2;
-    uint32_t t_length = rand() % iter->second.length;
-    while (t_length + offset > iter->first + iter->second.length) {
-      t_length = rand() % iter->second.length;
-    }
-    length = t_length;
+    // not 0, which would be a read to the end of the object
+    length = 1 + rand() % (iter->first + iter->second.length - offset);
     tgt_offset = iter->second.offset + offset - iter->first;
     tgt_oid = iter->second.oid;
 
@@ -2564,9 +2558,9 @@ public:
 					flags, NULL));
     waiting_on++;
 
-    _do_read(op, tgt_offset, length, 1);
-    ceph_assert(!context->io_ctx.aio_operate(context->prefix+tgt_oid, completions[1], &op,
-					flags, NULL));
+    _do_read(tgt_op, tgt_offset, length, 1);
+    ceph_assert(!context->low_tier_io_ctx.aio_operate(context->prefix+tgt_oid, completions[1],
+						      &tgt_op, flags, NULL));
 
     waiting_on++;
   }
@@ -2582,65 +2576,44 @@ public:
 
     context->oid_in_use.erase(oid);
     context->oid_not_in_use.insert(oid);
-    int retval = completions[0]->get_return_value();
-    context->cout_prefix() << ":  finish!! ret: " << retval << std::endl;
-    context->find_object(tgt_oid, &tgt_value);
-
     for (int i = 0; i < 2; i++) {
-      ceph_assert(completions[i]->is_complete()); 
-      int err = completions[i]->get_return_value();
-      if (err != retval) {
-        std::cerr << num << ": Error: oid " << oid << " read returned different error codes: "
-             << retval << " and " << err << std::endl;
+      ceph_assert(completions[i]->is_complete());
+      if (int err = completions[i]->get_return_value()) {
+	std::cerr << num << ": Error: oid " << (i ? tgt_oid : oid) << " read returned error code "
+		  << err << std::endl;
 	ceph_abort();
       }
-      if (err) {
-        if (!(err == -ENOENT && old_value.deleted())) {
-          std::cerr << num << ": Error: oid " << oid << " read returned error code "
-               << err << std::endl;
-          ceph_abort();
-        }
+    }
+
+    if (!old_value.check(results[0], {offset, length})) {
+      std::cerr << num << ": oid " << oid << " contents " << old_value.most_recent()
+		<< " corrupt" << std::endl;
+      context->errors++;
+    }
+
+    uint32_t checksum[2] = {results[0].crc32c(-1), 0};
+    if (checksum_retvals[1] == 0) {
+      try {
+	auto bl_it = checksums[1].cbegin();
+	uint32_t csum_count;
+	decode(csum_count, bl_it);
+	decode(checksum[1], bl_it);
+      } catch (const buffer::error &err) {
+	checksum_retvals[1] = -EBADMSG;
       }
     }
 
-    if (!retval) {
-      if (old_value.deleted()) {
-	context->cout_prefix() << num << ":  expect deleted" << std::endl;
-	ceph_abort_msg("expected deleted");
-      } else {
-	context->cout_prefix() << num << ":  expect " << old_value.most_recent() << std::endl;
-      }
-      if (tgt_value.has_contents()) {
-	uint32_t checksum[2] = {0};
-	if (checksum_retvals[1] == 0) {
-	  try {
-	    auto bl_it = checksums[1].cbegin();
-	    uint32_t csum_count;
-	    decode(csum_count, bl_it);
-	    decode(checksum[1], bl_it);
-	  } catch (const buffer::error &err) {
-	    checksum_retvals[1] = -EBADMSG;
-	  }
-	}
-    
-	if (checksum_retvals[1] != 0) {
-	  std::cerr << num << ": oid " << oid << " checksum retvals " << checksums[0]
-	       << " error " << std::endl;
-	  context->errors++;
-	}
-
-	checksum[0] = results[0].crc32c(-1);
-      
-	if (checksum[0] != checksum[1]) {
-	  std::cerr << num << ": oid " << oid << " checksum src " << checksum[0]
-	       << " chunksum tgt " << checksum[1] << " incorrect, expecting " 
-	       << results[0].crc32c(-1)
-	       << std::endl;
-	  context->errors++;
-	}
-	if (context->errors) ceph_abort();
-      }
+    if (checksum_retvals[1] != 0) {
+      std::cerr << num << ": oid " << tgt_oid << " checksum returned "
+		<< checksum_retvals[1] << std::endl;
+      context->errors++;
+    } else if (checksum[0] != checksum[1] || !results[0].contents_equal(results[1])) {
+      std::cerr << num << ": oid " << oid << " checksum src " << checksum[0]
+		<< " is not that of the chunk in " << tgt_oid << ", " << checksum[1]
+		<< std::endl;
+      context->errors++;
     }
+    if (context->errors) ceph_abort();
     for (auto it = completions.begin(); it != completions.end(); ++it) {
       (*it)->release();
     }

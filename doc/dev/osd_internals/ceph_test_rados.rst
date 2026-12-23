@@ -337,7 +337,10 @@ weight 50.
      - Remove redirect manifest.
    * - ``chunk_read``
      - Yes
-     - Read and verify a chunk from a manifest object.
+     - Read a part of a chunk from a manifest object and from the object of
+       the chunk, and compare them (requires ``--set_chunk``, and not
+       ``--enable_dedup``). Does nothing if the object was written after it
+       got its chunks.
    * - ``tier_promote``
      - Yes
      - Promote object from lower tier.
