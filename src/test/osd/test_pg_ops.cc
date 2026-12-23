@@ -710,6 +710,81 @@ TEST_F(PGOpsTest, WriteAndRead)
   EXPECT_EQ("data", ops[0].outdata.to_str());
 }
 
+// A write that is not committed can still be lost, so an ordered read that
+// comes after it must not be answered before it
+TEST_F(PGOpsTest, OrderedStatWaitsForCommit)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  pg->run(request(1, "foo", {write(0, string(100, 'x'))}));
+  pg->run(request(2, "foo", {OSDOp(CEPH_OSD_OP_STAT)},
+                  CEPH_OSD_FLAG_RWORDERED));
+  pg->run_requeued(*osd);
+  ASSERT_EQ(1u, backend.held_commits.size());
+  ASSERT_EQ(vector<ceph_tid_t>{}, con->tids())
+    << "the STAT did not wait for the commit";
+
+  backend.commit(backend.held_commits.begin()->first);
+  pg->run_requeued(*osd);
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+  EXPECT_EQ(100u, stat_size(con->replies[1]->get_ops()[0]));
+
+  // now there is nothing to wait for
+  pg->run(request(3, "foo", {OSDOp(CEPH_OSD_OP_STAT)},
+                  CEPH_OSD_FLAG_RWORDERED));
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3}), con->tids());
+  EXPECT_EQ(100u, stat_size(con->replies[2]->get_ops()[0]));
+}
+
+// It is the same without the flag
+TEST_F(PGOpsTest, StatWaitsForCommit)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  pg->run(request(1, "foo", {write(0, string(100, 'x'))}));
+  pg->run(request(2, "foo", {OSDOp(CEPH_OSD_OP_STAT)}));
+  pg->run_requeued(*osd);
+  ASSERT_EQ(1u, backend.held_commits.size());
+  ASSERT_EQ(vector<ceph_tid_t>{}, con->tids());
+
+  backend.commit(backend.held_commits.begin()->first);
+  pg->run_requeued(*osd);
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+  EXPECT_EQ(100u, stat_size(con->replies[1]->get_ops()[0]));
+}
+
+// RBD sends a STAT with each write to a clone. Such writes run side by side:
+// their replies wait for their own commits anyway.
+TEST_F(PGOpsTest, StatAndWriteDoNotWait)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  const OSDOp stat(CEPH_OSD_OP_STAT);
+  pg->run(request(1, "foo", {write(0, string(100, 'x'))}));
+  pg->run(request(2, "foo", {stat, write(100, string(100, 'x'))},
+                  CEPH_OSD_FLAG_RETURNVEC));
+  pg->run(request(3, "foo", {stat, write(200, string(100, 'x'))},
+                  CEPH_OSD_FLAG_RETURNVEC | CEPH_OSD_FLAG_RWORDERED));
+  ASSERT_EQ(3u, backend.held_commits.size()) << "a write waited";
+  EXPECT_EQ(vector<ceph_tid_t>{}, con->tids());
+
+  while (!backend.held_commits.empty()) {
+    backend.commit(backend.held_commits.begin()->first);
+  }
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3}), con->tids());
+  for (auto &reply : con->replies) {
+    EXPECT_EQ(0, reply->get_result());
+  }
+  EXPECT_EQ(100u, stat_size(con->replies[1]->get_ops()[0]));
+  EXPECT_EQ(200u, stat_size(con->replies[2]->get_ops()[0]));
+}
+
 // The user versions of an object rise, also if a write of it runs after a
 // delete that is not logged yet
 TEST_F(PGOpsTest, UserVersionsInFlight)
