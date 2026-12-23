@@ -667,6 +667,73 @@ function TEST_repair_of_copies_that_differ() {
     no_osd_crashed $dir || return 1
 }
 
+# The data of the only copy that is left does not match the digest in its object
+# info, and there is nothing to compare it with. A repair must leave it alone and
+# say so, and not take the data as good and copy it.
+function TEST_repair_of_the_only_copy_left() {
+    local dir=$1
+
+    local SIZE=3
+    setup_cluster $dir || return 1
+    # writing the whole object puts its digest in the object info
+    put_objects $dir kept last || return 1
+    local -a acting=($(get_osds $POOL obj))
+    echo "acting ${acting[*]}: only osd.${acting[0]} keeps a copy, a wrong one"
+    make_file $dir/wrong 64
+    sleep 5
+    local id
+    for id in ${acting[*]}; do
+        stop_osd $dir $id || return 1
+        if [ $id = ${acting[0]} ]; then
+            store_tool $dir $id last set-bytes $dir/wrong || return 1
+        else
+            store_tool $dir $id last remove || return 1
+        fi
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+
+    pg_deep_scrub $PG || return 1
+    wait_for_pg_state inconsistent || return 1
+    ceph pg repair $PG || return 1
+    wait_for_pg_state failed_repair || return 1
+    local i
+    for ((i = 0; i < 30; i++)); do
+        timeout 60 ceph log last 1000 error cluster |
+            grep -q ':last:head : can not repair, every copy has an error' && break
+        sleep 1
+    done
+    if [ $i = 30 ]; then
+        echo "WRONG last: the cluster log does not say that it was not repaired"
+        return 1
+    fi
+    if [ $(count_in_logs $dir 'repairing object info data_digest') != 0 ] ||
+            [ $(count_in_logs $dir 'Marked object .* as missing') != 0 ]; then
+        echo "WRONG last: the wrong data was taken as good"
+        return 1
+    fi
+
+    pg_deep_scrub $PG || return 1
+    copies_with_errors $dir > $dir/errors || return 1
+    cat $dir/errors
+    if ! grep -q "last osd.${acting[0]} .*data_digest_mismatch_info" $dir/errors ||
+            [ $(grep -c '^last .*missing' $dir/errors) != 2 ]; then
+        echo "WRONG last: a scrub does not find the damage any more"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+
+    # the right data is found in some other place
+    stop_osd $dir ${acting[0]} || return 1
+    store_tool $dir ${acting[0]} last set-bytes $dir/last.data || return 1
+    start_osd ${acting[0]} || return 1
+    wait_for_clean || return 1
+    repair $PG || return 1
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # A deep scrub as the OSD starts it by itself: only such a scrub repairs
 # automatically if there are few errors.
 function periodic_deep_scrub() {

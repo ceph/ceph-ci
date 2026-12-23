@@ -390,8 +390,8 @@ struct object_evaluation_t {
   bool auth_omap_digest_present{false};
   uint32_t auth_omap_digest{0};
 
-  // fix_digest path: set when in repair mode, all replicas agree on
-  // the actual data digest, but the OI's recorded data_digest differs.
+  // fix_digest path: set when in repair mode, all replicas have the same
+  // object, but the OI's recorded data_digest differs.
   // The OI is fixed in-place via missing_digest (no object push needed),
   // and the object is not counted as inconsistent.
   // Matches classic ScrubBackend::m_current_obj.fix_digest.
@@ -670,9 +670,17 @@ object_evaluation_t evaluate_object(
     }
 
     // Compare all other shards against the authoritative one.
-    // Track digest_match: true iff all shards agree on the actual data digest
-    // (no DATA_DIGEST_MISMATCH in any cross-shard comparison).
-    // Matches classic auth_selection_t::digest_match (scrub_backend.cc).
+    // Track digest_match: true iff every other shard was compared and has the
+    // same object, so that only the recorded digest can be wrong.  This is
+    // stricter than classic auth_selection_t::digest_match (scrub_backend.cc):
+    // - A shard without data to compare (it misses the object, or can not read
+    //   it) does not agree.  If it is the only other one, nothing tells whether
+    //   the data or the recorded digest is wrong.
+    // - Nor does one with the same data, but with other attributes or another
+    //   omap.  The authoritative one may be the bad one then, and it would be
+    //   the only one without an error once its digest is fixed.
+    // The object info may differ: the new digest is written with the whole
+    // info, to all shards.
     bool digest_match = true;
     std::for_each(
       shards.begin(), shards.end(),
@@ -685,7 +693,8 @@ object_evaluation_t evaluate_object(
           if (err.errors) {
             ret.mismatches.emplace(cand_eval.source, err);
           }
-          if (err.errors & librados::obj_err_t::DATA_DIGEST_MISMATCH) {
+          if (!cand_eval.shard_info.data_digest_present ||
+              (err.errors & ~librados::obj_err_t::OBJECT_INFO_INCONSISTENCY)) {
             digest_match = false;
           }
         }
@@ -700,7 +709,7 @@ object_evaluation_t evaluate_object(
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
     // In repair mode, for a replicated pool with >1 shard, when all shards
-    // agree on the actual data (digest_match=true) but the OI's recorded
+    // have the same actual data (digest_match=true) but the OI's recorded
     // data_digest differs (DATA_DIGEST_MISMATCH_INFO on auth shard only,
     // no other errors), fix the OI digest in-place via missing_digest rather
     // than doing a full object push.  Clear the error from the auth shard so

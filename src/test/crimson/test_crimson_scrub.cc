@@ -2908,9 +2908,10 @@ so_builder_t make_copy(
   return copy;
 }
 
-/// the error that a repair finds, if osd.0 (the primary), osd.1, ... have
-/// these copies of an object
-inconsistent_obj_wrapper scrub_copies(const std::vector<so_builder_t> &copies)
+/// what a repair finds, if osd.0 (the primary), osd.1, ... have these copies
+/// of an object. One without a copy misses it.
+crimson::osd::scrub::chunk_result_t scrub_for_repair(
+  const std::vector<std::optional<so_builder_t>> &copies)
 {
   crimson::osd::scrub::chunk_validation_policy_t policy {
     osd_shard(0),
@@ -2924,11 +2925,20 @@ inconsistent_obj_wrapper scrub_copies(const std::vector<so_builder_t> &copies)
   policy.is_repair = true;
   crimson::osd::scrub::scrub_map_set_t maps;
   for (size_t osd = 0; osd < copies.size(); ++osd) {
-    maps[osd_shard(osd)].objects[so_builder_t::make_hoid("foo")] =
-      copies[osd].get();
+    auto &map = maps[osd_shard(osd)];
+    if (copies[osd]) {
+      map.objects[so_builder_t::make_hoid("foo")] = copies[osd]->get();
+    }
   }
   DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
-  const auto ret = crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+  return crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+}
+
+/// the error that a repair finds, if none of the copies is missing
+inconsistent_obj_wrapper scrub_copies(const std::vector<so_builder_t> &copies)
+{
+  const auto ret = scrub_for_repair(
+    std::vector<std::optional<so_builder_t>>(copies.begin(), copies.end()));
   EXPECT_EQ(ret.object_errors.size(), 1);
   return ret.object_errors.empty() ?
     inconsistent_obj_wrapper{} : ret.object_errors.front();
@@ -3008,11 +3018,97 @@ TEST(TestReplicatedRepair, EveryCopyIsWrong) {
 
 // The copies are the same: it is the digest that is wrong.
 TEST(TestReplicatedRepair, RecordedDigestIsWrong) {
-  const auto repair = get_replicated_repair(scrub_copies({
-    make_copy(8, 1), make_copy(8, 1)}));
+  const auto scrubbed = scrub_for_repair({make_copy(8, 1), make_copy(8, 1)});
+  ASSERT_EQ(scrubbed.missing_digest.size(), 1);
+  EXPECT_EQ(scrubbed.missing_digest.front().data_digest, 8);
+  EXPECT_EQ(scrubbed.repair_messages.size(), 1);
+
+  ASSERT_EQ(scrubbed.object_errors.size(), 1);
+  const auto repair = get_replicated_repair(scrubbed.object_errors.front());
   ASSERT_TRUE(repair);
   EXPECT_EQ(repair->source, osd_shard(0));
   EXPECT_EQ(repair->bad_shards, shards_t{osd_shard(1)});
+}
+
+// The digest shows that this copy is wrong, and there is no other one to
+// compare it with. Then it is no less wrong because it is the only one, and
+// neither its digest may be recorded nor the copy be pushed.
+TEST(TestReplicatedRepair, OnlyCopyIsWrong) {
+  auto unreadable = make_copy(1, 1);
+  unreadable.digest_present = false;
+  unreadable.read_error = true;
+  auto no_stat = make_copy(1, 1);
+  no_stat.digest_present = false;
+  no_stat.stat_error = true;
+  const auto wrong = make_copy(9, 1);
+
+  using copies_t = std::vector<std::optional<so_builder_t>>;
+  for (const auto &copies : {
+      copies_t{wrong, std::nullopt},
+      copies_t{std::nullopt, wrong},
+      copies_t{wrong, unreadable},
+      copies_t{unreadable, wrong},
+      copies_t{wrong, no_stat},
+      copies_t{wrong, std::nullopt, std::nullopt},
+      copies_t{std::nullopt, unreadable, wrong}}) {
+    const auto scrubbed = scrub_for_repair(copies);
+    EXPECT_TRUE(scrubbed.missing_digest.empty());
+    EXPECT_TRUE(scrubbed.repair_messages.empty());
+    ASSERT_EQ(scrubbed.object_errors.size(), 1);
+    const auto &error = scrubbed.object_errors.front();
+    EXPECT_TRUE(error.union_shards.has_data_digest_mismatch_info());
+    EXPECT_FALSE(get_replicated_repair(error));
+  }
+}
+
+// Two copies are the same, but the third one could be what the digest is of.
+TEST(TestReplicatedRepair, RecordedDigestIsWrongAndCopyIsUnreadable) {
+  auto unreadable = make_copy(1, 1);
+  unreadable.digest_present = false;
+  unreadable.read_error = true;
+  const auto scrubbed = scrub_for_repair(
+    {make_copy(8, 1), make_copy(8, 1), unreadable});
+  EXPECT_TRUE(scrubbed.missing_digest.empty());
+  EXPECT_TRUE(scrubbed.repair_messages.empty());
+  ASSERT_EQ(scrubbed.object_errors.size(), 1);
+  EXPECT_FALSE(get_replicated_repair(scrubbed.object_errors.front()));
+}
+
+// All data is the same, but the primary differs in something else from two
+// copies that agree. It must not be pushed over them.
+TEST(TestReplicatedRepair, RecordedDigestIsWrongAndCopiesDiffer) {
+  auto other_attr = make_copy(8, 1);
+  other_attr.add_attr("_colour", 5);
+  auto with_omap = [](uint32_t omap_digest) {
+    auto copy = make_copy(8, 1);
+    copy.omap_digest_present = true;
+    copy.omap_digest = omap_digest;
+    return copy;
+  };
+  using copies_t = std::vector<std::optional<so_builder_t>>;
+  for (const auto &copies : {
+      copies_t{other_attr, make_copy(8, 1), make_copy(8, 1)},
+      copies_t{with_omap(5), with_omap(6), with_omap(6)}}) {
+    const auto scrubbed = scrub_for_repair(copies);
+    EXPECT_TRUE(scrubbed.missing_digest.empty());
+    EXPECT_TRUE(scrubbed.repair_messages.empty());
+    ASSERT_EQ(scrubbed.object_errors.size(), 1);
+    EXPECT_FALSE(get_replicated_repair(scrubbed.object_errors.front()));
+  }
+}
+
+// The new digest comes with an object info that all copies get.
+TEST(TestReplicatedRepair, RecordedDigestIsWrongAndInfosDiffer) {
+  auto other_info = make_copy(8, 1);
+  other_info.mut_oi([](auto oi) {
+    oi->alloc_hint_flags = 0xff;
+    return oi;
+  });
+  const auto scrubbed = scrub_for_repair({make_copy(8, 1), other_info});
+  ASSERT_EQ(scrubbed.missing_digest.size(), 1);
+  EXPECT_EQ(scrubbed.missing_digest.front().data_digest, 8);
+  ASSERT_EQ(scrubbed.object_errors.size(), 1);
+  EXPECT_TRUE(get_replicated_repair(scrubbed.object_errors.front()));
 }
 
 namespace {
