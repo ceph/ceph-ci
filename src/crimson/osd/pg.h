@@ -1672,6 +1672,7 @@ private:
   friend class LogMissingRequest;
   friend class LogMissingRequestReply;
   friend class PGPCTRequest;
+  friend class RecoverySubRequest;
   friend struct PGFacade;
   friend class InternalClientRequest;
   friend class WatchTimeoutRequest;
