@@ -100,6 +100,10 @@ def task(ctx, config):
                                   Let osd backend don't keep data in cache.
           pct_update_delay: delay before primary propogates pct on write pause,
                             defaults to 5s if balance_reads is set
+          final_verify: after the run, read every object and compare the pool
+                        listing with the model
+          compact_before_verify: seconds to wait after compacting every OSD,
+                                 before the final verification
           use-pool-config: if true, read pool configuration from overrides/ceph/pool-config
                           instead of from tasks/rados (default: false)
 
@@ -320,6 +324,11 @@ def task(ctx, config):
     migration_interval = config.get('migration_interval')
     if migration_interval is not None:
         args.extend(['--migration-interval', str(migration_interval)])
+    compact_before_verify = config.get('compact_before_verify')
+    if compact_before_verify is not None:
+        args.extend(['--compact-before-verify', str(compact_before_verify)])
+    elif config.get('final_verify', False):
+        args.extend(['--final-verify'])
 
     args.extend([
         '--max-ops', str(config.get('ops', 10000)),
@@ -361,7 +370,9 @@ def task(ctx, config):
         "tier_promote",
         "tier_evict",
         "tier_promote",
-        "tier_flush"
+        "tier_flush",
+        "remove_create",
+        "writesame",
         ]:
         if field in op_weights:
             weights[field] = op_weights[field]
