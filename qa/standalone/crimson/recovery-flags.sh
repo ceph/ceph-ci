@@ -380,6 +380,108 @@ function TEST_toggle_nobackfill_erasure() {
     toggle_test $1 erasure
 }
 
+# log_since <log> <size>: what an OSD has logged since its log had this size
+function log_since() {
+    tail -c +$(($2 + 1)) $1
+}
+
+# Backfill is stopped while the target scans its objects, and asks again when it
+# goes on. Both answers are the same. The first one shows that the target has
+# everything, so the PG is clean when the second one comes. The target is stopped
+# in the middle of the first scan: when it goes on, the other scan is behind by
+# what the first one had done.
+function TEST_second_scan_answer_after_backfill() {
+    local dir=$1
+
+    # one scan is enough for the PG, and takes a while
+    local OSD_ARGS="$SHORT_PG_LOG --osd-backfill-scan-min=20000 --osd-backfill-scan-max=20000"
+    setup_cluster $dir replicated || return 1
+    write_many 10000 || return 1
+    put_objects $dir kept || return 1
+    local -a acting=($(get_osds $POOL kept))
+    local primary=${acting[0]} target=${acting[1]}
+    echo "acting ${acting[*]}: osd.$target misses log entries, but no object"
+    stop_osd $dir $target || return 1
+    local i
+    for ((i = 0; i < 10; i++)); do
+        timeout 120 rados -p $POOL put gone $dir/kept.data || return 1
+        timeout 120 rados -p $POOL rm gone || return 1
+    done
+    # the stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+    osd_flag set nobackfill || return 1
+    start_osd $target || return 1
+    wait_for_pg_state backfilling || return 1
+
+    local target_log=$dir/osd.$target.log primary_log=$dir/osd.$primary.log
+    local target_size=$(stat -c %s $target_log)
+    local primary_size=$(stat -c %s $primary_log)
+    local target_pid=$(cat $dir/osd.$target.pid) mon_pid=$(cat $dir/mon.a.pid)
+    osd_flag unset nobackfill &
+    local unset=$!
+    for ((i = 0; i < 1500; i++)); do
+        grep -q "\[$PG(.*scan_for_backfill_replica: querying obj" \
+            <(log_since $target_log $target_size) && break
+        sleep 0.02
+    done
+    kill -STOP $target_pid || return 1
+
+    local result=0
+    if [ $i = 1500 ]; then
+        echo "SETUP FAILED: osd.$target was not asked for its objects"
+        result=1
+    elif log_since $target_log $target_size |
+            grep "\[$PG(.*ReplicaBackfillInterval filled, leaving" > /dev/null; then
+        echo "SETUP FAILED: the first scan was over too soon"
+        result=1
+    fi
+    wait $unset || result=1
+    if [ $result = 0 ]; then
+        { osd_flag set nobackfill && osd_flag unset nobackfill; } || result=1
+        for ((i = 0; i < 150; i++)); do
+            [ $(log_since $primary_log $primary_size |
+                grep -c "\[$PG(.*do_request_replica_scan: target.osd=") -ge 2 ] && break
+            sleep 0.2
+        done
+        if [ $i = 150 ]; then
+            echo "SETUP FAILED: osd.$target was not asked a second time"
+            result=1
+        fi
+    fi
+    # When the PG is clean, the monitor gives it another acting set. The second
+    # answer would be from before that, and be ignored for this reason.
+    kill -STOP $mon_pid
+    kill -CONT $target_pid
+    if [ $result = 0 ]; then
+        for ((i = 0; i < 120; i++)); do
+            no_osd_crashed $dir > /dev/null || break
+            [ $(log_since $primary_log $primary_size |
+                grep -c "\[$PG(.*handle_scan_digest: ") -ge 2 ] && break
+            sleep 0.5
+        done
+        sleep 3
+    fi
+    kill -CONT $mon_pid
+    if ! no_osd_crashed $dir; then
+        echo "WRONG: osd.$primary crashed at the answer to a backfill that has ended"
+        return 1
+    fi
+    [ $result = 0 ] || return 1
+    if ! log_since $primary_log $primary_size | awk '
+            /enter Started\/Primary\/Active\/Clean/ && index($0, "['$PG'(") { clean = 1 }
+            /handle_scan_digest: / && index($0, "['$PG'(") && ++answers == 2 {
+                found = clean
+            }
+            END { exit !found }'; then
+        echo "SETUP FAILED: the second answer did not come after the backfill"
+        return 1
+    fi
+    ceph osd unset nodown || return 1
+    wait_for_clean || return 1
+    check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # two_pgs_of_a_primary <state> <state>: a PG in each of them, and with the same
 # primary
 function two_pgs_of_a_primary() {
