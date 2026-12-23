@@ -502,6 +502,39 @@ function TEST_backfill_with_damaged_primary() {
     no_osd_crashed $dir || return 1
 }
 
+# Nothing is missing, so only a scrub finds the damage.
+function TEST_repair_of_damaged_primary() {
+    local dir=$1
+
+    local SIZE=3
+    setup_cluster $dir || return 1
+    put_objects $dir kept $DAMAGED || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]}
+    sleep 5
+    stop_osd $dir $p || return 1
+    damage_copies $dir $p || return 1
+    start_osd $p || return 1
+    wait_for_clean || return 1
+    damage_is_seen $dir || return 1
+
+    ceph pg repair $PG || return 1
+    local name i
+    for name in $DAMAGED; do
+        for ((i = 0; i < 60; i++)); do
+            timeout 60 rados -p $POOL stat $name && break
+            sleep 2
+        done
+        if [ $i = 60 ]; then
+            echo "WRONG $name: it was not repaired"
+            return 1
+        fi
+    done
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_backfillfull <0 or 1>: until the osdmap has all or none of $OSDS
 # as too full for a backfill
 function wait_for_backfillfull() {
