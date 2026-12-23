@@ -249,6 +249,16 @@ static inline bool _read_verify_data(
   return true;
 }
 
+// The data cannot be read, or does not match its digest. An EC pool has no
+// other copy: return EIO, as the classic OSD does.
+static PGBackend::read_errorator::future<> unreadable(bool is_erasure)
+{
+  if (is_erasure) {
+    return crimson::ct_error::input_output_error::make();
+  }
+  return crimson::ct_error::object_corrupted::make();
+}
+
 /// the extent that a READ reads of the object, or nullopt for none
 static std::optional<std::pair<uint64_t, uint64_t>> get_read_extent(
   const object_info_t& oi,
@@ -299,10 +309,10 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
   }
   const auto [offset, length] = *extent;
   return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible_tuple(
-    [&delta_stats, &oi, &osd_op](auto&& bl) -> read_errorator::future<> {
+    [&delta_stats, &oi, &osd_op, this](auto&& bl) -> read_errorator::future<> {
     if (!_read_verify_data(oi, bl)) {
       // crc mismatches
-      return crimson::ct_error::object_corrupted::make();
+      return unreadable(is_erasure());
     }
     logger().debug("read: data length: {}", bl.length());
     osd_op.op.extent.length = bl.length();
@@ -311,8 +321,8 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
     delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
     osd_op.outdata = std::move(bl);
     return read_errorator::now();
-  }, crimson::ct_error::input_output_error::handle([] {
-    return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+  }, crimson::ct_error::input_output_error::handle([this] {
+    return unreadable(is_erasure());
   }),
   read_errorator::pass_further{});
 }
@@ -447,7 +457,7 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
     ).safe_then_interruptible_tuple(
       [&delta_stats, &os, &osd_op, offset](auto&& bl) -> read_errorator::future<> {
       if (!_read_verify_data(os.oi, bl)) {
-        return crimson::ct_error::object_corrupted::make();
+        return unreadable(true);
       }
       osd_op.op.extent.length = bl.length();
       std::map<uint64_t, uint64_t> extents = {{offset, bl.length()}};
@@ -459,7 +469,7 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       delta_stats.num_rd_kb += shift_round_up(osd_op.op.extent.length, 10);
       return read_errorator::make_ready_future<>();
     }, crimson::ct_error::input_output_error::handle([] {
-      return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+      return unreadable(true);
     }),
     read_errorator::pass_further{});
   }
@@ -2202,9 +2212,8 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
     crimson::ct_error::enoent::handle([](auto &) {
       return seastar::make_ready_future<bufferlist>();
     }),
-    PGBackend::write_iertr::pass_further{},
-    crimson::ct_error::assert_all(
-      "read error in mutate_object_contents of {}", os.oi.soid)).si_then([this, &os, &osd_op, &txn,
+    PGBackend::tmapup_iertr::pass_further{}
+  ).si_then([this, &os, &osd_op, &txn,
 	     &delta_stats, &osd_op_params]
 	    (auto &&bl) mutable -> PGBackend::tmapup_iertr::future<> {
     auto result = crimson::common::do_tmap_up(
@@ -2261,8 +2270,8 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
       delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
       osd_op.outdata = std::move(bl);
       return read_errorator::now();
-    }, crimson::ct_error::input_output_error::handle([] {
-      return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+    }, crimson::ct_error::input_output_error::handle([this] {
+      return unreadable(is_erasure());
     }),
     read_errorator::pass_further{});
 }
