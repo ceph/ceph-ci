@@ -3074,6 +3074,46 @@ TEST_P(tm_single_device_test_t, rewrite_split_and_changed_extent)
   });
 }
 
+// Like above, but the piece that is left of the extent is not changed, it is
+// moved to another address
+TEST_P(tm_single_device_test_t, rewrite_split_and_moved_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t SIZE = 16 << 10;
+    constexpr extent_len_t PIECE_SIZE = 4096;
+    auto addr = get_laddr_hint(0);
+    auto piece_addr = (addr + PIECE_SIZE).checked_to_laddr();
+    auto dst = get_laddr_hint(SIZE);
+    auto next = get_laddr_hint(SIZE * 2);
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      alloc_extent(t, addr, SIZE);
+      alloc_extent(t, next, SIZE);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_transaction();
+      EXPECT_TRUE(remap_pin(t, get_pin(t, addr), PIECE_SIZE, PIECE_SIZE));
+      move_extent(t, piece_addr, dst, next);
+      auto old_paddr = get_mapping_paddr(t, dst);
+      rewrite_extent(addr, SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      auto paddr = get_mapping_paddr(t, dst);
+      EXPECT_NE(paddr, old_paddr);
+      {
+	auto t2 = create_read_test_transaction();
+	EXPECT_EQ(paddr, get_mapping_paddr(t2, addr).add_offset(PIECE_SIZE));
+      }
+      submit_transaction(std::move(t));
+    }
+    check();
+    replay();
+    check();
+    enable_max_extent_size();
+  });
+}
+
 // The trimmer writes back a changed extent, of which an open transaction
 // changes only the mapping. With an RBM, the extent stays where it is.
 TEST_P(tm_single_device_test_t, trim_cloned_extent)
