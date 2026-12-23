@@ -12,6 +12,10 @@
 #include "crimson/common/log.h"
 #include "osd/osd_types.h"
 
+namespace ECUtil {
+class stripe_info_t;
+}
+
 namespace crimson::osd::scrub {
 
 struct chunk_validation_policy_t {
@@ -41,15 +45,22 @@ struct chunk_validation_policy_t {
   int64_t deep_scrub_update_digest_min_age{0};
   utime_t chunk_started{};
 
+  // null for a replicated pool, lives as long as the PG's backend
+  const ECUtil::stripe_info_t *ec_sinfo{nullptr};
+
   bool is_ec() const {
-    // FIXME: See scrub_backend in classic for reference.
-    return false;
+    return ec_sinfo != nullptr;
   }
 
-  size_t logical_to_ondisk_size(size_t size) const {
-    // FIXME: See scrub_backend in classic for how to handle EC.
-    return size;
-  }
+  uint64_t logical_to_ondisk_size(uint64_t size, shard_id_t shard) const;
+
+  /// True for an EC shard that can never be the primary: it has no attribute
+  /// but the object info, and misses the writes that do not change its data.
+  bool is_nonprimary_shard(shard_id_t shard) const;
+
+  /// the version that shard should have by the authoritative object info
+  eversion_t get_expected_version(
+    const object_info_t &auth_oi, shard_id_t shard) const;
 };
 
 using scrub_map_set_t = std::map<pg_shard_t, ScrubMap>;
@@ -109,6 +120,10 @@ struct chunk_result_t {
   // replica-side SnapSet corruptions are already captured as
   // SNAPSET_INCONSISTENCY in object_errors.
   std::vector<inconsistent_snapset_wrapper> replica_snapset_errors;
+
+  // how the shards of an object differ from its authoritative copy
+  using shard_mismatches_t = std::map<pg_shard_t, librados::obj_err_t>;
+  std::map<hobject_t, shard_mismatches_t> shard_mismatches;
 
   // Map from hobject_t to itself, keyed by full object identity (including snap).
   // Using the full hobject_t as key avoids collisions when multiple clones of the
