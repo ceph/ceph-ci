@@ -2084,6 +2084,68 @@ TEST_F(PeeringStateTest, Backfill) {
   verify_all_active_clean(expected, expected_tail);
 }
 
+// Backfill that stopped at an unfound object goes on after DoRecovery, which is
+// what the primary gets when a peer turns out to have the object, and when the
+// object is given up. In any other state of a backfill it is ignored, so that
+// it does not matter how many there are.
+TEST_F(PeeringStateTest, BackfillUnfound) {
+  dout(0) << "== BackfillUnfound ==" << dendl;
+  // As in the Backfill test
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  eversion_t expected_tail = test_append_log_entry();
+  eversion_t expected = test_append_log_entry(shard_id_set(), shard_id_set(), false, true);
+  test_peering();
+  verify_all_active_clean(expected, expected_tail);
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+  verify_all_active_backfilling(expected, expected_tail);
+
+  auto *primary = get_ps(acting_primary);
+  auto handle = [&](const auto &event) {
+    primary->handle_event(
+      std::make_shared<PGPeeringEvent>(
+        osdmap->get_epoch(), osdmap->get_epoch(), event),
+      get_ctx(acting_primary));
+  };
+
+  // Backfill is running
+  handle(PeeringState::DoRecovery());
+  dispatch_all();
+  verify_all_active_backfilling(expected, expected_tail);
+
+  // Backfill has stopped at an unfound object
+  handle(PeeringState::UnfoundBackfill());
+  dispatch_all();
+  EXPECT_STREQ("Started/Primary/Active/NotBackfilling",
+               primary->get_current_state());
+  EXPECT_TRUE(primary->is_backfill_unfound());
+  EXPECT_FALSE(primary->is_backfilling());
+
+  handle(PeeringState::DoRecovery());
+  EXPECT_STREQ("Started/Primary/Active/WaitLocalBackfillReserved",
+               primary->get_current_state());
+  EXPECT_FALSE(primary->is_backfill_unfound());
+  handle(PeeringState::DoRecovery());
+  dispatch_all();
+  verify_all_active_backfilling(expected, expected_tail);
+
+  // Backfill has been deferred, and has a RequestBackfill scheduled
+  handle(DeferBackfill(1.0));
+  handle(PeeringState::DoRecovery());
+  dispatch_all();
+  EXPECT_STREQ("Started/Primary/Active/NotBackfilling",
+               primary->get_current_state());
+  dispatch_all_events(true);
+  dispatch_all();
+  verify_all_active_backfilling(expected, expected_tail);
+}
+
 // Multi-OSD test of peering with pool migration all the way to active+clean
 TEST_F(PeeringStateTest, PoolMigration) {
   dout(0) << "== PoolMigration ==" << dendl;

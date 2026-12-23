@@ -13977,20 +13977,13 @@ void PrimaryLogPG::mark_all_unfound_lost(
 	  }
 	}
 
-	if (is_recovery_unfound()) {
+	if (is_recovery_unfound() || is_backfill_unfound()) {
 	  queue_peering_event(
 	    PGPeeringEventRef(
 	      std::make_shared<PGPeeringEvent>(
 	      get_osdmap_epoch(),
 	      get_osdmap_epoch(),
 	      PeeringState::DoRecovery())));
-	} else if (is_backfill_unfound()) {
-	  queue_peering_event(
-	    PGPeeringEventRef(
-	      std::make_shared<PGPeeringEvent>(
-	      get_osdmap_epoch(),
-	      get_osdmap_epoch(),
-	      PeeringState::RequestBackfill())));
 	} else if (is_migration_unfound()) {
 	  queue_peering_event(
 	    PGPeeringEventRef(

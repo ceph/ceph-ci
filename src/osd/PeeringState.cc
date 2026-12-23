@@ -6708,6 +6708,21 @@ boost::statechart::result PeeringState::NotBackfilling::react(const QueryUnfound
 }
 
 boost::statechart::result
+PeeringState::NotBackfilling::react(const DoRecovery &evt)
+{
+  DECLARE_LOCALS;
+  if (!ps->is_backfill_unfound()) {
+    // backfill waits for something else, and a RequestBackfill is on its way
+    return discard_event();
+  }
+  // An unfound object was found or given up. This is not left to a
+  // RequestBackfill, because two of them would crash us.
+  psdout(10) << "backfill was stopped by unfound objects, trying again"
+	     << dendl;
+  return transit<WaitLocalBackfillReserved>();
+}
+
+boost::statechart::result
 PeeringState::NotBackfilling::react(const RemoteBackfillReserved &evt)
 {
   return discard_event();
@@ -8235,7 +8250,8 @@ boost::statechart::result PeeringState::Active::react(const MLogRec& logevt)
     ps->peer_missing[logevt.from],
     logevt.from,
     context< PeeringMachine >().get_recovery_ctx());
-  // If there are missing AND we are "fully" active then start recovery now
+  // If there are missing AND we are "fully" active then start recovery now,
+  // or the backfill that has stopped at an unfound object
   if (got_missing && ps->state_test(PG_STATE_ACTIVE)) {
     post_event(DoRecovery());
   }
