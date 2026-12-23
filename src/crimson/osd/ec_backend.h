@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <vector>
 
 #include <boost/intrusive_ptr.hpp>
@@ -32,30 +33,46 @@ class ECBackend : public PGBackend,
   static ceph::ErasureCodeInterfaceRef create_ec_impl(
     const ec_profile_t& ec_profile);
 
-  // the sub-writes that this shard has received and not yet committed, by
-  // the objects that they change
-  using uncommitted_t = std::multimap<hobject_t, seastar::shared_promise<>>;
-  uncommitted_t uncommitted;
+  // the sub-ops that this shard has received and not yet done, by the objects
+  // that they change or read
+  using sub_ops_t = std::multimap<hobject_t, seastar::shared_promise<>>;
+  sub_ops_t uncommitted; // the sub-writes
+  sub_ops_t unread;      // the sub-reads
+  static seastar::future<> wait_for_sub_ops(
+    const sub_ops_t& pending,
+    const std::set<hobject_t>& objects);
 
 public:
-  // Keeps a sub-write in uncommitted. Create it when the sub-write arrives,
-  // before anything that waits.
-  class uncommitted_sub_write_t {
-    uncommitted_t& uncommitted;
-    std::vector<uncommitted_t::iterator> entries;
+  // Keeps a sub-op in uncommitted or unread. Create it when the sub-op
+  // arrives, before anything that waits.
+  class pending_sub_op_t {
+    sub_ops_t& pending;
+    std::vector<sub_ops_t::iterator> entries;
+    void add(const std::set<hobject_t>& objects);
   public:
-    uncommitted_sub_write_t(ECBackend& backend, const ECSubWrite& op);
-    uncommitted_sub_write_t(const uncommitted_sub_write_t&) = delete;
-    uncommitted_sub_write_t& operator=(const uncommitted_sub_write_t&) = delete;
-    ~uncommitted_sub_write_t() {
+    pending_sub_op_t(ECBackend& backend, const ECSubWrite& op);
+    pending_sub_op_t(ECBackend& backend, const ECSubRead& op);
+    pending_sub_op_t(const pending_sub_op_t&) = delete;
+    pending_sub_op_t& operator=(const pending_sub_op_t&) = delete;
+    ~pending_sub_op_t() {
       release();
     }
-    // the sub-write is committed, or will not be done
+    // the sub-write is committed or the sub-read has its data, or it will not
+    // be done
     void release();
   };
+  // Every shard must do the sub-reads and sub-writes of an object in the order
+  // in which they arrive. The primary can send a write to an object while it
+  // still reads it for the next write. If a shard is down, it rebuilds the data
+  // of that shard from what the others answer. It gets garbage if some of them
+  // read before the write and others after it.
+  //
   // Resolves once the sub-writes received so far that change an object of op
   // are committed. A store does not show a write to a read before that.
   seastar::future<> wait_for_sub_writes(const ECSubRead& op) const;
+  // Resolves once the sub-reads received so far of an object that op changes
+  // have their data.
+  seastar::future<> wait_for_sub_reads(const ECSubWrite& op) const;
 
   ECBackend(pg_shard_t whoami,
 	    crimson::osd::PG& pg,

@@ -97,9 +97,12 @@ ECRepRequest::with_pg_interruptible(
     co_return;
   }
   auto earlier_writes = seastar::now();
+  std::optional<ECBackend::pending_sub_op_t> unread_op;
   if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
-    // now, in the order of arrival: no later sub-write counts
+    // Both now, in the order of arrival: no later sub-write counts, and those
+    // wait for this sub-read.
     earlier_writes = ec_backend->wait_for_sub_writes((*read)->op);
+    unread_op.emplace(*ec_backend, (*read)->op);
   }
   if (co_await wait_and_check_stale(pg)) {
     co_return;
@@ -163,7 +166,8 @@ ECRepRequest::with_write(
   Ref<MOSDECSubOpWrite> m)
 {
   // from here on, sub-reads of the object wait for this sub-write
-  ECBackend::uncommitted_sub_write_t uncommitted_write{*ec_backend, m->op};
+  auto earlier_reads = ec_backend->wait_for_sub_reads(m->op);
+  ECBackend::pending_sub_op_t uncommitted_write{*ec_backend, m->op};
   // handle_rep_write_op() can wait for the snap mapper. Hold the PG's
   // process stage until the sub-write is in the log, as RepRequest does,
   // so the sub-writes and MOSDPGUpdateLogMissing reach the log in the
@@ -173,6 +177,8 @@ ECRepRequest::with_write(
   if (co_await wait_and_check_stale(pg)) {
     co_return;
   }
+  // Without the throttle: those reads need it too.
+  co_await interruptor::make_interruptible(std::move(earlier_reads));
   // classic OSD uses SchedulerClass::immediate for EC write sub-ops
   // immediate bypasses mClock and goes directly to high_priority queue
   auto throttle = co_await interruptor::make_interruptible(
