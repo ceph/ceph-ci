@@ -368,10 +368,11 @@ protected:
   /**
    * replica_push_targets
    *
-   * Holds obc on replica for in-progress pushes, see
-   * ReplicatedRecoveryBackend::handle_push
+   * Holds what the first message of a push says about the object, until the
+   * last one is there, see ReplicatedRecoveryBackend::handle_push
    */
-  std::map<hobject_t, crimson::osd::ObjectContextRef> replica_push_targets;
+  std::map<hobject_t, crimson::osd::ObjectContextLoader::push_data_t>
+    replica_push_targets;
 
   /// Mark soid, or its head if that is to blame, as missing; end the recovery
   void on_load_failure(
