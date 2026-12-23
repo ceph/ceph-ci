@@ -2780,6 +2780,62 @@ TEST_F(PeeringStateTest, BackfillTooFullInRepWaitBackfillReserved) {
   EXPECT_TRUE(get_listener(acting[1])->recovery_space_unreserved);
 }
 
+// A backfill that was suspended asks again for space. The primary no longer
+// knows what the target has, but the target does.
+TEST_F(PeeringStateTest, BackfillReservationCountsWhatArrived) {
+  dout(0) << "== BackfillReservationCountsWhatArrived ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  // trim the log so that backfill occurs later on
+  test_append_log_entry();
+  eversion_t expected_tail = test_append_log_entry();
+  eversion_t expected = test_append_log_entry(shard_id_set(), shard_id_set(), false, true);
+  test_peering();
+  verify_all_active_clean(expected, expected_tail);
+
+  // Swap out OSD 1 for OSD 9
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  auto request = [this](int64_t local_num_bytes) {
+    get_ps(9)->handle_event(
+      std::make_shared<PGPeeringEvent>(
+        osdmap->get_epoch(),
+        osdmap->get_epoch(),
+        RequestBackfillPrio(
+          OSD_BACKFILL_PRIORITY_BASE, 1000, local_num_bytes)),
+      get_ctx(9));
+    return get_listener(9)->recovery_space_local_num_bytes;
+  };
+  auto cancel = [this] {
+    get_ps(9)->handle_event(
+      std::make_shared<PGPeeringEvent>(
+        osdmap->get_epoch(),
+        osdmap->get_epoch(),
+        RemoteReservationCanceled()),
+      get_ctx(9));
+  };
+  // It has got its reservation, and acting still has OSD 1 for this shard.
+  ASSERT_EQ(acting[1], 1);
+  ASSERT_TRUE(get_ps(9)->get_info().is_incomplete());
+  cancel();
+  ASSERT_EQ(get_listener(9)->last_state_entered,
+            "Started/ReplicaActive/RepNotRecovering");
+  // the stats do not have what the primary knows
+  EXPECT_EQ(request(100), 100);
+  cancel();
+  // 700 bytes have arrived
+  get_ps(9)->update_stats([](auto &history, auto &stats) {
+    stats.stats.sum.num_bytes = 700;
+    return false;
+  });
+  EXPECT_EQ(request(0), 700);
+}
+
 
 // ============================================================================
 // Tests for bug fixes
