@@ -350,6 +350,8 @@ private:
     std::optional<object_info_t> oi;
   };
   interruptible_future<listed_object_t> read_listed_object(hobject_t soid);
+  /// Whether this OSD has soid, but lists it without its key: damaged info
+  interruptible_future<bool> has_another_name(hobject_t soid);
 
   interruptible_future<> local_recover_delete(
     hobject_t soid,
