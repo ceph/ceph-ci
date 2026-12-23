@@ -2519,6 +2519,67 @@ TEST_P(tm_single_device_test_t, rewrite_moved_extent)
   });
 }
 
+// The cleaner changes an LBA leaf in which an open transaction has given the
+// place of an extent to another one
+TEST_P(tm_single_device_test_t, rewrite_replaced_extent)
+{
+  run_async([this] {
+    using namespace crimson::os::seastore::lba;
+    constexpr extent_len_t SIZE = 4096;
+    // enough for more than one LBA leaf
+    constexpr unsigned NUM = LEAF_NODE_CAPACITY * 2;
+    auto get_addr = [](unsigned i) {
+      return get_laddr_hint(uint64_t(i) * SIZE);
+    };
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < NUM; ++i) {
+	alloc_extent(t, get_addr(i), SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+    {
+      // the leaf and the moved extent are rewritten
+      auto t = create_transaction();
+      remove(t, get_addr(0));
+      move_extent(t, get_addr(2), get_addr(0), get_addr(1));
+      {
+	std::vector<CachedExtentRef> extents;
+	{
+	  auto t2 = create_read_test_transaction();
+	  extents.emplace_back(get_lba_leaf(t2, get_addr(2)));
+	  EXPECT_TRUE(extents.back()->is_stable_clean());
+	  extents.emplace_back(get_extent(t2, get_addr(2), SIZE));
+	}
+	rewrite_extents(std::move(extents));
+      }
+      EXPECT_FALSE(t.t->is_conflicted());
+      {
+	auto t2 = create_read_test_transaction();
+	EXPECT_EQ(
+	  get_mapping_paddr(t, get_addr(0)),
+	  get_mapping_paddr(t2, get_addr(2)));
+      }
+      submit_transaction(std::move(t));
+      check();
+    }
+    {
+      // another extent of the leaf is rewritten
+      auto t = create_transaction();
+      remove(t, get_addr(4));
+      move_extent(t, get_addr(6), get_addr(4), get_addr(5));
+      auto paddr = get_mapping_paddr(t, get_addr(4));
+      rewrite_extent(get_addr(7), SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      EXPECT_EQ(get_mapping_paddr(t, get_addr(4)), paddr);
+      submit_transaction(std::move(t));
+      check();
+    }
+    replay();
+    check();
+  });
+}
+
 // The cleaner changes an LBA leaf from which an open transaction has removed
 // mappings
 TEST_P(tm_single_device_test_t, replay_removal_after_rewrite)
