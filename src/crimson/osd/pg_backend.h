@@ -218,6 +218,7 @@ public:
     object_stat_sum_t& delta_stats);
   using rollback_ertr = crimson::errorator<
     crimson::ct_error::enoent,
+    crimson::ct_error::ebusy,
     crimson::ct_error::input_output_error>;
   using rollback_iertr =
     ::crimson::interruptible::interruptible_errorator<
