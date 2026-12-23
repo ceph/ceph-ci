@@ -641,10 +641,6 @@ ClientRequest::do_process(
     auto reply = crimson::make_message<MOSDOpReply>(
       m.get(), err, pg->get_osdmap_epoch(), 0, false);
 
-    if (!m->ops.empty() && m->ops.back().op.flags & CEPH_OSD_OP_FLAG_FAILOK) {
-      reply->set_result(0);
-    }
-
     // For all ops except for CMPEXT, the correct error value is encoded
     // in e. For CMPEXT, osdop.rval has the actual error value.
     if (err == -ct_error::cmp_fail_error_value) {

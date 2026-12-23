@@ -350,6 +350,21 @@ TEST_P(TestClsHello, BadMethodThrows) {
   ASSERT_EQ(int(attr.length()), ioctx.getxattr("myobject", "bad_decoder", value));
 }
 
+// FAILOK is about the error of its own op, not about that of another one
+TEST_P(TestClsHello, FailOKOfAnotherOp) {
+  bufferlist in, out, attr;
+  ASSERT_EQ(0, ioctx.write_full("myobject", in));
+
+  attr.append("value");
+  int rval = 0;
+  ObjectWriteOperation op;
+  op.exec(method::bad_reader, in, &out, &rval);
+  op.setxattr("attr", attr);
+  op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+  ASSERT_EQ(-EIO, ioctx.operate("myobject", &op));
+  ASSERT_EQ(-ENODATA, ioctx.getxattr("myobject", "attr", out));
+}
+
 TEST_P(TestClsHello, Filter) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
