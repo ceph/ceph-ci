@@ -1673,10 +1673,10 @@ PG::interruptible_future<> PG::repair_object(
   return std::move(fut);
 }
 
-PG::interruptible_future<>
+PG::interruptible_future<PG::BackgroundProcessLock::guard_t>
 PG::BackgroundProcessLock::lock() noexcept
 {
-  return interruptor::make_interruptible(mutex.lock());
+  return lock_interruptible<interruptor>(mutex);
 }
 
 // We may need to rollback the ObjectContext on failed op execution.
@@ -1738,12 +1738,9 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   int result,
   ceph_tid_t rep_tid)
 {
-  auto unlocker = seastar::defer([this] {
-    submit_lock.unlock();
-  });
   // as with submit_executer, need to ensure that log numbering and submission
   // are atomic
-  co_await interruptor::make_interruptible(submit_lock.lock());
+  auto lock = co_await lock_interruptible<interruptor>(submit_lock);
   LOG_PREFIX(PG::submit_error_log);
   DEBUGDPP("{} rep_tid: {} result: {}",
 	   *this, *m, rep_tid, result);
@@ -1769,8 +1766,7 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   const eversion_t version = log_entries.rbegin()->version;
   auto logged = submit_log_entries(std::move(log_entries), rep_tid);
   // Our place in the log is taken, so other writes of the PG can go on.
-  submit_lock.unlock();
-  unlocker.cancel();
+  lock.unlock();
   co_await std::move(logged);
   co_return version;
 }
@@ -1836,10 +1832,7 @@ PG::delete_unfound_objects()
   unsigned skipped = 0;
   const ceph_tid_t rep_tid = shard_services.get_tid();
   {
-    auto unlocker = seastar::defer([this] {
-      submit_lock.unlock();
-    });
-    co_await interruptor::make_interruptible(submit_lock.lock());
+    auto lock = co_await lock_interruptible<interruptor>(submit_lock);
 
     if (!peering_state.is_active()) {
       co_return result_t{-EAGAIN, "the pg is not active, try again"};
@@ -2115,12 +2108,9 @@ PG::submit_executer_fut PG::submit_executer(
   LOG_PREFIX(PG::submit_executer);
   DEBUGDPP("", *this);
 
-  auto unlocker = seastar::defer([this] {
-    submit_lock.unlock();
-  });
   // we need to build the pg log entries and submit the transaction
   // atomically to ensure log ordering
-  co_await interruptor::make_interruptible(submit_lock.lock());
+  auto lock = co_await lock_interruptible<interruptor>(submit_lock);
 
   auto [submitted, completed] = co_await std::move(
     ox
@@ -2130,7 +2120,7 @@ PG::submit_executer_fut PG::submit_executer(
     osdriver
   );
   co_return std::make_tuple(
-    std::move(submitted).then_interruptible([unlocker=std::move(unlocker)] {}),
+    std::move(submitted).then_interruptible([lock=std::move(lock)] {}),
     std::move(completed));
 }
 
