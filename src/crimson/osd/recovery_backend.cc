@@ -430,8 +430,12 @@ RecoveryBackend::handle_scan_digest(
 {
   LOG_PREFIX(RecoveryBackend::handle_scan_digest);
   DEBUGDPP("", pg);
-  // Check that from is in backfill_targets vector
-  ceph_assert(pg.is_backfill_target(m.from));
+  if (!pg.is_backfill_target(m.from)) {
+    // A backfill that was suspended during a scan asks twice, and can be over
+    // before the second answer comes. The PG is clean then.
+    DEBUGDPP("osd.{} is not a backfill target any more", pg, m.from);
+    co_return;
+  }
 
   ReplicaBackfillInterval bi;
   bi.begin = m.begin;
