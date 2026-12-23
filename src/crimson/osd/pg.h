@@ -899,6 +899,10 @@ public:
   }
 
   void complete_write(eversion_t v, eversion_t lc) {
+    if (v == eversion_t{}) {
+      // submit_temp_transaction()
+      return;
+    }
     // Crimson can finish different client writes out of at_version order
     // (repop replies / local vs remote). PeeringState::complete_write()
     // assigns pg_committed_to and last_complete_ondisk unconditionally, so a
@@ -1150,6 +1154,17 @@ public:
     ceph::os::Transaction&& txn,
     osd_op_params_t&& oop,
     std::vector<pg_log_entry_t>&& log_entries);
+
+  /// Replicate a transaction that only changes a temp object: no log entry, no
+  /// version. osd_op_p names the object if txn creates or removes it. temp_obc
+  /// is not from obc_registry. Resolves once all the shards have written it.
+  interruptible_future<> submit_temp_transaction(
+    ObjectContextRef temp_obc,
+    osd_op_params_t osd_op_p,
+    ceph::os::Transaction txn);
+
+  /// Does nothing if a new interval since epoch_created has removed it already
+  void remove_temp_object(const hobject_t& temp_oid, epoch_t epoch_created);
 
   /// Trim again snaps that were already purged, but still have clones
   /// mapped to them (as found by the OSD's purged-snaps scrub).
@@ -1447,6 +1462,7 @@ private:
   // PG::stop() waits for them to drain.
   crimson::common::Gated merge_notify_gate;
   crimson::common::Gated pg_mapping_notify_gate;
+  crimson::common::Gated temp_object_gate;
 
   PGActivationBlocker wait_for_active_blocker;
   PGReadableBlocker wait_for_readable_blocker;

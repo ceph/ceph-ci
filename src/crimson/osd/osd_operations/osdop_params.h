@@ -22,6 +22,10 @@ struct osd_op_params_t {
   // When populated on the pure-data-write fast path, ReplicatedBackend
   // applies these directly to obc->attr_cache instead of decoding txn.
   std::optional<crimson::osd::pending_meta_attrs_t> pending_meta_attrs;
+  /// The temp object that the transaction creates, and the one that it removes
+  /// or renames. Only ReplicatedBackend needs them.
+  hobject_t new_temp_oid;
+  hobject_t discard_temp_oid;
   /// Changes of the PG stats. The backend adds them when it sends the op: until
   /// then an interval change can drop the op, which is then executed again.
   object_stat_sum_t delta_stats;
