@@ -64,6 +64,35 @@ function wait_until_moved() {
     return 1
 }
 
+# without_each_osd <dir> <osds> <command>...
+#
+# Run the command with each of these OSDs down in turn: with all of them up,
+# nothing reads the parity shards of an EC pool. Look at all OSDs before
+# failing.
+function without_each_osd() {
+    local dir=$1
+    local osds=$2
+    shift 2
+    local result=0
+    ceph osd set noout || return 1
+    local id
+    for id in $osds; do
+        echo "without osd.$id"
+        local -a cmd
+        mapfile -d '' -t cmd < /proc/$(cat $dir/osd.$id.pid)/cmdline
+        kill_daemons $dir KILL osd.$id || return 1
+        ceph osd down $id || return 1
+        wait_for_osd down $id || return 1
+        wait_for_peered || return 1
+        "$@" || result=1
+        "${cmd[@]}" &
+        wait_for_osd up $id || return 1
+        wait_for_clean || return 1
+    done
+    ceph osd unset noout || return 1
+    return $result
+}
+
 # is_gone <object>: $POOL does not have the object. Another error, such as EIO,
 # is not that.
 function is_gone() {

@@ -125,6 +125,12 @@ function lists_unfound() {
            >/dev/null
 }
 
+function check_obj() {
+    local dir=$1
+    timeout 60 rados -p $POOL get obj $dir/obj.out || return 1
+    cmp $dir/obj.data $dir/obj.out || return 1
+}
+
 function TEST_unfound_until_a_second_shard_returns() {
     local dir=$1
 
@@ -182,8 +188,8 @@ function TEST_unfound_until_a_second_shard_returns() {
     # a second shard is back: obj is recoverable
     start_osd $s1 || return 1
     wait_for_clean || return 1
-    timeout 60 rados -p $POOL get obj $dir/obj.out || return 1
-    cmp $dir/obj.data $dir/obj.out || return 1
+    check_obj $dir || return 1
+    without_each_osd $dir "0 1 2" check_obj $dir || return 1
     no_osd_aborted $dir || return 1
     osds_alive $dir 0 1 2 || return 1
 }

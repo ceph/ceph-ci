@@ -93,6 +93,7 @@ function TEST_ec_clone_backfill() {
         return 1
     fi
     check_objects_and_osds $dir 4 || return 1
+    without_each_osd $dir "1 2 3" check_objects_and_osds $dir 4 || return 1
 }
 
 # the primary of obj1's PG misses the clones and recovers them onto itself
@@ -116,6 +117,7 @@ function TEST_ec_clone_primary_recovery() {
         return 1
     fi
     check_objects_and_osds $dir 3 || return 1
+    without_each_osd $dir "0 1 2" check_objects_and_osds $dir 3 || return 1
 }
 
 main ec-clone-recovery "$@"

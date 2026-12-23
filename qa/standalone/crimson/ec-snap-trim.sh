@@ -162,6 +162,8 @@ function TEST_ec_snap_trim() {
     # missing before the trim already
     wait_for_trim $((OBJECTS - 4)) || return 1
     check_objects $dir new 1 $((OBJECTS - 4)) || return 1
+    without_each_osd $dir "0 1 2" \
+        check_objects $dir new 1 $((OBJECTS - 4)) || return 1
     local clones
     clones=$(count_clones $((OBJECTS - 4)))
     if [ "$clones" != 0 ]; then
@@ -189,6 +191,8 @@ function TEST_ec_snap_trim_shared_clone() {
     wait_for_clone_snaps $OBJECTS snap2 || return 1
     wait_for_trim $((OBJECTS * 2)) || return 1
     check_objects $dir old 1 $OBJECTS snap2 || return 1
+    without_each_osd $dir "0 1 2" \
+        check_objects $dir old 1 $OBJECTS snap2 || return 1
 
     ceph osd pool rmsnap ecpool snap2 || return 1
     wait_for_trim $OBJECTS || return 1
