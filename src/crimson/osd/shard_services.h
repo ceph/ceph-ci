@@ -213,7 +213,7 @@ class PerShardState {
 
   seastar::future<> update_shard_superblock(OSDSuperblock superblock);
 
-  // Time state
+  // Time state: the same on every core, see share_hb_stamps()
   const ceph::mono_time startup_time;
   ceph::signedspan get_mnow() const {
     assert_core();
@@ -230,7 +230,8 @@ public:
     PerfCounters *perf,
     PerfCounters *recoverystate_perf,
     crimson::os::FuturizedStore &store,
-    OSDState& osd_state);
+    OSDState& osd_state,
+    ceph::mono_time startup_time);
 
   void initialize_scheduler(CephContext* cct, bool is_rotational) {
     throttler.initialize_scheduler(cct, crimson::common::local_conf(), is_rotational, whoami);
@@ -865,6 +866,8 @@ public:
   FORWARD_TO_OSD_SINGLETON(inc_osd_stat_repaired)
   FORWARD_TO_LOCAL_CONST(get_mnow)
   FORWARD_TO_LOCAL(get_hb_stamps)
+  /// Tell the other cores what this one knows about the clock of the peer
+  seastar::future<> share_hb_stamps(int peer);
   FORWARD_TO_LOCAL(update_shard_superblock)
   FORWARD_TO_LOCAL(get_osdmap_tlb)
   FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
