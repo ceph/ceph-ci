@@ -2236,7 +2236,8 @@ OSD::handle_some_ec_messages(crimson::net::ConnectionRef conn, MessageRefT&& m)
 {
   m->decode_payload();
   //m->set_features(conn->get_features());
-  (void) pg_shard_manager.start_pg_operation<ECRepRequest>(
+  // As MOSDPGUpdateLogMissing: neither may overtake the other in the log.
+  (void) pg_shard_manager.start_pg_operation_active<ECRepRequest>(
     std::move(conn),
     std::forward<MessageRefT>(m));
   co_return;
