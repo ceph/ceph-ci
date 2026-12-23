@@ -26,6 +26,8 @@
 #include "crimson/common/utility.h"
 #include "messages/MOSDOp.h"
 
+class OSDMap;
+
 namespace crimson::osd {
 class PG;
 class OSD;
@@ -245,6 +247,9 @@ public:
   spg_t get_pgid() const {
     return m->get_spg();
   }
+  /// Corrects the shard, which older and kernel clients can get wrong. Call it
+  /// on the connection's core before get_pgid(), with a map >= get_epoch().
+  void correct_shard(const OSDMap &osdmap);
   PipelineHandle &get_handle() { return instance_handle->handle; }
   epoch_t get_epoch() const { return m->get_min_epoch(); }
 
