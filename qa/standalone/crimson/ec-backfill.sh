@@ -783,4 +783,55 @@ function TEST_backfill_with_deletes_and_creates() {
     return $result
 }
 
+function check_queued_and_clones() {
+    local dir=$1
+    local result=0
+    check_queued $dir || result=1
+    local oid
+    for oid in $QUEUED; do
+        same_data $dir/at.snap.$oid $oid snap || result=1
+    done
+    return $result
+}
+
+# Clients overwrite objects after a snapshot, while the pushes of these objects
+# are queued. The backfill has passed the place of the clones that this makes, so
+# each of them needs a push of its own. Nothing is rolled back to the clones: the
+# test is about them only.
+function TEST_backfill_with_clones_of_queued_objects() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local OSD_ARGS=$SLOW_BACKFILL
+    setup_cluster $dir || return 1
+    put_cold_objects || return 1
+    put_new_data $dir $QUEUED || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local id new
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || new=$id
+    done
+    move_shard 1 || return 1
+    wait_for_queued_pushes $dir || return 1
+
+    timeout 120 rados -p $POOL mksnap snap || return 1
+    local oid
+    for oid in $QUEUED; do
+        cp $dir/$oid $dir/at.snap.$oid
+    done
+    put_new_data $dir $QUEUED || return 1
+    local waiting=$(count_in_logs $dir \
+        "shipping empty opt to osd\.$new(1), object .*:::queued")
+    echo "$waiting writes before the push of their object to osd.$new"
+    if [ $waiting = 0 ]; then
+        echo "SETUP FAILED: all objects were pushed before the writes"
+        return 1
+    fi
+    wait_for_clean_or_crash $dir || return 1
+    local result=0
+    check_on_every_shard $dir check_queued_and_clones || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main ec-backfill "$@"
