@@ -1404,6 +1404,39 @@ TEST_P(LibRadosMiscECPP, TrimTruncWithoutOverwrites) {
   ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, "foo", ""));
 }
 
+// A truncate to the size that the object has changes only its truncate_seq.
+// Check that it is stored: the new interval drops what the OSD has in memory.
+static void check_trimtrunc_same_size(Rados& cluster, IoCtx& ioctx,
+                                      const std::string& pool_name)
+{
+  const std::string oid = "trimtrunc_same_size";
+  const std::string data(5000, 'x');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, data.length());
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+  force_new_interval(cluster, pool_name);
+  if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) {
+    return;
+  }
+  CephFSWriteOperation old_write;
+  old_write.write_seq(data.length(), "old", 1, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &old_write));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+TEST_P(LibRadosMiscPP, TrimTruncSameSize) {
+  check_trimtrunc_same_size(cluster, ioctx, pool_name);
+}
+
+TEST_P(LibRadosMiscECPP, TrimTruncSameSize) {
+  ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
+  check_trimtrunc_same_size(cluster, ioctx, pool_name);
+}
+
 TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   bufferlist bl1;
   bl1.append("ceph");
