@@ -50,7 +50,6 @@ if [ "$CRIMSON" = 1 ]; then
         -o 'seastore_cachepin_size_pershard=512M' \
         -o 'osd_pool_default_pg_autoscale_mode=off' \
         -o 'osd_pool_default_crimson=true' \
-        -o 'mon_debug_no_require_bluestore_for_ec_overwrites=true' \
         "${extra_opts[@]}"
     sed -i -E '/^\s*debug (osd|mon|mgr|paxos|auth|monc|mgrc|ms) = /d; s/^(\s*debug client) = [0-9/]+\s*$/\1 = 1\/20/' ceph.conf
     levels="osd:osd=1/20 osd:ms=0/5
