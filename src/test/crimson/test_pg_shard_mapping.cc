@@ -120,6 +120,27 @@ TEST_F(pg_shard_mapping_test_t, primaries_spread_across_cores)
   });
 }
 
+// A lookup must not map a pg that the OSD does not have.
+TEST_F(pg_shard_mapping_test_t, lookup_does_not_map)
+{
+  run_async([] {
+    if (seastar::this_smp_shard_count() != NUM_CORES) {
+      GTEST_SKIP() << "needs --smp " << NUM_CORES;
+    }
+    mapping_t m(NUM_CORES);
+    const auto &mapping = m.sharded.local();
+    EXPECT_FALSE(mapping.find_pg_mapping(make_pgid(0)));
+    EXPECT_EQ(mapping.get_num_pgs(), 0u);
+
+    m.add_on(0, 2, false);
+    const auto found = mapping.find_pg_mapping(make_pgid(0));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(found->first, 2u);
+    EXPECT_EQ(found->second, 0u);
+    EXPECT_FALSE(mapping.find_pg_mapping(make_pgid(1)));
+  });
+}
+
 // A pg promoted after it was mapped counts, so new primaries avoid its core.
 TEST_F(pg_shard_mapping_test_t, promoted_pg_is_counted)
 {

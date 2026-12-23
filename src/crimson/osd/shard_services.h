@@ -737,13 +737,13 @@ public:
     return pg_to_shard_mapping.get_pg_mapping(pgid) == seastar::this_shard_id();
   }
 
-  /// Returns the (core_id, store_index) mapping for the PG that owns pgid.
+  /// Returns the (core_id, store_index) mapping for the PG that owns pgid, or
+  /// nothing if this OSD does not have the PG.
   /// Callers should use crimson::submit_to(core, ...) to run store operations
   /// on the correct reactor rather than dispatching cross-shard.
-  seastar::future<std::pair<core_id_t, store_index_t>> get_pg_core_and_store(
-    spg_t pgid) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(
-      pgid, NULL_CORE, NULL_STORE_INDEX, false);
+  std::optional<std::pair<core_id_t, store_index_t>> find_pg_core_and_store(
+    spg_t pgid) const {
+    return pg_to_shard_mapping.find_pg_mapping(pgid);
   }
 
   seastar::future<> set_pg_primary(spg_t pgid, bool is_primary) {
