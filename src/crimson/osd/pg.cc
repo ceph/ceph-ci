@@ -1705,8 +1705,14 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
                                        eversion_t(), 0,
                                        reqid, utime_t(),
                                        -e.value()));
-  if (op_info.allows_returnvec()) {
-    log_entries.back().set_op_returns(m->ops);
+  // for the reply to a resent request
+  log_entries.back().set_op_returns(m->ops);
+  if (!op_info.allows_returnvec()) {
+    // The client did not ask for data. There can be a lot of it, so keep it
+    // out of the log.
+    for (auto &op_return : log_entries.back().op_returns) {
+      op_return.bl.clear();
+    }
   }
   const eversion_t version = log_entries.rbegin()->version;
   co_await submit_log_entries(std::move(log_entries), rep_tid);
