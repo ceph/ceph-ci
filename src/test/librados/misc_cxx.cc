@@ -1350,6 +1350,27 @@ TEST_P(LibRadosMiscECPP, TrimTrunc) {
   check_trimtrunc(ioctx);
 }
 
+TEST_P(LibRadosMiscECPP, TrimTruncWithoutOverwrites) {
+  bufferlist bl = bl_of(std::string(alignment, 'x'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 0);
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &op));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, "foo", bl.to_str()));
+
+  // An OSD that does not know the op says the same. So check that the pool was
+  // the reason.
+  ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 0);
+    ASSERT_EQ(0, ioctx.operate("foo", &op));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, "foo", ""));
+}
+
 TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   bufferlist bl1;
   bl1.append("ceph");

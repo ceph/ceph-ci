@@ -468,11 +468,6 @@ void RadosTestECPP::TearDown()
 
 void RadosTestECPP::set_allow_ec_overwrites()
 {
-  if (is_crimson_cluster()) {
-    // crimson EC pools always allow overwrites. The monitor also refuses
-    // the flag if the OSDs do not use BlueStore (e.g. SeaStore).
-    return;
-  }
   ec_overwrites_set = true;
   ASSERT_EQ("", set_allow_ec_overwrites_pp(pool_name, cluster, true));
 
