@@ -1369,10 +1369,11 @@ public:
     const version_t user_version;
     const eversion_t version;
     const int err;
+    /// resolves when every shard has it: the client must not be told before
+    seastar::future<> committed;
   };
   ProjectedLog projected_log;
-  interruptible_future<std::optional<complete_op_t>>
-  already_complete(const osd_reqid_t& reqid);
+  std::optional<complete_op_t> already_complete(const osd_reqid_t& reqid);
   bool check_in_progress_op(
     const osd_reqid_t& reqid,
     eversion_t *version,
