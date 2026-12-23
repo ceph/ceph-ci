@@ -1907,6 +1907,46 @@ TEST_F(TestECTempObject, Rename) {
   check_temp_is_gone(temp);
 }
 
+// A backfill target that has not got to the target object gets the writes to
+// the temp object, but not the rename. It has to remove its copy.
+TEST_F(TestECTempObject, RenameNotSentToBackfillTarget) {
+  const std::string obj = "target";
+  const hobject_t target = make_test_object(obj);
+  const hobject_t temp = temp_for(target);
+  const std::string data(4 * stripe_unit, 'a');
+  const std::string tail(1000, 'b');
+  const pg_shard_t backfill(2, shard_id_t(2));
+  auto has_object = [&](int osd, TestPG* test_pg, const hobject_t& hoid) {
+    return get_osd_fixture(osd)->store->exists(
+      test_pg->ch,
+      ghobject_t(hoid, ghobject_t::NO_GEN, test_pg->pg_whoami.shard));
+  };
+
+  get_primary_listener()->last_backfill[backfill] = hobject_t();
+  ASSERT_NO_FATAL_FAILURE(write_temp(temp, data));
+  for_each_test_pg([&](int osd, TestPG* test_pg) {
+    EXPECT_TRUE(has_object(osd, test_pg, temp)) << "osd." << osd;
+  });
+
+  ASSERT_NO_FATAL_FAILURE(finish_copy(obj, temp, data, tail, false));
+  for_each_test_pg([&](int osd, TestPG* test_pg) {
+    EXPECT_EQ(has_object(osd, test_pg, target), osd != backfill.osd)
+      << "osd." << osd;
+  });
+  check_temp_is_gone(temp);
+
+  // The fixture scrubs what is left, and one shard does not have the object.
+  for_each_test_pg([&](int osd, TestPG* test_pg) {
+    if (osd != backfill.osd) {
+      ObjectStore::Transaction t;
+      t.remove(test_pg->coll, ghobject_t(
+        target, ghobject_t::NO_GEN, test_pg->pg_whoami.shard));
+      EXPECT_EQ(get_osd_fixture(osd)->store->queue_transaction(
+        test_pg->ch, std::move(t)), 0);
+    }
+  });
+}
+
 // All that is left in the transaction is the removal of the temp object, of
 // which it has no object context.
 TEST_F(TestECTempObject, RenameAndRemove) {
