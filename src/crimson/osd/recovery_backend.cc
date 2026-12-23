@@ -420,7 +420,8 @@ RecoveryBackend::handle_scan_get_digest(
 {
   LOG_PREFIX(RecoveryBackend::handle_scan_get_digest);
   DEBUGDPP("", pg);
-  if (false /* FIXME: check for backfill too full */) {
+  if (pg.is_backfill_full()) {
+    INFODPP("canceling backfill: too full", pg);
     std::ignore = shard_services.start_operation<crimson::osd::LocalPeeringEvent>(
       // TODO: abstract start_background_recovery
       static_cast<crimson::osd::PG*>(&pg),
@@ -457,8 +458,11 @@ RecoveryBackend::handle_scan_digest(
 {
   LOG_PREFIX(RecoveryBackend::handle_scan_digest);
   DEBUGDPP("", pg);
-  // Check that from is in backfill_targets vector
-  ceph_assert(pg.is_backfill_target(m.from));
+  if (!pg.is_backfill_target(m.from)) {
+    // A backfill suspended during a scan asks twice, and can be over by now.
+    DEBUGDPP("osd.{} is not a backfill target any more", pg, m.from);
+    return seastar::now();
+  }
 
   ReplicaBackfillInterval bi;
   bi.begin = m.begin;
