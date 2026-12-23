@@ -1019,21 +1019,23 @@ class OSDThrasher(Thrasher):
         have the option to specify which pool you
         want the PG from.
         """
-        with safe_while(sleep=5, tries=3, action="get_pg_stats") as proceed:
+        pgs = []
+        with safe_while(sleep=5, tries=3, action="get_pg_stats",
+                        _raise=False) as proceed:
             while proceed():
                 pgs = self.ceph_manager.get_pg_stats()
+                if pool_id:
+                    pgs = [pg for pg in pgs
+                           if int(pg['pgid'].split('.')[0]) == pool_id]
                 if pgs:
                     break
-                # If pool has just been created it might not have PGs yet
+                # a pool that was just created has no PGs yet, and one that
+                # was just removed has none left
                 self.log('No pgs; trying again')
         if not pgs:
             self.log('No pgs; doing nothing')
-            return
-        if pool_id:
-           pgs_in_pool = [pg for pg in pgs if int(pg['pgid'].split('.')[0]) == pool_id]
-           pg = random.choice(pgs_in_pool)
-        else:
-            pg = random.choice(pgs)
+            return None
+        pg = random.choice(pgs)
         self.log('Choosing PG {id} with acting set {act}'.format(id=pg['pgid'],act=pg['acting']))
         return pg['acting']
 
@@ -1112,6 +1114,8 @@ class OSDThrasher(Thrasher):
                 most_killable = min(len(self.live_osds) - minup, m)
                 self.log("chose to kill {n} OSDs".format(n=most_killable))
                 acting_set = self.get_rand_pg_acting_set(pool_id)
+                if acting_set is None:
+                    continue
                 assert most_killable < len(acting_set)
                 # kill the selected osds first, then mark them out. This makes
                 # the error inject a single 'atomic' failure. It simulates what
