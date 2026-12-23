@@ -2519,6 +2519,38 @@ TEST_P(tm_single_device_test_t, rewrite_moved_extent)
   });
 }
 
+// The cleaner changes an LBA leaf from which an open transaction has removed
+// mappings
+TEST_P(tm_single_device_test_t, replay_removal_after_rewrite)
+{
+  run_async([this] {
+    constexpr extent_len_t SIZE = 4096;
+    constexpr unsigned NUM = 3;
+    auto get_addr = [](unsigned i) {
+      return get_laddr_hint(uint64_t(i) * SIZE);
+    };
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < NUM; ++i) {
+	alloc_extent(t, get_addr(i), SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < NUM - 1; ++i) {
+	remove(t, get_addr(i));
+      }
+      rewrite_extent(get_addr(NUM - 1), SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      submit_transaction(std::move(t));
+    }
+    check();
+    replay();
+    check();
+  });
+}
+
 // If a rewrite splits a data extent, all of its extents replace the old ones
 // in the cache.
 TEST_P(tm_single_device_test_t, rewrite_and_split_extent)
