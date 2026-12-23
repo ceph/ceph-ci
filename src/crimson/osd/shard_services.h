@@ -712,8 +712,11 @@ public:
   /// primary shard), according to the current osdmap. Used to place the pg.
   bool is_mapping_primary(spg_t pgid) const;
 
-  /// Maps a PG that a split or a merge is about to create. The mapping can
-  /// differ from core if several cores share a store.
+  /// The pg_num that the pool of pgid is about to shrink to, if the core of a
+  /// new PG matters for that, else 0. See get_or_create_pg_mapping().
+  unsigned get_merge_pg_num(spg_t pgid) const;
+
+  /// maps a PG that a split or a merge is about to create next to the other one
   seastar::future<std::pair<core_id_t, store_index_t>> map_new_pg(
     spg_t pgid, core_id_t core, store_index_t store_index);
 
