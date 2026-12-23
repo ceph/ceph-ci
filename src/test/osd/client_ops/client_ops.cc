@@ -149,12 +149,7 @@ int main(int argc, const char **argv)
   if (!require.empty()) {
     std::vector<std::string> shapes;
     boost::split(shapes, require, boost::is_any_of(","));
-    for (auto& s : shapes) {
-      if (!runner.times_ok(s)) {
-        std::cout << "shape " << s << " never succeeded" << std::endl;
-        ++failures;
-      }
-    }
+    failures += runner.missing_shapes(shapes);
   }
   if (vm.count("require-coverage")) {
     failures += runner.missing_coverage();

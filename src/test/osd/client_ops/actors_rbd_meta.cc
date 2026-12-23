@@ -615,41 +615,57 @@ Awaitable<> rbd_mirror(Actor& a)
   const auto o = a.meta_object("rbd_mirroring"), leader = a.meta_object("rbd_mirror_leader");
   const vector<ObjectRef> all{o, leader};
   auto num = [&] (int max) { return std::to_string(a.rand(0, max)); };
+  std::set<string> images, peers;       // unless another client was faster
+  auto one_of = [&] (const std::set<string>& there, int max) {
+    return there.empty() || a.chance(0.3) ? num(max)
+      : *std::next(there.begin(), a.rand(0, there.size() - 1));
+  };
   Step step = [&] (Client& c) -> Awaitable<> {
     WOp op;
     ROp r;
-    const string number = num(20), image = "id" + number, global = "global" + number;
+    const int what = a.rand(0, 18);
+    const bool make = what == 4 || what == 5;
+    const string number = make ? num(20) : one_of(images, 20);
+    const string image = "id" + number, global = "global" + number;
     const char *w = "rbd-mirror-write";
-    switch (a.rand(0, 18)) {
+    switch (what) {
     case 0: op.call("rbd", "mirror_uuid_set", args(string("uuid" + num(1)))); w = "rbd-mirror-write"; break;
     case 1: op.call("rbd", "mirror_mode_set", args(uint32_t(a.pick({0, 1, 2, 2, 2})))); w = "rbd-mirror-write"; break;
     case 2: {
-      cls::rbd::MirrorPeer peer("peer" + num(2), cls::rbd::MIRROR_PEER_DIRECTION_RX_TX, "site" + num(2),
+      const string n = num(2);
+      cls::rbd::MirrorPeer peer("peer" + n, cls::rbd::MIRROR_PEER_DIRECTION_RX_TX, "site" + num(2),
                                 "client", "fsid" + num(2));
       cls_client::mirror_peer_add(&op, peer);
-      w = "rbd-mirror-write";
-      break;
+      if (co_await a.r.write(c, o, w, std::move(op))) {
+        peers.insert(n);
+      }
+      co_return;
     }
-    case 3:
+    case 3: {
+      const string n = one_of(peers, 2), peer = "peer" + n;
       switch (a.rand(0, 5)) {
-      case 0: op.call("rbd", "mirror_peer_remove", args(string("peer" + num(2)))); break;
-      case 1: op.call("rbd", "mirror_peer_set_client", args(string("peer" + num(2)), string("client2"))); break;
-      case 2: op.call("rbd", "mirror_peer_set_direction",
-                      args(string("peer" + num(2)), uint8_t(a.rand(0, 2)))); break;
-      case 3: op.call("rbd", "mirror_peer_set_cluster",
-                      args(string("peer" + num(2)), string("site" + num(2)))); break;
+      case 0:
+        op.call("rbd", "mirror_peer_remove", args(peer));
+        peers.erase(n);
+        break;
+      case 1: op.call("rbd", "mirror_peer_set_client", args(peer, string("client2"))); break;
+      case 2: op.call("rbd", "mirror_peer_set_direction", args(peer, uint8_t(a.rand(0, 2)))); break;
+      case 3: op.call("rbd", "mirror_peer_set_cluster", args(peer, string("site" + num(2)))); break;
       case 4: op.call("rbd", "mirror_remote_namespace_set", args(string("ns" + num(2)))); break;
       default: cls_client::mirror_peer_ping(&op, "site" + num(2), "fsid" + num(2)); break;
       }
-      w = "rbd-mirror-write";
       break;
+    }
     case 4: case 5: {
       cls::rbd::MirrorImage m(a.pick({cls::rbd::MIRROR_IMAGE_MODE_JOURNAL, cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT}),
                               global, a.pick({cls::rbd::MIRROR_IMAGE_STATE_DISABLING,
                                               cls::rbd::MIRROR_IMAGE_STATE_ENABLED,
                                               cls::rbd::MIRROR_IMAGE_STATE_CREATING}));
       cls_client::mirror_image_set(&op, image, m);
-      break;
+      if (co_await a.r.write(c, o, w, std::move(op))) {
+        images.insert(number);
+      }
+      co_return;
     }
     case 6: {
       // It must be on its way out before it can go
@@ -664,6 +680,7 @@ Awaitable<> rbd_mirror(Actor& a)
       cls_client::mirror_image_set(&disable, image, *m);
       co_await a.r.write(c, o, "rbd-mirror-write", std::move(disable));
       cls_client::mirror_image_remove(&op, image);
+      images.erase(number);
       break;
     }
     case 7: case 8: {
@@ -743,7 +760,12 @@ Awaitable<> rbd_mirror(Actor& a)
     }
     default: {
       const char *shape = "cls-omap-list";
-      switch (a.rand(0, 8)) {
+      const int which = a.rand(0, 8);
+      if (which > 6 && a.chance(0.3)) {
+        op.call("rbd", "mirror_remote_namespace_set", args(string("ns" + num(2))));
+        co_await a.r.write(c, o, w, std::move(op));
+      }
+      switch (which) {
       case 0: cls_client::mirror_uuid_get_start(&r); shape = "cls-omap-point-read"; break;
       case 1: cls_client::mirror_mode_get_start(&r); shape = "cls-omap-point-read"; break;
       case 2: cls_client::mirror_peer_list_start(&r); break;

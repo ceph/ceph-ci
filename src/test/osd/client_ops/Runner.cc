@@ -1252,6 +1252,7 @@ void Runner::choose_types()
       failure(string("activity ") + t.name + " cannot run: " + why);
     } else {
       log() << "activity " << t.name << " is left out: " << why << std::endl;
+      left_out = true;
     }
   }
   if (types.empty() && !failures) {
@@ -1516,12 +1517,23 @@ void Runner::count_ops(const Record& r)
   }
 }
 
+/// What clients try on any pool, although some cannot do it
+bool Runner::refused_by_pool(const string& name) const
+{
+  static const std::set<string> without_class_reads = {"sparsify", "call rbd.sparsify"};
+  return !data.class_reads() && without_class_reads.count(name);
+}
+
 /// Clients send these to be refused
-static const std::set<string, std::less<>> always_refused = {
-  "guard-crypto-create",
-  // only watchers have an instance, and nobody watches this object
-  "call rbd.mirror_image_instance_get",
-};
+bool Runner::always_refused(const string& name) const
+{
+  static const std::set<string> names = {
+    "guard-crypto-create",
+    // only watchers have an instance, and nobody watches this object
+    "call rbd.mirror_image_instance_get",
+  };
+  return names.count(name) || refused_by_pool(name);
+}
 
 int Runner::missing_coverage() const
 {
@@ -1536,11 +1548,33 @@ int Runner::missing_coverage() const
   }
   for (auto [what, all] : {std::pair("shape", &coverage), std::pair("op", &ops_covered)}) {
     for (auto& [name, n] : *all) {
-      if (!n.ok && n.failed >= enough && !always_refused.count(name)) {
+      if (!n.ok && n.failed >= enough && !always_refused(name)) {
         std::cout << what << " " << name << " was sent " << n.failed
                   << " times and never succeeded" << std::endl;
         ++missing;
       }
+    }
+  }
+  return missing;
+}
+
+int Runner::missing_shapes(const vector<string>& shapes) const
+{
+  int missing = 0;
+  for (auto& s : shapes) {
+    auto c = coverage.find(s);
+    if (c != coverage.end() && c->second.ok) {
+      continue;
+    }
+    std::cout << "shape " << s;
+    if (refused_by_pool(s)) {
+      std::cout << " cannot succeed on this pool" << std::endl;
+    } else if (c == coverage.end() && left_out) {
+      std::cout << " was not sent, maybe because of the activities that are left out"
+                << std::endl;
+    } else {
+      std::cout << " never succeeded" << std::endl;
+      ++missing;
     }
   }
   return missing;
@@ -1561,7 +1595,7 @@ void Runner::report()
     for (auto& [name, n] : *all) {
       if (!n.ok) {
         std::cout << what << " " << name << " NEVER SUCCEEDED"
-                  << (always_refused.count(name) ? ", as it should be" : "") << "\n";
+                  << (always_refused(name) ? ", as it should be" : "") << "\n";
       }
     }
   }

@@ -980,7 +980,8 @@ Awaitable<> Garbage::defer(Client& c)
     co_return;
   }
   cls_rgw_gc_obj_info info;
-  info.tag = "tag" + std::to_string(a.rand(1, number));
+  // Of an object that was deleted not long ago
+  info.tag = "tag" + std::to_string(a.rand(std::max(1, number - 5), number));
   info.chain.push_obj("data", cls_rgw_obj_key(a.text(20)), "");
   if (!transitioned[&c]) {
     WOp op;
@@ -1102,13 +1103,14 @@ Awaitable<> Garbage::work(Client& c)
 Awaitable<> rgw_gc(Actor& a)
 {
   Garbage g(a);
-  if (a.chance(0.7)) {
+  const bool old_gateways = a.chance(0.3);      // they know nothing of the queue
+  if (!old_gateways && a.chance(0.7)) {
     co_await g.init(a.client());
   }
   Step step = [&] (Client& c) -> Awaitable<> {
     switch (a.rand(0, 19)) {
     case 0:
-      if (a.chance(0.5)) {
+      if (!old_gateways && a.chance(0.5)) {
         co_await g.init(c);
         g.transitioned[&c] = false;
       }
@@ -1994,7 +1996,7 @@ Awaitable<> rgw_otp(Actor& a)
     }
     }
   };
-  co_await crowd(a, a.rand(1, 4), a.rand(20, 80), step);
+  co_await crowd(a, a.rand(1, 4), a.rand(50, 150), step);
   co_await a.r.retire(o);
 }
 
@@ -2016,7 +2018,7 @@ Awaitable<> rgw_lease(Actor& a)
     if (must_exist) {
       op.assert_exists();
     }
-    if (a.chance(0.2)) {
+    if (a.chance(0.35)) {
       lock.lock_shared(&op);
     } else {
       lock.lock_exclusive(&op);
@@ -2036,7 +2038,7 @@ Awaitable<> rgw_lease(Actor& a)
           WOp b;
           rados::cls::lock::break_lock(&b, "sync_lock", id.cookie, id.locker);
           if (auto next = std::next(info->lockers.begin());
-              next != info->lockers.end() || a.chance(0.3)) {
+              next != info->lockers.end() || a.chance(0.15)) {
             // all of them at once, one of whom may be gone
             const bool gone = next == info->lockers.end();
             rados::cls::lock::break_lock(&b, "sync_lock", gone ? "nobody" : next->first.cookie,

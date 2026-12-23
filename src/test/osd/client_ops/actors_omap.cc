@@ -31,6 +31,7 @@ Awaitable<> csi_reftracker(Actor& a)
     bl.append(reinterpret_cast<const char*>(&be), sizeof(be));
     return bl;
   };
+  std::set<string> holders;     // of a reference, unless another client was faster
   Step step = [&] (Client& c) -> Awaitable<> {
     std::map<string, bufferlist> refs;
     std::set<string> keys;
@@ -49,8 +50,14 @@ Awaitable<> csi_reftracker(Actor& a)
       op.setxattr("csi.ceph.com/rt-version", count_bl(1));
       op.omap_set(refs);
       op.write_full(count_bl(refs.size()));
-      co_await a.r.write(c, o, "csi-reftracker-init", std::move(op));
+      if (co_await a.r.write(c, o, "csi-reftracker-init", std::move(op))) {
+        holders = keys;
+      }
       co_return;
+    }
+    const bool add = a.chance(0.5);
+    if (!add && a.chance(0.4) && !holders.empty()) {
+      keys = holders;           // the last ones: the object goes with them
     }
     ROp op;
     op.assert_version(v.version);
@@ -68,10 +75,12 @@ Awaitable<> csi_reftracker(Actor& a)
 
     WOp w;
     w.assert_version(v.version);
-    if (a.chance(0.5)) {
+    if (add) {
       w.write_full(count_bl(count + refs.size() - known));
       w.omap_set(refs);
-      co_await a.r.write(c, o, "assert-ver-writefull-omap-set", std::move(w));
+      if (co_await a.r.write(c, o, "assert-ver-writefull-omap-set", std::move(w))) {
+        holders.merge(keys);
+      }
     } else if (count <= known) {
       w.remove();
       co_await a.r.write(c, o, "assert-ver-delete", std::move(w));
@@ -79,7 +88,9 @@ Awaitable<> csi_reftracker(Actor& a)
       w.write_full(count_bl(count - known));
       w.omap_rm_keys(keys);
       w.omap_set({{"mask" + std::to_string(a.rand(0, 3)), a.bl(string("\1", 1))}});
-      co_await a.r.write(c, o, "assert-ver-writefull-omap-rm-set", std::move(w));
+      if (co_await a.r.write(c, o, "assert-ver-writefull-omap-rm-set", std::move(w))) {
+        std::erase_if(holders, [&] (auto& k) { return keys.count(k); });
+      }
     }
   };
   co_await crowd(a, a.rand(1, 4), a.rand(30, 150), step);

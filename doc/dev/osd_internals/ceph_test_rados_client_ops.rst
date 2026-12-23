@@ -211,11 +211,14 @@ Usage
    Fail if an activity that these pools allow was never completed, or if a shape,
    an op or a class method was sent 100 times or more and never succeeded. Give
    it a ``--runtime`` of at least two minutes. The few that clients send to be
-   refused are listed at ``always_refused`` in ``Runner.cc``.
+   refused, on any pool or on some, are listed at ``always_refused()`` and
+   ``refused_by_pool()`` in ``Runner.cc``.
 
 .. option:: --require-shapes <shape>[,<shape>...]
 
-   Fail if one of these shapes never succeeded.
+   Fail if one of these shapes never succeeded. The same list can be used for all
+   kinds of pools: one that the pool cannot do, or that was not sent while
+   activities were left out, is named, but is no failure.
 
 .. option:: --verbose
 

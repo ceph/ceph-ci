@@ -163,13 +163,10 @@ public:
   int connect();
   /// Returns the number of failures
   int run();
-  /// How often it was sent and succeeded
-  uint64_t times_ok(const std::string& shape) const {
-    auto c = coverage.find(shape);
-    return c == coverage.end() ? 0 : c->second.ok;
-  }
   /// Print what these pools allow and was not covered; returns how much that is
   int missing_coverage() const;
+  /// The same for shapes that have to succeed
+  int missing_shapes(const std::vector<std::string>& shapes) const;
 
   boost::asio::io_context& context() { return ctx; }
   Client& client(int index) { return *clients[index % clients.size()]; }
@@ -258,8 +255,11 @@ private:
   std::map<std::string, Count> coverage;
   std::map<std::string, Count> ops_covered;  ///< each op, class methods by name
   void count_ops(const Record& r);
+  bool refused_by_pool(const std::string& name) const;
+  bool always_refused(const std::string& name) const;
   std::map<std::string, uint64_t> actor_runs;
   std::vector<const struct ActorType*> types;           ///< that may run
+  bool left_out = false;                ///< some that these pools do not allow
   std::set<std::string> started_types;
   struct Waiting { std::string what; ceph::mono_time since; };
   std::map<uint64_t, Waiting> waiting;
