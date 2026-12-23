@@ -1521,6 +1521,139 @@ TEST_P(LibRadosMiscECPP, TrimTrunc) {
   check_trimtrunc(ioctx);
 }
 
+// librados has no function to read in a write operation, but a class method
+// can do the same.
+class ReadingWriteOperation : public ObjectWriteOperation {
+public:
+  void read(uint64_t off, uint64_t len, bufferlist* data, int* rval) {
+    impl->o.read(off, len, data, rval, nullptr);
+  }
+  void sparse_read(uint64_t off, uint64_t len,
+                   std::map<uint64_t, uint64_t>* extents, bufferlist* data,
+                   int* rval) {
+    impl->o.sparse_read(off, len, extents, data, rval);
+  }
+};
+
+// The read gets the data from before the request, so the OSD must not check it
+// against the digest of the new data.
+static void check_read_behind_write_full(IoCtx& ioctx)
+{
+  if (!is_crimson_cluster()) {
+    GTEST_SKIP() << "checks how crimson reads behind a write";
+  }
+  const std::string oid = "read_behind_write_full";
+  // small, as a write request returns little data
+  std::string data(32, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  char c = 'a';
+  for (size_t size : {32, 20, 32}) {
+    for (bool sparse : {false, true}) {
+      SCOPED_TRACE((sparse ? "sparse read, size " : "read, size ") +
+                   std::to_string(size));
+      const std::string old_data = data;
+      data.assign(size, ++c);
+      ReadingWriteOperation op;
+      op.write_full(bl_of(data));
+      bufferlist read_bl;
+      std::map<uint64_t, uint64_t> extents;
+      int rval = -1;
+      if (sparse) {
+        op.sparse_read(0, size, &extents, &read_bl, &rval);
+      } else {
+        op.read(0, size, &read_bl, &rval);
+      }
+      ASSERT_EQ(0, ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+      EXPECT_EQ(0, rval);
+      EXPECT_EQ(old_data.substr(0, size), read_bl.to_str());
+      ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadBehindWriteFull) {
+  check_read_behind_write_full(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReadBehindWriteFull) {
+  check_read_behind_write_full(ioctx);
+}
+
+// What a read returns is treated like the output of a class method, see
+// ExecWriteMethodReturnsPP: a request that has changed something returns it
+// only with RETURNVEC, and then it must be small.
+TEST_P(LibRadosMiscPP, ReadInWriteWithoutReturnVec) {
+  const std::string oid = "read_in_write";
+  bufferlist bl = bl_of(std::string(4000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int rval = 0;
+  op.read(0, 4000, &read_bl, &rval);
+  op.write_full(bl_of("new"));
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  EXPECT_EQ(0u, read_bl.length());
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, "new"));
+}
+
+TEST_P(LibRadosMiscPP, LongReadInWriteWithReturnVec) {
+  const std::string oid = "long_read_in_write";
+  const std::string data(4000, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int rval = 0;
+  op.read(0, 4000, &read_bl, &rval);
+  op.write_full(bl_of("new"));
+  EXPECT_EQ(-EOVERFLOW,
+	    ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+  EXPECT_EQ(-EOVERFLOW, rval);
+  EXPECT_EQ(0u, read_bl.length());
+  // nothing was written
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// EC pools read asynchronously, and the classic OSD executes the request again
+// when the read is done. It must still change and log the object only once.
+TEST_P(LibRadosMiscECPP, ReadAndChange) {
+  const std::string oid = "read_and_change";
+  // small, as a write request returns little data
+  const std::string data(32, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  for (bool read_first : {true, false}) {
+    SCOPED_TRACE(read_first);
+    bufferlist in, out, read_bl, attr;
+    int exec_rval = 0, read_rval = -1;
+    ReadingWriteOperation op;
+    if (read_first) {
+      op.read(0, data.length(), &read_bl, &read_rval);
+    }
+    op.exec(cls::hello::method::write_return_data, in, &out, &exec_rval);
+    if (!read_first) {
+      op.read(0, data.length(), &read_bl, &read_rval);
+    }
+    ASSERT_LE(0, ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+    EXPECT_EQ(42, exec_rval);
+    EXPECT_EQ("you might see this", out.to_str());
+    EXPECT_EQ(0, read_rval);
+    EXPECT_EQ(data, read_bl.to_str());
+    ASSERT_EQ(3, ioctx.getxattr(oid, "foo", attr));
+    EXPECT_EQ("bar", attr.to_str());
+    ASSERT_EQ(0, ioctx.rmxattr(oid, "foo"));
+  }
+
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int read_rval = 0;
+  op.read(0, data.length(), &read_bl, &read_rval);
+  op.write_full(bl_of("new"));
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, "new"));
+}
+
 // WRITESAME has no truncate_seq, so it counts as older than any truncate that
 // has one, as a write by librados does.
 TEST_P(LibRadosMiscPP, WriteSameAfterTrimTrunc) {
