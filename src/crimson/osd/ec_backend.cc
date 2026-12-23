@@ -880,6 +880,8 @@ ECBackend::handle_sub_write(
     // dummy rollforward transaction doesn't get at_version
     // (and doesn't advance it)
     pg.op_applied(op.at_version);
+    // last_complete is past this write already: make a scrub wait for it
+    this->pg.scrubber.on_rep_op_submitted(op.at_version);
   }
   DEBUGDPP("line={}", dpp, __LINE__);
   // op is the caller's: copy what is needed after the commit
