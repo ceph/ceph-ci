@@ -1119,7 +1119,7 @@ void PGRecovery::on_backfill_reserved()
 {
   LOG_PREFIX(PGRecovery::on_backfill_reserved);
   ceph_assert(pg->get_peering_state().is_backfilling());
-  if (is_backfill_on_hold()) {
+  if (is_backfill_on_hold() && pg->get_peering_state().needs_backfill()) {
     // The PG stays backfilling and keeps its reservations, see
     // on_active_actmap()
     DEBUGDPP("on hold because of an osdmap flag", *pg->get_dpp());
