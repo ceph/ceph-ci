@@ -14,6 +14,7 @@
 #include "crimson/osd/attr_cache_update.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/shard_services.h"
+#include "crimson/osd/writes_in_flight.h"
 #include "osd/PeeringState.h"
 
 SET_SUBSYS(osd);
@@ -328,10 +329,8 @@ seastar::future<>
 ReplicatedBackend::request_committed(const osd_reqid_t& reqid,
 				    const eversion_t& at_version)
 {
-  for (auto& [tid, pending_on] : pending_trans) {
-    if (pending_on.at_version == at_version && pending_on.pending) {
-      return pending_on.all_committed.get_shared_future();
-    }
+  if (auto* write = find_write_in_flight(pending_trans, at_version)) {
+    return write->all_committed.get_shared_future();
   }
   // not in flight, so every replica has it, or peering has settled it
   return seastar::now();
