@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <set>
 #include <vector>
 
 #include <boost/statechart/custom_reaction.hpp>
@@ -346,6 +347,12 @@ public:
     const std::vector<pg_shard_t> &peers);
   /// enqueue_standalone_push() follows: do not move last_backfill past obj
   void expect_standalone_push(const hobject_t &obj);
+  /// Call this before the LOST_DELETE entry for obj is sent. last_backfill
+  /// stays before obj until on_lost_delete_logged(): targets that have not got
+  /// to obj ignore the entry, and would keep their copy.
+  void expect_lost_delete(const hobject_t &obj);
+  /// Delete obj from the targets that ignored the entry, if Enqueuing will not
+  void on_lost_delete_logged(const hobject_t &obj, const eversion_t &v);
 
   /// Call this before the PG log is trimmed: takes the entries that our list
   /// of the primary's objects still needs, unless the backfill is suspended.
@@ -401,6 +408,8 @@ private:
   /// Set while the primary is being scanned: log entries that the new list may
   /// miss and that the log may not have any more, up to backfill_info.version
   std::optional<std::vector<pg_log_entry_t>> changes_during_scan;
+  /// see expect_lost_delete(): those that Enqueuing had not come to by then
+  std::set<hobject_t> expected_lost_deletes;
   std::map<pg_shard_t, ReplicaBackfillInterval> peer_backfill_info;
   BackfillMachine backfill_machine;
   std::unique_ptr<ProgressTracker> progress_tracker;
