@@ -265,6 +265,7 @@ private:
     Ref<PG> pg,
     crimson::osd::ObjectContextRef obc,
     unsigned this_instance_id,
+    eversion_t read_version,
     scrub::write_admission_t &scrub_admission);
   ::crimson::interruptible::interruptible_future<
     ::crimson::osd::IOInterruptCondition> process_pg_op(
@@ -295,6 +296,10 @@ private:
       Errorator>;
 
   bool is_misdirected_replica_read(const PG& pg) const;
+
+  /// Whether a replica got a write to the object after version. It does not
+  /// lock the object, so a read that began before may see a part of the write.
+  bool overtaken_by_write(const PG &pg, eversion_t version) const;
 
   const SnapContext get_snapc(
     PG &pg,
