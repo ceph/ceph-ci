@@ -617,4 +617,73 @@ function TEST_mark_unfound_lost_many_in_backfill() {
     no_osd_crashed $dir || return 1
 }
 
+# Only a clone is lost, and its head is not. Once the clone has been deleted, a
+# rollback to its snapshot has nothing to copy: it removes the object, as if
+# that had not been there when the snapshot was taken.
+function TEST_rollback_to_lost_clone() {
+    local dir=$1
+
+    setup_cluster $dir erasure || return 1
+    local pgid=$(ceph osd map $POOL lost -f json | jq -r .pgid)
+    local -a acting=($(get_osds $POOL lost))
+    local p=${acting[0]} s1=${acting[1]} s2=${acting[2]}
+    echo "pg $pgid: primary osd.$p, then osd.$s1 and osd.$s2"
+    local id
+    for id in $OSDS; do
+        save_cmdline $dir $id || return 1
+    done
+    local name
+    for name in old new newer; do
+        dd if=/dev/urandom of=$dir/$name bs=1024 count=64 2>/dev/null
+    done
+    timeout 120 rados -p $POOL put lost $dir/old || return 1
+    timeout 120 rados -p $POOL mksnap snap || return 1
+
+    # The primary and s1 make the clone. s2 gets the head when it is written to
+    # again, and no clone, as the recovery is on hold. Then s1 is gone.
+    stop_osd $dir $s2 || return 1
+    timeout 120 rados -p $POOL put lost $dir/new || return 1
+    ceph osd set norecover || return 1
+    start_osd $s2 || return 1
+    wait_for_pg_active $pgid || return 1
+    timeout 120 rados -p $POOL put lost $dir/newer || return 1
+    stop_osd $dir $s1 || return 1
+    # see ec-unfound-object.sh
+    ceph osd lost $s1 --yes-i-really-mean-it || return 1
+    ceph osd unset norecover || return 1
+    wait_for_unfound $pgid lost || return 1
+    timeout 60 ceph pg $pgid list_unfound > $dir/unfound
+    if ! jq -e '.num_unfound == 1' $dir/unfound ||
+            ! timeout 60 rados -p $POOL get lost $dir/out ||
+            ! cmp $dir/newer $dir/out; then
+        cat $dir/unfound
+        echo "SETUP FAILED: it is not just the clone that is unfound"
+        return 1
+    fi
+
+    timeout 120 ceph pg $pgid mark_unfound_lost delete || return 1
+    if ! timeout 60 rados -p $POOL get lost $dir/out ||
+            ! cmp $dir/newer $dir/out; then
+        echo "WRONG: the head is not there any more"
+        return 1
+    fi
+    local result=0
+    if ! timeout 60 rados -p $POOL rollback lost snap; then
+        echo "WRONG: the rollback fails"
+        result=1
+    fi
+    no_osd_crashed $dir || return 1
+    is_gone lost || result=1
+
+    start_osd $s1 || return 1
+    wait_for_clean || return 1
+    is_gone lost || result=1
+    # a new object of the same name
+    timeout 120 rados -p $POOL put lost $dir/new || return 1
+    timeout 120 rados -p $POOL get lost $dir/out || return 1
+    cmp $dir/new $dir/out || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main mark-unfound-lost "$@"
