@@ -313,36 +313,38 @@ void PG::queue_check_readable(epoch_t last_peering_reset, ceph::timespan delay)
 
 PG::interruptible_future<> PG::find_unfound(epoch_t epoch_started)
 {
+  LOG_PREFIX(PG::find_unfound);
   if (!have_unfound()) {
-    return interruptor::now();
+    co_return;
   }
+  const auto unfound = peering_state.get_num_unfound();
+  // Do not wait for answers: what is found starts recovery or backfill again.
   PeeringCtx rctx;
-  if (!peering_state.discover_all_missing(rctx)) {
-    if (peering_state.state_test(PG_STATE_BACKFILLING)) {
-      logger().debug(
-        "{} {} no luck, giving up on this pg for now (in backfill)",
-        *this, __func__);
-      std::ignore = get_shard_services().start_operation<LocalPeeringEvent>(
-        this,
-        get_pg_whoami(),
-        get_pgid(),
-        epoch_started,
-        epoch_started,
-        PeeringState::UnfoundBackfill());
-    } else if (peering_state.state_test(PG_STATE_RECOVERING)) {
-      logger().debug(
-        "{} {} no luck, giving up on this pg for now (in recovery)",
-        *this, __func__);
-      std::ignore = get_shard_services().start_operation<LocalPeeringEvent>(
-        this,
-        get_pg_whoami(),
-        get_pgid(),
-        epoch_started,
-        epoch_started,
-        PeeringState::UnfoundRecovery());
-    }
+  peering_state.discover_all_missing(rctx);
+  auto given_up = seastar::now();
+  if (peering_state.is_backfilling()) {
+    DEBUGDPP("{} unfound, giving up on backfill for now", *this, unfound);
+    given_up = get_shard_services().start_operation<LocalPeeringEvent>(
+      this,
+      get_pg_whoami(),
+      get_pgid(),
+      epoch_started,
+      epoch_started,
+      PeeringState::UnfoundBackfill()).second;
+  } else if (peering_state.is_recovering()) {
+    DEBUGDPP("{} unfound, giving up on recovery for now", *this, unfound);
+    given_up = get_shard_services().start_operation<LocalPeeringEvent>(
+      this,
+      get_pg_whoami(),
+      get_pgid(),
+      epoch_started,
+      epoch_started,
+      PeeringState::UnfoundRecovery()).second;
   }
-  return get_shard_services().dispatch_context(store_index, get_collection_ref(), std::move(rctx));
+  co_await interruptor::make_interruptible(
+    get_shard_services().dispatch_context(
+      store_index, get_collection_ref(), std::move(rctx)));
+  co_await interruptor::make_interruptible(std::move(given_up));
 }
 
 void PG::recheck_readable()
