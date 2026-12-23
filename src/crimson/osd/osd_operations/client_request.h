@@ -287,6 +287,11 @@ private:
       std::optional<OperationThrottler::ThrottleReleaser> &throttle);
   bool is_pg_op() const;
 
+  /// Whether this reads the source of a copy_from, which holds a throttler slot
+  /// while it waits. So the read must not wait for a slot, nor for a request
+  /// that does, or copy_froms could take all the slots and wait for ever.
+  bool is_from_copy_from() const;
+
   CommonPGPipeline &client_pp(PG &pg);
 
   template <typename Errorator>
