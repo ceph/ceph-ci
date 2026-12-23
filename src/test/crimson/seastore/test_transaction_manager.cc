@@ -2580,6 +2580,43 @@ TEST_P(tm_single_device_test_t, rewrite_replaced_extent)
   });
 }
 
+// The cleaner rewrites an extent of which an open transaction keeps only a
+// piece, and that piece is changed
+TEST_P(tm_single_device_test_t, rewrite_split_and_changed_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t SIZE = 16 << 10;
+    constexpr extent_len_t PIECE_SIZE = 4096;
+    auto addr = get_laddr_hint(0);
+    auto piece_addr = (addr + PIECE_SIZE).checked_to_laddr();
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      alloc_extent(t, addr, SIZE);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_transaction();
+      EXPECT_TRUE(remap_pin(t, get_pin(t, addr), PIECE_SIZE, PIECE_SIZE));
+      mutate_addr(t, piece_addr, PIECE_SIZE);
+      auto old_paddr = get_mapping_paddr(t, piece_addr);
+      rewrite_extent(addr, SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      auto paddr = get_mapping_paddr(t, piece_addr);
+      EXPECT_NE(paddr, old_paddr);
+      {
+	auto t2 = create_read_test_transaction();
+	EXPECT_EQ(paddr, get_mapping_paddr(t2, addr).add_offset(PIECE_SIZE));
+      }
+      submit_transaction(std::move(t));
+    }
+    check();
+    replay();
+    check();
+    enable_max_extent_size();
+  });
+}
+
 // The cleaner changes an LBA leaf from which an open transaction has removed
 // mappings
 TEST_P(tm_single_device_test_t, replay_removal_after_rewrite)

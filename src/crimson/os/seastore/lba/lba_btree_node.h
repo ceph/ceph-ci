@@ -351,8 +351,10 @@ struct LBALeafNode
         ceph_abort();
       }
       if (is_valid_child_ptr(child)) {
-        if (// skip the ones that the pending version is also modifying
-           (child->_is_mutable() || child->_is_pending_io()) ||
+        if (// skip the ones that the pending version is also modifying.
+           // EXIST_MUTATION_PENDING ones are still part of the stable extent.
+           (child->_is_mutable() && !child->_is_exist_mutation_pending()) ||
+           child->_is_pending_io() ||
            // EXIST_CLEAN extents created by DEMOTE transactions also
            // updates their paddrs, so they should also be skpped.
            (pending_version.t->get_src() == transaction_type_t::DEMOTE)) {
@@ -389,7 +391,9 @@ struct LBALeafNode
         if (pending_key != stable_key) {
           assert(v2.pladdr != v1.pladdr);
           assert(is_valid_child_ptr(child));
-          assert(child->_is_exist_clean());
+          assert(child->_is_exist_clean() ||
+                 child->_is_exist_mutation_pending() ||
+                 !child->_is_valid());
         }
         if (v2.pladdr != v1.pladdr) {
           auto m_v2 = v2;
@@ -406,7 +410,7 @@ struct LBALeafNode
           SUBTRACET(seastore_lba, "merging to {}, paddr: {} -> {}",
             t, pending_version, m_v2.pladdr, paddr);
           if (!is_valid_child_ptr(child)) {
-            // exclude the mappings whose children are EXIST_CLEAN ones
+            // exclude the mappings whose children are EXIST_* ones
             SUBTRACET(seastore_lba, "merging to {}, checksum: {} -> {}",
               t, pending_version, m_v2.checksum, v1.checksum);
             m_v2.checksum = v1.checksum;
