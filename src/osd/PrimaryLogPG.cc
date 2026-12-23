@@ -860,9 +860,10 @@ bool PrimaryLogPG::maybe_await_blocked_head(
 }
 
 /// Is this a read of a running copy to the object, or to the clone that a
-/// rollback of the object waits for? A redirect passes on the reqid of an op.
-bool PrimaryLogPG::is_read_of_own_copy(const hobject_t& head,
-				       const MOSDOp& m) const
+/// rollback of the object waits for? Or does it get a reference for the object?
+/// A redirect passes on the reqid of an op.
+bool PrimaryLogPG::is_sent_by_own_op(const hobject_t& head,
+				     const MOSDOp& m) const
 {
   const osd_reqid_t reqid = m.get_reqid();
   if (reqid.name != osd->get_cluster_msgr_name() ||
@@ -883,7 +884,12 @@ bool PrimaryLogPG::is_read_of_own_copy(const hobject_t& head,
 		  });
   };
   auto promoted_clone = objects_blocked_on_snap_promotion.find(head);
+  auto manifest_op = manifest_ops.find(head);
   return sent_by_copy_to(head) ||
+    (manifest_op != manifest_ops.end() &&
+     std::any_of(manifest_op->second->tids.begin(),
+		 manifest_op->second->tids.end(),
+		 [&] (const auto& chunk) { return reqid.tid == chunk.second; })) ||
     (promoted_clone != objects_blocked_on_snap_promotion.end() &&
      sent_by_copy_to(promoted_clone->second->obs.oi.soid));
 }
@@ -2578,10 +2584,11 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
   }
 
-  if (!m->has_flag(CEPH_OSD_FLAG_FLUSH) && is_read_of_own_copy(head, *m)) {
-    // The copy blocks the object until it has read its source: the two would
-    // wait for each other
-    dout(10) << __func__ << " the source of the copy to " << head
+  if (!m->has_flag(CEPH_OSD_FLAG_FLUSH) && is_sent_by_own_op(head, *m)) {
+    // A copy blocks the object until it has read its source. SET_CHUNK,
+    // SET_REDIRECT, ROLLBACK and TIER_FLUSH do until they have the references
+    // that they need. The two would wait for each other.
+    dout(10) << __func__ << " the source or the target of " << head
 	     << " leads back to it: " << *m << dendl;
     osd->reply_op_error(op, -EINVAL);
     return;
@@ -3742,7 +3749,7 @@ void PrimaryLogPG::do_proxy_read(OpRequestRef op, ObjectContextRef obc)
   if (m->get_features()) {
     o->features = m->get_features();
   }
-  // As for a write: is_read_of_own_copy() needs it
+  // As for a write: is_sent_by_own_op() needs it
   o->reqid = m->get_reqid();
   ceph_tid_t tid;
   osd->objecter->op_submit(o, &tid);

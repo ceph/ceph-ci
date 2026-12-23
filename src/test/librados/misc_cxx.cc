@@ -3362,7 +3362,88 @@ TEST_P(LibRadosMiscECPP, CopyInACircle) {
   check_copy_in_a_circle(ioctx);
 }
 
-// As above, with a source that is a chunk. An EC pool does not have these.
+// An object is blocked while it gets a reference to its target. That can lead
+// back to it.
+static void check_reference_in_a_circle(IoCtx& ioctx, const std::string& ns,
+					bool chunks)
+{
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.create("bar", true));
+  ObjectWriteOperation to_foo;
+  to_foo.set_redirect("foo", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("bar", &to_foo));
+
+  ObjectWriteOperation to_bar;
+  to_bar.set_redirect("bar", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", to_bar));
+  if (chunks) {
+    for (const std::string target : {"foo", "bar"}) {
+      SCOPED_TRACE(target);
+      RawWriteOperation set_chunk;
+      set_chunk.raw().set_chunk(0, 4096, object_locator_t(ioctx.get_id(), ns),
+				object_t(target), 0,
+				CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+      ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", set_chunk));
+    }
+  }
+  check_object(ioctx, "foo", data);
+  bufferlist refs;
+  ASSERT_EQ(-ENODATA, ioctx.getxattr("foo", "chunk_refs", refs));
+
+  ObjectWriteOperation unset_bar;
+  unset_bar.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
+  if (!chunks) {
+    return;
+  }
+
+  // Only the older of two snapshots has a chunk, so a rollback to it needs a
+  // reference. By then the chunk is a redirect to the object.
+  ASSERT_EQ(0, ioctx.write_full("bar", bl));
+  RawWriteOperation set_chunk;
+  set_chunk.raw().set_chunk(0, 8192, object_locator_t(ioctx.get_id(), ns),
+			    object_t("bar"), 0,
+			    CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk));
+  const std::string newer(8192, 'n');
+  bufferlist newer_bl = bl_of(newer);
+  std::vector<uint64_t> snaps;
+  for (int i = 0; i < 2; ++i) {
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+    snaps.insert(snaps.begin(), snap);
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    ASSERT_EQ(0, ioctx.write("foo", newer_bl, newer_bl.length(), 0));
+  }
+  ObjectWriteOperation bar_to_foo, rollback, unset_bar_again;
+  bar_to_foo.set_redirect("foo", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("bar", &bar_to_foo));
+  rollback.selfmanaged_snap_rollback(snaps.back());
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", rollback));
+  check_object(ioctx, "foo", newer);
+  unset_bar_again.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar_again));
+  for (const uint64_t snap : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReferenceInACircle) {
+  SKIP_IF_CRIMSON();
+  check_reference_in_a_circle(ioctx, nspace, true);
+}
+
+TEST_P(LibRadosMiscECPP, ReferenceInACircle) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  // an EC pool has no chunks
+  check_reference_in_a_circle(ioctx, nspace, false);
+}
+
+// As CopyInACircle, with a source that is a chunk. An EC pool does not have
+// these.
 TEST_P(LibRadosMiscPP, PromoteChunksInACircle) {
   SKIP_IF_CRIMSON();
   const std::string data(8192, 'f'), newer(4096, 'n');
