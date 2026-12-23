@@ -470,6 +470,9 @@ void RadosTestECPP::set_allow_ec_overwrites()
 {
   ec_overwrites_set = true;
   ASSERT_EQ("", set_allow_ec_overwrites_pp(pool_name, cluster, true));
+  // An OSD waits for the map that the client has. Without this, only the PG of
+  // the object below is known to have the new one.
+  ASSERT_EQ(0, cluster.wait_for_latest_osdmap());
 
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
