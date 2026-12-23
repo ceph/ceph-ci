@@ -162,6 +162,8 @@ ReplicatedBackend::submit_transaction(
   std::vector<pg_shard_t> to_push_delete;
   auto sends = std::make_unique<std::vector<seastar::future<>>>();
   auto submit = [&] {
+    // Not earlier: until now an interval change can drop the write.
+    pg.apply_stats(hoid, osd_op_p.delta_stats);
     for (auto &pg_shard : pg_shards) {
       if (pg_shard == whoami) {
 	continue;
