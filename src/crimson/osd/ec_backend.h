@@ -63,6 +63,11 @@ public:
   // units while adding log entries another way.
   interruptible_future<seastar::semaphore_units<>> order_local_log();
 
+  uint64_t object_size_to_shard_size(
+    uint64_t size, shard_id_t shard) const final {
+    return sinfo.object_size_to_shard_size(size, shard);
+  }
+
   IsPGRecoverablePredicate *get_is_recoverable_predicate() const final {
     return new ECRecPred(&sinfo, ec_impl);
   }
