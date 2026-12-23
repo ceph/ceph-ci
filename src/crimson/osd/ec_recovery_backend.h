@@ -47,6 +47,9 @@ public:
     eversion_t need) final;
 
   seastar::future<> on_stop() final {
+    // as on_peering_interval_change() does: they hold obcs, which must not
+    // outlive the registry of the PG
+    recovery_ops.clear();
     return seastar::now();
   }
 
@@ -73,9 +76,6 @@ private:
   void commit_txn_send_replies(
     ceph::os::Transaction&& txn,
     std::map<int, MOSDPGPushReply*> replies) override;
-  seastar::future<> do_commit_txn_send_replies(
-    ceph::os::Transaction txn,
-    std::map<int, MOSDPGPushReply*> replies);
 
   void maybe_load_obc(
     const std::map<std::string, ceph::bufferlist, std::less<>>& raw_attrs,
