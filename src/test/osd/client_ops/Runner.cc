@@ -1115,8 +1115,10 @@ Awaitable<> Runner::wait_for_trim(vector<Leaving> objects)
             left += fmt::format(" {}={}", fmt::streamed(c.cloneid), fmt::streamed(c.snaps));
           }
         }
+        // with what it takes to find its PG
         log() << (enough ? "gave up" : "still") << " waiting for the last clone of " << o->name
-              << " to be trimmed, for "
+              << (o->nspace.empty() ? "" : " in namespace " + o->nspace)
+              << (o->locator.empty() ? "" : " with key " + o->locator) << " to be trimmed, for "
               << std::chrono::duration_cast<std::chrono::seconds>(now - start).count()
               << " s: list_snaps gives" << left << ", deleted snapshots " << o->world.removed_snaps
               << std::endl;
