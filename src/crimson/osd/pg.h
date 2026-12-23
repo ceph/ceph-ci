@@ -1167,6 +1167,9 @@ public:
   /// Does nothing if a new interval since epoch_created has removed it already
   void remove_temp_object(const hobject_t& temp_oid, epoch_t epoch_created);
 
+  /// As PrimaryLogPG::filter_snapc(): a clone for a removed snap would never go
+  void filter_snapc(std::vector<snapid_t>& snaps) const;
+
   /// Trim again snaps that were already purged, but still have clones
   /// mapped to them (as found by the OSD's purged-snaps scrub).
   /// Ignored unless the PG is an active primary.

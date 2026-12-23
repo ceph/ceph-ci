@@ -234,25 +234,38 @@ private:
   };
   std::unique_ptr<CloningContext> cloning_ctx;
 
+  /// obc->obs before the first op, for the clone
+  std::optional<ObjectState> initial_obs;
+
+  bool internal = false;
+
   /// the clone that a ROLLBACK op copies to the head, populated in
   /// PGBackend::rollback()
   ObjectContextRef rollback_to;
 
+  /// Before submitting, as snapshots can come and go while the ops run: a clone
+  /// for a trimmed one would stay for ever, a new pool snapshot needs one.
+  void update_snapc();
+
   /**
-   * prepare_cloning_ctx
+   * make_writeable
    *
    * If snapc contains a snap which occurred logically after the last write
    * seen by this object (see OpsExecuter::should_clone()), we first need
-   * make a clone of the object at its current state.  prepare_cloning_ctx
-   * primes txn with that clone operation and populates cloning_ctx with
-   * an obc for the clone and a new snapset reflecting the clone.
+   * make a clone of the object as it was before this request.  As in
+   * PrimaryLogPG::make_writeable(), this happens after the ops, and the
+   * clone operation is put in front of theirs in txn.
+   */
+  void make_writeable();
+
+  /**
+   * prepare_cloning_ctx
+   *
+   * Adds the clone operation to txn and populates cloning_ctx with an obc for
+   * the clone and a new snapset reflecting the clone.
    *
    * complete_cloning_ctx later uses the information from cloning_ctx to
    * generate a log entry and object_info versions for the clone.
-   *
-   * Note that this strategy differs from classic, which instead performs this
-   * work at the end and reorders the transaction.  See
-   * PrimaryLogPG::make_writeable
    *
    * @param snapc [in] snapc for this operation (from the client if from the
    *                   client, from the pool otherwise)
@@ -276,20 +289,22 @@ private:
    *
    * Predicate returning whether a user write with snap context snapc
    * contains a snap which occurred prior to the most recent write
-   * on the object reflected in initial_obc.
+   * on the object reflected in initial_obs and initial_snapset.
    *
-   * @param initial_obc [in] obc for object to be mutated
+   * @param initial_obs [in] objectstate for the object at operation start
+   * @param initial_snapset [in] snapset for the object at operation start
    * @param snapc [in] snapc for this operation (from the client if from the
    *                   client, from the pool otherwise)
    */
   static bool should_clone(
-    const ObjectContext& initial_obc,
+    const ObjectState& initial_obs,
+    const SnapSet& initial_snapset,
     const SnapContext& snapc) {
     // clone?
-    return initial_obc.obs.exists                       // both nominally and...
-      && !initial_obc.obs.oi.is_whiteout()              // ... logically exists
-      && snapc.snaps.size()                             // there are snaps
-      && snapc.snaps[0] > initial_obc.ssc->snapset.seq; // existing obj is old
+    return initial_obs.exists                    // both nominally and...
+      && !initial_obs.oi.is_whiteout()           // ... logically exists
+      && snapc.snaps.size()                      // there are snaps
+      && snapc.snaps[0] > initial_snapset.seq;   // existing obj is old
   }
 
   /**
@@ -563,17 +578,9 @@ public:
 
   version_t get_last_user_version() const;
 
-  bool has_cloning_ctx() const {
-    return cloning_ctx != nullptr;
-  }
-
-  const hobject_t& get_cloning_coid() const {
-    ceph_assert(has_cloning_ctx());
-    return cloning_ctx->coid;
-  }
-
-  void reset_cloning_ctx() {
-    cloning_ctx.reset();
+  /// A request of the OSD itself: it has no snap context, so it makes no clone.
+  void set_internal() {
+    internal = true;
   }
 
   /// To call after all ops, @see PGBackend::check_rmw_reads()
