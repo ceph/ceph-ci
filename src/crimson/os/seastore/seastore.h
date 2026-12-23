@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -265,6 +266,25 @@ public:
     uint64_t get_num_batches() const {
       return stats.batch_txns.sample_count;
     }
+
+    /// The most objects that one transaction moves for a split or a merge: each
+    /// adds up to 12 KiB to the journal record, which has to fit in a segment.
+    static constexpr std::size_t MAX_ONODES_TO_MOVE = 1024;
+
+    /**
+     * move_onodes_ahead
+     *
+     * If ext_t splits or merges collections with many objects, moves these in
+     * transactions of their own, so that ext_t does not get too large. Only
+     * ext_t moves the metadata objects of the PGs. If the store stops before
+     * ext_t is committed, it has to be submitted again before the collections
+     * are used.
+     *
+     * @param max_steps for tests: return after that many transactions
+     */
+    seastar::future<> move_onodes_ahead(
+      ceph::os::Transaction &ext_t,
+      std::size_t max_steps = std::numeric_limits<std::size_t>::max());
 
     void set_batch_limits(uint64_t max_txns, uint64_t max_bytes) {
       batch_max_txns = max_txns;
@@ -550,9 +570,15 @@ public:
     tm_ret _create_collection(
       internal_context_t &ctx,
       const coll_t& cid, int bits);
+    tm_ret _create_or_reuse_collection(
+      internal_context_t &ctx,
+      coll_t cid,
+      int bits);
     struct onode_move_t {
       coll_t cid;
       coll_t dest_cid;
+      /// for the new collection of a split
+      std::optional<int> dest_bits;
       /// they are in one of these: [first, second)
       std::vector<std::pair<ghobject_t, ghobject_t>> ranges;
     };
@@ -564,10 +590,18 @@ public:
     static onode_move_t make_merge_move(
       const coll_t &cid,
       const coll_t &dest_cid);
-    /// Returns how many objects there were
+    /// Returns the number moved. Leaves is_moved_last() ones unless all is set.
     tm_iertr::future<std::size_t> _move_onodes(
       Transaction &t,
-      const onode_move_t &move);
+      const onode_move_t &move,
+      std::size_t max,
+      bool all);
+    base_iertr::future<std::size_t> _count_onodes(
+      Transaction &t,
+      const std::vector<onode_move_t> &moves,
+      std::size_t max);
+    /// Does a part of a move in its own transaction, see move_onodes_ahead()
+    seastar::future<std::size_t> move_some_onodes(const onode_move_t &move);
     tm_ret _split_collection(
       internal_context_t &ctx,
       const coll_t cid, int bits, int rem, const coll_t dest_cid);
