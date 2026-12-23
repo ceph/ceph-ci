@@ -44,8 +44,6 @@ struct Record {
   /// it can come after the writes that its client sent later. The checker finds
   /// out whether a full pool had a reason to refuse the write.
   bool ran_again = false;
-  /// The same for a copy that can have failed at first, as its source changed
-  bool copied_again = false;
 
   ceph_tid_t tid = 0;
   uint64_t start = 0;           ///< from one counter for all ops
@@ -73,12 +71,12 @@ struct Record {
   }
   /// It took effect before the other one did, whatever the replies say
   bool before(const Record& o, bool held_back = true) const {
-    const bool ran_late = copied_again || (ran_again && (!may_write || held_back));
+    const bool ran_late = ran_again && (!may_write || held_back);
     return end < o.start || (start < o.start && !ran_late && in_order_with(o, held_back));
   }
   /// The same, unless a full pool refused it first and then took it after all
   bool before_if_not_refused(const Record& o, bool held_back) const {
-    return held_back && may_write && ran_again && !copied_again && start < o.start &&
+    return held_back && may_write && ran_again && start < o.start &&
       in_order_with(o, held_back);
   }
 };

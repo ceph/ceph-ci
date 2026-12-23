@@ -1293,9 +1293,9 @@ TEST_F(ClientOpsModel, OthersBehindAWriteThatWasSentAgain)
   }
 }
 
-/// The OSD does not log that a copy failed, so that one runs again, too. That has
-/// nothing to do with a full pool.
-TEST_F(ClientOpsModel, FailedCopyThatWasSentAgain)
+/// The OSD logs that a copy failed. So one that is sent again does not run after
+/// later writes of its client either.
+TEST_F(ClientOpsModel, CopyBeforeALaterWrite)
 {
   burst.reserve(10);
   write(0, "aaaa", 5).client = 2;
@@ -1307,19 +1307,19 @@ TEST_F(ClientOpsModel, FailedCopyThatWasSentAgain)
   after(seen, later);
   EXPECT_FALSE(check());
   EXPECT_NE(string::npos, explained.find("stale read")) << explained;
-  burst[1].copied_again = true;
+}
+
+/// The op of a copy that failed has the error as its result, too
+TEST_F(ClientOpsModel, ResultOfAFailedCopy)
+{
+  auto& copied = copy("gone", 0);
+  copied.rc = -ENOENT;
+  copied.env.source = [] (const string&, snapid_t) { return nullptr; };
+  copied.rvals[0] = -EINPROGRESS;
+  EXPECT_FALSE(check());
+  EXPECT_NE(string::npos, explained.find("op 0 returned")) << explained;
+  copied.rvals[0] = -ENOENT;
   EXPECT_TRUE(check()) << explained;
-  EXPECT_FALSE(only_when_full);
-  // The audit has to say which was last
-  burst.pop_back();
-  Checker checker(base, burst);
-  for (string all : {"copied", "WRpied"}) {
-    EXPECT_TRUE(checker.check([&] (const World& w) {
-      return w.head.data.read(0, 6).to_str() == all ? "" : "not that";
-    })) << all;
-    EXPECT_FALSE(checker.only_when_full);
-  }
-  EXPECT_TRUE(checker.open());
 }
 
 /// When there are too many orders to say that the pool was full, nobody knows

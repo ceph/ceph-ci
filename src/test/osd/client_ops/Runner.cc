@@ -424,9 +424,6 @@ bool Runner::find_source(Record& r, const Object& source)
     failure(ss.str());
     return false;
   }
-  // If the source was not always what the copy has, the OSD may have failed to
-  // copy it at first
-  r.copied_again &= r.rc >= 0 && *versions.begin() < r.version;
   r.env.source = [seen] (const string&, snapid_t) { return seen.get(); };
   r.env.source_changed = r.rc == -ERANGE && versions.size() > 1 && seen &&
     (!wanted || seen->user_version == wanted);
@@ -574,9 +571,8 @@ Awaitable<Reply> Runner::send(Client& c, ObjectRef o, const char *shape,
   record.version = reply.version;
   record.end = f.end;
   record.end_time = f.end_time;
-  const bool sent_again = (w && c.sends_writes_twice) || c.resends() != resends;
-  record.ran_again = sent_again && (r || record.full_try);
-  record.copied_again = sent_again && source;
+  record.ran_again = (r || record.full_try) &&
+    ((w && c.sends_writes_twice) || c.resends() != resends);
   if (reply.rc == -EBLOCKLISTED) {
     // OSDs that do not know it yet may still apply it
     record.unknown = true;

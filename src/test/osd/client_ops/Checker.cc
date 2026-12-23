@@ -204,11 +204,6 @@ Checker::Match Checker::match(int record, const World& before, const Chance& cha
       std::all_of(r.rvals.begin(), r.rvals.end(), [] (int v) { return v == 0; }) &&
       std::all_of(r.outs.begin(), r.outs.end(), [] (auto& o) { return !o.length(); });
     for (size_t i = 0; !resent && i < result.rvals.size() && i < r.rvals.size(); ++i) {
-      const auto code = r.ops[i].op.op;
-      if (r.rc < 0 && r.rvals[i] == -EINPROGRESS &&
-          (code == CEPH_OSD_OP_COPY_FROM || code == CEPH_OSD_OP_COPY_FROM2)) {
-        continue;       // only the result of the whole vector says why
-      }
       if (r.rvals[i] != result.rvals[i]) {
         why << "op " << i << " returned " << rc_name(r.rvals[i])
             << ", expected " << rc_name(result.rvals[i]);

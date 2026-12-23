@@ -70,10 +70,7 @@ explains all replies since the last such moment:
   replicas and for direct reads from EC shards.
 * A ``COPY_FROM`` returns the version of its source. That says which state of the
   source was read, and it must be one that was current while the copy ran. It
-  says nothing about the order of the copy and other writes of its target. If
-  the source changed while the copy ran and the client may have sent it again,
-  it can also come after writes that its client sent later: see
-  `Fixes That the OSDs Need`_.
+  says nothing about the order of the copy and other writes of its target.
 * A read with ``ORDER_READS_WRITES`` stays in the order of the writes of its
   client. If the connection breaks before its reply arrives, the client sends it
   again, and then it may see later writes, too.
@@ -275,9 +272,8 @@ commits:
   only after earlier writes, which may take a while. If the connection breaks,
   the client can send the write again before that.
 
-The test allows that a write that a full pool refused, or a copy that failed,
-runs again. So without the second and the third of these it only fails if an OSD
-aborts.
+The test allows that a write that a full pool refused runs again. So without the
+second of these it only fails if an OSD aborts.
 
 They need one more, as the order can change without a fault:
 
