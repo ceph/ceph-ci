@@ -1765,8 +1765,12 @@ void assert_snapc_seq(O* op, uint64_t snapc_seq,
 
 void assert_snapc_seq(neorados::WriteOp* op,
                       uint64_t snapc_seq,
-                      cls::rbd::AssertSnapcSeqState state) {
-  assert_snapc_seq<neorados::WriteOp>(op, snapc_seq, state);
+                      cls::rbd::AssertSnapcSeqState state,
+                      boost::system::error_code* ec) {
+  bufferlist bl;
+  encode(snapc_seq, bl);
+  encode(state, bl);
+  op->exec(method::assert_snapc_seq, bl, ec);
 }
 
 void assert_snapc_seq(librados::ObjectWriteOperation *op,

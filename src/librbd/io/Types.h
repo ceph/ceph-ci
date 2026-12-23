@@ -137,7 +137,9 @@ enum {
 
 enum {
   OBJECT_DISCARD_FLAG_DISABLE_CLONE_REMOVE      = 1UL << 0,
-  OBJECT_DISCARD_FLAG_DISABLE_OBJECT_MAP_UPDATE = 1UL << 1
+  OBJECT_DISCARD_FLAG_DISABLE_OBJECT_MAP_UPDATE = 1UL << 1,
+  // the object is past the end of the image: remove it, don't zero it
+  OBJECT_DISCARD_FLAG_TRIM                      = 1UL << 2
 };
 
 enum {
