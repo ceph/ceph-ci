@@ -7,6 +7,7 @@
  * that a test decides what happens in between.
  */
 
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -94,6 +95,10 @@ struct TestBackend : public ReplicatedBackend {
   // committed
   bool hold_commits = false;
   map<eversion_t, Context*> held_commits;
+  // Entries for the PG log that belong to no write, such as errors. An EC pool
+  // does not merge them before earlier writes have got that far.
+  bool hold_log_entries = false;
+  list<function<void()>> held_log_entries;
   // Only a PG of an EC pool has these
   list<Read> held_reads;
 
@@ -134,6 +139,18 @@ struct TestBackend : public ReplicatedBackend {
     held_commits.extract(version).mapped()->complete(0);
   }
 
+  void call_write_ordered(function<void(void)> &&cb) override {
+    held_log_entries.push_back(std::move(cb));
+    if (!hold_log_entries) {
+      merge_next();
+    }
+  }
+  void merge_next() {
+    auto merge = std::move(held_log_entries.front());
+    held_log_entries.pop_front();
+    merge();
+  }
+
   void objects_read_async(
     const hobject_t &oid,
     uint64_t object_size,
@@ -161,6 +178,7 @@ struct TestBackend : public ReplicatedBackend {
       delete on_all_commit;
     }
     held_commits.clear();
+    held_log_entries.clear();
     for (auto &read : held_reads) {
       for (auto &[extent, out] : read.extents) {
         delete out.second;
@@ -185,6 +203,7 @@ struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::already_complete;
   using PrimaryLogPG::close_op_ctx;
   using PrimaryLogPG::get_object_context;
+  using PrimaryLogPG::projected_log;
   using PrimaryLogPG::waiting_for_ondisk;
 
   // The PG treats its pool as an erasure coded one from now on: a read is
@@ -560,6 +579,45 @@ TEST_F(PGOpsTest, ResentBeforeCommitOutOfOrder)
   EXPECT_EQ(1u, pg->waiting_for_ondisk.size());
   backend.commit(first);
   EXPECT_EQ((vector<ceph_tid_t>{2, 2, 1, 1}), con->tids());
+  EXPECT_TRUE(pg->waiting_for_ondisk.empty());
+}
+
+// A failed write is sent again while its error waits for earlier writes, and
+// newer writes are on their way. It must not run again.
+TEST_F(PGOpsTest, ResentBeforeErrorIsLogged)
+{
+  auto remove = [&] {
+    return request(1, "foo", {OSDOp(CEPH_OSD_OP_DELETE)});
+  };
+  {
+    scoped_lock l{*pg};
+    auto &backend = *pg->backend;
+    backend.hold_log_entries = true;
+    backend.hold_writes = true;
+    pg->run(remove());
+    pg->run(request(2, "foo", {write(0, "data")}));
+    ASSERT_EQ(1u, backend.held_log_entries.size());
+    ASSERT_EQ(1u, backend.held_writes.size());
+
+    auto dup = pg->find_dup(remove());
+    ASSERT_TRUE(dup) << "the remove would run again";
+    EXPECT_EQ(-ENOENT, dup->r);
+    EXPECT_FALSE(pg->already_complete(dup->version));
+    pg->resend(remove());
+    EXPECT_TRUE(con->replies.empty());
+
+    // the PG log takes over
+    backend.merge_next();
+    ASSERT_TRUE(pg->find_dup(remove()));
+    EXPECT_EQ(dup->version, pg->find_dup(remove())->version);
+    backend.submit_next();
+    EXPECT_TRUE(pg->projected_log.log.empty());
+  }
+  wait_for_commits();
+  ASSERT_EQ((vector<ceph_tid_t>{1, 1, 2}), con->tids());
+  EXPECT_EQ(-ENOENT, con->replies[0]->get_result());
+  EXPECT_EQ(-ENOENT, con->replies[1]->get_result());
+  EXPECT_EQ(0, con->replies[2]->get_result());
   EXPECT_TRUE(pg->waiting_for_ondisk.empty());
 }
 
