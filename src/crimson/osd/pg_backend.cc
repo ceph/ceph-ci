@@ -1340,29 +1340,45 @@ PGBackend::remove(ObjectState& os, ceph::os::Transaction& txn,
 
 PGBackend::interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>>
 PGBackend::list_objects(
-  const hobject_t& start, const hobject_t &end, uint64_t limit) const
+  const hobject_t& start, const hobject_t &end,
+  uint64_t min, uint64_t max) const
 {
-  auto gstart = start.is_min() ? ghobject_t{} : ghobject_t{start, 0, get_shard()};
-  auto gend = end.is_max() ? ghobject_t::get_max() : ghobject_t{end, 0, get_shard()};
-  auto [gobjects, next] = co_await interruptor::make_interruptible(
-    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
-      store, coll, gstart, gend, limit, 0));
+  // start and end may be temporaries: do not use them after a co_await
+  auto cursor = start.is_min() ? ghobject_t{} : ghobject_t{start, 0, get_shard()};
+  const auto gend = end.is_max() ? ghobject_t::get_max() : ghobject_t{end, 0, get_shard()};
 
   std::vector<hobject_t> objects;
-  objects.reserve(gobjects.size());
-  for (const auto& o : gobjects) {
-    if (o.is_pgmeta()) {
-      continue;
-    } else if (o.hobj.is_temp()) {
-      continue;
-    } else if (o.is_internal_pg_local()) {
-      continue;
-    } else if (!o.is_no_gen()) {
-      continue;
-    }
-    objects.push_back(o.hobj);
+  if (max == 0) {
+    co_return std::make_tuple(std::move(objects), std::move(cursor.hobj));
   }
-  co_return std::make_tuple(objects, next.hobj);
+  min = std::clamp<uint64_t>(min, 1, max);
+
+  // Rollback objects sort before their object, and the caller cannot continue
+  // between them. So go on here after a page without any eligible object.
+  while (objects.size() < min && cursor < gend) {
+    auto [page, next] = co_await interruptor::make_interruptible(
+      crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
+        store, coll, cursor, gend, max - objects.size(), 0));
+    if (page.empty()) {
+      cursor = gend;
+      break;
+    }
+    for (const auto& o : page) {
+      if (o.is_pgmeta()) {
+        continue;
+      } else if (o.hobj.is_temp()) {
+        continue;
+      } else if (o.is_internal_pg_local()) {
+        continue;
+      } else if (!o.is_no_gen()) {
+        continue;
+      }
+      objects.push_back(o.hobj);
+    }
+    cursor = next;
+  }
+  co_return std::make_tuple(
+    std::move(objects), std::min(cursor, gend).hobj);
 }
 
 PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
