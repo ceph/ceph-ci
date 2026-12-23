@@ -2845,6 +2845,156 @@ TEST_P(log_manager_large_value_test_t, list_in_parts)
   });
 }
 
+// Random writes with values of all sizes: log writes with and without other
+// keys, some of them with a gap in the log, trims that turn log entries into
+// dups, rewrites of the whole log, missing items, and restarts. Keys are
+// removed one by one or as a range. After each transaction the omap must hold
+// what was written, in no more LogNodes than needed.
+TEST_P(log_manager_large_value_test_t, random_sizes)
+{
+  run_async([this] {
+    auto root = init_root();
+    const size_t max = max_val_length(root, log_key(0));
+    auto value = [&] {
+      switch (rand() % 12) {
+      case 0:
+        return rand_buffer(1 + rand() % (5 * max / 2));
+      case 1:
+        // around the limit, which depends on the length of the key
+        return rand_buffer(max - 40 + rand() % 80);
+      case 2:
+        return rand_buffer(1 + rand() % max);
+      default:
+        return rand_buffer(1 + rand() % 300);
+      }
+    };
+    const std::vector<std::string> infos = {
+      "_biginfo", "_epoch", "_info", "can_rollback_to",
+      "rollback_info_trimmed_to"};
+    // most dups and rewritten entries are small, to keep a transaction small
+    auto small_value = [&] {
+      return rand() % 4 ? rand_buffer(60) : value();
+    };
+    uint64_t tail = 0;      // the log is (tail, head]
+    uint64_t dup_tail = 0;  // the dups are (dup_tail, tail]
+    for (int i = 0; i < 250; ++i) {
+      auto t = create_mutate_transaction();
+      std::ostringstream trace;
+      trace << "transaction " << i << ":";
+      kvs_t kvs;
+      // SeaStore does not merge other writes with a removal in the log object
+      unsigned writes = 1;
+      switch (rand() % 8) {
+      case 0:
+        // trim
+        if (tail < head) {
+          const uint64_t to = tail + 1 + rand() % (head - tail);
+          std::set<std::string> keys;
+          for (; tail < to; ++tail) {
+            if (const auto key = log_key(tail + 1); model.contains(key)) {
+              keys.insert(key);
+              kvs["dup_" + key] = small_value();
+            }
+          }
+          for (; tail - dup_tail > 70; ++dup_tail) {
+            const auto key = "dup_" + log_key(dup_tail + 1);
+            kvs.erase(key);
+            if (model.contains(key)) {
+              keys.insert(key);
+            }
+          }
+          if (rand() % 4 == 0) {
+            keys.insert(fmt::format("missing/{:02}", rand() % 80));
+          }
+          trace << " trim to " << to;
+          rm_keys(*t, root, keys);
+        }
+        break;
+      case 1:
+        // rewrite the log
+        {
+          std::set<std::string> keys;
+          for (auto &[k, v] : model) {
+            if (log_manager::is_log_key(k)) {
+              keys.insert(k);
+              kvs[k] = small_value();
+            }
+          }
+          trace << " rewrite " << keys.size() << " entries";
+          if (rand() % 2) {
+            rm_keys(*t, root, keys);
+          } else {
+            // as PGLog::_write_log_and_missing() does it
+            trace << " (range)";
+            const auto first = log_key(0);
+            const auto last = log_key(std::numeric_limits<uint64_t>::max());
+            rm_range(*t, root, first, last);
+            rm_range(*t, root, "dup_" + first, "dup_" + last);
+          }
+        }
+        break;
+      case 2:
+        // recovered objects
+        {
+          std::set<std::string> keys;
+          for (int j = 0; j < 5; ++j) {
+            keys.insert(fmt::format("missing/{:02}", rand() % 80));
+          }
+          keys.insert(infos[rand() % infos.size()]);
+          trace << " remove missing items";
+          rm_keys(*t, root, keys);
+          if (rand() % 2) {
+            const auto first = rand() % 80;
+            trace << " (range from " << first << ")";
+            rm_range(*t, root, fmt::format("missing/{:02}", first),
+                     fmt::format("missing/{:02}", first + 10));
+          }
+        }
+        break;
+      case 3:
+        for (int j = rand() % 80; j > 0; --j) {
+          kvs[fmt::format("missing/{:02}", rand() % 80)] = rand_buffer(100);
+        }
+        trace << " add missing items";
+        break;
+      default:
+        writes = 1 + rand() % 4;
+      }
+      for (unsigned w = 0; w < writes; ++w) {
+        if (rand() % 8 == 0) {
+          // an EC shard does not get all log entries
+          ++head;
+        }
+        kvs[log_key(++head)] = value();
+        kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+        if (rand() % 3 == 0) {
+          kvs[infos[rand() % infos.size()]] = value();
+        }
+        trace << " write";
+        for (auto &[k, v] : kvs) {
+          if (v.length() > 300) {
+            trace << " " << k << "=" << v.length();
+          }
+        }
+        set(*t, root, kvs);
+        kvs.clear();
+      }
+      submit_transaction(std::move(t));
+      if (i % 20 == 0) {
+        trace << " restart";
+        replay_log();
+      }
+      SCOPED_TRACE(trace.str());
+      check(root);
+      if (::testing::Test::HasFailure()) {
+        return;
+      }
+    }
+    replay_log();
+    check(root);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
