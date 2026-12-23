@@ -129,14 +129,17 @@ public:
 
 ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
 ECBackend::_read(const hobject_t& hoid,
-                 const uint64_t object_size,
+                 const std::optional<uint64_t> object_size,
                  const uint64_t off,
                  const uint64_t req_len,
                  const uint32_t flags)
 {
-  // As a store read: nothing past the end of the object.
+  // As a store read: an error if there is no object, and nothing past its end.
+  if (!object_size) {
+    return crimson::ct_error::enoent::make();
+  }
   const uint64_t len =
-    off < object_size ? std::min(req_len, object_size - off) : 0;
+    off < *object_size ? std::min(req_len, *object_size - off) : 0;
   if (len == 0) {
     return ll_read_ierrorator::make_ready_future<ceph::bufferlist>();
   }
@@ -148,7 +151,7 @@ ECBackend::_read(const hobject_t& hoid,
   objects_read_and_reconstruct(
     reads,
     fast_read,
-    object_size,
+    *object_size,
     std::move(on_complete));
   return ret;
 }

@@ -223,6 +223,9 @@ private:
   const bool initial_obs_exists;
   bool attr_cache_fast_path = true;
 
+  /// The stored size and digest: what the request writes is only in txn
+  const PGBackend::stored_object_t initial_obs_stored;
+
   SnapContext snapc; // writer snap context
   struct CloningContext {
     /// id of new clone, populated in prepare_cloning_ctx

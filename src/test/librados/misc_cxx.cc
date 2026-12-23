@@ -1394,7 +1394,6 @@ TEST_P(LibRadosMiscECPP, ReadAndChange) {
 // A request that changes something can return only little data. If it would
 // return more, the object stays as it is, also for the requests that follow.
 TEST_P(LibRadosMiscPP, LongReadInWriteWithReturnVec) {
-  SKIP_IF_CRIMSON();
   const std::string oid = "long_read_in_write";
   const std::string data(4000, 'a');
   bufferlist bl = bl_of(data);
@@ -1486,14 +1485,13 @@ static void check_read_behind_write_full(IoCtx& ioctx, bool class_can_read)
 }
 
 TEST_P(LibRadosMiscPP, ReadBehindWriteFull) {
-  SKIP_IF_CRIMSON();
   check_read_behind_write_full(ioctx, true);
 }
 
 TEST_P(LibRadosMiscECPP, ReadBehindWriteFull) {
-  SKIP_IF_CRIMSON();
-  // without EC optimizations, a class method can't read the data
-  check_read_behind_write_full(ioctx, fast_ec);
+  // Without EC optimizations, a class method can't read the data. The EC pools
+  // of crimson always have them.
+  check_read_behind_write_full(ioctx, fast_ec || is_crimson_cluster());
 }
 
 // An omap header read must return the header after all the earlier
@@ -1732,6 +1730,23 @@ TEST_P(LibRadosMiscPP, TrimTrunc) {
 TEST_P(LibRadosMiscECPP, TrimTrunc) {
   ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
   check_trimtrunc(ioctx);
+}
+
+// What a read returns is treated like the output of a class method, see
+// ExecWriteMethodReturnsPP: a request that has changed something returns it
+// only with RETURNVEC, and then it must be small.
+TEST_P(LibRadosMiscPP, ReadInWriteWithoutReturnVec) {
+  const std::string oid = "read_in_write";
+  bufferlist bl = bl_of(std::string(4000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int rval = 0;
+  op.read(0, 4000, &read_bl, &rval);
+  op.write_full(bl_of("new"));
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  EXPECT_EQ(0u, read_bl.length());
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, "new"));
 }
 
 // WRITESAME has no truncate_seq, so it counts as older than any truncate that
