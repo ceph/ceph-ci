@@ -216,6 +216,47 @@ function TEST_second_zone_shard_missed_writes() {
     return $result
 }
 
+# so many that the log does not go back to the last write that shard 4 had
+function put_new_objects() {
+    local dir=$1
+    put_objects $dir 4 $(seq -f new%g 1 10) || return 1
+}
+
+# Backfill of shard 4. All objects had a write in which that shard had no part,
+# so its version of them is older than that of the object. That is the right
+# one, and it has to be left alone.
+function TEST_backfill_leaves_second_zone_shard_alone() {
+    local dir=$1
+
+    setup_cluster $dir false $SHORT_PG_LOG || return 1
+    put_objects $dir 4 $UNTOUCHED || return 1
+    local oid
+    for oid in $UNTOUCHED; do
+        write_chunk $dir $oid 2 || return 1
+    done
+    # so that none of the writes above is in the log
+    put_objects $dir 4 $(seq -f other%g 1 5) || return 1
+    without_shard_4 $dir put_new_objects $dir || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.*.log; then
+        echo "SETUP FAILED: there was no backfill"
+        return 1
+    fi
+    local push='PGRecovery::enqueue_push: obj='
+    if ! grep -h -- "$push" $dir/osd.*.log | grep -q ':new[0-9]*:head'; then
+        echo "SETUP FAILED: the backfill has not pushed what the shard missed"
+        return 1
+    fi
+    local result=0
+    if grep -h -- "$push" $dir/osd.*.log | grep ':untouched[0-9]*:head'; then
+        echo "WRONG: the backfill has pushed objects that shard 4 had already"
+        result=1
+    fi
+    lose_first_zone $dir || return 1
+    check_objects $dir || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 # read_without_answer <dir> <osd>: read the objects while the OSD does not
 # answer. The primary can serve reads only until its lease ends, so all of them
 # are sent at once.

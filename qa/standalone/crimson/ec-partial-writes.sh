@@ -250,6 +250,35 @@ function TEST_skipped_shard_misses_nothing() {
     check_shards $dir || return 1
 }
 
+# A shard that has really missed a write is not covered, and once it has
+# recovered it is covered again.
+function write_without_shard_1() {
+    local dir=$1
+    kill_daemons $dir KILL osd.${ACTING[1]} || return 1
+    ceph osd down ${ACTING[1]} || return 1
+    wait_for_osd down ${ACTING[1]} || return 1
+    wait_for_peered || return 1
+    head -c 65536 /dev/urandom > $dir/obj1
+    timeout 120 rados -p $POOL put obj1 $dir/obj1 || return 1
+    local before=$(up_from ${ACTING[1]})
+    eval "${OSD_CMDLINE[${ACTING[1]}]}" '&'
+    wait_for_boot ${ACTING[1]} $before || return 1
+}
+
+function TEST_shard_that_missed_a_write() {
+    local dir=$1
+
+    setup_cluster $dir || return 1
+    skipping_writes $dir 5 || return 1
+    pwlc_is_valid || return 1
+    shard_1_is behind $dir write_without_shard_1 $dir || return 1
+
+    skipping_writes $dir 5 || return 1
+    pwlc_is_valid || return 1
+    shard_1_is current $dir restart_osds $dir ${ACTING[1]} || return 1
+    check_shards $dir || return 1
+}
+
 function commits() {
     grep -c 'transaction commited!' $1/osd.$2.log
 }
