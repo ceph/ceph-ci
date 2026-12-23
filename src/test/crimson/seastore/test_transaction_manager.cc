@@ -3032,6 +3032,18 @@ TEST_P(tm_single_device_test_t, rewrite_replaced_extent)
       submit_transaction(std::move(t));
       check();
     }
+    {
+      // the extent whose place was taken is rewritten
+      auto t = create_transaction();
+      remove(t, get_addr(8));
+      move_extent(t, get_addr(10), get_addr(8), get_addr(9));
+      auto paddr = get_mapping_paddr(t, get_addr(8));
+      rewrite_extent(get_addr(8), SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      EXPECT_EQ(get_mapping_paddr(t, get_addr(8)), paddr);
+      submit_transaction(std::move(t));
+      check();
+    }
     replay();
     check();
   });
