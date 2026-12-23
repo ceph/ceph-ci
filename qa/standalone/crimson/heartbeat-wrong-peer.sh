@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Another daemon answers where a heartbeat peer of a crimson OSD was. The OSD
-# must pause between its attempts to connect.
+# The connections of the heartbeat of a crimson OSD: another daemon answers where
+# a peer was, and the OSD must pause between its attempts to connect. And a
+# heartbeat that was due before there was a connection must not get lost.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/heartbeat-wrong-peer.sh
@@ -126,6 +127,72 @@ function TEST_heartbeat_to_wrong_peer() {
         return 1
     fi
     kill -0 $(cat $dir/osd.0.pid) || return 1
+}
+
+# The first heartbeat to a peer is due before the connections to it are up. It
+# has to be sent as soon as they are, and not an interval later. The peer does
+# not answer because it is stopped with SIGSTOP.
+function TEST_heartbeat_waits_for_connection() {
+    local dir=$1
+
+    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mgr $dir x || return 1
+    local id
+    for id in 0 1; do
+        run_store_osd $dir $id --osd-heartbeat-interval=20 \
+            --osd-heartbeat-grace=300 --debug-ms=20 || return 1
+    done
+    ceph osd set nodown || return 1
+    ceph osd set noout || return 1
+
+    local log=$dir/osd.0.log
+    local -a cmd
+    mapfile -d '' -t cmd < /proc/$(cat $dir/osd.0.pid)/cmdline
+    kill_daemons $dir KILL osd.0 || return 1
+    kill -STOP $(cat $dir/osd.1.pid) || return 1
+    ceph osd down 0 || return 1
+    wait_for_osd down 0 || return 1
+    local first=$(($(wc -l < $log) + 1))
+    "${cmd[@]}" &
+
+    local i
+    for ((i = 0; i < 600; i++)); do
+        tail -n +$first $log | grep -q 'heartbeat to osd.1 is pending send' && break
+        sleep 0.1
+    done
+    kill -CONT $(cat $dir/osd.1.pid) || return 1
+    if [ $i = 600 ]; then
+        echo "SETUP FAILED: no heartbeat of osd.0 has waited for osd.1"
+        return 1
+    fi
+    # the next one is due after 20 seconds
+    local due=$((SECONDS + 19))
+    local connected=
+    for ((i = 0; i < 100; i++)); do
+        connected=$(grep -n 'Heartbeat::Peer: osd.1 connected (send=true)' $log |
+                        tail -n 1 | cut -d: -f1)
+        [ -n "$connected" ] && [ $connected -ge $first ] && break
+        sleep 0.1
+    done
+    if [ $i = 100 ]; then
+        echo "SETUP FAILED: osd.0 did not get a connection in time"
+        return 1
+    fi
+    sleep 5
+    local pings=$(tail -n +$connected $log |
+                      grep -c ' >> osd\.1 .* --> #[0-9]* === osd_ping(ping ')
+    if [ $SECONDS -ge $due ]; then
+        echo "SETUP FAILED: it took too long, the next heartbeat may be out"
+        return 1
+    fi
+    echo "$pings pings in 5 seconds after the connection"
+    if [ $pings = 0 ]; then
+        echo "WRONG: osd.0 is connected to osd.1, but does not send its heartbeat"
+        return 1
+    fi
+    wait_for_osd up 0 || return 1
+    kill -0 $(cat $dir/osd.0.pid) || return 1
+    kill -0 $(cat $dir/osd.1.pid) || return 1
 }
 
 main heartbeat-wrong-peer "$@"
