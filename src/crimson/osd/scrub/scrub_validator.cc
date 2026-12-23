@@ -1293,11 +1293,6 @@ std::optional<object_repair_t> get_replicated_repair(
   size_t num_same = 0;
   size_t num_conflicts = 0;
   for (const auto &[shard, info] : shards) {
-    const auto shard_version = get_version(info);
-    if (shard_version > version) {
-      // only a damaged copy has the last write
-      ret.is_certain = false;
-    }
     if (info.has_errors()) {
       ret.bad_shards.insert(to_pg_shard(shard));
     } else if (is_same_copy(info, source->second)) {
@@ -1305,13 +1300,24 @@ std::optional<object_repair_t> get_replicated_repair(
     } else {
       ret.bad_shards.insert(to_pg_shard(shard));
       // one of an earlier version just missed a write
-      num_conflicts += (shard_version == version);
+      num_conflicts += (get_version(info) == version);
     }
   }
-  if (num_conflicts >= num_same) {
-    ret.is_certain = false;
-  }
+  ret.is_certain =
+    num_conflicts < num_same && !has_later_version(object, ret.source);
   return ret;
+}
+
+bool has_later_version(
+  const inconsistent_obj_wrapper &object, const pg_shard_t &source)
+{
+  const auto version = get_version(object.shards.at(
+    librados::osd_shard_t{source.osd, static_cast<int8_t>(source.shard)}));
+  return std::any_of(
+    object.shards.begin(), object.shards.end(),
+    [&version](const auto &shard) {
+      return get_version(shard.second) > version;
+    });
 }
 
 chunk_result_t validate_chunk(
