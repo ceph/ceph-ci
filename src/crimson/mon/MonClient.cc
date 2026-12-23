@@ -947,18 +947,19 @@ seastar::future<> Client::handle_monmap(crimson::net::Connection &conn,
                  monmap.epoch, cur_mon, monmap.get_rank(cur_mon));
   sub.got("monmap", monmap.get_epoch());
 
+  if (old_auth_epoch < monmap.auth_epoch) {
+    logger().warn("mon.{} auth epoch has changed: "
+                  "invalidating tickets and rotating secrets", cur_mon);
+    // before a new session, which brings new ones, is opened below
+    _wipe_secrets_and_tickets();
+  }
+
   if (monmap.get_addr_name(peer_addr, cur_mon) == false) {
     logger().warn("mon.{} went away", cur_mon);
     bool opened = co_await reopen_session(-1);
     if (opened) {
       co_await on_session_opened();
     }
-  }
-
-  if (old_auth_epoch < monmap.auth_epoch) {
-    logger().warn("mon.{} auth epoch has changed: "
-                  "invalidating tickets and rotating secrets", cur_mon);
-    co_await _wipe_secrets_and_tickets();
   }
 
   // TODO: we can probably renew tickets only if the session was reopened
@@ -1150,7 +1151,7 @@ seastar::future<> Client::authenticate()
   });
 }
 
-seastar::future<> Client::_wipe_secrets_and_tickets()
+void Client::_wipe_secrets_and_tickets()
 {
   logger().info("{} wiping rotating secrets and invalidating tickets", __func__);
   if (auth_con) {
@@ -1162,11 +1163,6 @@ seastar::future<> Client::_wipe_secrets_and_tickets()
   if (keys_con && keys_con != auth_con && keys_con != active_con) {
     keys_con->_wipe_secrets_and_tickets();
   }
-  if (!active_con) {
-    // hunting: the next session authenticates afresh
-    return seastar::now();
-  }
-  return _check_auth_tickets();
 }
 
 
