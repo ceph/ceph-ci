@@ -41,6 +41,7 @@
 #include "global/global_init.h"
 #include "log/Log.h"
 #include "messages/MOSDPeeringOp.h"
+#include "messages/MOSDPGLog.h"
 #include "msg/Connection.h"
 #include "os/ObjectStore.h"
 
@@ -2205,6 +2206,60 @@ TEST_F(PeeringStateTest, RecoveryUnfound) {
   dispatch_all();
   EXPECT_FALSE(primary->is_recovery_unfound());
   verify_all_active_recovering(expected, expected, previous, 9, eversion_t());
+}
+
+// Recovery that stopped at an unfound object goes on when a stray turns out to
+// have it, also if the PG has fewer OSDs than min_size
+TEST_F(PeeringStateTest, RecoveryUnfoundBelowMinSize) {
+  dout(0) << "== RecoveryUnfoundBelowMinSize ==" << dendl;
+  // As in the SyncRecovery test
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t expected = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(expected, eversion_t());
+  {
+    // more than there are
+    OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+    inc.fsid = osdmap->get_fsid();
+    inc.get_new_pool(pool_id, osdmap->get_pg_pool(pool_id))->min_size =
+      pool_size + 1;
+    apply_incremental(inc);
+  }
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  auto *primary = get_ps(acting_primary);
+  auto handle = [&](const auto &event) {
+    primary->handle_event(
+      std::make_shared<PGPeeringEvent>(
+        osdmap->get_epoch(), osdmap->get_epoch(), event),
+      get_ctx(acting_primary));
+  };
+  EXPECT_TRUE(primary->is_peered());
+  EXPECT_FALSE(primary->is_active());
+  EXPECT_TRUE(primary->is_recovering());
+
+  handle(PeeringState::UnfoundRecovery());
+  dispatch_all();
+  EXPECT_STREQ("Started/Primary/Active/NotRecovering",
+               primary->get_current_state());
+
+  // OSD 1 has all objects, and is not in the acting set any more
+  const pg_shard_t stray = get_listener(1)->pg_whoami;
+  auto msg = TOPNSPC::make_message<MOSDPGLog>(
+    get_listener(acting_primary)->pg_whoami.shard, stray.shard,
+    osdmap->get_epoch(), get_ps(1)->get_info(), osdmap->get_epoch());
+  msg->log = get_ps(1)->get_pg_log().get_log();
+  handle(MLogRec(stray, msg.get()));
+  EXPECT_STREQ("Started/Primary/Active/WaitLocalRecoveryReserved",
+               primary->get_current_state());
+  dispatch_all();
+  EXPECT_TRUE(primary->is_recovering());
 }
 
 // Multi-OSD test of peering with pool migration all the way to active+clean
