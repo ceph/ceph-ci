@@ -244,6 +244,12 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
    object and the listing at the end, ``ioseqsd`` runs io_sequence
    sequences 20 to 23, and ``ioseqsdrec`` runs them with ``--testrecovery``.
 
+   ``ioseqrec`` and ``ioseqsdrec`` inject a read error on one shard. That
+   shard, plus as many failures as the pool tolerates, leaves too few shards
+   to read. So these workloads need an erasure coded pool with m of 2 or more,
+   and chaos then takes one fewer OSD than its usual budget. ``chaos.py``
+   refuses them on other pools, and refuses unknown workload names.
+
 .. option:: --quiesce-compact
 
    At each quiesce, compact every OSD's database before the deep scrubs.
