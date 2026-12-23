@@ -312,6 +312,14 @@ class Workloads:
         self.procs = {}
         self.n = 0
         self.failed = []
+        self.deadline = None
+
+    def runtime(self, seconds):
+        """Seconds for a new client: no more than the run has left, but at
+        least a minute, as the run waits for its clients at the end."""
+        if self.deadline:
+            seconds = min(seconds, max(60, int(self.deadline - time.time())))
+        return seconds
 
     def specs(self):
         pool = self.cluster.pool
@@ -357,7 +365,7 @@ class Workloads:
             meta = "" if self.cluster.omap else " --meta-pool rbd"
             specs["clientops"] = (
                 f"{BIN}/ceph_test_rados_client_ops --pool {pool}{meta} "
-                f"--runtime 600 --seed {{seed}}")
+                f"--runtime {self.runtime(600)} --seed {{seed}}")
         if "rbd" in self.args.workloads:
             specs["rbd"] = f"python3 {here}/rbd_roundtrip.py {{seed}} {pool}"
         if "probe" in self.args.workloads:
@@ -367,7 +375,8 @@ class Workloads:
                     name = f"probe-{pol}-{z}" if z else f"probe-{pol}"
                     zone_arg = f"--zone {z} " if z else ""
                     specs[name] = (f"python3 {here}/io_probe.py --pool {pool} "
-                                   f"--policy {pol} {zone_arg}--duration 1800 "
+                                   f"--policy {pol} {zone_arg}"
+                                   f"--duration {self.runtime(1800)} "
                                    f"--out {self.rundir}/{name}.jsonl --name {name}")
         return specs
 
@@ -1258,6 +1267,7 @@ class Chaos:
         log(f"actions: {sorted(actions)}"
             + (f" (not applicable to this pool: {sorted(skipped)})" if skipped else ""))
         deadline = time.time() + self.args.duration if self.args.duration else None
+        self.workloads.deadline = deadline
         self.workloads.start_all()
         try:
             while not self.stopped_by and \
