@@ -3,7 +3,8 @@
 # active+recovery_unfound and lists it in list_unfound, the primary must not
 # try to recover it (it used to abort at ECCommon.cc:1817), and the object
 # recovers once a second shard comes back. Needs ceph osd lost, or the PG
-# goes down instead.
+# goes down instead. All other objects have to be recovered before the PG
+# gives up.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-unfound-object.sh
@@ -24,18 +25,21 @@ function run() {
 }
 
 POOL=ecpool
+# a test can have its own values of these
+OSDS="0 1 2"
+M=1
 
-# Three crimson OSDs and a k=2 m=1 pool with one PG.
+# Crimson OSDs $OSDS and a k=2 m=$M pool with one PG.
 function setup_cluster() {
     local dir=$1
 
     run_mon $dir a --osd_pool_default_crimson=true || return 1
     run_mgr $dir x || return 1
     local id
-    for id in 0 1 2; do
+    for id in $OSDS; do
         run_store_osd $dir $id --debug-osd=20 || return 1
     done
-    ceph osd erasure-code-profile set ecprofile k=2 m=1 \
+    ceph osd erasure-code-profile set ecprofile k=2 m=$M \
         crush-failure-domain=osd || return 1
     create_pool $POOL 1 1 erasure ecprofile || return 1
     ceph osd pool set $POOL min_size 2 || return 1
@@ -68,7 +72,7 @@ function osds_alive() {
 function no_osd_aborted() {
     local dir=$1
     local id
-    for id in 0 1 2; do
+    for id in $OSDS; do
         if grep -q -e ceph_assert -e Aborting $dir/osd.$id.log; then
             echo "osd.$id hit an assert or aborted"
             grep -B3 -A10 -e ceph_assert -e Aborting $dir/osd.$id.log | head -40
@@ -192,6 +196,89 @@ function TEST_unfound_until_a_second_shard_returns() {
     without_each_osd $dir "0 1 2" check_obj $dir || return 1
     no_osd_aborted $dir || return 1
     osds_alive $dir 0 1 2 || return 1
+}
+
+# wait_for_state <pgid> <part of the state> [<OSD in the acting set>]
+function wait_for_state() {
+    local pgid=$1
+    local state=$2
+    local id=$3
+    local i
+    for ((i = 0; i < 120; i++)); do
+        timeout 60 ceph pg $pgid query 2>/dev/null |
+            jq -e --arg state $state --arg id "$id" \
+               '(.state | contains($state)) and
+                ($id == "" or any(.acting[]; tostring == $id))' \
+               >/dev/null && return 0
+        sleep 1
+    done
+    timeout 60 ceph pg $pgid list_unfound
+    ceph pg ls-by-pool $POOL
+    echo "$pgid did not become $state"
+    return 1
+}
+
+# One object is unfound, and others miss one shard only. These must be
+# recovered: the loss of one more shard would make them unfound as well.
+function TEST_unfound_object_does_not_stop_the_others() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local M=2
+    setup_cluster $dir || return 1
+    local pgid=$(ceph osd map $POOL lost -f json | jq -r .pgid)
+    local acting=($(ceph osd map $POOL lost -f json | jq -r '.acting[]'))
+    local p=${acting[0]} s1=${acting[1]} s2=${acting[2]} s3=${acting[3]}
+    echo "pg $pgid: primary osd.$p, then osd.$s1, osd.$s2 and osd.$s3"
+    local id
+    for id in $OSDS; do
+        save_cmdline $dir $id || return 1
+    done
+    dd if=/dev/urandom of=$dir/obj.data bs=1024 count=64 2>/dev/null
+
+    # s3 misses all of these, and s2 the last one
+    local others=$(seq -f obj%g 1 20)
+    local oid
+    stop_osd $dir $s3 || return 1
+    wait_for_pg_active $pgid || return 1
+    for oid in $others; do
+        timeout 120 rados -p $POOL put $oid $dir/obj.data || return 1
+    done
+    stop_osd $dir $s2 || return 1
+    wait_for_pg_active $pgid || return 1
+    timeout 120 rados -p $POOL put lost $dir/obj.data || return 1
+
+    # see above. Now lost is on the primary only.
+    stop_osd $dir $s1 || return 1
+    ceph osd lost $s1 --yes-i-really-mean-it || return 1
+    start_osd $s2 || return 1
+    start_osd $s3 || return 1
+    wait_for_state $pgid recovery_unfound $s3 || return 1
+    if ! timeout 60 ceph pg $pgid list_unfound |
+            jq -e '.num_unfound == 1 and .num_missing == 1'; then
+        timeout 60 ceph pg $pgid list_unfound | head -20
+        echo "WRONG: other objects were not recovered"
+        return 1
+    fi
+
+    # two shards are enough
+    stop_osd $dir $s2 || return 1
+    wait_for_pg_active $pgid || return 1
+    for oid in $others; do
+        if ! timeout 60 rados -p $POOL get $oid $dir/$oid.out ||
+                ! cmp $dir/obj.data $dir/$oid.out; then
+            echo "WRONG $oid: osd.$s3 does not have a good shard of it"
+            return 1
+        fi
+    done
+
+    start_osd $s2 || return 1
+    start_osd $s1 || return 1
+    wait_for_clean || return 1
+    timeout 60 rados -p $POOL get lost $dir/lost.out || return 1
+    cmp $dir/obj.data $dir/lost.out || return 1
+    no_osd_aborted $dir || return 1
+    osds_alive $dir $OSDS || return 1
 }
 
 main ec-unfound-object "$@"
