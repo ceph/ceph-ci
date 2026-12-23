@@ -418,6 +418,7 @@ public:
     }
   private:
     TCachedExtentRef<T> extent;
+    checksum_t pin_crc = CRC_NULL;
     std::function<void (T &)> on_read;
 
     inline extent_len_t maybe_get_direct_partial_off() const {
@@ -432,7 +433,8 @@ public:
       return Cache::read_extent_t<T>{
 	extent,
 	full_extent ? 0 : maybe_get_direct_partial_off(),
-	full_extent ? extent->get_length() : partial_len};
+	full_extent ? extent->get_length() : partial_len,
+	pin_crc};
     }
     void read_succeeded() {
       if (on_read) {
@@ -441,6 +443,7 @@ public:
     }
     friend class TransactionManager;
   };
+  /// Returns EIO if one of the extents is damaged, see Cache::finish_load()
   template <typename T, typename U>
   requires std::is_base_of_v<read_pin_t<T>, U>
   base_iertr::future<> read_pins(
@@ -469,6 +472,7 @@ public:
 	}
 	SUBTRACET(seastore_tm, "{} {}~{}",
 	  t, pin.mapping, pin.partial_off, pin.partial_len);
+	pin.pin_crc = pin.mapping.get_checksum();
 	auto ret = get_extent_if_linked(t, *(pin.mapping.direct_cursor));
 	if (ret.has_child() == 1) {
 	  auto extent = co_await ret.template get_child_fut_as<T>();
@@ -515,8 +519,16 @@ public:
     for (auto &pin : pins) {
       pin.read_succeeded();
     }
+    for (auto &pin : pins) {
+      if (pin.extent && pin.extent->is_damaged()) {
+	SUBDEBUGT(seastore_tm, "EIO, damaged -- {}", t, *pin.extent);
+	co_await base_iertr::future<>(
+	  crimson::ct_error::input_output_error::make());
+      }
+    }
   }
 
+  /// Returns EIO if the extent is damaged, see Cache::finish_load()
   template <typename T>
   base_iertr::future<maybe_indirect_extent_t<T>> read_pin(
     Transaction &t,
@@ -561,9 +573,14 @@ public:
     auto ret = get_extent_if_linked(t, *(pin.direct_cursor));
     TCachedExtentRef<T> extent;
     if (ret.has_child()) {
+      const auto pin_crc = pin.get_checksum();
       extent = co_await ret.template get_child_fut_as<T>();
+      if (full_extent_integrity_check) {
+	direct_partial_off = 0;
+	partial_len = extent->get_length();
+      }
       extent = co_await cache->read_extent_maybe_partial(
-	t, std::move(extent), direct_partial_off, partial_len);
+	t, std::move(extent), direct_partial_off, partial_len, pin_crc);
       if (!extent->is_seen_by_users()) {
 	maybe_init(*extent);
 	extent->set_seen_by_users();
@@ -581,6 +598,11 @@ public:
     } else {
       SUBDEBUGT(seastore_tm, "got direct is_clone={} {}",
 		t, is_clone, *extent);
+    }
+    if (extent->is_damaged()) {
+      SUBDEBUGT(seastore_tm, "EIO, damaged -- {}", t, *extent);
+      co_await base_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
     }
     co_return maybe_indirect_extent_t<T>{extent, maybe_indirect_info, is_clone};
   }
@@ -1697,6 +1719,7 @@ private:
     return v;
   }
 
+  /// Returns EIO if the extent is damaged, see Cache::finish_load()
   base_iertr::future<LogicalChildNodeRef> read_cursor_by_type(
     Transaction &t,
     LBACursorRef cursor,
@@ -1705,20 +1728,25 @@ private:
     assert(cursor->is_direct());
     // Note: pin might be a clone
     auto v = get_extent_if_linked(t, *cursor);
+    LogicalChildNodeRef ext;
     // checking the lba child must be atomic with creating
     // and linking the absent child
     if (v.has_child()) {
+      const auto pin_crc = cursor->get_checksum();
       auto extent = co_await v.get_child_fut_as<LogicalChildNode>();
       auto len = extent->get_length();
-      auto ext = co_await cache->read_extent_maybe_partial(
-	t, std::move(extent), 0, len);
+      ext = co_await cache->read_extent_maybe_partial(
+	t, std::move(extent), 0, len, pin_crc);
       ceph_assert(ext->get_type() == type);
-      co_return ext;
     } else {
-      auto extent = co_await cursor_to_extent_by_type(
+      ext = co_await cursor_to_extent_by_type(
 	t, cursor, v.get_child_pos(), type);
-      co_return extent;
     }
+    if (ext->is_damaged()) {
+      co_await base_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
+    }
+    co_return ext;
   }
 
   /**
