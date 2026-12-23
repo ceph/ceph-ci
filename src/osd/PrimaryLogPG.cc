@@ -18321,6 +18321,12 @@ void PrimaryLogPG::hit_set_trim(OpContextUPtr &ctx, unsigned max)
     --ctx->delta_stats.num_objects_hit_set_archive;
     ctx->delta_stats.num_bytes -= obc->obs.oi.size;
     ctx->delta_stats.num_bytes_hit_set_archive -= obc->obs.oi.size;
+
+    // This is not the object of ctx, so nothing else updates its state, or tells
+    // the scrub that it changed. The statistics are those of ctx.
+    obc->obs.exists = false;
+    obc->obs.oi = object_info_t(oid);
+    m_scrubber->stats_of_handled_objects(object_stat_sum_t(), oid);
   }
 }
 

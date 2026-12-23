@@ -660,6 +660,79 @@ function TEST_rados_change_during_repair() {
     kill -0 $(cat $dir/osd.$primary.pid) || return 1
 }
 
+# A repair has found a bad copy of a hit set.  Before it ends, the hit set is
+# replaced by a newer one.
+function TEST_hit_set_trim_during_repair() {
+    local dir=$1
+    # the repair looks at 5 objects first, and then at the rest
+    local -x CEPH_ARGS="$CEPH_ARGS --osd_scrub_chunk_min=5 --osd_scrub_chunk_max=5"
+
+    setup_osds 4 || return 1
+
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    # only a tier can have hit sets
+    ceph osd tier add foo $poolname || return 1
+    wait_for_clean || return 1
+
+    for i in $(seq 1 8) ; do
+        rados_put $dir $poolname obj-$i || return 1
+    done
+    local pgid=$(get_pg $poolname obj-1)
+    local -a object_osds=($(get_osds $poolname obj-1))
+    local primary=${object_osds[0]}
+    local replica=${object_osds[1]}
+    local stopped=${object_osds[2]}
+    local log=$dir/osd.$primary.log
+    local asok=$(get_asok_path osd.$primary)
+
+    ceph osd pool set $poolname hit_set_count 2 || return 1
+    ceph osd pool set $poolname hit_set_period 1 || return 1
+    ceph osd pool set $poolname hit_set_type bloom || return 1
+
+    # The first op after each period writes a hit set.  They are scrubbed before
+    # the other objects.  A listing of the pool does not have them.
+    for i in $(seq 1 30) ; do
+        rados_put $dir $poolname obj-1 || return 1
+        sleep 2
+        test $(grep -c "hit_set_persist archive " $log) = 2 && break
+    done
+    test $(grep -c "hit_set_persist archive " $log) = 2 || return 1
+    # there are spaces in the name, and colons, which are escaped in the log
+    local logged="$(sed -n 's/.*hit_set_persist archive .*:\(hit_set_.*\):head$/\1/p' $log | head -1)"
+    local oldest="${logged//%3a/:}"
+
+    echo "not a hit set" > $dir/CORRUPT
+    objectstore_tool $dir $replica "$oldest" set-bytes $dir/CORRUPT || return 1
+    test "$(get_primary $poolname obj-1)" = "$primary" || return 1
+
+    # as in TEST_rados_change_during_repair
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid block || return 1
+    ceph pg repair $pgid || return 1
+    wait_for_log $log "state -->> Session/Act/RangeBlocked" 1 || return 1
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$stopped.pid) || return 1
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid unblock || return 1
+    wait_for_log $log "state -->> Session/Act/WaitReplicas" 1 || return 1
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid block || return 1
+    kill -CONT $(cat $dir/osd.$stopped.pid) || return 1
+    ceph osd unset nodown || return 1
+    wait_for_log $log "state -->> Session/Act/RangeBlocked" 2 || return 1
+
+    ! grep -q "hit_set_trim removing " $log || return 1
+    # a write could have to wait for the scrub
+    timeout 60 rados --pool $poolname get obj-1 $dir/COPY || return 1
+    wait_for_log $log "hit_set_trim removing .*$logged" 1 || return 1
+
+    CEPH_ARGS='' ceph --admin-daemon $asok scrubdebug $pgid unblock || return 1
+    wait_for_log $log "$pgid repair .* errors, .* fixed" 1 || return 1
+
+    wait_for_clean || return 1
+    grep -q "force_object_missing .*hit_set_.* has been deleted" $log || return 1
+    ! grep -q "unfound? 1" $log || return 1
+    kill -0 $(cat $dir/osd.$primary.pid) || return 1
+}
+
 function TEST_rados_repair_warning() {
     local dir=$1
     local OBJS=$(expr $warnings + 1)
