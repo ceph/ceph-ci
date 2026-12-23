@@ -1267,11 +1267,15 @@ seastar::future<bool> Client::reopen_session(int rank)
         _finish_auth(mc);
       }
       logger().debug("reopen_session mon connection attempts complete");
-    }).handle_exception([refused](auto ep) {
+    }).handle_exception([this, mc, refused](auto ep) {
       logger().error("mon connections failed with ep {}", ep);
       // As in the classic MonClient, another monitor may still accept us: a
       // new key does not reach all of them at the same moment.
       *refused = ep;
+      // The messenger would go on trying, and nobody waits any more for this
+      // monitor to accept us.
+      mc->close();
+      std::erase(pending_conns, mc);
     });
   }).then([this, refused] {
     if (!active_con) {
