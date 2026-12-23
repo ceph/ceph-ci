@@ -273,6 +273,67 @@ function TEST_only_source_goes_down_during_pull() {
     no_osd_crashed $dir || return 1
 }
 
+# The only OSD that has the objects is marked down while the primary writes what
+# it got from it. It is still running, so it comes up again, and is marked down
+# again. The primary must neither pull an object again that it has already, nor
+# forget the pull that it is still working on.
+function TEST_source_marked_down_while_answers_are_applied() {
+    local dir=$1
+
+    local OSDS="0 1"
+    # Many pulls at a time, and each has one answer. An OSD that is marked down
+    # often stops.
+    local OSD_ARGS="--osd-recovery-max-single-start=50 --osd-max-markdown-count=1000"
+    # or the OSD that has the objects is made the primary
+    OSD_ARGS+=" --osd-force-auth-primary-missing-objects=100000"
+    setup_cluster $dir || return 1
+    put_objects $dir kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local source=${acting[0]} p=${acting[1]}
+    echo "acting ${acting[*]}: only osd.$source gets the objects"
+    stop_osd $dir $p || return 1
+    wait_for_peered || return 1
+    timeout 300 rados -p $POOL bench 120 write -b 16384 -t 32 \
+        --max-objects 4000 --no-cleanup --run-name many > /dev/null || return 1
+
+    # see TEST_only_source_goes_down_during_pull
+    ceph osd pool set $POOL size 1 --yes-i-really-mean-it || return 1
+    ceph osd out $source || return 1
+    start_osd $p --osd-max-backfills=0 || return 1
+    wait_for_pg_state recovery_wait || return 1
+    if [ "$(get_osds $POOL obj)" != $p ]; then
+        echo "SETUP FAILED: acting is $(get_osds $POOL obj), not $p"
+        return 1
+    fi
+    set_max_backfills 1 || return 1
+    local round
+    for ((round = 0; round < 40; round++)); do
+        ceph osd down $source || return 1
+        wait_for_osd up $source || return 1
+        no_osd_crashed $dir || return 1
+        [[ "$(pg_state)" == *clean* ]] && break
+    done
+    local hits=$(grep -c 'is down, its answer for .* is being applied' $dir/osd.$p.log)
+    echo "$round rounds: osd.$source went down while $hits answers were being applied"
+    if ! wait_for_clean; then
+        echo "WRONG: the recovery does not end"
+        no_osd_crashed $dir
+        return 1
+    fi
+    check_objects $dir || return 1
+    # this compares the data
+    if ! timeout 300 rados -p $POOL bench 120 seq -t 16 --run-name many > $dir/seq.out; then
+        tail -20 $dir/seq.out
+        echo "WRONG: an object is not there, or has not the right data"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+    if [ $hits = 0 ]; then
+        echo "SETUP FAILED: no answer was being applied: this test says nothing"
+        return 1
+    fi
+}
+
 DAMAGED="noinfo badinfo badsnaps"
 
 # damage_copies <dir> <osd>: its copies of $DAMAGED, while it is stopped
