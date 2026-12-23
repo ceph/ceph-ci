@@ -506,9 +506,20 @@ LogManager::omap_list(
   // for dup list
   co_await find_kvs(t,
     co_await get_dup_addr_from_root(t, log_root.addr), first, last, kvs);
-  auto ret = omap_list_bare_ret(false, {});
+  // find_kvs() takes both bounds as inclusive and has no limit
+  auto ret = omap_list_bare_ret(true, {});
   auto &[complete, result] = ret;
-  result.insert(kvs.begin(), kvs.end());
+  for (auto &[key, val] : kvs) {
+    if ((first && !config.first_inclusive && key == *first) ||
+	(last && !config.last_inclusive && key == *last)) {
+      continue;
+    }
+    if (result.size() >= config.max_result_size) {
+      complete = false;
+      break;
+    }
+    result.emplace(key, val);
+  }
   co_return std::move(ret);
 }
 
