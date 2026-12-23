@@ -189,6 +189,11 @@ struct object_repair_t {
 std::optional<object_repair_t> get_replicated_repair(
   const inconsistent_obj_wrapper &object);
 
+/// Whether a shard has a later version of the object than source. Then only
+/// damaged shards have the last write, and a repair from source undoes it.
+bool has_later_version(
+  const inconsistent_obj_wrapper &object, const pg_shard_t &source);
+
 /**
  * iterate_scrub_checked_stats
  *
