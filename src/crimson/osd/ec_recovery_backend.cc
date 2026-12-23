@@ -202,10 +202,14 @@ void ECRecoveryBackend::commit_txn_send_replies(
 	pg.get_recovery_handler()->_committed_pushed_object(
 	  epoch, last_complete);
       }
+      // a primary that is not us can still be on this OSD, with another shard
+      decltype(to_send)::node_type own;
+      if (const auto whoami = get_parent()->whoami_shard();
+	  whoami == get_parent()->primary_shard()) {
+	own = to_send.extract(whoami.osd);
+      }
       // A plain loop: seastar::do_for_each() can go on in a later task, with
       // iterators into to_send, which goes when this lambda returns.
-      const int whoami = get_parent()->whoami_shard().osd;
-      auto own = to_send.extract(whoami);
       for (auto& [osd, msg] : to_send) {
 	std::ignore = pg.get_shard_services().send_to_osd(
 	  osd,
