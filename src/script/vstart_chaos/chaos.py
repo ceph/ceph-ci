@@ -364,10 +364,10 @@ class Workloads:
         pols = self.args.read_policies.split(",")
         here = os.path.dirname(os.path.abspath(__file__))
         if self.args.crimson:
-            # Crimson does not yet implement rollback or copy_from (matching
+            # Crimson does not yet implement copy_from (matching
             # qa/suites/crimson-rados/thrash/workloads/small-objects.yaml).
             rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
-                         "--op snap_create 20 --op snap_remove 20 "
+                         "--op snap_create 20 --op snap_remove 20 --op rollback 20 "
                          "--op setattr 25 --op rmattr 25")
         else:
             rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
