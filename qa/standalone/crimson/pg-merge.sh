@@ -282,6 +282,16 @@ function merge_missing_test() {
     for id in $OSDS; do
         [[ " ${acting[*]} " == *" $id "* ]] || only_1=$id
     done
+    # It has no PG yet. A command about one must not decide where it goes.
+    local answer
+    if answer=$(timeout 60 ceph tell osd.$only_1 injectdataerr $POOL obj1 2>&1); then
+        echo "WRONG: osd.$only_1 does not have the PG of obj1, but took the command"
+        return 1
+    fi
+    if [[ $answer != *"does not have pg"* ]]; then
+        echo "WRONG: osd.$only_1 did not answer that it has no such PG: $answer"
+        return 1
+    fi
     ceph osd pg-upmap-items $pool.1 $only_0 $only_1 || return 1
     wait_for_move $pool.1 $only_1 $only_0 || return 1
 

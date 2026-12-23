@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <set>
 #include <algorithm>
 
@@ -41,6 +42,14 @@ public:
     auto iter = pg_to_core.find(pgid);
     ceph_assert_always(iter == pg_to_core.end() || iter->second.first != NULL_CORE);
     return iter == pg_to_core.end() ? NULL_CORE : iter->second.first;
+  }
+
+  /// Returns the core and the shard of its store, if there is a mapping
+  std::optional<std::pair<core_id_t, store_index_t>> find_pg_mapping(
+    spg_t pgid) const {
+    const auto iter = pg_to_core.find(pgid);
+    return iter == pg_to_core.end() ? std::nullopt :
+      std::make_optional(iter->second);
   }
 
   /// Whether two pgs are in different shards of the store, and will stay
