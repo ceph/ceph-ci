@@ -458,7 +458,9 @@ public:
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
-  using omap_rm_ertr = crimson::errorator<crimson::ct_error::invarg>;
+  using omap_rm_ertr = crimson::errorator<
+    crimson::ct_error::enoent,
+    crimson::ct_error::invarg>;
   using omap_rm_iertr =
     ::crimson::interruptible::interruptible_errorator<
       ::crimson::osd::IOInterruptCondition,
@@ -467,6 +469,7 @@ public:
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
+    osd_op_params_t &osd_op_params,
     object_stat_sum_t& delta_stats);
   omap_rm_iertr::future<> omap_remove_key(
     ObjectState& os,
