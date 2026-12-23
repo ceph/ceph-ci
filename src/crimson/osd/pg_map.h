@@ -69,16 +69,21 @@ public:
   }
 
   /// Returns mapping for pgid, creates new one if it doesn't already exist.
-  /// is_primary only matters for a new one: with NULL_CORE as core_expected it
-  /// goes to the core with the fewest primary PGs.
-  /// With replaced_core, a mapping to another place is replaced, and its core
-  /// is stored there.
+  /// is_primary only matters for a new mapping: it is counted as a primary
+  /// and, if core_expected is NULL_CORE, placed on the core with the fewest
+  /// primary PGs.
+  /// If several cores share a shard of the store, core_expected only tells the
+  /// shard. With replaced_core, the pg is mapped to exactly core_expected, and
+  /// replaced_core is set to the core of an old mapping. Others see either one.
+  /// merge_pg_num is the pg_num that the pool is about to shrink to, or 0.
+  /// Without core_expected, a new mapping is then where a merge sibling is.
   seastar::future<std::pair<core_id_t, store_index_t>> get_or_create_pg_mapping(
     spg_t pgid,
     core_id_t core_expected = NULL_CORE,
     store_index_t store_index = NULL_STORE_INDEX,
     bool is_primary = false,
-    core_id_t *replaced_core = nullptr);
+    core_id_t *replaced_core = nullptr,
+    unsigned merge_pg_num = 0);
 
   /// Remove pgid mapping
   seastar::future<> remove_pg_mapping(spg_t pgid);
@@ -125,6 +130,10 @@ public:
 private:
   /// Removes pgid from the mapping and the counters of core 0
   void erase_primary_mapping(spg_t pgid);
+
+  /// Where a pg is that will be merged with pgid, NULL_CORE if there is none
+  std::pair<core_id_t, store_index_t> find_merge_sibling(
+    spg_t pgid, unsigned merge_pg_num) const;
 
   uint32_t store_shard_nums;
   // only in shard 0
