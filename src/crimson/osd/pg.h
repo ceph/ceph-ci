@@ -989,9 +989,31 @@ public:
   using handle_rep_op_fut = interruptible_future<handle_rep_op_ret>;
   handle_rep_op_fut handle_rep_op(Ref<MOSDRepOp> m);
   void update_stats(const pg_stat_t &stat);
-  interruptible_future<> update_snap_map(
+  static bool has_clone_entries(
+    const std::vector<pg_log_entry_t> &log_entries);
+  /// Add the snap mapper's keys for the entries to t, and call submit, which
+  /// logs the entries and submits t. No wait may come in between: on_change()
+  /// stores the cached keys, so the shard would keep the snap mappings of a
+  /// write that it does not have. Resolves to what submit returned.
+  template <typename Submit>
+  auto update_snap_map_and_submit(
     const std::vector<pg_log_entry_t> &log_entries,
-    ObjectStore::Transaction& t);
+    ObjectStore::Transaction& t,
+    Submit&& submit)
+    -> interruptible_future<std::tuple<std::invoke_result_t<Submit>>>
+  {
+    using ret_t = std::tuple<std::invoke_result_t<Submit>>;
+    if (!has_clone_entries(log_entries)) {
+      return interruptor::make_ready_future<ret_t>(submit());
+    }
+    // The snap mapper waits for its reads before it changes its cache.
+    // TODO: avoid seastar::async https://tracker.ceph.com/issues/67704
+    return interruptor::async(
+      [this, &log_entries, &t, submit=std::forward<Submit>(submit)]() mutable {
+	update_snap_map(log_entries, t);
+	return ret_t(submit());
+      });
+  }
   void log_operation(
     std::vector<pg_log_entry_t>&& logv,
     const std::optional<pg_hit_set_history_t> &hset_history,
@@ -1040,6 +1062,10 @@ public:
   interruptible_future<> handle_rep_read_op(Ref<MOSDECSubOpRead>);
 
 private:
+  /// Needs a seastar::thread, see update_snap_map_and_submit()
+  void update_snap_map(
+    const std::vector<pg_log_entry_t> &log_entries,
+    ObjectStore::Transaction& t);
 
   struct BackgroundProcessLock {
     struct Wait : OrderedConcurrentPhaseT<Wait> {
