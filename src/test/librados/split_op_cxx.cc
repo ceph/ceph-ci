@@ -755,6 +755,90 @@ TEST_P(LibRadosSplitOpECPP, FailedOpAmongOthers) {
   }
 }
 
+// The client sends a class method to the primary in the same sub-op as a direct
+// read. The method must still see the data of all shards, and the read must
+// still return the right data.
+TEST_P(LibRadosSplitOpECPP, ClassMethodReadsWholeObject) {
+  SKIP_IF_CRIMSON();
+  if (!fast_ec) {
+    GTEST_SKIP() << "Class methods cannot read data from legacy EC pools";
+  }
+  // cls_fifo rewrites the header of the part.
+  set_allow_ec_overwrites();
+
+  // Entries of one chunk each, so that the part covers all data shards. The
+  // method reads them all.
+  const uint64_t chunk_size = get_ec_stripe_unit();
+  const int num_entries = 5;
+  const bufferlist data = make_pattern_bl(num_entries * chunk_size);
+
+  fifo::op::init_part init_op;
+  init_op.params.max_part_size = 4 * data.length();
+  init_op.params.max_entry_size = chunk_size;
+  init_op.params.full_size_threshold = 2 * data.length();
+  fifo::op::push_part push_op;
+  for (int i = 0; i < num_entries; i++) {
+    bufferlist entry;
+    entry.substr_of(data, i * chunk_size, chunk_size);
+    push_op.data_bufs.push_back(entry);
+  }
+  push_op.total_len = data.length();
+
+  bufferlist init_bl, push_bl;
+  encode(init_op, init_bl);
+  encode(push_op, push_bl);
+  ObjectWriteOperation init, push;
+  init.exec(fifo::method::init_part, init_bl);
+  push.exec(fifo::method::push_part, push_bl);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &init));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &push));
+
+  bufferlist object_bl;
+  ASSERT_LT((int)data.length(), ioctx.read("foo", object_bl, 0, 0));
+  ensure_log_committed("foo", 0, object_bl.length());
+
+  bufferlist list_bl;
+  encode(fifo::op::list_part{}, list_bl);
+
+  // Runs the method before and after a read of the first len bytes.
+  auto check = [&](uint64_t len, int split_ios, int flags) {
+    SCOPED_TRACE(fmt::format("len {} flags {}", len, flags));
+    bufferlist exec_bl[2], read_bl, result_bl;
+    int exec_rval[2] = {-1, -1};
+    int read_rval = -1;
+    ObjectReadOperation read;
+    read.exec(fifo::method::list_part, list_bl, &exec_bl[0], &exec_rval[0]);
+    read.read(0, len, &read_bl, &read_rval);
+    read.exec(fifo::method::list_part, list_bl, &exec_bl[1], &exec_rval[1]);
+    ASSERT_TRUE(AssertOperateWithSplitOp(0, split_ios, "foo", &read, &result_bl,
+                                         flags));
+
+    ASSERT_EQ(0, read_rval);
+    bufferlist expected_read;
+    expected_read.substr_of(object_bl, 0, len);
+    ASSERT_TRUE(expected_read.contents_equal(read_bl));
+
+    for (int i = 0; i < 2; i++) {
+      ASSERT_EQ(0, exec_rval[i]);
+      fifo::op::list_part_reply reply;
+      auto iter = exec_bl[i].cbegin();
+      decode(reply, iter);
+      ASSERT_EQ(num_entries, (int)reply.entries.size());
+      bufferlist listed;
+      for (const auto &entry : reply.entries) {
+        listed.append(entry.data);
+      }
+      ASSERT_TRUE(data.contents_equal(listed));
+    }
+  };
+
+  // Without direct reads, then a read of the first chunk only, which goes to
+  // the primary as one op, and a read that is split over the data shards.
+  check(chunk_size, 0, 0);
+  check(chunk_size, 1, balanced_read_flags);
+  check(4 * chunk_size, 2, balanced_read_flags);
+}
+
 TEST_P(LibRadosSplitOpPP, CancelReplica)
 {
   SKIP_IF_CRIMSON();
