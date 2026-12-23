@@ -123,6 +123,14 @@ int main(int argc, const char* argv[])
 
           FatalSignal fatal_signal;
           seastar_apps_lib::stop_signal should_stop;
+          // OSD::stop() needs an OSD that has started, which may never happen
+          // without a monitor. Until then end at once, as a classic OSD does.
+          const bool is_osd = !config.count("mkkey") && !config.count("mkfs");
+          auto end_at_once = should_stop.abort_source().subscribe(
+            [is_osd]() noexcept {
+            logger().warn("told to stop before the startup was completed");
+            _exit(is_osd ? EXIT_SUCCESS : EXIT_FAILURE);
+          });
 
           if (config.count("debug")) {
             INFO("enabling debug logging");
@@ -299,6 +307,7 @@ int main(int argc, const char* argv[])
             DEBUG("starting OSD services");
             osd.start().get();
           }
+          end_at_once = std::nullopt;
           INFO("crimson startup completed");
           crimson::osd::maybe_install_pgo_dump_handler();
 
