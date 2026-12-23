@@ -16,6 +16,7 @@
 #include "include/rados/librados.hpp"
 #include "include/scope_guard.h"
 #include "include/stringify.h"
+#include "librados/ObjectOperationImpl.h"
 #include "common/Checksummer.h"
 #include "common/config_proxy.h" // for class ConfigProxy
 #include "mds/mdstypes.h"
@@ -1264,6 +1265,91 @@ TEST_P(LibRadosMiscPP, OmapHeaderAfterWrites) {
     return;
   }
   expect_omap_header(ioctx, oid, "h6");
+}
+
+// The writes and truncates of CephFS have a truncate_seq, because a truncate
+// by the MDS can get to the OSD before a write that a client sent earlier.
+// librados has no functions for them.
+class CephFSWriteOperation : public ObjectWriteOperation {
+public:
+  // cut off what is behind size, as the MDS does
+  void trimtrunc(uint32_t truncate_seq, uint64_t size) {
+    OSDOp& osd_op = impl->o.add_op(CEPH_OSD_OP_TRIMTRUNC);
+    osd_op.op.extent.truncate_seq = truncate_seq;
+    osd_op.op.extent.truncate_size = size;
+  }
+  void write_seq(uint64_t off, const std::string& data,
+                 uint32_t truncate_seq, uint64_t truncate_size) {
+    bufferlist bl;
+    bl.append(data);
+    impl->o.add_data(CEPH_OSD_OP_WRITE, off, data.length(), bl);
+    OSDOp& osd_op = impl->o.ops.back();
+    osd_op.op.extent.truncate_seq = truncate_seq;
+    osd_op.op.extent.truncate_size = truncate_size;
+  }
+};
+
+static void expect_data(IoCtx& ioctx, const std::string& oid,
+                        const std::string& expected)
+{
+  bufferlist got;
+  ASSERT_EQ((int)expected.length(),
+            ioctx.read(oid, got, expected.length() + 4096, 0));
+  ASSERT_EQ(expected, got.to_str());
+}
+
+static void check_trimtrunc(IoCtx& ioctx)
+{
+  const std::string oid = "trimtrunc";
+  std::string data(8192, 'x');
+  {
+    // a file can have holes
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 5000);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    ASSERT_EQ(-ENOENT, ioctx.stat(oid, nullptr, nullptr));
+  }
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 5000);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    data.resize(5000);
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+  {
+    // an older write: only the part before the end is written
+    CephFSWriteOperation op;
+    op.write_seq(4000, std::string(4000, 'y'), 1, 8192);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    data.replace(4000, 1000, 1000, 'y');
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+  {
+    // an older truncate
+    CephFSWriteOperation op;
+    op.trimtrunc(1, 100);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+  {
+    // the object can be shorter than its part of the file
+    CephFSWriteOperation op;
+    op.trimtrunc(3, 6000);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    data.resize(6000, '\0');
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+}
+
+TEST_P(LibRadosMiscPP, TrimTrunc) {
+  check_trimtrunc(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, TrimTrunc) {
+  ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
+  check_trimtrunc(ioctx);
 }
 
 TEST_P(LibRadosMiscECPP, CompareExtentRange) {
