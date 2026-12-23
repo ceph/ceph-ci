@@ -8262,8 +8262,9 @@ boost::statechart::result PeeringState::Active::react(const MLogRec& logevt)
     logevt.from,
     context< PeeringMachine >().get_recovery_ctx());
   // If there are missing AND we are "fully" active then start recovery now,
-  // or the backfill that has stopped at an unfound object
-  if (got_missing && ps->state_test(PG_STATE_ACTIVE)) {
+  // or the backfill that has stopped at an unfound object. A PG with too few
+  // OSDs for client IO is recovered as well.
+  if (got_missing && ps->is_peered()) {
     post_event(DoRecovery());
   }
   return discard_event();
