@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -15,6 +16,7 @@
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/sharded.hh>
 #include <seastar/core/condition-variable.hh>
+#include <seastar/core/shared_mutex.hh>
 
 #include <fmt/ostream.h>
 
@@ -1235,9 +1237,13 @@ private:
     } wait;
     seastar::shared_mutex mutex;
 
-    interruptible_future<> lock_with_op(SnapTrimEvent &st_event) noexcept;
-    interruptible_future<> lock() noexcept;
+    /// An interval change can interrupt the co_await of the lock after it
+    /// was granted. The guard makes sure that it is released then.
+    using guard_t = std::unique_lock<seastar::shared_mutex>;
+    interruptible_future<guard_t> lock_with_op(SnapTrimEvent &st_event) noexcept;
+    interruptible_future<guard_t> lock() noexcept;
 
+    /// for a lock that outlived its guard, by guard_t::release()
     void unlock() noexcept {
       mutex.unlock();
     }
