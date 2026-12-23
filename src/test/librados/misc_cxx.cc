@@ -1373,6 +1373,35 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
 }
 
+// An op that the OSD cannot execute gets an error, and not no answer at all.
+TEST_P(LibRadosMiscECPP, MapExtNotSupported) {
+  bufferlist bl;
+  bl.append("ceph");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  std::map<uint64_t, uint64_t> extents;
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.mapext("foo", 0, bl.length(), extents));
+}
+
+TEST_P(LibRadosMiscPP, WriteSameLengthNotMultiple) {
+  bufferlist bl;
+  bl.append("ceph");
+  ObjectWriteOperation op;
+  op.writesame(0, 6, bl);
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &op));
+  ASSERT_EQ(-ENOENT, ioctx.stat("foo", nullptr, nullptr));
+}
+
+// The same for an op on a PG. The crimson OSD has no hit sets.
+TEST_P(LibRadosMiscPP, HitSetListWithoutHitSets) {
+  std::list<std::pair<time_t, time_t>> ls;
+  AioCompletion *c = cluster.aio_create_completion();
+  ASSERT_EQ(0, ioctx.hit_set_list(123, c, &ls));
+  c->wait_for_complete();
+  EXPECT_EQ(is_crimson_cluster() ? -EOPNOTSUPP : 0, c->get_return_value());
+  EXPECT_TRUE(ls.empty());
+  c->release();
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

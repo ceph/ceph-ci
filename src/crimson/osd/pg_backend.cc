@@ -1636,7 +1636,7 @@ PGBackend::omap_get_header(
   }
 }
 
-PGBackend::ll_read_ierrorator::future<>
+PGBackend::omap_read_ierrorator::future<>
 PGBackend::omap_get_keys(
   const ObjectState& os,
   OSDOp& osd_op,
@@ -1647,13 +1647,19 @@ PGBackend::omap_get_keys(
     co_await ll_read_ierrorator::future<>(crimson::ct_error::enoent::make());
   }
   std::string start_after;
-  uint64_t max_return;
+  uint64_t max_return = 0;
+  bool decoded = false;
   try {
     auto p = osd_op.indata.cbegin();
     decode(start_after, p);
     decode(max_return, p);
+    decoded = true;
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument{};
+    // there can be no co_await here
+  }
+  if (!decoded) {
+    co_await omap_read_ierrorator::future<>(
+      crimson::ct_error::invarg::make());
   }
   uint64_t max_omap_entries = local_conf()->osd_max_omap_entries_per_request;
   max_return =
@@ -1941,7 +1947,7 @@ PGBackend::omap_cmp(
     return crimson::ct_error::ecanceled::make();
   }
 }
-PGBackend::ll_read_ierrorator::future<>
+PGBackend::omap_read_ierrorator::future<>
 PGBackend::omap_get_vals(
   const ObjectState& os,
   OSDOp& osd_op,
@@ -1952,15 +1958,21 @@ PGBackend::omap_get_vals(
     co_await ll_read_ierrorator::future<>(crimson::ct_error::enoent::make());
   }
   std::string start_after;
-  uint64_t max_return;
+  uint64_t max_return = 0;
   std::string filter_prefix;
+  bool decoded = false;
   try {
     auto p = osd_op.indata.cbegin();
     decode(start_after, p);
     decode(max_return, p);
     decode(filter_prefix, p);
+    decoded = true;
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument{};
+    // there can be no co_await here
+  }
+  if (!decoded) {
+    co_await omap_read_ierrorator::future<>(
+      crimson::ct_error::invarg::make());
   }
 
   uint64_t max_omap_entries = local_conf()->osd_max_omap_entries_per_request;
@@ -2014,7 +2026,7 @@ PGBackend::omap_get_vals(
   );
 }
 
-PGBackend::ll_read_ierrorator::future<>
+PGBackend::omap_read_ierrorator::future<>
 PGBackend::omap_get_vals_by_keys(
   const ObjectState& os,
   OSDOp& osd_op,
@@ -2025,7 +2037,7 @@ PGBackend::omap_get_vals_by_keys(
     auto p = osd_op.indata.cbegin();
     decode(keys_to_get, p);
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument();
+    return crimson::ct_error::invarg::make();
   }
   delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
   delta_stats.num_rd++;
@@ -2103,7 +2115,7 @@ PGBackend::omap_set_vals(
       max_kv_len = std::max<uint64_t>(max_kv_len, uint64_t(klen) + vlen);
     }
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument{};
+    return crimson::ct_error::invarg::make();
   }
 
   return interruptor::make_interruptible(
@@ -2173,7 +2185,7 @@ PGBackend::omap_set_header(
   });
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_range(
+PGBackend::omap_rm_iertr::future<> PGBackend::omap_remove_range(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -2185,15 +2197,15 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_range(
     decode(key_begin, p);
     decode(key_end, p);
   } catch (buffer::error& e) {
-    throw crimson::osd::invalid_argument{};
+    return crimson::ct_error::invarg::make();
   }
   txn.omap_rmkeyrange(coll->get_cid(), ghobject_t{os.oi.soid}, key_begin, key_end);
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_rm_iertr::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_key(
+PGBackend::omap_rm_iertr::future<> PGBackend::omap_remove_key(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -2205,13 +2217,13 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_key(
     auto p = osd_op.indata.cbegin();
     decode_str_set_to_bl(p, &to_rm_bl);
   } catch (buffer::error& e) {
-    throw crimson::osd::invalid_argument{};
+    return crimson::ct_error::invarg::make();
   }
   txn.omap_rmkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_rm_bl);
   osd_op_params.clean_regions.mark_omap_dirty();
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_rm_iertr::now();
 }
 
 PGBackend::omap_clear_iertr::future<>
