@@ -710,6 +710,45 @@ TEST_F(PGOpsTest, WriteAndRead)
   EXPECT_EQ("data", ops[0].outdata.to_str());
 }
 
+// A failed write is sent again while its error waits for earlier writes, and
+// newer writes are on their way. It must not run again.
+TEST_F(PGOpsTest, ResentBeforeErrorIsLogged)
+{
+  auto remove = [&] {
+    return request(1, "foo", {OSDOp(CEPH_OSD_OP_DELETE)});
+  };
+  {
+    scoped_lock l{*pg};
+    auto &backend = *pg->backend;
+    backend.hold_log_entries = true;
+    backend.hold_writes = true;
+    pg->run(remove());
+    pg->run(request(2, "foo", {write(0, "data")}));
+    ASSERT_EQ(1u, backend.held_log_entries.size());
+    ASSERT_EQ(1u, backend.held_writes.size());
+
+    auto dup = pg->find_dup(remove());
+    ASSERT_TRUE(dup) << "the remove would run again";
+    EXPECT_EQ(-ENOENT, dup->r);
+    EXPECT_FALSE(pg->already_complete(dup->version));
+    pg->resend(remove());
+    EXPECT_TRUE(con->replies.empty());
+
+    // the PG log takes over
+    backend.merge_next();
+    ASSERT_TRUE(pg->find_dup(remove()));
+    EXPECT_EQ(dup->version, pg->find_dup(remove())->version);
+    backend.submit_next();
+    EXPECT_TRUE(pg->projected_log.log.empty());
+  }
+  wait_for_commits();
+  ASSERT_EQ((vector<ceph_tid_t>{1, 1, 2}), con->tids());
+  EXPECT_EQ(-ENOENT, con->replies[0]->get_result());
+  EXPECT_EQ(-ENOENT, con->replies[1]->get_result());
+  EXPECT_EQ(0, con->replies[2]->get_result());
+  EXPECT_TRUE(pg->waiting_for_ondisk.empty());
+}
+
 // A write that is not committed can still be lost, so an ordered read that
 // comes after it must not be answered before it
 TEST_F(PGOpsTest, OrderedStatWaitsForCommit)
