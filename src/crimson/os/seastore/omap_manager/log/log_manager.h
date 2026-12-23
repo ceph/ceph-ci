@@ -202,8 +202,8 @@ public:
    *
    *  1) Resolve LOG from onode.
    *  2) Collect LOG list's key–values in the range [first, last] with find_kvs().
-   *  3) Initialize an output pair (complete flag, result map), seed it with LOG entries.
-   *  4) Merge base entries into the result map.
+   *  3) Return the first of them, as many as @config allows, and whether these
+   *     are all.
    *
    * @param root    LOG root the higher layer passed in.
    * @param t       Transaction context

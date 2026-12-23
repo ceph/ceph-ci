@@ -2794,6 +2794,57 @@ TEST_P(log_manager_large_value_test_t, remove_range_bounds)
   });
 }
 
+// omap_list() on a log object keeps to the limit and the bounds it is given and
+// tells whether there is more
+TEST_P(log_manager_large_value_test_t, list_in_parts)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (int i = 0; i < 100; ++i) {
+      set(root, log_write(LOG_VAL));
+    }
+    auto t = create_read_transaction();
+    auto list = [&](const std::optional<std::string> &first,
+                    const std::optional<std::string> &last,
+                    OMapManager::omap_list_config_t config) {
+      return with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_list(root, t, first, last, config);
+      }).unsafe_get();
+    };
+    const auto config = OMapManager::omap_list_config_t(
+      30, false, false);
+    kvs_t listed;
+    std::optional<std::string> start;
+    unsigned calls = 0;
+    for (bool done = false; !done; ++calls) {
+      ASSERT_LT(calls, 10u);
+      auto [complete, kvs] = list(start, std::nullopt, config);
+      ASSERT_FALSE(kvs.empty());
+      EXPECT_LE(kvs.size(), 30u);
+      start = kvs.rbegin()->first;
+      for (auto &[k, v] : kvs) {
+        EXPECT_TRUE(listed.emplace(k, v).second) << k << " twice";
+      }
+      done = complete;
+    }
+    // 100 log entries and _fastinfo
+    EXPECT_EQ(calls, 4u);
+    expect_model(listed, "omap_list in parts");
+
+    auto count = [&](bool first_inclusive, bool last_inclusive) {
+      auto [complete, kvs] = list(log_key(10), log_key(20),
+        OMapManager::omap_list_config_t(
+          128, first_inclusive, last_inclusive));
+      EXPECT_TRUE(complete);
+      return kvs.size();
+    };
+    EXPECT_EQ(count(true, true), 11u);
+    EXPECT_EQ(count(false, true), 10u);
+    EXPECT_EQ(count(true, false), 10u);
+    EXPECT_EQ(count(false, false), 9u);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
