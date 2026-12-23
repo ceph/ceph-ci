@@ -2086,8 +2086,9 @@ TEST_F(PeeringStateTest, Backfill) {
 
 // Backfill that stopped at an unfound object goes on after DoRecovery, which is
 // what the primary gets when a peer turns out to have the object, and when the
-// object is given up. In any other state of a backfill it is ignored, so that
-// it does not matter how many there are.
+// object is given up. That can also be shortly before backfill stops. In any
+// other state of a backfill it is ignored, so that it does not matter how many
+// there are.
 TEST_F(PeeringStateTest, BackfillUnfound) {
   dout(0) << "== BackfillUnfound ==" << dendl;
   // As in the Backfill test
@@ -2119,7 +2120,16 @@ TEST_F(PeeringStateTest, BackfillUnfound) {
   dispatch_all();
   verify_all_active_backfilling(expected, expected_tail);
 
-  // Backfill has stopped at an unfound object
+  // The object was found before backfill stops
+  handle(PeeringState::UnfoundBackfill());
+  EXPECT_STREQ("Started/Primary/Active/WaitLocalBackfillReserved",
+               primary->get_current_state());
+  EXPECT_FALSE(primary->is_backfill_unfound());
+  dispatch_all();
+  verify_all_active_backfilling(expected, expected_tail);
+
+  // Backfill has stopped at an unfound object, and nothing was found since it
+  // has started again
   handle(PeeringState::UnfoundBackfill());
   dispatch_all();
   EXPECT_STREQ("Started/Primary/Active/NotBackfilling",
@@ -2144,6 +2154,57 @@ TEST_F(PeeringStateTest, BackfillUnfound) {
   dispatch_all_events(true);
   dispatch_all();
   verify_all_active_backfilling(expected, expected_tail);
+}
+
+// The same for recovery
+TEST_F(PeeringStateTest, RecoveryUnfound) {
+  dout(0) << "== RecoveryUnfound ==" << dendl;
+  // As in the SyncRecovery test
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t previous;
+  eversion_t expected = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(expected, eversion_t());
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+  verify_all_active_recovering(expected, expected, previous, 9, eversion_t());
+
+  auto *primary = get_ps(acting_primary);
+  auto handle = [&](const auto &event) {
+    primary->handle_event(
+      std::make_shared<PGPeeringEvent>(
+        osdmap->get_epoch(), osdmap->get_epoch(), event),
+      get_ctx(acting_primary));
+  };
+
+  // The object was found before recovery stops
+  handle(PeeringState::DoRecovery());
+  EXPECT_TRUE(primary->is_recovering());
+  handle(PeeringState::UnfoundRecovery());
+  EXPECT_STREQ("Started/Primary/Active/WaitLocalRecoveryReserved",
+               primary->get_current_state());
+  EXPECT_FALSE(primary->is_recovery_unfound());
+  dispatch_all();
+  verify_all_active_recovering(expected, expected, previous, 9, eversion_t());
+
+  // Nothing was found since recovery has started again
+  handle(PeeringState::UnfoundRecovery());
+  dispatch_all();
+  EXPECT_STREQ("Started/Primary/Active/NotRecovering",
+               primary->get_current_state());
+  EXPECT_TRUE(primary->is_recovery_unfound());
+  EXPECT_FALSE(primary->is_recovering());
+
+  // The object was found after recovery has stopped
+  handle(PeeringState::DoRecovery());
+  dispatch_all();
+  EXPECT_FALSE(primary->is_recovery_unfound());
+  verify_all_active_recovering(expected, expected, previous, 9, eversion_t());
 }
 
 // Multi-OSD test of peering with pool migration all the way to active+clean

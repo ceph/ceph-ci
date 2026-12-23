@@ -13990,6 +13990,16 @@ void PrimaryLogPG::mark_all_unfound_lost(
 	      get_osdmap_epoch(),
 	      PeeringState::DoPoolMigration())));
 	} else {
+	  if (is_recovering() || recovery_state.is_backfilling()) {
+	    // find_unfound() can have queued the event that stops recovery or
+	    // backfill before we gave up the objects
+	    queue_peering_event(
+	      PGPeeringEventRef(
+		std::make_shared<PGPeeringEvent>(
+		get_osdmap_epoch(),
+		get_osdmap_epoch(),
+		PeeringState::DoRecovery())));
+	  }
 	  queue_recovery();
 	}
 
