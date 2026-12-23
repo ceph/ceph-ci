@@ -766,8 +766,9 @@ PGRecovery::push_for_backfill(hobject_t obj)
         WARNDPP("{} is unfound, backfill cannot push {}",
                 *pg->get_dpp(), soid, obj);
         it->second.on_hold = true;
-        start_peering_event_operation_listener(
-          PeeringState::UnfoundBackfill());
+        co_await static_cast<crimson::osd::PG*>(pg)->find_unfound(
+          pg->get_osdmap_epoch());
+        // another push_for_backfill() may be at work for obj by now
         co_return;
       }
 

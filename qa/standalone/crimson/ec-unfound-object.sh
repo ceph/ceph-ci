@@ -27,6 +27,7 @@ function run() {
 POOL=ecpool
 # a test can have its own values of these
 OSDS="0 1 2"
+OSD_ARGS=
 M=1
 
 # Crimson OSDs $OSDS and a k=2 m=$M pool with one PG.
@@ -37,7 +38,7 @@ function setup_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
-        run_store_osd $dir $id --debug-osd=20 || return 1
+        run_store_osd $dir $id $OSD_ARGS --debug-osd=20 || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=$M \
         crush-failure-domain=osd || return 1
@@ -279,6 +280,124 @@ function TEST_unfound_object_does_not_stop_the_others() {
     cmp $dir/obj.data $dir/lost.out || return 1
     no_osd_aborted $dir || return 1
     osds_alive $dir $OSDS || return 1
+}
+
+# config_set <osd> <option> <value>
+function config_set() {
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$1) \
+        config set $2 $3 || return 1
+}
+
+# fail_shard <object> <shard> <osd>: reads of it fail from now on
+function fail_shard() {
+    local out
+    out=$(CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$3) \
+        injectdataerr $POOL $1 $2)
+    if [ "$out" != ok ]; then
+        echo "SETUP FAILED: injectdataerr for shard $2 of $1: '$out'"
+        return 1
+    fi
+}
+
+# A backfill cannot read one of the objects, and only finds out then. An OSD
+# that has left the PG still has the shard that is needed. It is back before
+# the backfill starts, or after it has stopped, as $2 says.
+function unfound_in_backfill() {
+    local dir=$1
+    local when=$2
+
+    local OSDS="0 1 2 3 4"
+    # BlueStore gets a copy of the configuration when the OSD starts. With a
+    # short PG log a new OSD needs a backfill, and not only log recovery.
+    local OSD_ARGS="--$STORE-debug-inject-read-err=true"
+    OSD_ARGS+=" --osd-min-pg-log-entries=1 --osd-max-pg-log-entries=2 --osd-pg-log-trim-min=1"
+    setup_cluster $dir || return 1
+    local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
+    local id
+    for id in $OSDS; do
+        save_cmdline $dir $id || return 1
+    done
+    dd if=/dev/urandom of=$dir/obj.data bs=1024 count=64 2>/dev/null
+    local oid
+    for oid in obj kept1 kept2 kept3 kept4; do
+        timeout 120 rados -p $POOL put $oid $dir/obj.data || return 1
+    done
+
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} s1=${acting[1]} left=${acting[2]}
+    echo "acting ${acting[*]}: osd.$left leaves the PG with shard 2"
+    stop_osd $dir $left || return 1
+    ceph osd out $left || return 1
+    # Until another OSD has taken its place the PG can still look clean, and
+    # there is a hole in the acting set.
+    local s2 i
+    for ((i = 0; i < 120; i++)); do
+        acting=($(get_osds $POOL obj))
+        s2=${acting[2]}
+        [ $s2 != $left ] && [ $s2 != 2147483647 ] && break
+        sleep 1
+    done
+    wait_for_clean || return 1
+    acting=($(get_osds $POOL obj))
+    s2=${acting[2]}
+    if [ ${acting[0]} != $p ] || [ ${acting[1]} != $s1 ] || [ $s2 = $left ]; then
+        echo "SETUP FAILED: now acting ${acting[*]}"
+        return 1
+    fi
+
+    echo "acting ${acting[*]}: osd.$s1 and osd.$s2 cannot read obj"
+    fail_shard obj 1 $s1 || return 1
+    fail_shard obj 2 $s2 || return 1
+    for id in ${acting[@]}; do
+        config_set $id osd_max_backfills 0 || return 1
+    done
+    ceph osd out $s2 || return 1
+    wait_for_state $pgid backfill_wait || return 1
+    if [ $when = before ]; then
+        start_osd $left || return 1
+        for ((i = 0; i < 60; i++)); do
+            timeout 60 ceph pg $pgid query 2>/dev/null |
+                jq -e --arg peer "$left(" \
+                   'any(.peer_info[].peer; startswith($peer))' >/dev/null && break
+            sleep 1
+        done
+        if [ $i = 60 ]; then
+            echo "SETUP FAILED: the primary does not know of osd.$left"
+            return 1
+        fi
+    fi
+    for id in ${acting[@]}; do
+        config_set $id osd_max_backfills 1 || return 1
+    done
+    if [ $when = after ]; then
+        wait_for_state $pgid backfill_unfound || return 1
+        start_osd $left || return 1
+    fi
+
+    if ! wait_for_clean; then
+        no_osd_aborted $dir
+        timeout 60 ceph pg $pgid list_unfound
+        echo "WRONG: the backfill does not go on"
+        return 1
+    fi
+    if ! grep -q 'is unfound, backfill cannot push .*:obj:' $dir/osd.$p.log; then
+        echo "SETUP FAILED: obj was not unfound"
+        return 1
+    fi
+    for oid in obj kept1 kept2 kept3 kept4; do
+        timeout 120 rados -p $POOL get $oid $dir/$oid.out || return 1
+        cmp $dir/obj.data $dir/$oid.out || return 1
+    done
+    no_osd_aborted $dir || return 1
+    osds_alive $dir $OSDS || return 1
+}
+
+function TEST_unfound_in_backfill_with_a_shard_elsewhere() {
+    unfound_in_backfill $1 before
+}
+
+function TEST_unfound_in_backfill_until_a_shard_returns() {
+    unfound_in_backfill $1 after
 }
 
 main ec-unfound-object "$@"
