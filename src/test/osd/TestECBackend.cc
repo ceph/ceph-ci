@@ -2893,6 +2893,62 @@ TEST(ECCommon, cache_ready_remote_zone_backfill_target_not_sent_op)
   EXPECT_EQ(to_backfill->op.stats.stats.sum.num_objects, 123);
 }
 
+// A backfill target that has the object already gets the write. The stats
+// that come with it are its own as long as it does not have all objects: with
+// those of the primary it would seem to have all the data already, and the
+// next reservation of space for the backfill would ask for nothing.
+TEST(ECCommon, cache_ready_backfill_target_keeps_its_stats)
+{
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = 2 * (k + m);
+  pool.num_zones = 2;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  const pg_shard_t backfill(30, shard_id_t(6));
+  auto num_bytes_sent = [&](hobject_t last_backfill) {
+    ECListenerStub listenerStub;
+    for (int abs = 0; abs < int(k + m); abs++) {
+      listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(abs, shard_id_t(abs)));
+      listenerStub.acting_recovery_backfill_shard_id_set.insert(shard_id_t(abs));
+    }
+    listenerStub.acting_recovery_backfill_shards.insert(backfill);
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(backfill.shard);
+    listenerStub.backfill_shards.insert(backfill);
+    listenerStub.shard_info[backfill].stats.stats.sum.num_bytes = 123;
+    listenerStub.shard_info[backfill].set_last_backfill(last_backfill);
+    listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+    listenerStub.should_send_op_result = true;
+
+    ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+    TestDpp dpp;
+    FakeECBackendForRMW ec_backend(dpp);
+    ECExtentCache::LRU lru(0);
+    ECCommon::RMWPipeline pipeline(
+      g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+
+    auto op = std::make_shared<ECShard0WriteTestOp>(pipeline);
+    op->hoid = hobject_t(sobject_t("arrived-already", CEPH_NOSNAP));
+    pipeline.cache_ready(*op);
+
+    int64_t sent = -1;
+    for (auto &[osd, msg] : listenerStub.sent_messages) {
+      if (osd == backfill.osd) {
+        auto &sub_write = static_cast<MOSDECSubOpWrite*>(msg.get())->op;
+        EXPECT_FALSE(sub_write.t.empty());
+        sent = sub_write.stats.stats.sum.num_bytes;
+      }
+    }
+    return sent;
+  };
+  EXPECT_EQ(num_bytes_sent(hobject_t(sobject_t("last", CEPH_NOSNAP))), 123);
+  // complete: the stats of the PG, which has no data here
+  EXPECT_EQ(num_bytes_sent(hobject_t::get_max()), 0);
+}
+
 namespace {
 
 // The least that an ECCommonL::RMWPipeline needs
