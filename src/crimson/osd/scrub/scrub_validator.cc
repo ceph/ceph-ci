@@ -1221,6 +1221,99 @@ void add_object_to_stats(
   }
 }
 
+namespace {
+
+pg_shard_t to_pg_shard(const librados::osd_shard_t &shard)
+{
+  return pg_shard_t(shard.osd, shard_id_t(shard.shard));
+}
+
+std::optional<eversion_t> get_version(const librados::shard_info_t &info)
+{
+  const auto it = info.attrs.find(OI_ATTR);
+  if (it == info.attrs.end()) {
+    return std::nullopt;
+  }
+  try {
+    object_info_t oi;
+    auto p = it->second.cbegin();
+    decode(oi, p);
+    return oi.version;
+  } catch (const ceph::buffer::error&) {
+    return std::nullopt;
+  }
+}
+
+/// whether compare_candidate_to_authoritative() finds no difference between
+/// these shards of an object in a replicated pool
+bool is_same_copy(
+  const librados::shard_info_t &lhs, const librados::shard_info_t &rhs)
+{
+  const auto get_attrs = [](const librados::shard_info_t &info) {
+    auto attrs = info.attrs;
+    attrs.erase("omap_header");  // internal to SeaStore
+    return attrs;
+  };
+  return lhs.size == rhs.size &&
+    lhs.data_digest == rhs.data_digest &&
+    lhs.omap_digest == rhs.omap_digest &&
+    get_attrs(lhs) == get_attrs(rhs);
+}
+
+} // anonymous namespace
+
+std::optional<object_repair_t> get_replicated_repair(
+  const inconsistent_obj_wrapper &object)
+{
+  const auto &shards = object.shards;
+  // the authoritative copy, then the newest, then the one that most shards have
+  const auto rank = [&shards](const librados::shard_info_t &info) {
+    const auto num_same = std::count_if(
+      shards.begin(), shards.end(),
+      [&info](const auto &other) {
+        return !other.second.has_errors() && is_same_copy(info, other.second);
+      });
+    return std::make_tuple(info.selected_oi, get_version(info), num_same);
+  };
+
+  auto source = shards.end();
+  for (auto it = shards.begin(); it != shards.end(); ++it) {
+    if (!it->second.has_errors() &&
+        (source == shards.end() || rank(it->second) > rank(source->second))) {
+      source = it;
+    }
+  }
+  if (source == shards.end()) {
+    return std::nullopt;
+  }
+
+  object_repair_t ret;
+  ret.source = to_pg_shard(source->first);
+  const auto version = get_version(source->second);
+  size_t num_same = 0;
+  size_t num_conflicts = 0;
+  for (const auto &[shard, info] : shards) {
+    const auto shard_version = get_version(info);
+    if (shard_version > version) {
+      // only a damaged copy has the last write
+      ret.is_certain = false;
+    }
+    if (info.has_errors()) {
+      ret.bad_shards.insert(to_pg_shard(shard));
+    } else if (is_same_copy(info, source->second)) {
+      ++num_same;
+    } else {
+      ret.bad_shards.insert(to_pg_shard(shard));
+      // one of an earlier version just missed a write
+      num_conflicts += (shard_version == version);
+    }
+  }
+  if (num_conflicts >= num_same) {
+    ret.is_certain = false;
+  }
+  return ret;
+}
+
 chunk_result_t validate_chunk(
   DoutPrefixProvider &dpp,
   const chunk_validation_policy_t &policy,
