@@ -571,7 +571,11 @@ ClientRequest::process_op(
   // the op's log entry is in the projected log, where a scrub chunk that is
   // about to start would find it. Must not outlive this frame: a completed
   // (or interrupted) request must not hold back the scrub.
-  scrub::write_admission_t scrub_admission;
+  scrub::write_admission_t scrub_admission{
+    std::ranges::any_of(m->ops, [](const auto &op) {
+      return op.op.op == CEPH_OSD_OP_COPY_FROM ||
+        op.op.op == CEPH_OSD_OP_COPY_FROM2;
+    })};
 
   // Check for missing objects again with the object locked, as a scrub or a
   // recovery can have found our copy damaged. The order of the requests stays,
