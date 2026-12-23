@@ -546,11 +546,8 @@ ScrubDigestUpdate::ifut<> ScrubDigestUpdate::run(PG &pg)
     clone_snaps = &it->second;
   }
 
-  // Hold submit_lock around version assignment + transaction submission. An
-  // interval change can interrupt the co_await after we were given the lock.
-  // That must release it, so the lock has to come as a guard.
-  auto submit_lock = co_await interruptor::make_interruptible(
-    seastar::get_unique_lock(pg.submit_lock));
+  // Hold submit_lock around version assignment + transaction submission
+  auto submit_lock = co_await lock_interruptible<interruptor>(pg.submit_lock);
 
   // Apply the digest updates to oi
   auto &oi = obc->obs.oi;

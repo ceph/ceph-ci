@@ -1664,7 +1664,7 @@ PG::interruptible_future<> PG::repair_object(
 PG::interruptible_future<PG::BackgroundProcessLock::guard_t>
 PG::BackgroundProcessLock::lock() noexcept
 {
-  return interruptor::make_interruptible(seastar::get_unique_lock(mutex));
+  return lock_interruptible<interruptor>(mutex);
 }
 
 // We may need to rollback the ObjectContext on failed op execution.
