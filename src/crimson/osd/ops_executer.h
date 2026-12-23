@@ -343,6 +343,20 @@ private:
     const ObjectState& os,
     const SnapSet& ss);
 
+  using copy_get_ertr = read_errorator::extend<
+    crimson::ct_error::invarg>;
+  using copy_get_iertr = ::crimson::interruptible::interruptible_errorator<
+    ::crimson::osd::IOInterruptCondition,
+    copy_get_ertr>;
+  copy_get_iertr::future<> do_copy_get(
+    OSDOp& osd_op);
+  /// Read the chunk of src, which is loaded and locked, from reply.cursor on
+  copy_get_iertr::future<> read_copy_chunk(
+    ObjectContextRef src,
+    uint64_t max_len,
+    uint32_t flags,
+    object_copy_data_t& reply);
+
   template <class Func>
   auto do_const_op(Func&& f);
 
