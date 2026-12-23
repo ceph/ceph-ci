@@ -926,8 +926,7 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
 
   default:
     logger().warn("unknown op {}", ceph_osd_op_name(op.op));
-    throw std::runtime_error(
-      fmt::format("op '{}' not supported", ceph_osd_op_name(op.op)));
+    return crimson::ct_error::operation_not_supported::make();
   }
 }
 
@@ -1462,7 +1461,8 @@ static PG::interruptible_future<ceph::bufferlist> do_pgnls_common(
         lower_bound.is_max() ||
         (lower_bound >= pg_start && lower_bound < pg_end))) {
     // this should only happen with a buggy client.
-    throw std::invalid_argument("outside of PG bounds");
+    logger().warn("outside of PG bounds");
+    throw crimson::osd::invalid_argument{};
   }
 
   // as in the classic OSD: the client does not get to decide how many
@@ -1547,7 +1547,8 @@ static PG::interruptible_future<> do_pgnls(
   try {
     ceph::decode(lower_bound, osd_op.indata);
   } catch (const buffer::error&) {
-    throw std::invalid_argument("unable to decode PGNLS handle");
+    logger().warn("unable to decode PGNLS handle");
+    throw crimson::osd::invalid_argument{};
   }
   const auto pg_start = pg.get_pgid().pgid.get_hobj_start();
   const auto pg_end = \
@@ -1586,7 +1587,8 @@ static PG::interruptible_future<> do_pgnls_filtered(
   try {
     lower_bound.decode(bp);
   } catch (const buffer::error&) {
-    throw std::invalid_argument("unable to decode PGNLS_FILTER description");
+    logger().warn("unable to decode PGNLS_FILTER description");
+    throw crimson::osd::invalid_argument{};
   }
 
   logger().debug("{}: cname={}, mname={}, type={}, lower_bound={}, filter={}",
@@ -1623,7 +1625,8 @@ static PG::interruptible_future<ceph::bufferlist> do_pgls_common(
         lower_bound.is_max() ||
         (lower_bound >= pg_start && lower_bound < pg_end))) {
     // this should only happen with a buggy client.
-    throw std::invalid_argument("outside of PG bounds");
+    logger().warn("outside of PG bounds");
+    throw crimson::osd::invalid_argument{};
   }
 
   using entries_t = decltype(pg_ls_response_t::entries);
@@ -1679,7 +1682,8 @@ static PG::interruptible_future<> do_pgls(
   try {
     lower_bound.decode(bp);
   } catch (const buffer::error&) {
-    throw std::invalid_argument{"unable to decode PGLS handle"};
+    logger().warn("unable to decode PGLS handle");
+    throw crimson::osd::invalid_argument{};
   }
   const auto pg_start = pg.get_pgid().pgid.get_hobj_start();
   const auto pg_end =
@@ -1718,7 +1722,8 @@ static PG::interruptible_future<> do_pgls_filtered(
   try {
     lower_bound.decode(bp);
   } catch (const buffer::error&) {
-    throw std::invalid_argument("unable to decode PGLS_FILTER description");
+    logger().warn("unable to decode PGLS_FILTER description");
+    throw crimson::osd::invalid_argument{};
   }
 
   logger().debug("{}: cname={}, mname={}, type={}, lower_bound={}, filter={}",
@@ -1779,10 +1784,15 @@ PgOpsExecuter::execute_op(OSDOp& osd_op)
     return do_pgnls_filtered(pg, nspace, osd_op);
   case CEPH_OSD_OP_SCRUBLS:
     return do_scrub_ls(pg, m, osd_op);
+  case CEPH_OSD_OP_PG_HITSET_LS:
+    [[fallthrough]];
+  case CEPH_OSD_OP_PG_HITSET_GET:
+    // there are no hit sets
+    throw crimson::osd::error(std::errc::operation_not_supported);
   default:
+    // as in PrimaryLogPG::do_pg_op(), this is not EOPNOTSUPP
     logger().warn("unknown op {}", ceph_osd_op_name(op.op));
-    throw std::runtime_error(
-      fmt::format("op '{}' not supported", ceph_osd_op_name(op.op)));
+    throw crimson::osd::invalid_argument{};
   }
 }
 
