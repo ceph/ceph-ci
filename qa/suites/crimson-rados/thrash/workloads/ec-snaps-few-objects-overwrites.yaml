@@ -1,11 +1,5 @@
 # Few objects with many writes each: long runs of log entries for one object
 # to roll back or forward
-overrides:
-  ceph:
-    conf:
-      mon:
-        # the monitors take overwrites on BlueStore only
-        mon debug no require bluestore for ec overwrites: true
 tasks:
 - rados:
     clients: [client.0]

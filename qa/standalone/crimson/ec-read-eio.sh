@@ -45,9 +45,7 @@ function setup_cluster() {
     if [ $store = seastore ]; then
         store_args+=(--seastore-device-size=8G)
     fi
-    # the monitors take overwrites on BlueStore only
-    run_mon $dir a --osd_pool_default_crimson=true \
-        --mon-debug-no-require-bluestore-for-ec-overwrites=true || return 1
+    run_mon $dir a --osd_pool_default_crimson=true || return 1
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do

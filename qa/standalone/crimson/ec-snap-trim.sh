@@ -25,7 +25,7 @@ OBJECTS=16
 function start_cluster() {
     local dir=$1
 
-    run_mon $dir a --osd_pool_default_crimson=true $STORE_MON_ARGS || return 1
+    run_mon $dir a --osd_pool_default_crimson=true || return 1
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do

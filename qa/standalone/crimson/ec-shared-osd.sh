@@ -77,10 +77,8 @@ RULE
 function setup_cluster() {
     local dir=$1
 
-    # the monitors take overwrites on BlueStore only
     run_mon $dir a --osd_pool_default_crimson=true \
-        --osd_pool_default_size=2 \
-        --mon-debug-no-require-bluestore-for-ec-overwrites=true || return 1
+        --osd_pool_default_size=2 || return 1
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do

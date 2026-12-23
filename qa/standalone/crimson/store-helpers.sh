@@ -24,9 +24,6 @@ function run_on_stores() {
     done
 }
 
-# for run_mon: the monitors take overwrites of EC pools on BlueStore only
-STORE_MON_ARGS="--mon-debug-no-require-bluestore-for-ec-overwrites=true"
-
 # run_store_osd <dir> <id> [<option>...]: a crimson OSD on $STORE. Not on
 # CyanStore: it persists only at umount, so an OSD that is KILLed restarts empty.
 function run_store_osd() {

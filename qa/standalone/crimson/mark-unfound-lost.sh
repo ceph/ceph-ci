@@ -32,7 +32,7 @@ function setup_cluster() {
     local dir=$1
     local type=$2
 
-    run_mon $dir a --osd_pool_default_crimson=true $STORE_MON_ARGS || return 1
+    run_mon $dir a --osd_pool_default_crimson=true || return 1
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
