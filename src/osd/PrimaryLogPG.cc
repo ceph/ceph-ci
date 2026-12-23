@@ -4859,7 +4859,9 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
   if (!is_redirect_to_snap(obc->obs.oi)) {
     flags |= CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE;
   }
-  // Only a head has a snapset
+  // A head of a cache tier takes over the snapset of its source. The target of a
+  // redirect is only asked for it: one that is a redirect itself refuses this,
+  // and the promote fails. finish_promote() could not use the seq of that.
   start_copy(cb, obc, src_hoid, my_oloc, 0, flags,
 	     obc->obs.oi.soid.snap == CEPH_NOSNAP &&
 	     src_hoid.snap == CEPH_NOSNAP,
@@ -8471,7 +8473,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    flags |= CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE;
 	  }
 	  unsigned src_fadvise_flags = LIBRADOS_OP_FLAG_FADVISE_SEQUENTIAL;
-	  // Only a head has a snapset
+	  // The snapset is not taken over, see promote_object()
 	  start_copy(cb, ctx->obc, src_hoid, my_oloc, 0, flags,
 		     obs.oi.soid.snap == CEPH_NOSNAP &&
 		     src_hoid.snap == CEPH_NOSNAP,
@@ -11898,21 +11900,41 @@ void PrimaryLogPG::finish_promote(int r, CopyResults *results,
     }
   }
 
-  if (results->mirror_snapset) {
+  if (results->mirror_snapset && !obc->obs.oi.has_manifest()) {
+    // The object of a cache tier has the snapshots of the one in the base pool
     ceph_assert(tctx->new_obs.oi.soid.snap == CEPH_NOSNAP);
     tctx->new_snapset.from_snap_set(
       results->snapset,
       get_osdmap()->require_osd_release < ceph_release_t::luminous);
-  } else if (soid.is_head() && !tctx->new_snapset.clones.empty()) {
-    // The newest clone has no data in common with the head any more, as after
-    // a write of the whole object
-    auto& [snap, overlap] = *tctx->new_snapset.clone_overlap.rbegin();
-    hobject_t clone = soid;
-    clone.snap = snap;
-    if (is_present_clone(clone)) {
-      tctx->delta_stats.num_bytes += overlap.size();
+  } else if (soid.is_head()) {
+    // This was a redirect, and keeps its own clones
+    SnapSet& snapset = tctx->new_snapset;
+    if (!snapset.clones.empty()) {
+      // The newest clone has no data in common with the head any more, as after
+      // a write of the whole object
+      auto& [snap, overlap] = *snapset.clone_overlap.rbegin();
+      hobject_t clone = soid;
+      clone.snap = snap;
+      if (is_present_clone(clone)) {
+	tctx->delta_stats.num_bytes += overlap.size();
+      }
+      overlap.clear();
     }
-    overlap.clear();
+    // The target may have been written to after a snapshot that this object has
+    // no clone for. The data that it had then is not here, so a read at that
+    // snapshot must not get the head.
+    const hobject_t& target = obc->obs.oi.manifest.redirect_target;
+    snapid_t seq = results->snap_seq;
+    if (target.pool != info.pgid.pgid.pool()) {
+      // This can be an id that this pool has yet to give to a snapshot
+      seq = std::min(seq, pool.info.get_snap_seq());
+    } else if (target.is_snap()) {
+      // A clone has no seq. If there is one, the clone is a redirect itself, and
+      // the seq can be that of another pool. With a head that is a redirect the
+      // promote has failed, see promote_object().
+      seq = std::min(seq, target.snap);
+    }
+    snapset.seq = std::max(snapset.seq, seq);
   }
   dout(20) << __func__ << " new_snapset " << tctx->new_snapset << dendl;
 

@@ -3144,6 +3144,148 @@ TEST_P(LibRadosMiscECPP, PromoteFromSnap) {
   check_promote_from_snap(ioctx);
 }
 
+// A redirect to a head does not have the snapshots of it, either
+static void check_promote_keeps_snaps(IoCtx& ioctx)
+{
+  const std::string oldest(8192, 'o'), newer(8192, 'n');
+  const std::string target(8192, 't'), newer_target(8192, 'u');
+  auto write_full = [&] (const std::string& oid, const std::string& data) {
+    bufferlist bl = bl_of(data);
+    return ioctx.write_full(oid, bl);
+  };
+  std::vector<uint64_t> snaps;
+  auto take_snap = [&] {
+    uint64_t snap;
+    if (int r = ioctx.selfmanaged_snap_create(&snap); r < 0) {
+      return r;
+    }
+    snaps.insert(snaps.begin(), snap);
+    return ioctx.selfmanaged_snap_set_write_ctx(snap, snaps);
+  };
+  auto redirect_foo = [&] {
+    ObjectWriteOperation op;
+    op.set_redirect("target", ioctx, 0);
+    return ioctx.operate("foo", &op);
+  };
+  auto promote_foo = [&] {
+    ObjectWriteOperation op;
+    op.tier_promote();
+    return ioctx.operate("foo", &op);
+  };
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+
+  ASSERT_EQ(0, write_full("target", target));
+  ASSERT_EQ(0, write_full("foo", oldest));
+  ASSERT_EQ(0, take_snap());
+  ASSERT_EQ(0, write_full("foo", newer));
+  const uint64_t first = snaps[0];
+  ASSERT_EQ(0, redirect_foo());
+  ASSERT_EQ(0, promote_foo());
+  check_object(ioctx, "foo", target);
+  at_snap.snap_set_read(first);
+  check_object(at_snap, "foo", oldest);
+
+  // The data that the target had at this snapshot is not in foo
+  ASSERT_EQ(0, redirect_foo());
+  ASSERT_EQ(0, take_snap());
+  const uint64_t second = snaps[0];
+  ASSERT_EQ(0, write_full("target", newer_target));
+  ASSERT_EQ(0, promote_foo());
+  check_object(ioctx, "foo", newer_target);
+  check_object(at_snap, "foo", oldest);
+  bufferlist bl;
+  at_snap.snap_set_read(second);
+  ASSERT_EQ(-ENOENT, at_snap.read("foo", bl, 0, 0));
+
+  // A write makes a clone for the snapshots after the promote only
+  ASSERT_EQ(0, take_snap());
+  ASSERT_EQ(0, write_full("foo", newer));
+  at_snap.snap_set_read(snaps[0]);
+  check_object(at_snap, "foo", newer_target);
+  at_snap.snap_set_read(second);
+  ASSERT_EQ(-ENOENT, at_snap.read("foo", bl, 0, 0));
+  at_snap.snap_set_read(first);
+  check_object(at_snap, "foo", oldest);
+
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(first);
+  ASSERT_EQ(0, ioctx.operate("foo", &rollback));
+  check_object(ioctx, "foo", oldest);
+
+  // A target that is a redirect itself does not tell which snapshots it has
+  ASSERT_EQ(0, ioctx.create("between", true));
+  ObjectWriteOperation redirect_between, redirect_to_between;
+  redirect_between.set_redirect("target", ioctx, 0);
+  redirect_to_between.set_redirect("between", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("between", &redirect_between));
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect_to_between));
+  ASSERT_EQ(-EINVAL, promote_foo());
+  check_object(ioctx, "foo", newer_target);
+  check_object(at_snap, "foo", oldest);
+
+  // The OSDs need not know of a snapshot before a client writes after it
+  const uint64_t unknown = 1 << 30;
+  std::vector<uint64_t> no_snaps;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(unknown, no_snaps));
+  ASSERT_EQ(0, write_full("late", target));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snaps[0], snaps));
+  ASSERT_EQ(0, ioctx.create("bar", true));
+  ObjectWriteOperation redirect_to_late, promote_bar;
+  redirect_to_late.set_redirect("late", ioctx, 0);
+  promote_bar.tier_promote();
+  ASSERT_EQ(0, ioctx.operate("bar", &redirect_to_late));
+  ASSERT_EQ(0, ioctx.operate("bar", &promote_bar));
+  check_object(ioctx, "bar", target);
+  at_snap.snap_set_read(unknown);
+  ASSERT_EQ(-ENOENT, at_snap.read("late", bl, 0, 0));
+  ASSERT_EQ(-ENOENT, at_snap.read("bar", bl, 0, 0));
+  for (const auto snap : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
+TEST_P(LibRadosMiscPP, PromoteKeepsSnaps) {
+  SKIP_IF_CRIMSON();
+  check_promote_keeps_snaps(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteKeepsSnaps) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_promote_keeps_snaps(ioctx);
+}
+
+// The snap ids of the pool of the target mean nothing for the object
+TEST_P(LibRadosTwoPoolsECPP, PromoteThenSnapshot) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 't');
+  bufferlist bl = bl_of(data), old_bl = bl_of("old"), newer_bl = bl_of("newer");
+  // later than all snapshots of the other pool
+  std::vector<uint64_t> no_snaps;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(1 << 30, no_snaps));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  ASSERT_EQ(0, src_ioctx.write_full("foo", old_bl));
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", ioctx, 0);
+  ASSERT_EQ(0, src_ioctx.operate("foo", &redirect));
+  ObjectWriteOperation promote;
+  promote.tier_promote();
+  ASSERT_EQ(0, src_ioctx.operate("foo", &promote));
+  check_object(src_ioctx, "foo", data);
+
+  uint64_t snap;
+  ASSERT_EQ(0, src_ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, src_ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, src_ioctx.write_full("foo", newer_bl));
+  check_object(src_ioctx, "foo", "newer");
+  src_ioctx.snap_set_read(snap);
+  check_object(src_ioctx, "foo", data);
+  src_ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+  ASSERT_EQ(0, src_ioctx.selfmanaged_snap_remove(snap));
+}
+
 // Does not wait for ever
 static int wait_with_limit(IoCtx& ioctx, AioCompletion* completion)
 {
