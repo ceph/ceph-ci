@@ -455,6 +455,14 @@ function TEST_damaged_replica() {
         run_client $dir <<'EOF' || return 1
 import os
 
+# A small read must see the damage too. This comes first, while the store has
+# not read the rest of the object.
+with open(f'{os.path.dirname(__file__)}/checksum.data', 'rb') as f:
+    data = f.read(4096)
+for i in range(20):
+    if ioctx.read('checksum', len(data)) != data:
+        sys.exit('WRONG checksum: not the right data in a small read')
+
 for name in 'digest', 'noinfo', 'info', 'checksum':
     with open(f'{os.path.dirname(__file__)}/{name}.data', 'rb') as f:
         data = f.read()
