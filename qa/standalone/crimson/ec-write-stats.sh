@@ -139,4 +139,34 @@ function TEST_dropped_write_is_counted_once() {
     return $result
 }
 
+# The PG publishes its stats at most twice per second while it counts writes.
+# Each write here comes later, and is alone.
+function TEST_last_write_is_reported() {
+    local dir=$1
+
+    if ! start_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about the stats"
+        return 1
+    fi
+    create_pool reppool 1 1 replicated || return 1
+    wait_for_clean || return 1
+    head -c 1000 /dev/urandom > $dir/data
+    local i pool version result=0
+    for i in 1 2 3; do
+        sleep 1
+        for pool in $POOL reppool; do
+            timeout 60 rados -p $pool put obj$i $dir/data || return 1
+        done
+    done
+    flush_pg_stats || return 1
+    for pool in $POOL reppool; do
+        version=$(ceph pg ls-by-pool $pool -f json | jq -r '.pg_stats[0].version')
+        if [ "${version#*\'}" != 3 ]; then
+            echo "WRONG version: the PG of $pool reports $version after 3 writes"
+            result=1
+        fi
+    done
+    return $result
+}
+
 main ec-write-stats "$@"
