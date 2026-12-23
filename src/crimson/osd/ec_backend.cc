@@ -1170,7 +1170,8 @@ ECBackend::handle_rep_read_op(ECSubRead& op)
           INFODPP("tid={} hoid={} ENOENT reading, fast read, probably ok", dpp, reply.tid, obj);
         } else {
           ERRORDPP("tid={} hoid={} error={} reading", dpp, reply.tid, obj, e.value());
-          // TODO: clog error logging
+          pg.get_clog_error() << "Error " << -e.value()
+                              << " reading object " << obj;
         }
         // send the first error and no data, as classic
         reply.buffers_read.erase(obj);
