@@ -221,6 +221,8 @@ private:
   seastar::future<> _wipe_secrets_and_tickets();
 
   bool is_hunting() const;
+  /// true if the monitor has not answered for mon_client_ping_timeout
+  bool is_session_dead() const;
   // @param rank, rank of the monitor to be connected, if it is less than 0,
   //              try to connect to all monitors in monmap, until one of them
   //              is connected.

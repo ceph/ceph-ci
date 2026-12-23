@@ -552,7 +552,9 @@ seastar::future<> Client::_check_auth_tickets()
 void Client::tick()
 {
   gates.dispatch_in_background(__func__, *this, [this] {
-    if (active_con) {
+    if (is_session_dead()) {
+      return authenticate();
+    } else if (active_con) {
       return seastar::when_all_succeed(wait_for_send_log(),
                                        active_con->get_conn()->send_keepalive(),
                                        _check_auth_tickets()).discard_result();
@@ -562,6 +564,26 @@ void Client::tick()
       return authenticate();
     }
   });
+}
+
+bool Client::is_session_dead() const
+{
+  const auto timeout = std::chrono::duration<double>(
+    local_conf().get_val<double>("mon_client_ping_timeout"));
+  if (!active_con || timeout.count() <= 0) {
+    return false;
+  }
+  // The answer has the time when the ping was sent. Until there is one, this
+  // is the time when the authentication started.
+  const std::chrono::duration<double> silence =
+    seastar::lowres_system_clock::now() -
+    active_con->get_conn()->get_last_keepalive_ack();
+  if (silence <= timeout) {
+    return false;
+  }
+  logger().warn("no answer to a keepalive for {} seconds, reconnecting",
+                silence.count());
+  return true;
 }
 
 seastar::future<> Client::wait_for_send_log() {
