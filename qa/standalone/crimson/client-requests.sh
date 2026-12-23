@@ -551,4 +551,48 @@ function TEST_wrong_shard_from_old_client() {
     fi
 }
 
+# The primary cannot read the object info of a clone. A client that rolls the
+# object back to it must get EIO, and the object must stay as it is.
+function TEST_rollback_to_damaged_clone() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF' || return 1
+for name in 'bad', 'good':
+    ioctx.write_full(name, b'old')
+ioctx.create_snap('snap1')
+for name in 'bad', 'good':
+    ioctx.write_full(name, b'new')
+EOF
+    local id=$(get_primary $POOL bad)
+    while_down $dir $id damage_clone $dir $id bad || return 1
+    if [ "$(get_primary $POOL bad)" != $id ]; then
+        echo "SETUP FAILED: the damaged clone is not that of the primary"
+        return 1
+    fi
+
+    run_client $dir <<'EOF' || return 1
+must_fail('a rollback to a damaged clone', errno.EIO,
+          ioctx.snap_rollback, 'bad', 'snap1')
+must_be('the object after that', ioctx.read('bad'), b'new')
+ioctx.snap_rollback('good', 'snap1')
+must_be('the good object', ioctx.read('good'), b'old')
+# the object can still be written to
+ioctx.write_full('bad', b'newer')
+must_be('the object after a write', ioctx.read('bad'), b'newer')
+EOF
+}
+
+# damage_clone <dir> <osd> <object>: the object info of its only clone is gone
+function damage_clone() {
+    local dir=$1
+    local id=$2
+    local oid=$3
+    local clone
+    clone=$(store_op $dir $id --op list $oid | grep '"snapid":[0-9]') || return 1
+    store_op $dir $id --force "$clone" rm-attr _ || return 1
+}
+
 main client-requests "$@"
