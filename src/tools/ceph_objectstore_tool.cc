@@ -2088,6 +2088,12 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
   if (pgid.is_no_shard())
     pgb.superblock.compat_features.incompat.remove(CEPH_OSD_FEATURE_INCOMPAT_SHARDS);
 
+  // A crimson OSD can do both, but does not have them in its superblock
+  if (crimson_store) {
+    pgb.superblock.compat_features.incompat.remove(CEPH_OSD_FEATURE_INCOMPAT_SHARDS);
+    pgb.superblock.compat_features.incompat.remove(CEPH_OSD_FEATURE_INCOMPAT_SNAPMAPPER2);
+  }
+
   if (sb.compat_features.compare(pgb.superblock.compat_features) == -1) {
     CompatSet unsupported = sb.compat_features.unsupported(pgb.superblock.compat_features);
 
