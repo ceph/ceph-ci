@@ -624,6 +624,13 @@ public:
     core_id_t birth_shard,
     seastar::foreign_ptr<Ref<PG>> source_pg);
 
+  /// Whether the source has arrived for the merge in `epoch`
+  bool has_merge_source(epoch_t epoch, spg_t source) const {
+    auto iter = merge_rendezvous.find(epoch);
+    return iter != merge_rendezvous.end() &&
+      iter->second.sources.contains(source);
+  }
+
   // Wait until all `expected` sources of the merge in `epoch` have arrived,
   // then return them and drop the rendezvous. Empty if
   // reset_merge_rendezvous() breaks the wait. Fails when the OSD shuts down.
