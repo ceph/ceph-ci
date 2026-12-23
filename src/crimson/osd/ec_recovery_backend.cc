@@ -275,6 +275,16 @@ ECRecoveryBackend::handle_push(
 {
   logger().debug("{}: {}", __func__, *m);
   for (const auto& push_op : m->pushes) {
+    if (pg.is_remote_backfilling()) {
+      int64_t bytes = push_op.data.length();
+      if (push_op.after_progress.data_complete &&
+	  push_op.after_progress.omap_complete) {
+	// it replaces what is here
+	const auto had = co_await get_stored_size(push_op.soid);
+	bytes -= had;
+      }
+      pg.add_backfilled_bytes(bytes);
+    }
     // The transaction that completes an object has the PG info of this moment,
     // so dispatch_recovery_messages() submits it before anything here can wait.
     RecoveryMessages rm;
