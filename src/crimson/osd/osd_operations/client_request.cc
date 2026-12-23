@@ -440,7 +440,8 @@ ClientRequest::recover_missing_snaps(
   co_await std::move(resolve_oids);
 
   for (auto &oid : ret) {
-    auto unfound = co_await pg->do_recover_missing(oid, m->get_reqid());
+    auto unfound = co_await pg->do_recover_missing(
+      oid, m->get_reqid(), op_info.may_write());
     if (unfound) {
       DEBUGDPP("{} unfound, hang it for now", *pg, oid);
       co_await interruptor::make_interruptible(
@@ -454,14 +455,14 @@ bool ClientRequest::needs_recovery(
   const ObjectContextRef &head,
   const std::set<snapid_t> &snaps) const
 {
-  if (pg.is_unreadable_object(head->get_oid())) {
+  if (pg.waits_for_recovery(head->get_oid())) {
     return true;
   }
-  return std::ranges::any_of(snaps, [&pg, &head](const auto &snap) {
+  return std::ranges::any_of(snaps, [this, &pg, &head](const auto &snap) {
     auto coid = head->get_oid();
     coid.snap = snap;
     const auto oid = resolve_oid(head->get_head_ss(), coid);
-    return oid && pg.is_unreadable_object(*oid);
+    return oid && pg.waits_for_recovery(*oid, op_info.may_write());
   });
 }
 
@@ -485,10 +486,9 @@ ClientRequest::process_op(
   // (or interrupted) request must not hold back the scrub.
   scrub::write_admission_t scrub_admission;
 
-  // The primary can lose its copy after the check for missing objects, by a
-  // scrub or a failed load. So check again with the object locked, and if need
-  // be go back to waiting for the recovery. The order of the requests for one
-  // object stays, as this one does not leave the process stage.
+  // Check for missing objects again with the object locked, as a scrub or a
+  // recovery can have found our copy damaged. The order of the requests stays,
+  // as this one does not leave the process stage.
   while (true) {
     if (!pg->is_primary()) {
       DEBUGDPP(
