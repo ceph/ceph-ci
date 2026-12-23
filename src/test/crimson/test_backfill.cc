@@ -15,6 +15,7 @@
 #include <string>
 
 #include <boost/statechart/event_base.hpp>
+#include <fmt/format.h>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -142,6 +143,7 @@ class BackfillFixture : public crimson::osd::BackfillState::BackfillListener {
   mutable std::optional<std::size_t> budget;
   // how many objects a scan of a replica returns at most
   std::uint64_t replica_scan_max = FakeStore::no_limit;
+  std::size_t primary_scans = 0;
   crimson::osd::BackfillState backfill_state;
 
   BackfillFixture(FakePrimary&& backfill_source,
@@ -208,6 +210,15 @@ public:
     events_to_dispatch.pop_front();
   }
 
+  template <class EventT>
+  bool next_is() const {
+    if (events_to_dispatch.empty()) {
+      return false;
+    }
+    const auto& front_event = *events_to_dispatch.front();
+    return typeid(front_event) == typeid(EventT);
+  }
+
   // the next event never comes
   template <class EventT>
   void lose_event() {
@@ -225,12 +236,40 @@ public:
     replica_scan_max = max;
   }
 
+  // how many scans of the primary were requested so far
+  std::size_t count_primary_scans() const {
+    return primary_scans;
+  }
+
   // A client creates an object that backfill has not come to yet, so the
   // targets do not get it. The log is trimmed up to there.
   void create_and_trim_log(const hobject_t& obj, eversion_t version) {
     backfill_source.store.push(obj, version);
     backfill_source.last_update = version;
     backfill_source.projected_last_update = version;
+    backfill_source.log_tail = version;
+  }
+
+  // A client creates, changes or deletes an object that backfill has not come
+  // to yet. The log is so short that the next write trims this entry already.
+  void write_with_short_log(const improved_hobject_t& obj,
+                            eversion_t version,
+                            bool is_delete = false) {
+    if (is_delete) {
+      backfill_source.store.objs.erase(obj);
+    } else {
+      backfill_source.store.push(obj, version);
+    }
+    pg_log_entry_t e;
+    e.op = is_delete ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY;
+    e.soid = obj;
+    e.version = version;
+    backfill_source.projected_log.add(e);
+    backfill_source.last_update = version;
+    backfill_source.projected_last_update = version;
+
+    backfill_state.on_log_trim(version);
+    backfill_source.projected_log = PGLog::IndexedLog();
     backfill_source.log_tail = version;
   }
 
@@ -386,6 +425,7 @@ void BackfillFixture::request_replica_scan(
 void BackfillFixture::request_primary_scan(
   const hobject_t& begin)
 {
+  ++primary_scans;
   PrimaryBackfillInterval bi;
   bi.end = backfill_source.store.list(begin, [&bi](auto kv) {
     auto && [hoid,version] = kv;
@@ -764,6 +804,174 @@ TEST(backfill, created_and_log_trimmed_during_last_pushes)
   cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
   cluster_fixture.next_round2<crimson::osd::BackfillState::RequestDone>();
 
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// Clients write all the time, and the log never goes back to the start of the
+// scan of the primary. One scan has to do nevertheless, or the backfill would
+// scan for ever. The scan does not see what is written after its start.
+TEST(backfill, log_trimmed_during_primaryscan)
+{
+  const improved_hobject_t kept{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t changed{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"};
+  const improved_hobject_t deleted{
+    "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"};
+  const improved_hobject_t created{
+    "1:0256710c:::rbd_data.1018ac3e755.00000000000000b1:head"};
+  const improved_hobject_t created_later{
+    "1:03a1b2c4:::rbd_data.1018ac3e755.00000000000000c7:head"};
+  const improved_hobject_t created_last{
+    "1:04a1b2c4:::rbd_data.1018ac3e755.00000000000000c8:head"};
+  const auto earlier_store = FakeStore{ {
+    { kept, {10, 234} },
+    { changed, {10, 196} },
+    { deleted, {10, 169} },
+  }};
+  const auto reference_store = FakeStore{ {
+    { kept, {10, 234} },
+    { changed, {10, 300} },
+    { created, {10, 302} },
+    { created_later, {10, 303} },
+    { created_last, {10, 304} },
+  }};
+  // The target has all that is there when the backfill starts.
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    earlier_store.objs
+  ).add_target(
+    earlier_store.objs
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  // the primary is being scanned
+  cluster_fixture.write_with_short_log(changed, {10, 300});
+  cluster_fixture.write_with_short_log(deleted, {10, 301}, true);
+  cluster_fixture.write_with_short_log(created, {10, 302});
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  // the target is being scanned
+  cluster_fixture.write_with_short_log(created_later, {10, 303});
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  // the last objects of the list are being pushed
+  cluster_fixture.write_with_short_log(created_last, {10, 304});
+  while (cluster_fixture.next_is<crimson::osd::BackfillState::ObjectPushed>()) {
+    cluster_fixture.next_round();
+  }
+  // no other scan was needed
+  cluster_fixture.next_round2<crimson::osd::BackfillState::RequestDone>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// Clients create more objects than one scan returns (osd_backfill_scan_max is
+// 512 by default). They come after all that store has.
+static void create_many_with_short_log(BackfillFixture& cluster_fixture,
+                                       FakeStore& store)
+{
+  for (unsigned i = 0; i < 600; ++i) {
+    const improved_hobject_t created{
+      fmt::format("1:{:08x}:::created.{}:head", 0x10000000 + i, i).c_str()};
+    const eversion_t version{10, 300 + i};
+    cluster_fixture.write_with_short_log(created, version);
+    store.push(created, version);
+  }
+}
+
+// A suspended backfill does not keep its list up to date. It scans the primary
+// again when it is resumed, but only once.
+TEST(backfill, log_trimmed_while_suspended)
+{
+  auto reference_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    reference_store.objs
+  ).add_target(
+    { /* nothing */ }
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  cluster_fixture.cancel();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::SuspendBackfill>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  create_many_with_short_log(cluster_fixture, reference_store);
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
+  cluster_fixture.resume();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::Triggered>();
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 2u);
+  cluster_fixture.next_till_done();
+
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 2u);
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// As before, but a push is still in flight when the backfill is resumed, so it
+// goes on waiting. What is written then must not make the list look current.
+TEST(backfill, log_trimmed_while_suspended_and_after_resume)
+{
+  const improved_hobject_t created_last{
+    "1:20000000:::rbd_data.1018ac3e755.00000000000000c8:head"};
+  auto reference_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    reference_store.objs
+  ).add_target(
+    { /* nothing */ }
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  cluster_fixture.cancel();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::SuspendBackfill>();
+  create_many_with_short_log(cluster_fixture, reference_store);
+  cluster_fixture.resume();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::Triggered>();
+  cluster_fixture.write_with_short_log(created_last, {10, 1000});
+  reference_store.push(created_last, {10, 1000});
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 2u);
+  cluster_fixture.next_till_done();
+
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 2u);
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// A scan goes on while the backfill is suspended. Its result can be used.
+TEST(backfill, log_trimmed_while_suspended_during_primaryscan)
+{
+  const improved_hobject_t created{
+    "1:0256710c:::rbd_data.1018ac3e755.00000000000000b1:head"};
+  auto reference_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    reference_store.objs
+  ).add_target(
+    { /* nothing */ }
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.cancel();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::SuspendBackfill>();
+  cluster_fixture.write_with_short_log(created, {10, 300});
+  reference_store.push(created, {10, 300});
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.resume();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::Triggered>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
 }
 
