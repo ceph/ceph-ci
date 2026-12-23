@@ -358,6 +358,51 @@ TEST_F(TestSplitOpMapChange, ECSplitReadGuardFailsBeforeNewInterval)
   EXPECT_EQ(-ECANCELED, guard_rval);
 }
 
+// The object is deleted after the primary has done its part of a split read, and
+// before osd.1 does. That is no result of the whole read, whose guard passed and
+// whose version is that of the object: the primary has to do all of it.
+TEST_F(TestSplitOpMapChange, ECSplitReadOfDeletedObjectAfterGuard)
+{
+  int guard_rval = 0;
+  ceph_tid_t parent = submit_guarded_read(&guard_rval);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back());
+  reply(shard1_osd, cons[shard1_osd]->sent.back(), -ENOENT);
+
+  ASSERT_EQ(2u, sent_to(primary).size());
+  EXPECT_EQ(parent, sent_to(primary).back().first);
+  EXPECT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back(), -ENOENT);
+  EXPECT_EQ(-ENOENT, done.wait_for(0));
+}
+
+// If the part that has the guard fails, no other one matters.
+TEST_F(TestSplitOpMapChange, ECSplitReadGuardFails)
+{
+  int guard_rval = 0;
+  submit_guarded_read(&guard_rval);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(shard1_osd, cons[shard1_osd]->sent.back());
+  reply(primary, cons[primary]->sent.back(), -ECANCELED);
+  EXPECT_EQ(1u, sent_to(primary).size());
+  EXPECT_EQ(-ECANCELED, done.wait_for(0));
+  EXPECT_EQ(-ECANCELED, guard_rval);
+}
+
+// No part finds the object: then it does not exist.
+TEST_F(TestSplitOpMapChange, ECSplitReadOfMissingObject)
+{
+  submit_read(0, 2 * chunk_size, CEPH_OSD_FLAG_BALANCE_READS);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  reply(primary, cons[primary]->sent.back(), -ENOENT);
+  reply(shard1_osd, cons[shard1_osd]->sent.back(), -ENOENT);
+  EXPECT_EQ(1u, sent_to(primary).size());
+  EXPECT_EQ(-ENOENT, done.wait_for(0));
+}
+
 // A split read that times out is not sent again, even if one of its sub-reads
 // got -EAGAIN.
 TEST_F(TestSplitOpMapChange, ECSplitReadTimesOutAfterEagain)
