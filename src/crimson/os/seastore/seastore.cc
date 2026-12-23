@@ -3070,6 +3070,44 @@ SeaStore::Shard::_migrate_onode(
 }
 
 SeaStore::Shard::tm_ret
+SeaStore::Shard::_move_onode(
+  Transaction &t,
+  coll_t src_cid,
+  OnodeRef &onode,
+  OnodeRef &d_onode)
+{
+  LOG_PREFIX(SeaStoreS::_move_onode);
+  // The logical addresses of an object do not depend on its collection, so its
+  // data and omap can stay where they are, unlike in a rename.
+  onode_layout_t layout = onode->get_layout();
+  DEBUGT("src_cid={} onode hobj={} need_cow={}",
+         t, src_cid, onode->get_hobj(), layout.need_cow);
+  ceph_assert(d_onode->get_layout().object_data.get().is_null());
+
+  auto object_data = layout.object_data.get();
+  auto omap_root = layout.omap_root.get(LADDR_HINT_NULL);
+  auto xattr_root = layout.xattr_root.get(LADDR_HINT_NULL);
+  d_onode->update_onode_size(t, layout.size);
+  d_onode->update_object_data(t, object_data);
+  d_onode->update_omap_root(t, omap_root);
+  d_onode->update_xattr_root(t, xattr_root);
+  if (layout.oi_size > 0) {
+    auto oi_bl = ceph::bufferlist::static_from_mem(
+      &layout.oi[0], (uint32_t)layout.oi_size);
+    d_onode->update_object_info(t, oi_bl);
+  }
+  if (layout.ss_size > 0) {
+    auto ss_bl = ceph::bufferlist::static_from_mem(
+      &layout.ss[0], (uint32_t)layout.ss_size);
+    d_onode->update_snapset(t, ss_bl);
+  }
+  if (layout.need_cow) {
+    d_onode->set_need_cow(t);
+  }
+  co_await onode_manager->erase_onode(t, src_cid, onode);
+}
+
+SeaStore::Shard::tm_ret
 SeaStore::Shard::_remove(
   internal_context_t &ctx,
   const coll_t &cid,
@@ -3526,7 +3564,7 @@ SeaStore::Shard::_split_collection(
         tm_iertr::pass_further{},
         crimson::ct_error::assert_all(
           "Invalid error in SeaStoreS::_split_collection: create dest onode"));
-      co_await _migrate_onode(ctx, cid, onode, d_onode);
+      co_await _move_onode(*ctx.transaction, cid, onode, d_onode);
       ++moved;
     }
     next = cursor;
@@ -3593,7 +3631,7 @@ SeaStore::Shard::_merge_collection(
         tm_iertr::pass_further{},
         crimson::ct_error::assert_all(
           "Invalid error in SeaStoreS::_merge_collection: create dest onode"));
-      co_await _migrate_onode(ctx, cid, onode, d_onode);
+      co_await _move_onode(*ctx.transaction, cid, onode, d_onode);
       ++moved;
     }
     next = cursor;

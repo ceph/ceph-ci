@@ -471,6 +471,12 @@ public:
       coll_t src_cid,
       OnodeRef &onode,
       OnodeRef &d_onode);
+    /// Moves an object to another collection, where it keeps its name
+    tm_ret _move_onode(
+      Transaction &t,
+      coll_t src_cid,
+      OnodeRef &onode,
+      OnodeRef &d_onode);
     tm_ret _clone_range(
       internal_context_t &ctx,
       OnodeRef &src_onode,

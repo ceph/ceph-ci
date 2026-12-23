@@ -188,6 +188,7 @@ struct seastore_test_t :
     uint64_t direct = 0;
     uint64_t indirect = 0;
     uint64_t reserved = 0;
+    std::vector<laddr_t> addresses;
 
     uint64_t total() const {
       return direct + indirect + reserved;
@@ -201,6 +202,7 @@ struct seastore_test_t :
     auto mapping = co_await tm.lower_bound_pin(t, L_ADDR_MIN);
     while (!mapping.is_end()) {
       if (mapping.get_key().is_object_address()) {
+        counts.addresses.push_back(mapping.get_key());
         if (mapping.is_indirect()) {
           ++counts.indirect;
         } else if (mapping.is_zero_reserved()) {
@@ -1306,8 +1308,7 @@ TEST_P(seastore_test_t, collection_split_with_omap)
     }
 
     auto src_obj = object_state_t{test_coll, src_coll, make_oid(0)};
-    // No write -- isolates the metadata-region move from the data-region
-    // move that collection_split_with_clone already covers.
+    // No write: collection_split_with_clone covers an object with data.
     src_obj.touch(*sharded_seastore);
     for (int i = 0; i < 10; i++) {
       bufferlist bl;
@@ -1333,6 +1334,80 @@ TEST_P(seastore_test_t, collection_split_with_omap)
       ASSERT_NE(it, kvs.end()) << "missing omap key " << k;
       EXPECT_EQ(it->second, v) << "wrong value for omap key " << k;
     }
+  });
+}
+
+// The new PG has the objects at the same addresses, so that a split does not
+// change the mapping of each extent.
+TEST_P(seastore_test_t, collection_split_keeps_addresses)
+{
+  run_async([this] {
+    coll_t test_coll{spg_t{pg_t{1, 0}}};
+    coll_t test_coll2{spg_t{pg_t{17, 0}}};
+    auto src_coll = sharded_seastore->create_new_collection(test_coll).get();
+    auto dst_coll = sharded_seastore->create_new_collection(test_coll2).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll, 0);
+      t.create_collection(test_coll2, 0);
+      do_transaction(std::move(t));
+    }
+
+    const auto empty = get_lba_counts();
+    auto src_obj = object_state_t{test_coll, src_coll, make_oid(0)};
+    src_obj.write(*sharded_seastore, 0, 0x10000, 'a');
+    src_obj.write(*sharded_seastore, 0x4000, 0x1000, 'b');
+    // one that fits into the onode, and one that does not
+    auto oi = to_bl(std::string(200, 'o'));
+    auto ss = to_bl(std::string(1000, 's'));
+    src_obj.set_attr(*sharded_seastore, OI_ATTR, oi);
+    src_obj.set_attr(*sharded_seastore, SS_ATTR, ss);
+    {
+      CTransaction t;
+      std::map<string, bufferlist> kvs;
+      for (int i = 0; i < 200; ++i) {
+        kvs[fmt::format("key{:03}", i)] = to_bl(std::string(1024, 'v'));
+      }
+      src_obj.set_omaps(t, kvs);
+      do_transaction(std::move(t));
+    }
+    // the clone and the object share their data
+    src_obj.clone(*sharded_seastore, 10);
+
+    const auto before = get_lba_counts();
+    ASSERT_GT(before.total(), empty.total());
+    {
+      CTransaction t;
+      t.split_collection(test_coll, 0, 0, test_coll2);
+      do_transaction(std::move(t));
+    }
+    EXPECT_TRUE(get_lba_counts().addresses == before.addresses);
+    EXPECT_FALSE(sharded_seastore->exists(
+      src_coll, src_obj.oid).unsafe_get());
+
+    auto dst_obj = object_state_t{test_coll2, dst_coll, src_obj.oid};
+    dst_obj.contents = src_obj.contents;
+    dst_obj.omap = src_obj.omap;
+    dst_obj.clone_contents = src_obj.clone_contents;
+    auto check = [&] {
+      dst_obj.check_size(*sharded_seastore);
+      dst_obj.read(*sharded_seastore, 0, 0x10000);
+      EXPECT_EQ(dst_obj.get_attr(*sharded_seastore, OI_ATTR), oi);
+      EXPECT_EQ(dst_obj.get_attr(*sharded_seastore, SS_ATTR), ss);
+      EXPECT_EQ(
+        dst_obj.get_omaps(*sharded_seastore, std::string()), dst_obj.omap);
+    };
+    check();
+    // the write has to leave the data of the clone alone
+    dst_obj.write(*sharded_seastore, 0, 0x2000, 'c');
+    dst_obj.set_omap(*sharded_seastore, "key_new", to_bl("new"));
+    check();
+    dst_obj.get_clone(10).read(*sharded_seastore, 0, 0x10000);
+
+    // free all of it
+    dst_obj.get_clone(10).remove(*sharded_seastore);
+    dst_obj.remove(*sharded_seastore);
+    EXPECT_EQ(get_lba_counts().total(), empty.total());
   });
 }
 
