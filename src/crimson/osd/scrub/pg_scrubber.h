@@ -364,6 +364,11 @@ public:
   int m_total_inconsistent_count{0};
   int m_total_error_count{0};
 
+  /// what osd_scrub_auto_repair_num_errors limits
+  int get_num_damaged_objects() const {
+    return m_total_missing_count + m_total_inconsistent_count;
+  }
+
   /// Test / debug sequence counter and publishing flag
   int32_t m_sessions_counter{0};
   bool m_publish_sessions{false};
