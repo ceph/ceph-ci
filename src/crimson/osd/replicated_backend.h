@@ -70,11 +70,7 @@ private:
 	last_complete(last_complete)
     {}
     unsigned pending;
-    // The order of pending_txns' at_version must be the same as their
-    // corresponding ceph_tid_t, as we rely on this condition for checking
-    // whether a client request is already completed. To put it another
-    // way, client requests at_version must be updated synchorously/simultaneously
-    // with ceph_tid_t.
+    // for request_committed(); a write of a temp object has eversion_t{}
     const eversion_t at_version;
     const eversion_t last_complete;
     crimson::osd::acked_peers_t acked_peers;
