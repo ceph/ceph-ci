@@ -1564,6 +1564,41 @@ TEST_P(LibRadosMiscECPP, ReadBehindWriteFull) {
   check_read_behind_write_full(ioctx);
 }
 
+// What a read returns is treated like the output of a class method, see
+// ExecWriteMethodReturnsPP: a request that has changed something returns it
+// only with RETURNVEC, and then it must be small.
+TEST_P(LibRadosMiscPP, ReadInWriteWithoutReturnVec) {
+  const std::string oid = "read_in_write";
+  bufferlist bl = bl_of(std::string(4000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int rval = 0;
+  op.read(0, 4000, &read_bl, &rval);
+  op.write_full(bl_of("new"));
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  EXPECT_EQ(0u, read_bl.length());
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, "new"));
+}
+
+TEST_P(LibRadosMiscPP, LongReadInWriteWithReturnVec) {
+  const std::string oid = "long_read_in_write";
+  const std::string data(4000, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int rval = 0;
+  op.read(0, 4000, &read_bl, &rval);
+  op.write_full(bl_of("new"));
+  EXPECT_EQ(-EOVERFLOW,
+	    ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+  EXPECT_EQ(-EOVERFLOW, rval);
+  EXPECT_EQ(0u, read_bl.length());
+  // nothing was written
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
 static bufferlist tmap_set(const std::string& key, const std::string& val)
 {
   bufferlist bl;
