@@ -4,6 +4,7 @@
 #include "MonClient.h"
 
 #include <algorithm>
+#include <deque>
 #include <random>
 #include <fmt/ranges.h>
 #include <seastar/core/coroutine.hh>
@@ -125,7 +126,9 @@ private:
 private:
   bool closed = false;
   bool authenticated = false;
-  seastar::shared_promise<Ref<MAuthReply>> auth_reply;
+  // One for each MAuth that has no reply yet. The monitor answers them in
+  // order.
+  std::deque<seastar::promise<Ref<MAuthReply>>> auth_replies;
   // v2
   using clock_t = seastar::lowres_system_clock;
   crimson::auth::method_t auth_method = 0;
@@ -153,8 +156,12 @@ seastar::future<> Connection::handle_auth_reply(Ref<MAuthReply> m)
 {
   logger().info("{}", __func__);
   ceph_assert(m);
-  auth_reply.set_value(m);
-  auth_reply = {};
+  if (auth_replies.empty()) {
+    logger().warn("{}: nobody waits for {}", __func__, *m);
+    return seastar::now();
+  }
+  auth_replies.front().set_value(std::move(m));
+  auth_replies.pop_front();
   return seastar::now();
 }
 
@@ -253,6 +260,11 @@ Connection::do_auth_single(Connection::request_t what)
     return seastar::make_ready_future<std::optional<auth_result_t>>(
       auth_result_t::failure);
   }
+  if (closed) {
+    // close() has already released those who wait for a reply
+    return seastar::make_ready_future<std::optional<auth_result_t>>(
+      auth_result_t::canceled);
+  }
   auto m = crimson::make_message<MAuth>();
   m->protocol = auth->get_protocol();
   auth->prepare_build_request();
@@ -271,9 +283,10 @@ Connection::do_auth_single(Connection::request_t what)
     assert(0);
   }
   logger().info("sending {}", *m);
-  return conn->send(std::move(m)).then([this] {
+  auto reply = auth_replies.emplace_back().get_future();
+  return conn->send(std::move(m)).then([reply=std::move(reply)]() mutable {
     logger().info("waiting");
-    return auth_reply.get_shared_future();
+    return std::move(reply);
   }).then([this, life_extender=shared_from_this()] (Ref<MAuthReply> m) {
     if (!m) {
       ceph_assert(closed);
@@ -450,8 +463,10 @@ int Connection::handle_auth_bad_method(uint32_t old_auth_method,
 void Connection::close()
 {
   logger().info("{}", __func__);
-  auth_reply.set_value(Ref<MAuthReply>(nullptr));
-  auth_reply = {};
+  for (auto& reply : auth_replies) {
+    reply.set_value(Ref<MAuthReply>(nullptr));
+  }
+  auth_replies.clear();
   if (auth_done) {
     auth_done->set_value(auth_result_t::canceled);
     auth_done.reset();
@@ -978,9 +993,7 @@ seastar::future<> Client::handle_auth_reply(crimson::net::Connection &conn,
   if (found != pending_conns.end()) {
     return (*found)->handle_auth_reply(m);
   } else if (active_con && active_con->is_conn(conn)) {
-    return active_con->handle_auth_reply(m).then([this] {
-      return _check_auth_tickets();
-    });
+    return active_con->handle_auth_reply(m);
   } else {
     logger().error("unknown auth reply from {}", conn.get_peer_addr());
     return seastar::now();
