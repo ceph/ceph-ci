@@ -38,7 +38,7 @@ public:
     crimson::osd::PglogBasedRecovery &recover_op,
     size_t max_to_start);
   void on_activate_complete();
-  /// There is a new osdmap: its flags may stop or resume recovery
+  /// There is a new osdmap: its flags may stop or resume recovery and backfill
   void on_active_actmap();
   void on_backfill_reserved();
   void on_pool_migration_source_suspended();
@@ -64,6 +64,8 @@ private:
   PGRecoveryListener* pg;
   /// The operator has stopped log recovery with an osdmap flag
   bool is_recovery_on_hold() const;
+  /// The same for backfill, which has two more flags
+  bool is_backfill_on_hold() const;
   size_t start_primary_recovery_ops(
     RecoveryBackend::RecoveryBlockingEvent::TriggerI&,
     size_t max_to_start,
