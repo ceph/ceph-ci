@@ -37,11 +37,17 @@ function run() {
 POOL=ecpool
 OSDS="0 1 2"
 OSD_ARGS=
+# The first 16 KiB of an object are on shard 0, the next on shard 1. Where shard
+# 1 is stopped, the writes below must not need it.
+EC_PROFILE="k=2 m=1 stripe_unit=16K"
 # writes that complete while some shards are stopped
 KEPT_WRITES=
+# Set: only the primary and the shards that missed the writes die, and the
+# primary does not come back before the first check.
+PRIMARY_LOST=
 
-# Three crimson OSDs on object store $2 and a k=2 m=1 pool with one PG, so
-# that all objects have the same primary and one log.
+# Crimson OSDs $OSDS on object store $2 and an EC pool with one PG, so that
+# all objects have the same primary and one log.
 function setup_cluster() {
     local dir=$1
     local store=$2
@@ -57,7 +63,7 @@ function setup_cluster() {
         run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
             --crimson-reactor-backend=epoll --debug-osd=20 || return 1
     done
-    ceph osd erasure-code-profile set ecprofile k=2 m=1 \
+    ceph osd erasure-code-profile set ecprofile $EC_PROFILE \
         crush-failure-domain=osd || return 1
     create_pool $POOL 1 1 erasure ecprofile || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
@@ -130,6 +136,9 @@ function commits() {
 # reply: the first write must need a shard that does not apply it.
 #
 # Before that, run the functions in $KEPT_WRITES. These writes must complete.
+#
+# Afterwards all OSDs are up, except the one named in $lost, which the caller
+# must declare. It is empty unless $PRIMARY_LOST is set.
 function interrupted_writes() {
     local dir=$1
     local positions=$2
@@ -198,16 +207,27 @@ function interrupted_writes() {
             result=1
         fi
     done
-    for id in ${appliers[@]}; do
-        kill -KILL $(cat $dir/osd.$id.pid)
-    done
+    if [ -n "$PRIMARY_LOST" ]; then
+        lost=$primary
+        kill -KILL $(cat $dir/osd.$lost.pid)
+    else
+        for id in ${appliers[@]}; do
+            kill -KILL $(cat $dir/osd.$id.pid)
+        done
+    fi
     wait ${clients[@]} 2>/dev/null
     [ $result = 0 ] || return 1
 
-    start_osds $OSDS || return 1
-    ceph osd unset nodown || return 1
-    ceph osd unset noout || return 1
-    wait_for_clean || return 1
+    if [ -n "$lost" ]; then
+        start_osds ${frozen[@]} || return 1
+        ceph osd unset nodown || return 1
+        ceph osd down $lost || return 1
+        wait_for_osd down $lost || return 1
+        wait_for_peered || return 1
+    else
+        start_osds $OSDS || return 1
+        ceph osd unset nodown || return 1
+    fi
 }
 
 function make_file() {
@@ -223,14 +243,14 @@ function make_objects() {
     local name
     for name in $OBJECTS; do
         make_file $dir/$name.old 64
-        rados -p $POOL put $name $dir/$name.old || return 1
-        rados -p $POOL setxattr $name colour old || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name.old || return 1
+        timeout 120 rados -p $POOL setxattr $name colour old || return 1
     done
-    rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
     # the write to "snapped" makes a clone; the others must not
     for name in full part append trunc remove attrs; do
         make_file $dir/$name.old 64
-        rados -p $POOL put $name $dir/$name.old || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name.old || return 1
     done
     make_file $dir/new.64 64
     make_file $dir/new.4 4
@@ -308,7 +328,7 @@ function make_kept_objects() {
     local name
     for name in $KEPT_OBJECTS; do
         make_file $dir/$name.new 64
-        rados -p $POOL put $name $dir/$name.new || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name.new || return 1
     done
     # what they have after the writes
     patch_file $dir/kept1.new $dir/new.4 8 || return 1
@@ -401,8 +421,16 @@ function rollback_test() {
     if [ -n "$KEPT_WRITES" ]; then
         make_kept_objects $dir || return 1
     fi
+    local lost=
     interrupted_writes $dir "$positions" $WRITES || return 1
     local result=0
+    if [ -n "$lost" ]; then
+        echo "without osd.$lost, which was the primary"
+        check_old $dir || result=1
+        start_osds $lost || return 1
+    fi
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
     check_old_on_every_shard $dir || result=1
     no_osd_crashed $dir || result=1
     [ $result = 0 ] || return 1
@@ -410,11 +438,11 @@ function rollback_test() {
     # the PG takes the same writes now
     local func
     for func in $WRITES; do
-        ($func $dir) || return 1
+        (export -f $func; timeout 120 bash -c "POOL=$POOL; $func $dir") || return 1
     done
-    rados -p $POOL get full $dir/full.out || return 1
+    timeout 120 rados -p $POOL get full $dir/full.out || return 1
     cmp $dir/new.64 $dir/full.out || return 1
-    rados -p $POOL get snapped $dir/snapped.out -s snap1 || return 1
+    timeout 120 rados -p $POOL get snapped $dir/snapped.out -s snap1 || return 1
     cmp $dir/snapped.old $dir/snapped.out || return 1
     no_osd_crashed $dir || return 1
     no_rollback_objects $dir $store || return 1
@@ -467,6 +495,34 @@ function TEST_kept_and_rollback_seastore() {
     kept_and_rollback_test $1 seastore
 }
 
+# The primary dies and stays down. The other shard that applied the writes
+# keeps running, so it has to undo them without a restart, and the PG can
+# serve reads again before the old primary is back.
+function lost_primary_test() {
+    local OSDS="0 1 2 3"
+    local EC_PROFILE="k=2 m=2 stripe_unit=16K"
+    local PRIMARY_LOST=yes
+    rollback_test "$@"
+}
+
+# a data shard, which is never the primary
+function TEST_rollback_lost_primary_data_bluestore() {
+    lost_primary_test $1 bluestore "0 1"
+}
+
+function TEST_rollback_lost_primary_data_seastore() {
+    lost_primary_test $1 seastore "0 1"
+}
+
+# the first parity shard, which becomes the primary
+function TEST_rollback_lost_primary_parity_bluestore() {
+    lost_primary_test $1 bluestore "0 2"
+}
+
+function TEST_rollback_lost_primary_parity_seastore() {
+    lost_primary_test $1 seastore "0 2"
+}
+
 # Writes that completed stay after every OSD was killed, and leave nothing.
 function rollforward_test() {
     local dir=$1
@@ -481,7 +537,7 @@ function rollforward_test() {
     ceph osd set noout || return 1
     local func
     for func in $WRITES; do
-        ($func $dir) || return 1
+        (export -f $func; timeout 120 bash -c "POOL=$POOL; $func $dir") || return 1
     done
     local id
     for id in $OSDS; do
@@ -500,11 +556,11 @@ function rollforward_test() {
     cp $dir/new.64 $dir/snapped.new
     local name
     for name in full part append trunc created snapped; do
-        rados -p $POOL get $name $dir/$name.out || return 1
+        timeout 120 rados -p $POOL get $name $dir/$name.out || return 1
         cmp $dir/$name.new $dir/$name.out || return 1
     done
-    [ "$(rados -p $POOL getxattr attrs colour)" = new ] || return 1
-    ! rados -p $POOL stat remove || return 1
+    [ "$(timeout 120 rados -p $POOL getxattr attrs colour)" = new ] || return 1
+    is_gone remove || return 1
     no_osd_crashed $dir || return 1
     no_rollback_objects $dir $store || return 1
 }
