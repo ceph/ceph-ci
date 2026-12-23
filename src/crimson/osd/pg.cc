@@ -1731,8 +1731,16 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
                                        eversion_t(), 0,
                                        reqid, utime_t(),
                                        result));
-  if (op_info.allows_returnvec()) {
-    log_entries.back().set_op_returns(m->ops);
+  log_entries.back().set_op_returns(m->ops);
+  if (!op_info.allows_returnvec()) {
+    // A resent request should get the same output. But there can be a lot of
+    // it, from a read before the op that failed: keep only what is small. With
+    // RETURNVEC all of it is logged, as on the classic OSD.
+    for (auto &op_return : log_entries.back().op_returns) {
+      if (op_return.bl.length() > local_conf()->osd_max_write_op_reply_len) {
+	op_return.bl.clear();
+      }
+    }
   }
   const eversion_t version = log_entries.rbegin()->version;
   co_await submit_log_entries(std::move(log_entries), rep_tid);
