@@ -1,6 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <limits>
+#include <set>
+#include <span>
 #include <string>
 #include <iostream>
 #include <sstream>
@@ -61,6 +64,14 @@ ghobject_t make_temp_oid(int i) {
 ghobject_t make_gen_oid(const ghobject_t &oid, gen_t gen) {
   auto ret = oid;
   ret.generation = gen;
+  return ret;
+}
+
+// an object of a pool with several PGs, the hashes are spread out
+ghobject_t make_hashed_oid(int64_t pool, int i) {
+  auto ret = make_oid(i);
+  ret.hobj.pool = pool;
+  ret.hobj.set_hash(static_cast<uint32_t>(i) * 2654435761u);
   return ret;
 }
 
@@ -177,6 +188,50 @@ struct seastore_test_t :
         memset(bufs.back().c_str(), 0xff, len);
       }
     }
+  }
+
+  static coll_t make_coll(int64_t pool, unsigned ps) {
+    return coll_t{spg_t{pg_t{ps, static_cast<uint64_t>(pool)}}};
+  }
+
+  CollectionRef create_collection(const coll_t &cid, int bits) {
+    auto ret = sharded_seastore->create_new_collection(cid).get();
+    CTransaction t;
+    t.create_collection(cid, bits);
+    do_transaction(std::move(t));
+    return ret;
+  }
+
+  void touch_all(const coll_t &cid, const std::set<ghobject_t> &oids) {
+    CTransaction t;
+    for (const auto &oid : oids) {
+      t.touch(cid, oid);
+      if (t.get_num_ops() == 64) {
+        do_transaction(std::move(t));
+        t = CTransaction{};
+      }
+    }
+    do_transaction(std::move(t));
+  }
+
+  std::set<ghobject_t> list_all(const CollectionRef &c) {
+    const auto [objects, next] = sharded_seastore->list_objects(
+      c, ghobject_t(), ghobject_t::get_max(),
+      std::numeric_limits<int32_t>::max()).get();
+    EXPECT_EQ(next, ghobject_t::get_max());
+    return std::set<ghobject_t>(objects.begin(), objects.end());
+  }
+
+  // those of the given objects whose hash is in a PG
+  static std::set<ghobject_t> select_objects(
+    const std::set<ghobject_t> &oids, int bits, unsigned ps) {
+    std::set<ghobject_t> ret;
+    for (const auto &oid : oids) {
+      if (oid.match(bits, ps)) {
+        ret.insert(oid);
+      }
+    }
+    return ret;
   }
 
   bool object_exists(const ghobject_t &oid) {
@@ -1079,9 +1134,9 @@ struct seastore_test_t :
       case type_t::TEMP:
 	return make_temp_oid(index);
       case type_t::TEMP_END:
-	return seastore.get_objs_range(coll, 0).temp_end;
+	return seastore.get_objs_range(coll->get_cid(), 0).temp_end;
       case type_t::NORMAL_BEGIN:
-	return seastore.get_objs_range(coll, 0).obj_begin;
+	return seastore.get_objs_range(coll->get_cid(), 0).obj_begin;
       case type_t::NORMAL:
 	return make_oid(index);
       default:
@@ -1408,6 +1463,67 @@ TEST_P(seastore_test_t, collection_split_keeps_addresses)
     dst_obj.get_clone(10).remove(*sharded_seastore);
     dst_obj.remove(*sharded_seastore);
     EXPECT_EQ(get_lba_counts().total(), empty.total());
+  });
+}
+
+// One transaction splits a PG into three more, which do not all have the same
+// number of bits, and merges them again.
+TEST_P(seastore_test_t, collection_split_into_several)
+{
+  run_async([this] {
+    constexpr int64_t POOL = 7;
+    std::set<ghobject_t> oids;
+    for (int i = 0; i < 300; ++i) {
+      const auto oid = make_hashed_oid(POOL, i);
+      oids.insert(oid);
+      if (i % 10 == 0) {
+        auto clone = oid;
+        clone.hobj.snap = 4;
+        oids.insert(clone);
+        oids.insert(make_gen_oid(oid, 5));
+        auto temp = oid;
+        temp.hobj.pool = hobject_t::get_temp_pool(POOL);
+        oids.insert(temp);
+      }
+    }
+    const auto parent = create_collection(make_coll(POOL, 0), 0);
+    touch_all(parent->get_cid(), oids);
+    ASSERT_EQ(list_all(parent), oids);
+
+    // {number of bits, ps} for a pg_num of 5
+    const std::vector<std::pair<int, unsigned>> pgs{
+      {3, 0}, {2, 1}, {2, 2}, {2, 3}, {3, 4}};
+    std::vector<CollectionRef> colls{parent};
+    {
+      CTransaction t;
+      for (auto [bits, ps] : std::span(pgs).subspan(1)) {
+        const auto cid = make_coll(POOL, ps);
+        colls.push_back(sharded_seastore->create_new_collection(cid).get());
+        t.create_collection(cid, bits);
+        t.split_collection(parent->get_cid(), bits, ps, cid);
+      }
+      do_transaction(std::move(t));
+    }
+    for (size_t i = 0; i < pgs.size(); ++i) {
+      const auto [bits, ps] = pgs[i];
+      const auto expected = select_objects(oids, bits, ps);
+      EXPECT_FALSE(expected.empty());
+      EXPECT_EQ(list_all(colls[i]), expected);
+      if (i > 0) {
+        for (const auto &oid : expected) {
+          EXPECT_FALSE(sharded_seastore->exists(parent, oid).unsafe_get());
+        }
+      }
+    }
+
+    {
+      CTransaction t;
+      for (size_t i = 1; i < colls.size(); ++i) {
+        t.merge_collection(colls[i]->get_cid(), parent->get_cid(), 0);
+      }
+      do_transaction(std::move(t));
+    }
+    EXPECT_EQ(list_all(parent), oids);
   });
 }
 
