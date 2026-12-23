@@ -128,6 +128,10 @@ seastar::future<> PerShardState::stop_pgs()
     }).then([this] {
       // they give up when the OSD is shutting down
       return pg_removal_gate.close();
+    }).then([this] {
+      // The creation of a PG can still be using the store. The PG does not
+      // get into the map any more, so nobody else waits for that.
+      return pg_changes_done.wait([this] { return pg_changes == 0; });
     });
 }
 
