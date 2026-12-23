@@ -153,39 +153,6 @@ std::optional<LogNode::const_iterator> LogNode::get_live_chunk() const
   return iter;
 }
 
-LogNode::get_value_ret LogNode::get_value(const std::string &key, copy_t c)
-{
-  bufferlist bl;
-  bool found = false;
-  for_each_live_entry([&](const auto& ent, uint32_t index) -> bool {
-    const auto k = ent.get_key_view();
-    if (k == key) {
-      if (c == copy_t::SHALLOW) {
-	bl = ent.get_val_shallow();
-      } else {
-	bl = ent.get_val();
-      }
-      found = true;
-      /* If key is time-series log,
-       * duplicate does not exist. In this case, return latest one */
-      if (is_log_key(k)) {
-	found = true;
-	return true;
-      }
-    }
-    return false;
-  });
-  if (bl.length() > 0 || found) {
-    return get_value_ret(
-      interruptible::ready_future_marker{},
-      std::move(bl));
-  }
-
-  return get_value_ret(
-    interruptible::ready_future_marker{},
-    std::nullopt);
-}
-
 bool LogNode::remove_entry(std::string_view key)
 {
   auto iter = iter_begin();
