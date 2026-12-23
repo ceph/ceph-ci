@@ -248,6 +248,15 @@ public:
     events_to_dispatch.pop_front();
   }
 
+  // the next event comes after those that are scheduled behind it
+  template <class EventT>
+  void delay_event() {
+    ceph_assert(next_is<EventT>());
+    auto event = std::move(events_to_dispatch.front());
+    events_to_dispatch.pop_front();
+    events_to_dispatch.push_back(std::move(event));
+  }
+
   void limit_budget(std::size_t checks) {
     budget = checks;
   }
@@ -1208,6 +1217,48 @@ TEST(backfill, lost_delete_behind_push_in_flight)
   EXPECT_TRUE(cluster_fixture.last_backfill_is_before(lost));
   cluster_fixture.log_entry(entry, {});
   EXPECT_TRUE(cluster_fixture.last_backfill_is_before(lost));
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// The same, but no push is in flight, and the backfill has no budget to start
+// one. The push that deletes the lost object does not wait for that budget, so
+// it can end first.
+TEST(backfill, lost_delete_while_there_is_no_budget)
+{
+  const improved_hobject_t removed{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t lost{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"};
+  const improved_hobject_t pushed{
+    "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"};
+  const auto reference_store = FakeStore{ {
+    { pushed, {10, 169} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    { { lost, {10, 196} }, { pushed, {10, 169} } }
+  ).add_target(
+    { { removed, {8, 234} }, { lost, {10, 196} } }
+  ).get_result();
+
+  // one for the scan of the replica, one for the removal, and one for the
+  // lost object, which the replica has
+  cluster_fixture.limit_budget(3);
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  ASSERT_TRUE(
+    cluster_fixture.next_is<crimson::osd::BackfillState::BudgetAvailable>());
+  const auto entry = cluster_fixture.submit_entry(
+    pg_log_entry_t::LOST_DELETE, lost, {10, 300});
+  cluster_fixture.log_entry(entry, {});
+  cluster_fixture.delay_event<crimson::osd::BackfillState::BudgetAvailable>();
+  EXPECT_TRUE(cluster_fixture.last_backfill_is_before(lost));
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_FALSE(cluster_fixture.last_backfill_is_before(lost));
+  cluster_fixture.next_round2<crimson::osd::BackfillState::BudgetAvailable>();
   cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
   cluster_fixture.next_till_done();
 
