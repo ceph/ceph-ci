@@ -1709,6 +1709,8 @@ public:
   void record_write_error(OpRequestRef op, const hobject_t &soid,
 			  MOSDOpReply *orig_reply, int r,
 			  OpContext *ctx_for_op_returns=nullptr);
+  /// fail an op that changed nothing. The error of a write goes into the PG log
+  void reply_and_log_error(OpContext *ctx, int r);
   void do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle = nullptr);
   void do_scan(
     OpRequestRef op,

@@ -368,8 +368,11 @@ public:
       ctx->pg->execute_ctx(ctx);
     } else {
       if (r != -ECANCELED) { // on cancel just toss it out; client resends
-	if (ctx->op)
-	  ctx->pg->osd->reply_op_error(ctx->op, r);
+	if (ctx->op) {
+	  osd_op.rval = r; // was -EINPROGRESS
+	  // for dup detection: the source may be readable by the next time
+	  ctx->pg->reply_and_log_error(ctx, r);
+	}
       } else if (results->should_requeue) {
 	if (ctx->op)
 	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -3157,6 +3160,12 @@ void PrimaryLogPG::record_write_error(OpRequestRef op, const hobject_t &soid,
 				   reqid, utime_t(), r));
   if (ctx_for_op_returns) {
     entries.back().set_op_returns(*ctx_for_op_returns->ops);
+    if (!orig_reply && !ctx_for_op_returns->op->allows_returnvec()) {
+      // the reply that is made below has no output data either
+      for (auto& i : entries.back().op_returns) {
+	i.bl.clear();
+      }
+    }
     dout(20) << __func__ << " op_returns=" << entries.back().op_returns << dendl;
   }
 
@@ -3195,6 +3204,16 @@ void PrimaryLogPG::record_write_error(OpRequestRef op, const hobject_t &soid,
       OnComplete(this, op, orig_reply, r)),
     op,
     r);
+}
+
+void PrimaryLogPG::reply_and_log_error(OpContext *ctx, int r)
+{
+  if (ctx->op->may_write()) {
+    record_write_error(ctx->op, ctx->obc->obs.oi.soid, nullptr, r, ctx);
+  } else {
+    // SET_CHUNK, for example, only may_cache()
+    osd->reply_op_error(ctx->op, r);
+  }
 }
 
 PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_cache_detail(

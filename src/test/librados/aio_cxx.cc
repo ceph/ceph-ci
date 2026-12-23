@@ -2344,6 +2344,52 @@ TEST(LibRadosAio, RacingRemovePP) {
   ASSERT_EQ(0, test_data.m_ioctx.stat(test_data.m_oid, nullptr, nullptr));
 }
 
+// Two copies to an object, of which the first one fails as it has no source. It
+// is not made when it is sent again, although the source exists by then.
+TEST(LibRadosAio, CopyFromResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist bl;
+  bl.append("data");
+  ASSERT_EQ(0, ioctx.write_full(test_data.m_oid, bl));
+  // the OSD copies this in several steps
+  constexpr uint64_t step = 8 << 20, big = 4 * step;
+  bufferlist chunk;
+  chunk.append(std::string(step, 'b'));
+  for (uint64_t off = 0; off < big; off += step) {
+    ASSERT_EQ(0, ioctx.write("big", chunk, step, off));
+  }
+
+  auto failed = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto between = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto copied = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op, op2;
+  ObjectReadOperation read;
+  op.copy_from("source", ioctx, 0, 0);
+  read.assert_exists();
+  op2.copy_from("big", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, failed.get(), &op));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, between.get(), &read,
+                                 librados::OPERATION_ORDER_READS_WRITES,
+                                 nullptr));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, copied.get(), &op2));
+  TestAlarm alarm;
+  // The first copy has failed when the read is answered. It was sent again, and
+  // has to wait for the second one.
+  ASSERT_EQ(0, between->wait_for_complete());
+  ASSERT_EQ(0, between->get_return_value());
+  ASSERT_EQ(0, ioctx.write_full("source", bl));
+  ASSERT_EQ(0, failed->wait_for_complete());
+  ASSERT_EQ(0, copied->wait_for_complete());
+  EXPECT_EQ(-ENOENT, failed->get_return_value());
+  EXPECT_EQ(0, copied->get_return_value());
+  uint64_t size = 0;
+  ASSERT_EQ(0, ioctx.stat(test_data.m_oid, &size, nullptr));
+  EXPECT_EQ(big, size);
+}
+
 TEST(LibRadosAio, RoundTripCmpExtPP) {
   AioTestDataPP test_data;
   ASSERT_EQ("", test_data.init());

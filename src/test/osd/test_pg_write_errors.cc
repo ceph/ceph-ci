@@ -1,0 +1,195 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * PrimaryLogPG::record_write_error(): a write that failed, or had nothing to
+ * do, is added to the PG log, so that it is answered and not run again when
+ * the client sends it again.
+ */
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include <fmt/format.h>
+#include <gtest/gtest.h>
+
+#include "global/global_context.h"
+#include "messages/MOSDOp.h"
+#include "messages/MOSDOpReply.h"
+#include "mon/MonClient.h"
+#include "msg/Messenger.h"
+#include "os/ObjectStore.h"
+#include "osd/OSD.h"
+#include "osd/PrimaryLogPG.h"
+#include "test/osd/MockConnection.h"
+#include "test/osd/OSDMapTestHelpers.h"
+
+using namespace std;
+
+struct TestOSD : public OSD {
+  using OSD::OSD;
+  OSDService &get_service() { return service; }
+};
+
+// Keeps the replies
+struct ClientConnection : public MockConnection {
+  vector<boost::intrusive_ptr<MOSDOpReply>> replies;
+  int send_msg(MessageRef &&m) override {
+    replies.push_back(boost::static_pointer_cast<MOSDOpReply>(std::move(m)));
+    return 0;
+  }
+};
+
+struct TestPG : public PrimaryLogPG {
+  using PrimaryLogPG::PrimaryLogPG;
+
+  struct Dup {
+    int r = 0;
+    vector<pg_log_op_return_item_t> op_returns;
+  };
+  // what do_op() looks for
+  optional<Dup> find_dup(const OpRequestRef &op) const {
+    Dup dup;
+    eversion_t version;
+    version_t user_version;
+    if (check_in_progress_op(op->get_req<MOSDOp>()->get_reqid(), &version,
+                             &user_version, &dup.r, &dup.op_returns)) {
+      return dup;
+    }
+    return nullopt;
+  }
+};
+
+class WriteErrorsTest : public ::testing::Test {
+protected:
+  static constexpr int64_t pool_id = 1;
+
+  const string data_dir = fmt::format("write_errors.{}", getpid());
+  const hobject_t foo{object_t("foo"), "", CEPH_NOSNAP, 0x1234, pool_id, ""};
+  unique_ptr<ceph::async::io_context_pool> icp;
+  unique_ptr<MonClient> monc;
+  unique_ptr<OpTracker> tracker;
+  TestOSD *osd = nullptr;
+  ObjectStore *store = nullptr;
+  ECExtentCache::LRU lru{0};
+  shared_ptr<OSDMap> osdmap = make_shared<OSDMap>();
+  boost::intrusive_ptr<TestPG> pg;
+  ceph::ref_t<ClientConnection> con = ceph::make_ref<ClientConnection>();
+
+  void SetUp() override {
+    CephContext *cct = g_ceph_context;
+    icp = make_unique<ceph::async::io_context_pool>(1);
+    monc = make_unique<MonClient>(cct, *icp);
+    monc->build_initial_monmap();
+    tracker = make_unique<OpTracker>(cct, false, 1);
+    Messenger *ms = Messenger::create(cct, "async", entity_name_t::OSD(0),
+                                      "write_errors", getpid());
+    ms->set_default_policy(Messenger::Policy::stateless_server(0));
+    filesystem::create_directory(data_dir);
+    auto memstore = ObjectStore::create(cct, "memstore", data_dir, "");
+    store = memstore.get();
+    ASSERT_EQ(0, store->mkfs());
+    ASSERT_EQ(0, store->mount());
+    osd = new TestOSD(cct, std::move(memstore), 0,
+                      ms, ms, ms, ms, ms, ms, ms, monc.get(), "", "", *icp);
+
+    uuid_d fsid;
+    ASSERT_EQ(0, osdmap->build_simple(cct, 1, fsid, 1));
+    pg_pool_t pool;
+    pool.type = pg_pool_t::TYPE_REPLICATED;
+    pool.size = 1;
+    pool.set_pg_num(1);
+    pool.set_pgp_num(1);
+    OSDMapTestHelpers::add_pool(osdmap, pool_id, pool, "p");
+    OSDMapTestHelpers::add_osd(osdmap, 0);
+    OSDMapTestHelpers::mark_osd_up(osdmap, 0);
+    osdmap->require_osd_release = ceph_release_t(CEPH_RELEASE);
+    osd->get_service().publish_map(osdmap);
+
+    spg_t pgid(pg_t(0, pool_id));
+    pg = new TestPG(
+      &osd->get_service(), osdmap,
+      PGPool(osdmap, pool_id, *osdmap->get_pg_pool(pool_id), "p"),
+      map<string, string>(), pgid, lru);
+    pg->ch = store->create_new_collection(pg->coll);
+    PeeringCtx rctx;
+    create_pg_collection(rctx.transaction, pgid, 0);
+    init_pg_ondisk(rctx.transaction, pgid, osdmap->get_pg_pool(pool_id));
+    pg_history_t history;
+    history.epoch_created = history.epoch_pool_created =
+      history.same_interval_since = history.same_up_since =
+      history.same_primary_since = osdmap->get_epoch();
+    scoped_lock l{*pg};
+    pg->init(0, {0}, 0, {0}, 0, history, PastIntervals(), rctx.transaction);
+    // the PG gets as far as choosing the acting set
+    pg->handle_initialize(rctx);
+    pg->handle_activate_map(rctx, osdmap->get_epoch());
+    ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(rctx.transaction)));
+  }
+
+  void TearDown() override {
+    if (store) {
+      store->umount();
+    }
+    pg.reset();
+    tracker.reset();
+    filesystem::remove_all(data_dir);
+    // as in unittest_osdscrub, the OSD was never init()ed and is not freed
+  }
+
+  // the messages of commits are sent when this returns
+  void wait_for_commits() {
+    ASSERT_EQ(0, store->umount());
+    store = nullptr;
+  }
+
+  OpRequestRef write(ceph_tid_t tid, int flags = 0) {
+    spg_t pgid = pg->pg_id;
+    auto *m = new MOSDOp(0, tid, foo, pgid, 1, CEPH_OSD_FLAG_WRITE | flags, 0);
+    m->set_src(entity_name_t::CLIENT(4795));
+    m->set_connection(con);
+    m->add_simple_op(CEPH_OSD_OP_READ, 0, 4);
+    m->add_simple_op(CEPH_OSD_OP_WRITE, 0, 1);
+    auto op = tracker->create_request<OpRequest, Message*>(m);
+    ceph_assert(op->maybe_init_op_info(*osdmap) == 0);
+    return op;
+  }
+};
+
+// The second reply to an op has output data only if the first one has it, too
+TEST_F(WriteErrorsTest, Output)
+{
+  ceph_tid_t tid = 0;
+  for (bool returnvec : {false, true}) {
+    auto op = write(++tid, returnvec ? CEPH_OSD_FLAG_RETURNVEC : 0);
+    auto *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+    m->ops[0].outdata.append("data");
+    m->ops[1].rval = -EIO;
+
+    scoped_lock l{*pg};
+    PrimaryLogPG::OpContext ctx(op, m->get_reqid(), &m->ops, pg.get());
+    pg->record_write_error(op, foo, nullptr, -EIO, &ctx);
+
+    auto dup = pg->find_dup(op);
+    ASSERT_TRUE(dup);
+    EXPECT_EQ(-EIO, dup->r);
+    ASSERT_EQ(2u, dup->op_returns.size());
+    EXPECT_EQ(returnvec ? "data" : "", dup->op_returns[0].bl.to_str());
+    EXPECT_EQ(0, dup->op_returns[0].rval);
+    EXPECT_EQ(-EIO, dup->op_returns[1].rval);
+  }
+  wait_for_commits();
+  ASSERT_EQ(2u, con->replies.size());
+  for (auto &reply : con->replies) {
+    vector<OSDOp> ops;
+    reply->claim_ops(ops);
+    ASSERT_EQ(2u, ops.size());
+    EXPECT_EQ(-EIO, reply->get_result());
+    EXPECT_EQ(reply->get_tid() == 2 ? "data" : "", ops[0].outdata.to_str());
+    EXPECT_EQ(-EIO, ops[1].rval);
+  }
+}
