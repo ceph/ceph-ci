@@ -464,7 +464,9 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
     shard_services.get_store(pg->get_store_index()),
     pg->get_collection_ref());
   if (!can_merge) {
-    co_await pg->remove_from_store();
+    // Do not wait for the removal: the OSD can not use the new map before all
+    // of its PGs have handled it.
+    co_await shard_services.start_pg_removal(pg);
   }
   co_await shard_services.register_merge_source(
     epoch, parent, pg->get_pgid());

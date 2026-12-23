@@ -652,10 +652,9 @@ public:
   // Drop all in-flight handoffs.  Call on PG or OSD stop.
   void reset_merge_rendezvous();
 
-  /// Removes the PG from the store, but not from the PG map. Call it when the
-  /// PG is stopped, for a merge source that is_deleted() from then on: the
-  /// target takes it as missing, and is incomplete after the merge. It can be
-  /// repeated if it did not complete. Fails when the OSD shuts down.
+  /// Removes the PG from the store, but not from the PG map. The PG has to be
+  /// stopped. The removal can be repeated if it did not complete. Fails when
+  /// the OSD shuts down. See ShardServices::start_pg_removal().
   seastar::future<> remove_from_store();
 
   void merge_from(

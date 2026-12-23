@@ -169,12 +169,27 @@ not take it back, so the OSDs have to decide while the merge is only pending
 
 An OSD that was down does not have a say, and may find that the merge has been
 done, while its own PGs are in different shards. ``finish_merge_source()`` then
-marks the source as incomplete and removes its objects and its collection
-(``PG::remove_from_store()``) before it hands the source to the target. The
-target takes such a source for missing, and is incomplete after the merge, as
-with :ref:`missing_participants`, so it is backfilled. If the OSD stops in
-between, the removal goes on at the next start, or, if the source is gone
-already, an empty PG takes its place.
+marks the source as incomplete and hands it to the target. The target takes such
+a source for missing, and is incomplete after the merge, as with
+:ref:`missing_participants`, so it is backfilled.
+
+``ShardServices::start_pg_removal()`` removes the objects and the collection of
+the source in the background. That may take a while, and the OSD can not use a
+new map before all of its PGs have handled it, so the merge does not wait. But
+a PG with the same id can only be created when the old one is gone. If the
+target is split again before that, the split waits for the removal, and the
+whole OSD waits with it for the new map. That takes a pool whose ``pg_num`` goes
+down and up again within that time.
+
+If the OSD stops during the removal, the source is still there at the next
+start:
+
+* If the target has not merged yet, the merge begins anew. If the source is gone
+  already, an empty PG takes its place.
+* If the target has merged, ``PGShardManager::create_missing_merge_pgs()`` finds
+  that its epoch is past the merge, and continues with the removal. The target
+  may be gone as well, if it was the source of a later merge. Then the epoch of
+  the PG that it was merged into counts.
 
 Cleanup
 -------
