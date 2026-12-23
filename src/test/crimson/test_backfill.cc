@@ -160,6 +160,8 @@ class BackfillFixture : public crimson::osd::BackfillState::BackfillListener {
   // how many objects a scan of a replica returns at most
   std::uint64_t replica_scan_max = FakeStore::no_limit;
   std::size_t primary_scans = 0;
+  // as sent to the targets. The facade does not know it.
+  hobject_t last_backfill;
   crimson::osd::BackfillState backfill_state;
 
   BackfillFixture(FakePrimary&& backfill_source,
@@ -308,6 +310,10 @@ public:
     log_writes(version);
   }
 
+  bool last_backfill_is_before(const hobject_t& obj) const {
+    return last_backfill < obj;
+  }
+
   // The primary makes an entry that does not come from a write. It raises the
   // version, but is in no log yet: see PG::submit_log_entries()
   pg_log_entry_t submit_entry(int op,
@@ -318,6 +324,9 @@ public:
     e.soid = obj;
     e.version = version;
     backfill_source.projected_last_update = version;
+    if (op == pg_log_entry_t::LOST_DELETE) {
+      backfill_state.expect_lost_delete(obj);
+    }
     return e;
   }
 
@@ -330,6 +339,9 @@ public:
     backfill_source.pg_log.add(e);
     backfill_source.last_update = e.version;
     trim_log(trim_to);
+    if (e.op == pg_log_entry_t::LOST_DELETE) {
+      backfill_state.on_lost_delete_logged(e.soid, e.version);
+    }
   }
 
   bool has_next_round() const {
@@ -526,8 +538,15 @@ void BackfillFixture::enqueue_push(
   const eversion_t& v,
   const std::vector<pg_shard_t> &)
 {
+  // The push of an object that has been deleted removes it from the targets,
+  // see PGRecovery::push_for_backfill()
+  const bool exists = backfill_source.store.objs.contains(obj);
   for (auto& [ _, bt ] : backfill_targets) {
-    bt.store.push(obj, v);
+    if (exists) {
+      bt.store.push(obj, v);
+    } else {
+      bt.store.objs.erase(obj);
+    }
   }
   schedule_event(crimson::osd::BackfillState::ObjectPushed{ obj });
 }
@@ -553,6 +572,7 @@ void BackfillFixture::maybe_flush()
 void BackfillFixture::update_peers_last_backfill(
   const hobject_t& new_last_backfill)
 {
+  last_backfill = std::max(last_backfill, new_last_backfill);
   if (new_last_backfill.is_max()) {
     schedule_event(crimson::osd::BackfillState::RequestDone{});
   }
@@ -1086,6 +1106,76 @@ TEST(backfill, lost_delete_not_logged_yet)
 TEST(backfill, lost_delete_not_logged_yet_and_empty_log)
 {
   test_lost_delete_not_logged_yet(true);
+}
+
+// The backfill comes to the lost object before the entry is logged, and finds
+// that the target has the version that the primary misses.
+TEST(backfill, lost_delete_logged_after_enqueuing)
+{
+  const improved_hobject_t kept{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t lost{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"};
+  const auto earlier_store = FakeStore{ {
+    { kept, {10, 234} },
+    { lost, {10, 196} },
+  }};
+  const auto reference_store = FakeStore{ {
+    { kept, {10, 234} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    earlier_store.objs
+  ).add_target(
+    earlier_store.objs
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  const auto entry = cluster_fixture.submit_entry(
+    pg_log_entry_t::LOST_DELETE, lost, {10, 300});
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  // the backfill has to wait
+  EXPECT_FALSE(cluster_fixture.has_next_round());
+  EXPECT_TRUE(cluster_fixture.last_backfill_is_before(lost));
+  cluster_fixture.log_entry(entry, {});
+  EXPECT_TRUE(cluster_fixture.last_backfill_is_before(lost));
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// The backfill has been past the lost object before anybody gave it up, but
+// the push of an earlier object is still in flight.
+TEST(backfill, lost_delete_behind_push_in_flight)
+{
+  const improved_hobject_t pushed{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t lost{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"};
+  const auto reference_store = FakeStore{ {
+    { pushed, {10, 234} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    { { pushed, {10, 234} }, { lost, {10, 196} } }
+  ).add_target(
+    { { lost, {10, 196} } }
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  const auto entry = cluster_fixture.submit_entry(
+    pg_log_entry_t::LOST_DELETE, lost, {10, 300});
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_FALSE(cluster_fixture.has_next_round());
+  EXPECT_TRUE(cluster_fixture.last_backfill_is_before(lost));
+  cluster_fixture.log_entry(entry, {});
+  EXPECT_TRUE(cluster_fixture.last_backfill_is_before(lost));
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
 }
 
 // Entries of failed writes change no object. The list is not too old if the
