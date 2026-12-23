@@ -2887,6 +2887,45 @@ void PeeringState::choose_async_recovery_replicated(
 }
 
 /**
+ * The acting set to ask for when our shard is the primary but may not be.
+ *
+ * If the shard that should become the primary is on our OSD too, want does not
+ * work: OSDs compare only the OSD of the primary, and would see no new
+ * interval. So take two steps with a single shard: first ours, so that clients
+ * older than Tentacle take its position from the pg_temp, then the one that may
+ * be primary, which then asks for want.
+ *
+ * With one shard no other OSD can become the primary (an older one would undo
+ * this), and nothing is written, so later peering need not wait for these
+ * intervals. If the first step starts no new interval, WaitActingChange peers
+ * again all the same, as there are holes in want_acting.
+ */
+vector<int> PeeringState::get_want_for_nonprimary_shard(
+  const vector<int> &want) const
+{
+  for (size_t i = 0; i < want.size(); ++i) {
+    if (want[i] == CRUSH_ITEM_NONE ||
+	pool.info.is_nonprimary_shard(shard_id_t(i))) {
+      continue;
+    }
+    if (want[i] != pg_whoami.osd) {
+      break;
+    }
+    vector<int> step(want.size(), CRUSH_ITEM_NONE);
+    if (get_osdmap()->has_pgtemp(info.pgid.pgid)) {
+      step[i] = pg_whoami.osd;
+    } else {
+      step[pg_whoami.shard.id] = pg_whoami.osd;
+    }
+    psdout(10) << "shard " << i << " that may be primary is on this osd too, "
+	       << "want " << pg_vector_string(step) << " before "
+	       << pg_vector_string(want) << dendl;
+    return step;
+  }
+  return want;
+}
+
+/**
  * choose acting
  *
  * calculate the desired acting, and request a change with the monitor
@@ -3067,6 +3106,7 @@ bool PeeringState::choose_acting(pg_shard_t &get_log_shard_id,
   if ((want != acting) ||
       pool.info.is_nonprimary_shard(pg_whoami.shard)) {
     if (pool.info.is_nonprimary_shard(pg_whoami.shard)) {
+      want = get_want_for_nonprimary_shard(want);
       psdout(10) << "shard " << pg_whoami.shard << " cannot be primary, want "
 	       << pg_vector_string(want)
 	       << " acting " << pg_vector_string(acting)
@@ -3079,8 +3119,10 @@ bool PeeringState::choose_acting(pg_shard_t &get_log_shard_id,
     want_acting = want;
 
     if (!cct->_conf->osd_debug_no_acting_change) {
+      // Keep a pg_temp if the shard of up_primary may not be the primary.
       if ((want_acting == up) &&
-	  !pool.info.is_nonprimary_shard(pg_whoami.shard)) {
+	  !pool.info.is_nonprimary_shard(pg_whoami.shard) &&
+	  !pool.info.is_nonprimary_shard(up_primary.shard)) {
 	// There can't be any pending backfill if
 	// want is the same as crush map up OSDs.
 	ceph_assert(want_backfill.empty());
