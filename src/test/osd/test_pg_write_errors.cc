@@ -8,6 +8,7 @@
  */
 
 #include <filesystem>
+#include <list>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "os/ObjectStore.h"
 #include "osd/OSD.h"
 #include "osd/PrimaryLogPG.h"
+#include "osd/ReplicatedBackend.h"
 #include "test/osd/MockConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
 
@@ -44,23 +46,52 @@ struct ClientConnection : public MockConnection {
   }
 };
 
+// Stands in for the backend of an EC pool, where the PG log is not changed
+// before the writes that came earlier have got that far.
+struct OrderedBackend : public ReplicatedBackend {
+  using ReplicatedBackend::ReplicatedBackend;
+  list<function<void()>> waiting;
+
+  void call_write_ordered(function<void(void)> &&cb) override {
+    waiting.push_back(std::move(cb));
+  }
+  void run_next() {
+    auto cb = std::move(waiting.front());
+    waiting.pop_front();
+    cb();
+  }
+};
+
 struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::PrimaryLogPG;
+  using PrimaryLogPG::already_complete;
+
+  OrderedBackend *use_ordered_backend(ObjectStore *store) {
+    auto *backend = new OrderedBackend(this, coll, ch, store, cct);
+    pgbackend.reset(backend);
+    return backend;
+  }
 
   struct Dup {
+    eversion_t version;
     int r = 0;
     vector<pg_log_op_return_item_t> op_returns;
   };
   // what do_op() looks for
   optional<Dup> find_dup(const OpRequestRef &op) const {
     Dup dup;
-    eversion_t version;
     version_t user_version;
-    if (check_in_progress_op(op->get_req<MOSDOp>()->get_reqid(), &version,
+    if (check_in_progress_op(op->get_req<MOSDOp>()->get_reqid(), &dup.version,
                              &user_version, &dup.r, &dup.op_returns)) {
       return dup;
     }
     return nullopt;
+  }
+  bool in_pg_log(eversion_t version) const {
+    return recovery_state.get_pg_log().get_head() >= version;
+  }
+  size_t num_projected() const {
+    return projected_log.log.size();
   }
 };
 
@@ -192,4 +223,44 @@ TEST_F(WriteErrorsTest, Output)
     EXPECT_EQ(reply->get_tid() == 2 ? "data" : "", ops[0].outdata.to_str());
     EXPECT_EQ(-EIO, ops[1].rval);
   }
+}
+
+// An op may be sent again while its error waits for earlier writes
+TEST_F(WriteErrorsTest, BeforeTheMerge)
+{
+  {
+    scoped_lock l{*pg};
+    auto *backend = pg->use_ordered_backend(store);
+    // a remove of a missing object, and a write that has nothing to do
+    auto failed = write(1), noop = write(2);
+    EXPECT_FALSE(pg->find_dup(failed));
+    pg->record_write_error(failed, foo, nullptr, -ENOENT);
+    pg->record_write_error(noop, foo, nullptr, 0);
+    ASSERT_EQ(2u, backend->waiting.size());
+
+    auto first = pg->find_dup(failed), second = pg->find_dup(noop);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(-ENOENT, first->r);
+    EXPECT_EQ(0, second->r);
+    EXPECT_FALSE(pg->in_pg_log(first->version));
+    EXPECT_FALSE(pg->already_complete(first->version));
+    EXPECT_FALSE(pg->already_complete(second->version));
+
+    // the PG log takes over, one by one
+    EXPECT_EQ(2u, pg->num_projected());
+    backend->run_next();
+    EXPECT_EQ(1u, pg->num_projected());
+    EXPECT_TRUE(pg->in_pg_log(first->version));
+    EXPECT_FALSE(pg->in_pg_log(second->version));
+    backend->run_next();
+    EXPECT_EQ(0u, pg->num_projected());
+    EXPECT_TRUE(pg->in_pg_log(second->version));
+    EXPECT_TRUE(pg->find_dup(failed));
+    EXPECT_TRUE(pg->find_dup(noop));
+  }
+  wait_for_commits();
+  ASSERT_EQ(2u, con->replies.size());
+  EXPECT_EQ(-ENOENT, con->replies[0]->get_result());
+  EXPECT_EQ(0, con->replies[1]->get_result());
 }
