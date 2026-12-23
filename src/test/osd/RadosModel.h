@@ -69,7 +69,16 @@ enum TestOpType {
   TEST_OP_TIER_PROMOTE,
   TEST_OP_TIER_FLUSH,
   TEST_OP_SET_CHUNK,
-  TEST_OP_TIER_EVICT
+  TEST_OP_TIER_EVICT,
+  TEST_OP_WRITE_MULTI,
+  TEST_OP_ZERO,
+  TEST_OP_TRUNCATE,
+  TEST_OP_REPLACE,
+  TEST_OP_SETATTRS_OMAP_RANGE,
+  TEST_OP_GUARD_WRITE,
+  TEST_OP_GUARD_FAIL,
+  TEST_OP_CMPEXT_WRITE,
+  TEST_OP_READ_MULTI
 };
 
 class LogHelper {
@@ -1885,7 +1894,12 @@ public:
 	        auto bl_it = checksums[i].cbegin();
 	        uint32_t csum_count;
 	        decode(csum_count, bl_it);
-	        decode(checksum, bl_it);
+	        if (csum_count == 0 && results[i].length() == 0) {
+	          // the OSD gives no checksum for an empty object
+	          checksum = results[i].crc32c(-1);
+	        } else {
+	          decode(checksum, bl_it);
+	        }
 	      } catch (const buffer::error &err) {
 	        checksum_retvals[i] = -EBADMSG;
 	      }
@@ -1986,6 +2000,939 @@ public:
   {
     return "ReadOp";
   }
+};
+
+/// Several reads of one object in one vector, and the check of all that they
+/// return.
+class VectorRead {
+  struct Extent {
+    uint64_t off;
+    uint64_t len;
+    bool sparse;
+    bufferlist bl;
+    std::map<uint64_t, uint64_t> filled;
+    int rval = 0;
+  };
+
+  RadosTestContext *context;
+  std::list<Extent> extents;
+  uint64_t size = 0;
+  int stat_rval = 0;
+  std::map<std::string, bufferlist> xattrs;
+  int xattrs_rval = 0;
+  std::set<std::string> keys;
+  std::map<std::string, bufferlist> vals;
+  int vals_rval = 0;
+  const bool list_omap;
+  // a vector that reads the omap is not split over several OSDs
+  const bool read_omap;
+  std::map<std::string, bufferlist> omap;
+  int omap_rval = 0;
+  bufferlist header;
+  int header_rval = 0;
+
+  void add_read(uint64_t off, uint64_t len) {
+    Extent &e = extents.emplace_back(
+      Extent{off, len, !context->no_sparse && rand() % 2});
+    if (e.sparse) {
+      op.sparse_read(off, len, &e.filled, &e.bl, &e.rval);
+    } else {
+      op.read(off, len, &e.bl, &e.rval);
+    }
+  }
+
+  void add_metadata(const ObjectDesc &value) {
+    op.stat(&size, nullptr, &stat_rval);
+    op.getxattrs(&xattrs, &xattrs_rval);
+    if (!read_omap) {
+      return;
+    }
+    for (auto &[key, _] : value.attrs) {
+      if (rand() % 2) {
+	keys.insert(rand() % 4 ? key : key + 'a');
+      }
+    }
+    op.omap_get_vals_by_keys(keys, &vals, &vals_rval);
+    if (list_omap) {
+      op.omap_get_vals2("", -1, &omap, nullptr, &omap_rval);
+      op.omap_get_header(&header, &header_rval);
+    }
+  }
+
+  void check_extent(const Extent &e, ObjectDesc &value) {
+    std::string name = (e.sparse ? "sparse read " : "read ") +
+      std::to_string(e.off) + "~" + std::to_string(e.len);
+    if (e.rval < 0) {
+      fail(name + " returned " + std::to_string(e.rval));
+    }
+    uint64_t expected = value.size() > e.off ?
+      std::min(value.size() - e.off, e.len) : 0;
+    uint64_t length = expected;
+    if (e.sparse) {
+      length = 0;
+      uint64_t pos = e.off;
+      for (auto [off, len] : e.filled) {
+	if (off < pos || off + len > e.off + expected) {
+	  fail(name + " returned the extent " + std::to_string(off) + "~" +
+	       std::to_string(len));
+	}
+	length += len;
+	pos = off + len;
+      }
+    }
+    if (e.bl.length() != length) {
+      fail(name + " returned " + std::to_string(e.bl.length()) +
+	   " bytes, expected " + std::to_string(length));
+    }
+    if (expected == 0) {
+      return;
+    }
+    bufferlist bl = e.bl;
+    if (e.sparse ? !value.check_sparse(e.filled, bl, {e.off, expected}) :
+	!value.check(bl, {e.off, expected})) {
+      fail(name + " returned wrong data");
+    }
+  }
+
+  /// compare all xattrs, or all omap keys, with the attributes of @c value
+  void check_attrs(const std::string &name,
+		   const std::map<std::string, bufferlist> &found,
+		   const ObjectDesc &value) {
+    for (auto &[key, _] : found) {
+      if (!value.attrs.count(key)) {
+	fail(name + " " + key + " should not be there");
+      }
+    }
+    for (auto &[key, val] : value.attrs) {
+      auto i = found.find(key);
+      if (i == found.end()) {
+	fail(name + " " + key + " is missing");
+      } else if (i->second != context->attr_gen.gen_bl(val)) {
+	fail(name + " " + key + " has the wrong value");
+      }
+    }
+  }
+
+  std::string who;
+  void fail(const std::string &what) {
+    std::cerr << who << ": Error: " << what << std::endl;
+    ceph_abort_msg("the object is not as the model has it");
+  }
+
+public:
+  librados::ObjectReadOperation op;
+
+  /// @param value what the object should be
+  /// @param all read all of it, not some extents
+  VectorRead(RadosTestContext *context, ObjectDesc &value, bool all)
+    : context(context), list_omap(all),
+      read_omap(!context->no_omap && (all || rand() % 2))
+  {
+    const bool metadata_first = rand() % 2;
+    if (metadata_first) {
+      add_metadata(value);
+    }
+    if (all) {
+      // ask for more than there is, to see that there is no more
+      add_read(0, value.size() + 1 + rand() % 4096);
+    } else {
+      uint64_t off = 0, len = 0;
+      for (int i = 2 + rand() % 5; i > 0; --i) {
+	switch (rand() % 4) {
+	case 0: // continues where the last read ended
+	  off += len;
+	  break;
+	case 1: // starts near the end of the object, or past it
+	  off = value.size() - std::min<uint64_t>(value.size(), rand() % 4096) +
+	    rand() % 4096;
+	  break;
+	default:
+	  off = rand() % (value.size() + 1);
+	}
+	len = 1 + rand() % (rand() % 2 ? context->max_stride_size : 4096);
+	add_read(off, len);
+      }
+    }
+    if (!metadata_first) {
+      add_metadata(value);
+    }
+  }
+
+  /// @param who names the op and the object, for the error message
+  /// @param r what the vector returned
+  /// @param version the version of the object that the reply had
+  void check(const std::string &who, int r, uint64_t version, ObjectDesc &value)
+  {
+    this->who = who;
+    if (r != (value.exists ? 0 : -ENOENT)) {
+      fail("read returned " + std::to_string(r) + ", the object should " +
+	   (value.exists ? "exist" : "not exist"));
+    }
+    if (!value.exists) {
+      return;
+    }
+    if (version != value.version) {
+      fail("read version " + std::to_string(version) + ", expected " +
+	   std::to_string(value.version));
+    }
+    if (stat_rval || size != value.size()) {
+      fail("stat returned " + std::to_string(stat_rval) + ", size " +
+	   std::to_string(size) + ", expected " + std::to_string(value.size()));
+    }
+    for (auto &e : extents) {
+      check_extent(e, value);
+    }
+
+    if (xattrs_rval) {
+      fail("getxattrs returned " + std::to_string(xattrs_rval));
+    }
+    auto i = xattrs.find("_header");
+    if ((i != xattrs.end()) != value.has_contents()) {
+      fail(value.has_contents() ? "no header xattr" : "found a header xattr");
+    }
+    if (i != xattrs.end()) {
+      ContDesc cont;
+      auto p = i->second.cbegin();
+      decode(cont, p);
+      if (cont != value.most_recent()) {
+	fail("the header xattr is from another write");
+      }
+      xattrs.erase(i);
+    }
+    check_attrs("xattr", xattrs, value);
+
+    if (!read_omap) {
+      return;
+    }
+    if (vals_rval || omap_rval || header_rval) {
+      fail("omap reads returned " + std::to_string(vals_rval) + ", " +
+	   std::to_string(omap_rval) + ", " + std::to_string(header_rval));
+    }
+    ObjectDesc asked_for;
+    for (auto &key : keys) {
+      if (value.attrs.count(key)) {
+	asked_for.attrs[key] = value.attrs[key];
+      }
+    }
+    check_attrs("omap by key", vals, asked_for);
+    if (list_omap) {
+      check_attrs("omap", omap, value);
+      if (header != value.header) {
+	fail("wrong omap header");
+      }
+    }
+  }
+};
+
+class ReadMultiOp : public TestOp {
+  const std::string oid;
+  const int flags;
+  ObjectDesc value;
+  std::unique_ptr<VectorRead> read;
+  librados::AioCompletion *comp = nullptr;
+  std::shared_ptr<int> in_use;
+
+public:
+  ReadMultiOp(int n,
+	      RadosTestContext *context,
+	      const std::string &oid,
+	      bool balance_reads,
+	      bool localize_reads,
+	      TestOpStat *stat = 0)
+    : TestOp(n, context, stat),
+      oid(oid),
+      flags((balance_reads ? librados::OPERATION_BALANCE_READS : 0) |
+	    (localize_reads ? librados::OPERATION_LOCALIZE_READS : 0))
+  {}
+
+  void _begin() override
+  {
+    std::lock_guard l{context->state_lock};
+    int snap = -1;
+    if (!(rand() % 4) && !context->snaps.empty()) {
+      snap = rand_choose(context->snaps)->first;
+      in_use = context->snaps_in_use.lookup_or_create(snap, snap);
+    }
+    context->cout_prefix() << num << ": read_multi oid " << oid << " snap "
+			   << snap << std::endl;
+    context->oid_in_use.insert(oid);
+    context->oid_not_in_use.erase(oid);
+    context->find_object(oid, &value, snap);
+    read = std::make_unique<VectorRead>(context, value, false);
+
+    comp = context->rados.aio_create_completion((void *) this, &read_callback);
+    if (snap >= 0) {
+      context->io_ctx.snap_set_read(context->snaps[snap]);
+    }
+    int r = context->io_ctx.aio_operate(context->prefix+oid, comp, &read->op,
+					flags, NULL);
+    ceph_assert(r == 0);
+    if (snap >= 0) {
+      context->io_ctx.snap_set_read(0);
+    }
+  }
+
+  void _finish(CallbackInfo *info) override
+  {
+    std::lock_guard l{context->state_lock};
+    read->check(std::to_string(num) + ": oid " + oid, comp->get_return_value(),
+		comp->get_version64(), value);
+    comp->release();
+    in_use.reset();
+    context->oid_in_use.erase(oid);
+    context->oid_not_in_use.insert(oid);
+    context->kick();
+    done = true;
+  }
+
+  bool finished() override
+  {
+    return done;
+  }
+
+  std::string getType() override
+  {
+    return "ReadMultiOp";
+  }
+};
+
+/// Sends one vector of changes, and often a read of all of the object right
+/// behind it: a later op may write over what this one did before a ReadOp
+/// sees it.
+class VectorOp : public TestOp {
+protected:
+  const std::string oid;
+  librados::ObjectWriteOperation op;
+  /// the object before and after the vector
+  ObjectDesc old_value, new_value;
+  /// what the vector returns
+  int expected = 0;
+  /// the vector makes a new version of the object
+  bool changes = false;
+  /// on an EC pool without overwrites: all data must be appended, in multiples
+  /// of this
+  uint64_t alignment = 0;
+
+  /// put the ops into the vector, and what they do into new_value
+  /// @returns false if there is nothing to do for this object
+  virtual bool build() = 0;
+
+  /// send the read behind the vector always
+  virtual bool must_check() const { return false; }
+
+  uint64_t size() {
+    return gen ? gen->get_length(cont) : new_value.size();
+  }
+
+  uint64_t rand_len() {
+    uint64_t max = context->max_stride_size;
+    return 1 + rand() % (rand() % 3 ? max : std::min<uint64_t>(max, 4096));
+  }
+
+  uint64_t align(uint64_t len) const {
+    return alignment ? (len + alignment - 1) / alignment * alignment : len;
+  }
+
+  void write(uint64_t off, uint64_t len) {
+    unsigned seed = context->seq_num++;
+    op.write(off, VectorGenerator::gen_data(seed, len));
+    data().write(off, len, seed, len);
+  }
+
+  void writesame(uint64_t off, uint64_t len, uint64_t unit) {
+    unsigned seed = context->seq_num++;
+    op.writesame(off, len, VectorGenerator::gen_data(seed, unit));
+    data().write(off, len, seed, unit);
+  }
+
+  void write_full(uint64_t len) {
+    unsigned seed = context->seq_num++;
+    op.write_full(VectorGenerator::gen_data(seed, len));
+    data().truncate(0);
+    data().write(0, len, seed, len);
+  }
+
+  void zero(uint64_t off, uint64_t len) {
+    op.zero(off, len);
+    // does nothing to an object that is not there, and does not create it
+    if (new_value.exists && off < size()) {
+      data().zero(off, len);
+    }
+  }
+
+  void truncate(uint64_t new_size) {
+    op.truncate(new_size);
+    if (new_value.exists) {
+      data().truncate(new_size);
+    }
+  }
+
+  void write_somewhere() {
+    uint64_t len = rand_len();
+    write(rand() % (context->max_size - len + 1), len);
+  }
+
+  /// change the data in any way that the pool allows
+  void change_data() {
+    if (alignment) {
+      uint64_t len = align(rand_len());
+      if (rand() % 2 && size() + len <= context->max_size) {
+	write(size(), len);
+      } else {
+	write_full(len);
+      }
+      return;
+    }
+    switch (rand() % 4) {
+    case 0:
+      write_full(rand_len());
+      break;
+    case 1:
+      truncate(rand() % (context->max_size + 1));
+      break;
+    default:
+      write_somewhere();
+    }
+  }
+
+  /// a new key, or often one that is there
+  std::string rand_key() {
+    if (!old_value.attrs.empty() && rand() % 3 == 0) {
+      return rand_choose(old_value.attrs)->first;
+    }
+    std::string key;
+    for (int i = 1 + rand() % 40; i > 0; --i) {
+      key.push_back('a' + rand() % 20);
+    }
+    return key;
+  }
+
+  std::map<std::string, ContDesc> gen_attrs(int n) {
+    std::map<std::string, ContDesc> attrs;
+    for (; n > 0; --n) {
+      unsigned seq = context->seq_num++;
+      attrs[rand_key()] = ContDesc(seq, context->current_snap, seq, "");
+    }
+    return attrs;
+  }
+
+  std::map<std::string, bufferlist> gen_vals(
+    const std::map<std::string, ContDesc> &attrs) {
+    std::map<std::string, bufferlist> vals;
+    for (auto &[key, val] : attrs) {
+      vals[key] = context->attr_gen.gen_bl(val);
+    }
+    return vals;
+  }
+
+  /// set @c attrs, as xattrs and, if the pool has it, in the omap
+  void set_attrs(const std::map<std::string, ContDesc> &attrs) {
+    if (attrs.empty()) {
+      return;
+    }
+    auto vals = gen_vals(attrs);
+    for (auto &[key, val] : vals) {
+      op.setxattr(key.c_str(), val);
+      new_value.attrs[key] = attrs.at(key);
+    }
+    if (!context->no_omap) {
+      op.omap_set(vals);
+    }
+    new_value.exists = true;
+    changes = true;
+  }
+
+  /// put a guard into the vector. The guards see the data and the attributes as
+  /// before the vector, but the object exists after a create.
+  /// @param hold it must hold
+  /// @returns what the vector returns because of it
+  int guard(bool hold) {
+    while (true) {
+      switch (rand() % 5) {
+      case 0:
+	if (!old_value.exists || !old_value.version) {
+	  continue;
+	}
+	if (hold) {
+	  op.assert_version(old_value.version);
+	  return 0;
+	} else if (old_value.version > 1 && rand() % 2) {
+	  op.assert_version(old_value.version - 1);
+	  return -ERANGE;
+	} else {
+	  op.assert_version(old_value.version + 1 + rand() % 100);
+	  return -EOVERFLOW;
+	}
+      case 1:
+	if (!old_value.exists || old_value.attrs.empty()) {
+	  continue;
+	}
+	guard_xattr(hold);
+	return hold ? 0 : -ECANCELED;
+      case 2:
+	// an exclusive create holds for an object that is not there
+	if (new_value.exists == hold) {
+	  continue;
+	}
+	op.create(true);
+	new_value.exists = true;
+	changes = true;
+	return hold ? 0 : -EEXIST;
+      case 3:
+	if (new_value.exists != hold) {
+	  continue;
+	}
+	op.assert_exists();
+	return hold ? 0 : -ENOENT;
+      default:
+	return guard_extent(rand() % (old_value.size() + 1), rand_len(), hold);
+      }
+    }
+  }
+
+  int guard_extent(uint64_t off, uint64_t len, bool hold) {
+    // what is not there compares as zero
+    bufferlist bl = old_value.content(off, len);
+    int r = 0;
+    if (!hold) {
+      uint64_t bad = rand() % len;
+      bl.c_str()[bad] ^= 1 + rand() % 255;
+      r = -4095 - (int)bad;
+    }
+    op.cmpext(off, bl, nullptr);
+    return r;
+  }
+
+private:
+  ContDesc cont;
+  std::unique_ptr<VectorGenerator> gen;
+  librados::AioCompletion *comp = nullptr;
+  librados::AioCompletion *rcomp = nullptr;
+  std::unique_ptr<VectorRead> read;
+  int waiting_on = 0;
+
+  /// the layer that this vector adds to the data
+  VectorGenerator &data() {
+    if (!gen) {
+      gen = std::make_unique<VectorGenerator>(new_value.size());
+      new_value.exists = true;
+      changes = true;
+    }
+    return *gen;
+  }
+
+  void guard_xattr(bool hold) {
+    auto &[key, val] = *rand_choose(old_value.attrs);
+    bufferlist bl = context->attr_gen.gen_bl(val);
+    if (rand() % 2) {
+      // compare with another value
+      bl.append('x');
+      op.cmpxattr(key.c_str(),
+		  hold ? LIBRADOS_CMPXATTR_OP_NE : LIBRADOS_CMPXATTR_OP_EQ, bl);
+      return;
+    }
+    static constexpr int if_equal[] = {
+      LIBRADOS_CMPXATTR_OP_EQ, LIBRADOS_CMPXATTR_OP_GTE,
+      LIBRADOS_CMPXATTR_OP_LTE};
+    static constexpr int if_not_equal[] = {
+      LIBRADOS_CMPXATTR_OP_NE, LIBRADOS_CMPXATTR_OP_GT,
+      LIBRADOS_CMPXATTR_OP_LT};
+    op.cmpxattr(key.c_str(), (hold ? if_equal : if_not_equal)[rand() % 3], bl);
+  }
+
+  librados::AioCompletion *create_completion() {
+    ++waiting_on;
+    return context->rados.aio_create_completion(
+      (void*) new std::pair<TestOp*, TestOp::CallbackInfo*>(
+	this, new TestOp::CallbackInfo(0)),
+      &write_callback);
+  }
+
+public:
+  VectorOp(int n,
+	   RadosTestContext *context,
+	   const std::string &oid,
+	   TestOpStat *stat = 0)
+    : TestOp(n, context, stat), oid(oid)
+  {}
+
+  void _begin() override
+  {
+    std::lock_guard l{context->state_lock};
+    context->find_object(oid, &old_value);
+    new_value = old_value;
+    bool requires_alignment;
+    int r = context->io_ctx.pool_requires_alignment2(&requires_alignment);
+    ceph_assert(r == 0);
+    if (requires_alignment) {
+      r = context->io_ctx.pool_required_alignment2(&alignment);
+      ceph_assert(r == 0);
+      ceph_assert(alignment != 0);
+    }
+    if (!build()) {
+      context->kick();
+      done = true;
+      return;
+    }
+
+    if (gen) {
+      // clients also send changes of the data alone: do not always set the
+      // header xattr, but the object must have one
+      if (!new_value.has_contents() || rand() % 2) {
+	unsigned seq = context->seq_num++;
+	cont = ContDesc(seq, context->current_snap, seq, context->prefix + oid);
+	bufferlist bl;
+	encode(cont, bl);
+	op.setxattr("_header", bl);
+      } else {
+	cont = new_value.most_recent();
+      }
+      std::map<uint64_t, uint64_t> ranges;
+      gen->get_ranges_map(cont, ranges);
+      context->cout_prefix() << num << ":  " << getType() << " size "
+			     << old_value.size() << " to " << size()
+			     << " ranges " << ranges << std::endl;
+      new_value.update(gen.release(), cont);
+    }
+
+    context->oid_in_use.insert(oid);
+    context->oid_not_in_use.erase(oid);
+    if (changes) {
+      new_value.flushed = false;
+      context->update_object_full(oid, new_value);
+    }
+
+    comp = create_completion();
+    if (must_check() || rand() % 2) {
+      read = std::make_unique<VectorRead>(context, new_value, true);
+      rcomp = create_completion();
+    }
+    r = context->io_ctx.aio_operate(context->prefix+oid, comp, &op);
+    ceph_assert(r == 0);
+    if (read) {
+      r = context->io_ctx.aio_operate(
+	context->prefix+oid, rcomp, &read->op,
+	librados::OPERATION_ORDER_READS_WRITES,  // order wrt the vector
+	NULL);
+      ceph_assert(r == 0);
+    }
+  }
+
+  void _finish(CallbackInfo *info) override
+  {
+    std::lock_guard l{context->state_lock};
+    if (--waiting_on) {
+      return;
+    }
+    const std::string who = std::to_string(num) + ": oid " + oid;
+    int r = comp->get_return_value();
+    if (r != expected) {
+      std::cerr << who << ": Error: " << getType() << " returned " << r
+		<< ", expected " << expected << std::endl;
+      ceph_abort();
+    }
+    uint64_t version = comp->get_version64();
+    // the reply to a resent vector that changed nothing may have no version
+    if (changes ? version <= old_value.version :
+	(version != old_value.version && version && old_value.exists)) {
+      std::cerr << who << ": Error: " << getType() << " returned version "
+		<< version << ", the version before was " << old_value.version
+		<< std::endl;
+      ceph_abort();
+    }
+    if (changes) {
+      new_value.version = version;
+      context->update_object_version(oid, version);
+    }
+    if (read) {
+      read->check(who + ", after " + getType(), rcomp->get_return_value(),
+		  rcomp->get_version64(), new_value);
+      rcomp->release();
+    }
+    comp->release();
+    context->oid_in_use.erase(oid);
+    context->oid_not_in_use.insert(oid);
+    context->kick();
+    done = true;
+  }
+
+  bool finished() override
+  {
+    return done;
+  }
+};
+
+/// several writes, that often touch or overlap, with xattrs and omap keys
+class WriteMultiOp : public VectorOp {
+  bool build() override
+  {
+    if (rand() % 4 == 0) {
+      op.set_alloc_hint2(context->max_size, context->max_stride_size, 0);
+    }
+    if (rand() % 4 == 0) {
+      op.create(false);
+    }
+    uint64_t off = 0, len = 0;
+    for (int i = 2 + rand() % 4; i > 0; --i) {
+      const uint64_t last_off = off, last_len = len;
+      len = rand_len();
+      switch (last_len ? rand() % 4 : 3) {
+      case 0: // touches the end of the last one
+	off = last_off + last_len;
+	break;
+      case 1: // starts in the last one
+	off = last_off + rand() % last_len;
+	break;
+      case 2: // ends in the last one, or covers it
+	off = last_off - std::min(last_off, rand() % len);
+	break;
+      default:
+	off = rand() % context->max_size;
+      }
+      off = std::min(off, context->max_size - len);
+      if (rand() % 4) {
+	write(off, len);
+      } else {
+	uint64_t unit = 1 + rand() % std::min<uint64_t>(len, 4096);
+	len -= len % unit;
+	writesame(off, len, unit);
+      }
+    }
+    set_attrs(gen_attrs(1 + rand() % 3));
+    return true;
+  }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "WriteMultiOp"; }
+};
+
+/// one or two zeros, sometimes with a write before or after them
+class ZeroOp : public VectorOp {
+  bool build() override
+  {
+    if (rand() % 4 == 0) {
+      write_somewhere();
+    }
+    for (int i = 1 + rand() % 2; i > 0; --i) {
+      uint64_t off = rand() % (size() + 1);
+      uint64_t len = rand_len();
+      if (rand() % 4 == 0) {
+	// up to the end, or past it
+	len = std::max<uint64_t>(size() - off, 1) + (rand() % 2 ? len : 0);
+      }
+      zero(off, len);
+    }
+    if (rand() % 4 == 0) {
+      write_somewhere();
+    }
+    return true;
+  }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "ZeroOp"; }
+};
+
+/// a truncate to any size, sometimes with a write before or after it
+class TruncateOp : public VectorOp {
+  bool build() override
+  {
+    if (rand() % 4 == 0) {
+      write_somewhere();
+    }
+    truncate(rand() % 8 ? rand() % (context->max_size + 1) : 0);
+    if (rand() % 4 == 0) {
+      write_somewhere();
+    }
+    return true;
+  }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "TruncateOp"; }
+};
+
+/// a new object in the place of the old one, as RGW writes them
+class ReplaceOp : public VectorOp {
+  bool build() override
+  {
+    if (context->get_watch_context(oid)) {
+      // the delete would end the watch
+      return false;
+    }
+    op.remove();
+    op.set_op_flags2(librados::OP_FAILOK);
+    op.create(rand() % 2);
+    new_value = ObjectDesc();
+    uint64_t len = align(rand() % 8 ? rand_len() : 0);
+    if (len && rand() % 2) {
+      write(0, len);
+    } else {
+      write_full(len);
+    }
+    set_attrs(gen_attrs(rand() % 6));
+    return true;
+  }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "ReplaceOp"; }
+};
+
+/// remove a range of omap keys, or all of them, and set others in the same
+/// vector; or set the omap header alone
+class SetAttrsOmapRangeOp : public VectorOp {
+  void set_header()
+  {
+    bufferlist header = context->attr_gen.gen_bl(
+      ContDesc(0, 0, context->seq_num++, ""));
+    op.omap_set_header(header);
+    new_value.header = header;
+    new_value.exists = true;
+    changes = true;
+  }
+
+  /// the xattrs have the same keys as the omap, but there is no op that removes
+  /// a range of them
+  void remove_attrs(const std::string &first, const std::string &last)
+  {
+    auto begin = new_value.attrs.lower_bound(first);
+    auto end = new_value.attrs.lower_bound(last);
+    for (auto i = begin; i != end; ++i) {
+      op.rmxattr(i->first.c_str());
+    }
+    new_value.attrs.erase(begin, end);
+  }
+
+  bool build() override
+  {
+    if (!new_value.exists) {
+      // omap keys cannot be removed from an object that is not there
+      op.create(false);
+      new_value.exists = true;
+    }
+    const std::string end = "z";  // is after all keys
+    switch (context->no_omap ? 2 : rand() % 5) {
+    case 0:
+      set_header();
+      return true;
+    case 1:
+      op.omap_clear();
+      new_value.header.clear();
+      remove_attrs("", end);
+      set_attrs(gen_attrs(1 + rand() % 5));
+      if (rand() % 2) {
+	set_header();
+      }
+      return true;
+    default:
+      if (rand() % 2) {
+	set_attrs(gen_attrs(1 + rand() % 5));
+      }
+      std::string first = rand_key(), last = rand() % 4 ? rand_key() : end;
+      if (last < first) {
+	std::swap(first, last);
+      }
+      if (!context->no_omap) {
+	op.omap_rm_range(first, last);
+      }
+      remove_attrs(first, last);
+      set_attrs(gen_attrs(1 + rand() % 5));
+      return true;
+    }
+  }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "SetAttrsOmapRangeOp"; }
+};
+
+/// guards that hold, in front of changes
+class GuardWriteOp : public VectorOp {
+  bool build() override
+  {
+    for (int i = 1 + rand() % 2; i > 0; --i) {
+      guard(true);
+    }
+    change_data();
+    set_attrs(gen_attrs(rand() % 3));
+    return true;
+  }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "GuardWriteOp"; }
+};
+
+/// a guard that fails, in front of changes, none of which may be made
+class GuardFailOp : public VectorOp {
+  bool build() override
+  {
+    if (rand() % 4 == 0) {
+      guard(true);
+    }
+    expected = guard(false);
+    new_value = old_value;
+    changes = false;
+    for (int i = 1 + rand() % 3; i > 0; --i) {
+      auto vals = gen_vals(gen_attrs(1));
+      bufferlist data = VectorGenerator::gen_data(
+	context->seq_num++, align(rand_len()));
+      switch (rand() % 6) {
+      case 0:
+	if (!alignment) {
+	  op.write(rand() % context->max_size, data);
+	  break;
+	}
+	[[fallthrough]];
+      case 1:
+	op.write_full(data);
+	break;
+      case 2:
+	op.remove();
+	break;
+      case 3:
+	op.setxattr("_header", data);
+	break;
+      case 4:
+	if (!context->no_omap) {
+	  op.omap_clear();
+	  op.omap_set(vals);
+	  break;
+	}
+	[[fallthrough]];
+      default:
+	op.setxattr(vals.begin()->first.c_str(), vals.begin()->second);
+      }
+    }
+    return true;
+  }
+  bool must_check() const override { return true; }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "GuardFailOp"; }
+};
+
+/// a write if the data is as expected, which it is: RBD's compare and write
+class CmpextWriteOp : public VectorOp {
+  bool build() override
+  {
+    uint64_t len = rand_len();
+    uint64_t off = rand() % (context->max_size - len + 1);
+    guard_extent(off, len, true);
+    if (!alignment && rand() % 2) {
+      write(off, len);
+    } else {
+      change_data();
+    }
+    return true;
+  }
+
+public:
+  using VectorOp::VectorOp;
+  std::string getType() override { return "CmpextWriteOp"; }
 };
 
 class SnapCreateOp : public TestOp {
