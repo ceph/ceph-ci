@@ -1,8 +1,10 @@
 #include <string>
+#include <type_traits>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
 #include "common/hobject.h"
+#include "include/encoding.h"
 #include "gtest/gtest.h"
 
 using namespace std::string_literals;
@@ -15,6 +17,91 @@ TEST(HObject, cmp)
   hobject_t e{object_t{"fooe"}, "food", CEPH_NOSNAP, 42, 0, "nspace"};
   ASSERT_EQ(-1, cmp(c, d));
   ASSERT_EQ(-1, cmp(d, e));
+}
+
+// What an encoder of version struct_v of hobject_t (up to 4) or ghobject_t
+// (2 to 6) writes for the object, but with any value for hobject_t::max
+static ceph::bufferlist encode_as(__u8 struct_v, const hobject_t& o, bool max)
+{
+  using ceph::encode;
+  ceph::bufferlist body;
+  encode(o.get_key(), body);
+  encode(o.oid, body);
+  encode(o.snap, body);
+  encode(o.get_hash(), body);
+  encode(max, body);
+  if (struct_v >= 4) {
+    encode(o.nspace, body);
+    encode(o.pool, body);
+  }
+  if (struct_v >= 5) {
+    encode(ghobject_t::NO_GEN, body);
+    encode(shard_id_t::NO_SHARD, body);
+  }
+  if (struct_v >= 6) {
+    encode(false, body);
+  }
+
+  ceph::bufferlist bl;
+  encode(struct_v, bl);
+  if (struct_v >= 3) {
+    encode(__u8(3), bl);
+    encode(__u32(body.length()), bl);
+  }
+  bl.claim_append(body);
+  return bl;
+}
+
+// An object with max set and a name is not what get_max() gives. It has to
+// become that, whatever the version of the encoding is: is_max() and encode()
+// have an assert.
+template <typename T>
+static void test_decode_max()
+{
+  const hobject_t obj{object_t{"foo"}, "key", 3, 42, 1, "nspace"};
+  const hobject_t max = hobject_t::get_max();
+
+  for (__u8 struct_v = 2; struct_v <= 6; struct_v++) {
+    SCOPED_TRACE(int(struct_v));
+    for (const bool is_max : {false, true}) {
+      auto bl = encode_as(struct_v, obj, is_max);
+      T decoded;
+      auto p = bl.cbegin();
+      decode(decoded, p);
+      ASSERT_TRUE(p.end());
+
+      const hobject_t* o;
+      if constexpr (std::is_same_v<T, ghobject_t>) {
+	o = &decoded.hobj;
+      } else {
+	o = &decoded;
+      }
+      if (is_max) {
+	ASSERT_TRUE(*o == max);
+	ASSERT_TRUE(o->is_max());
+      } else {
+	ASSERT_EQ(obj.oid, o->oid);
+	ASSERT_FALSE(o->is_max());
+      }
+
+      bl.clear();
+      encode(decoded, bl);
+      T again;
+      p = bl.cbegin();
+      decode(again, p);
+      ASSERT_TRUE(decoded == again);
+    }
+  }
+}
+
+TEST(HObject, decode_max)
+{
+  test_decode_max<hobject_t>();
+}
+
+TEST(GHObject, decode_max)
+{
+  test_decode_max<ghobject_t>();
 }
 
 // ---- test methods that 'stringify' the object while escaping special characters ----

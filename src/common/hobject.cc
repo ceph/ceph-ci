@@ -148,12 +148,12 @@ void hobject_t::decode(bufferlist::const_iterator& bl)
       pool = INT64_MIN;
       ceph_assert(is_min());
     }
-
-    // for compatibility with some earlier verisons which might encoded
-    // a non-canonical max object
-    if (max) {
-      *this = hobject_t::get_max();
-    }
+  }
+  // for compatibility with some earlier versions which might have encoded
+  // a non-canonical max object. Do it for every version: is_max() and encode()
+  // assert that max is canonical.
+  if (max) {
+    *this = hobject_t::get_max();
   }
   DECODE_FINISH(bl);
   build_hash_cache();
@@ -454,6 +454,10 @@ void ghobject_t::decode(bufferlist::const_iterator& bl)
       hobj.pool = INT64_MIN;
       ceph_assert(hobj.is_min());
     }
+  }
+  // only a canonical max object is valid (see hobject_t::decode()).
+  if (hobj.max) {
+    hobj = hobject_t::get_max();
   }
   if (struct_v >= 5) {
     decode(generation, bl);
