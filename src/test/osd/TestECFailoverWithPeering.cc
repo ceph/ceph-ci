@@ -15,7 +15,9 @@
 
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include "test/osd/ECPeeringTestFixture.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/PrimaryLogPG.h"
@@ -716,6 +718,41 @@ protected:
     // The next write reuses the version of a dropped one, like PrimaryLogPG.
     set_next_version(get_primary_test_pg()->get_peering_state()
                      ->get_info().last_update.version + 1);
+  }
+
+  // The new interval that the primary asked for
+  void start_requested_interval() {
+    auto* ps = get_primary_test_pg()->get_peering_state();
+    const epoch_t before = ps->get_info().history.same_interval_since;
+    const pg_shard_t primary = ps->get_primary();
+    new_epoch_loop();
+    ps = get_primary_test_pg()->get_peering_state();
+    ASSERT_GT(ps->get_info().history.same_interval_since, before);
+    ASSERT_TRUE(ps->is_active()) << ps->get_current_state();
+    ASSERT_EQ(primary, ps->get_primary());
+    // The next write reuses the version of a dropped one, like PrimaryLogPG.
+    set_next_version(ps->get_info().last_update.version + 1);
+  }
+
+  // The check that PrimaryLogPG makes before the write gets a version:
+  // 0 or the error of the write
+  int check_write(const std::string& obj_name, uint64_t offset,
+                  const std::string& data, uint64_t object_size) {
+    return run_primary_op([=, this](std::shared_ptr<int> result) {
+      const hobject_t hoid = make_test_object(obj_name);
+      ObjectContextRef obc = get_object_context(hoid, false);
+      bufferlist bl;
+      bl.append(data);
+      PGTransaction t;
+      t.obc_map[hoid] = obc;
+      t.write(hoid, offset, bl.length(), bl);
+      object_info_t new_oi = obc->obs.oi;
+      new_oi.size = std::max<uint64_t>(object_size, offset + data.size());
+      if (!get_primary_backend()->check_rmw_reads(
+            t, new_oi, [result](int r) { *result = r; })) {
+        *result = 0;
+      }
+    });
   }
 
   std::string random_data(size_t size) {
@@ -1936,6 +1973,117 @@ TEST_P(TestECFailoverWithPeering, WritesQueuedBehindFailedRead) {
   write_verify(obj_name, 0, data0, object_size);
   write_verify(obj_name, stripe_unit, data1, object_size);
   write_verify(other_name, 0, data0, object_size);
+}
+
+// A failed read gets the PG out of it by itself: the primary asks for one new
+// interval, however many writes and objects are affected, and from then on
+// finds out before a write starts that it cannot be done.
+TEST_P(TestECFailoverWithPeering, ReadErrorsCostOneNewInterval) {
+  const size_t object_size = k * stripe_unit;
+  const std::vector<std::string> bad{"test_rmw_bad1", "test_rmw_bad2"};
+  const std::string late = "test_rmw_bad_later";
+  const std::string good = "test_rmw_good";
+  for (const auto& name : {bad[0], bad[1], late, good}) {
+    ASSERT_NO_FATAL_FAILURE(
+      create_and_write_verify(name, random_data(object_size)));
+  }
+  start_new_interval();
+  EXPECT_FALSE(get_primary_backend()->rmw_reads_must_be_checked());
+
+  const std::string new_data = random_data(stripe_unit);
+  for (const auto& name : bad) {
+    inject_read_errors(name, with_all_parity(get_shard(1)));
+    EXPECT_EQ(-EINPROGRESS, write(name, 0, new_data, object_size));
+  }
+  EXPECT_EQ(-EINPROGRESS, write(good, 0, new_data, object_size));
+  clear_read_errors();
+  EXPECT_EQ(1, get_primary_listener()->new_intervals_requested);
+  // all writes of this interval are lost anyway
+  EXPECT_FALSE(get_primary_backend()->rmw_reads_must_be_checked());
+
+  ASSERT_NO_FATAL_FAILURE(start_requested_interval());
+  EXPECT_TRUE(get_primary_backend()->rmw_reads_must_be_checked());
+  for (const auto& name : {bad[0], bad[1], late}) {
+    inject_read_errors(name, with_all_parity(get_shard(1)));
+    EXPECT_EQ(-EIO, check_write(name, 0, new_data, object_size)) << name;
+    clear_read_errors();
+    ASSERT_NO_FATAL_FAILURE(verify_object(name));
+  }
+  EXPECT_EQ(0, check_write(good, 0, new_data, object_size));
+  write_verify(good, 0, new_data, object_size);
+
+  // No read, no check: this is how a client can repair a bad object.
+  inject_read_errors(late, with_all_parity(get_shard(1)));
+  EXPECT_EQ(0, check_write(late, 0, random_data(object_size), object_size));
+  clear_read_errors();
+
+  // the objects can be written again when their shards can be read
+  for (const auto& name : bad) {
+    EXPECT_EQ(0, check_write(name, 0, new_data, object_size));
+    write_verify(name, 0, new_data, object_size);
+  }
+  EXPECT_EQ(1, get_primary_listener()->new_intervals_requested);
+}
+
+// The check reads twice, so it ends some time after the last error.
+TEST_P(TestECFailoverWithPeering, ReadChecksEndAfterAPeriod) {
+  set_config("osd_ec_rmw_read_check_period", "1");
+  const std::string obj_name = "test_rmw_check_period";
+  const size_t object_size = k * stripe_unit;
+  ASSERT_NO_FATAL_FAILURE(
+    create_and_write_verify(obj_name, random_data(object_size)));
+  start_new_interval();
+
+  const std::string new_data = random_data(stripe_unit);
+  inject_read_errors(obj_name, with_all_parity(get_shard(1)));
+  EXPECT_EQ(-EINPROGRESS, write(obj_name, 0, new_data, object_size));
+  clear_read_errors();
+  ASSERT_NO_FATAL_FAILURE(start_requested_interval());
+  // However long peering takes, the first write is checked. It starts the time.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  EXPECT_TRUE(get_primary_backend()->rmw_reads_must_be_checked());
+  EXPECT_EQ(0, check_write(obj_name, 0, new_data, object_size));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  EXPECT_FALSE(get_primary_backend()->rmw_reads_must_be_checked());
+
+  // An error that a check finds starts the time again, a good one does not.
+  EXPECT_EQ(0, check_write(obj_name, 0, new_data, object_size));
+  EXPECT_FALSE(get_primary_backend()->rmw_reads_must_be_checked());
+  set_config("osd_ec_rmw_read_check_period", "600");
+  inject_read_errors(obj_name, with_all_parity(get_shard(1)));
+  EXPECT_EQ(-EIO, check_write(obj_name, 0, new_data, object_size));
+  clear_read_errors();
+  EXPECT_TRUE(get_primary_backend()->rmw_reads_must_be_checked());
+
+  write_verify(obj_name, 0, new_data, object_size);
+  EXPECT_EQ(1, get_primary_listener()->new_intervals_requested);
+}
+
+// A new primary does not know of the read errors of the old one. It works as
+// if there had been none.
+TEST_P(TestECFailoverWithPeering, ReadErrorsThenNewPrimary) {
+  const std::string obj_name = "test_rmw_new_primary";
+  const size_t object_size = k * stripe_unit;
+  ASSERT_NO_FATAL_FAILURE(
+    create_and_write_verify(obj_name, random_data(object_size)));
+  start_new_interval();
+
+  const std::string new_data = random_data(stripe_unit);
+  inject_read_errors(obj_name, with_all_parity(get_shard(1)));
+  EXPECT_EQ(-EINPROGRESS, write(obj_name, 0, new_data, object_size));
+  clear_read_errors();
+
+  const int old_primary = get_primary_test_pg()->pg_whoami.osd;
+  mark_osd_down(old_primary);
+  auto* ps = get_primary_test_pg()->get_peering_state();
+  ASSERT_NE(old_primary, get_primary_test_pg()->pg_whoami.osd);
+  ASSERT_TRUE(ps->is_active()) << ps->get_current_state();
+  set_next_version(ps->get_info().last_update.version + 1);
+  EXPECT_FALSE(get_primary_backend()->rmw_reads_must_be_checked());
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+
+  mark_osd_up(old_primary);
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
 }
 
 /**
