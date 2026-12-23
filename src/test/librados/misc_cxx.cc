@@ -512,8 +512,14 @@ TEST_P(LibRadosMiscPP, LargeEntryOverLimitPP) {
   }
 }
 
+// The size of an object that copy_from reads in several chunks. SeaStore takes
+// objects of up to 16 MiB.
+static uint64_t big_copy_size() {
+  const uint64_t chunk = g_conf()->osd_copyfrom_max_chunk;
+  return is_crimson_cluster() ? chunk * 3 / 2 : chunk * 3;
+}
+
 TEST_P(LibRadosMiscPP, CopyPP) {
-  SKIP_IF_CRIMSON();
   bufferlist bl, x;
   bl.append("hi there");
   x.append("bar");
@@ -563,7 +569,7 @@ TEST_P(LibRadosMiscPP, CopyPP) {
   }
 
   // do a big object
-  bl.append(buffer::create(g_conf()->osd_copyfrom_max_chunk * 3));
+  bl.append(buffer::create(big_copy_size()));
   bl.zero();
   bl.append("tail");
   blc = bl;
@@ -725,11 +731,10 @@ TEST_P(LibRadosTwoPoolsECPP, CopyFrom) {
 }
 
 TEST_P(LibRadosMiscPP, CopyScrubPP) {
-  SKIP_IF_CRIMSON();
   bufferlist bl, x;
   for (int i=0; i<100; ++i)
     x.append("barrrrrrrrrrrrrrrrrrrrrrrrrr");
-  bl.append(buffer::create(g_conf()->osd_copyfrom_max_chunk * 3));
+  bl.append(buffer::create(big_copy_size()));
   bl.zero();
   bl.append("tail");
   bufferlist cbl;
