@@ -131,6 +131,38 @@ EOF
     return $result
 }
 
+# A client can send a write for a snapshot: librados does not know that the
+# method of an object class writes.
+function TEST_write_to_snapshot() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF'
+SNAPDIR = 2 ** 64 - 1
+
+ioctx.write_full('obj', b'old')
+ioctx.create_snap('snap1')
+ioctx.write_full('obj', b'new')
+snap = ioctx.lookup_snap('snap1').snap_id
+for where in (snap, SNAPDIR):
+    ioctx.set_read(where)
+    must_fail(f'a write to snap {where}', errno.EINVAL,
+              ioctx.execute, 'obj', 'hello', 'write_return_data', b'')
+must_fail('a read of the snapdir', errno.EINVAL, ioctx.read, 'obj')
+ioctx.set_read(snap)
+must_be('the snapshot', ioctx.read('obj'), b'old')
+must_fail('the attribute of the snapshot', errno.ENODATA,
+          ioctx.get_xattr, 'obj', 'foo')
+ioctx.set_read(rados.LIBRADOS_SNAP_HEAD)
+must_be('the object', ioctx.read('obj'), b'new')
+# where the same is allowed
+ioctx.execute('obj', 'hello', 'write_return_data', b'')
+must_be('the attribute', ioctx.get_xattr('obj', 'foo'), b'bar')
+EOF
+}
+
 function TEST_too_big_write() {
     local dir=$1
     if ! setup_cluster $dir --osd_max_write_size=4; then

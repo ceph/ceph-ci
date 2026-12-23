@@ -320,6 +320,21 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     }
   }
 
+  // A clone never changes, and of the snapdir one can only get the list of
+  // the clones.
+  const auto snapid = m->get_snapid();
+  if (!is_pg_op() &&
+      ((op_info.may_write() && snapid != CEPH_NOSNAP) ||
+       (snapid == CEPH_SNAPDIR &&
+	std::ranges::any_of(m->ops, [](const auto &osd_op) {
+	  return osd_op.op.op != CEPH_OSD_OP_LIST_SNAPS;
+	})))) {
+    DEBUGDPP("{}.{}: not valid for snap {}",
+	     pg, *this, this_instance_id, snapid);
+    co_await reply_op_error(pgref, -EINVAL);
+    co_return;
+  }
+
   if (const uint64_t max_size =
 	crimson::common::local_conf()->osd_max_write_size << 20;
       op_info.may_write() && max_size && m->get_data_len() > max_size) {
