@@ -67,10 +67,6 @@ add_executable(perf-crimson-config
   perf_config_get.cc)
 target_link_libraries(perf-crimson-config crimson)
 
-add_executable(unittest-seastar-monc
-  test_monc.cc)
-target_link_libraries(unittest-seastar-monc crimson)
-
 add_executable(unittest-seastar-perfcounters
   test_perfcounters.cc)
 add_ceph_unittest(unittest-seastar-perfcounters
@@ -161,6 +157,15 @@ target_link_libraries(
   unittest-crimson-pipeline
   crimson::gtest)
 add_ceph_unittest(unittest-crimson-pipeline
+  --memory 256M --smp 1)
+
+add_executable(unittest-seastar-monc
+  test_monc.cc)
+target_link_libraries(
+  unittest-seastar-monc
+  crimson
+  crimson::gtest)
+add_ceph_unittest(unittest-seastar-monc
   --memory 256M --smp 1)
 
 add_executable(unittest-crimson-object-context
