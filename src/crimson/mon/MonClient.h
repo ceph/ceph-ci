@@ -81,6 +81,8 @@ class Client : public crimson::net::Dispatcher,
   /// monitors that have had their turn. The next hunt takes others, if any.
   std::set<std::string> tried;
   seastar::timer<seastar::lowres_clock> timer;
+  /// grows with each hunt that finds no monitor, to give them more time
+  double hunt_interval_multiplier = 1;
 
   crimson::net::Messenger& msgr;
 
@@ -201,6 +203,10 @@ private:
   seastar::future<> _check_auth_tickets();
 
   void tick();
+  /// for the next keepalive, or for the end of the hunt
+  void arm_timer();
+  void back_off();
+  void un_back_off();
 
   std::optional<seastar::future<>> ms_dispatch(crimson::net::ConnectionRef conn,
                                                MessageRef m) override;

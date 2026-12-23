@@ -499,14 +499,6 @@ seastar::future<> Client::start() {
       // stop() was called while we loaded the keyring or the monmap
       co_return;
     }
-    // Tick before the first hunt ends, as the classic MonClient::init()
-    // does: tick() starts a new hunt while there is no session, which
-    // closes the connections of a hunt stuck on monitors that are down.
-    auto interval =
-      std::chrono::duration_cast<seastar::lowres_clock::duration>(
-        std::chrono::duration<double>(
-          local_conf().get_val<double>("mon_client_ping_interval")));
-    timer.arm_periodic(interval);
     // TODO: register rotate-key and wipe-rotating-secrets
     //       asock commands
     co_await authenticate();
@@ -520,6 +512,38 @@ seastar::future<> Client::start() {
     co_await stop();
     std::rethrow_exception(ep);
   }
+}
+
+void Client::arm_timer()
+{
+  if (stopped) {
+    return;
+  }
+  const auto& conf = local_conf();
+  const std::chrono::duration<double> interval{
+    active_con ?
+    conf.get_val<double>("mon_client_ping_interval") :
+    conf.get_val<double>("mon_client_hunt_interval") *
+      hunt_interval_multiplier};
+  timer.rearm(
+    seastar::lowres_clock::now() +
+    std::chrono::duration_cast<seastar::lowres_clock::duration>(interval));
+}
+
+void Client::back_off()
+{
+  hunt_interval_multiplier = std::min(
+    local_conf().get_val<double>("mon_client_hunt_interval_max_multiple"),
+    hunt_interval_multiplier *
+    local_conf().get_val<double>("mon_client_hunt_interval_backoff"));
+}
+
+void Client::un_back_off()
+{
+  hunt_interval_multiplier = std::max(
+    local_conf().get_val<double>("mon_client_hunt_interval_min_multiple"),
+    hunt_interval_multiplier /
+    local_conf().get_val<double>("mon_client_hunt_interval_backoff"));
 }
 
 seastar::future<> Client::load_keyring()
@@ -556,6 +580,7 @@ void Client::tick()
     if (is_session_dead()) {
       return authenticate();
     } else if (active_con) {
+      un_back_off();
       return seastar::when_all_succeed(wait_for_send_log(),
                                        active_con->get_conn()->send_keepalive(),
                                        _check_auth_tickets()).discard_result();
@@ -565,6 +590,7 @@ void Client::tick()
       return authenticate();
     }
   });
+  arm_timer();
 }
 
 bool Client::is_session_dead() const
@@ -1181,6 +1207,9 @@ seastar::future<> Client::do_stop()
 
 seastar::future<bool> Client::reopen_session(int rank)
 {
+  if (stopped) {
+    return seastar::make_ready_future<bool>(false);
+  }
   logger().info("{} to mon.{}", __func__, rank);
   ready_to_send = false;
   if (active_con) {
@@ -1194,6 +1223,9 @@ seastar::future<bool> Client::reopen_session(int rank)
     }
     pending_conns.clear();
   }
+  // tick() starts over with other monitors if these do not answer until then
+  back_off();
+  arm_timer();
   vector<unsigned> mons;
   if (rank >= 0) {
     mons.push_back(rank);
@@ -1273,6 +1305,8 @@ void Client::_finish_auth(const seastar::shared_ptr<Connection>& mc)
     }
   }
   pending_conns.clear();
+  un_back_off();
+  arm_timer();
 }
 
 Client::command_result_t
