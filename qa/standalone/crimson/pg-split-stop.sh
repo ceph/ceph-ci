@@ -87,7 +87,7 @@ function split_and_stop() {
     done
     # let them open the logs
     sleep 1
-    ceph osd pool set $POOL pg_num 16 || return 1
+    ceph osd pool set $POOL pg_num ${SPLIT_PG_NUM:-16} || return 1
     local result=0
     local job
     for job in ${waiting[@]}; do
@@ -201,8 +201,27 @@ else:
     return $result
 }
 
-# SeaStore moves the objects of all new PGs in one transaction, which has to
-# fit in one journal record. See how large the record gets, for example with
+# writes $1 small objects, each with content of its own
+function write_many() {
+    timeout 7200 rados -p $POOL bench 7200 write -b 4096 -t 64 \
+        --max-objects $1 --run-name many --no-cleanup > $dir/bench.out
+}
+
+# checks that the $1 objects are there, and their content
+function check_many() {
+    local n
+    n=$(timeout 600 rados -p $POOL ls | grep -c '^benchmark_data_') || return 1
+    if [ "$n" != $1 ]; then
+        echo "the pool has $n objects, not $1"
+        return 1
+    fi
+    timeout 7200 rados -p $POOL bench 7200 seq -t 64 --run-name many \
+        > $dir/bench.out
+}
+
+# SeaStore moves the objects of the new PGs in several transactions, if there
+# are many. Each has to fit in one journal record. See how large the largest
+# record gets, for example with
 #   SPLIT_OBJECTS=100000 ../qa/run-standalone.sh \
 #       "crimson/pg-split-stop.sh TEST_replicated_split_many_objects_seastore"
 SPLIT_OBJECTS=${SPLIT_OBJECTS:-5000}
@@ -214,9 +233,7 @@ function TEST_replicated_split_many_objects_seastore() {
     local WAIT_FOR_CLEAN_TIMEOUT=600
 
     start_cluster $dir replicated 1 1 || return 1
-    timeout 7200 rados -p $POOL bench 7200 write -b 4096 -t 64 \
-        --max-objects $SPLIT_OBJECTS --run-name many --no-cleanup \
-        > $dir/bench.out || return 1
+    write_many $SPLIT_OBJECTS || return 1
     wait_for_clean || return 1
 
     # logs each record, so not before
@@ -240,15 +257,69 @@ function TEST_replicated_split_many_objects_seastore() {
         echo "$n PGs are clean, not 32"
         return 1
     fi
-    n=$(timeout 600 rados -p $POOL ls | grep -c '^benchmark_data_') || return 1
-    if [ "$n" != $SPLIT_OBJECTS ]; then
-        echo "the pool has $n objects, not $SPLIT_OBJECTS"
+    check_many $SPLIT_OBJECTS || return 1
+    check_no_crash $dir || return 1
+}
+
+# Kills each OSD while SeaStore moves the objects of a PG to the new PG. Then
+# some of the objects are in the new PG, which does not exist yet. The OSD has
+# to start, and to do the rest. If the first split was faster than the signals,
+# the next one gets them.
+function split_many_objects_kill_test() {
+    local dir=$1
+    local type=$2
+    local STORE=seastore
+    local WAIT_FOR_CLEAN_TIMEOUT=600
+    # a PG moves more than 1024 objects each time that it is split below: about
+    # 4000 the first time, and then 2000
+    local objects=8000
+
+    start_cluster $dir $type 1 1 || return 1
+    save_command_lines $dir
+    ceph osd set noout || return 1
+    write_many $objects || return 1
+    wait_for_clean || return 1
+
+    local moved='SeaStoreS::move_onodes_ahead: moved [0-9]* onodes from'
+    local id SPLIT_PG_NUM
+    local hit=no
+    for SPLIT_PG_NUM in 2 4; do
+        # logs each step, but also much else, so not before
+        for id in $OSDS; do
+            ceph tell osd.$id config set debug_seastore 10/10 || return 1
+        done
+        split_and_stop $dir KILL "$moved" 0 "$moved" 0.02 "$moved" 0.05 ||
+            return 1
+        start_osds $OSDS || return 1
+        set_pg_num $SPLIT_PG_NUM || return 1
+        wait_for_clean || return 1
+        check_many $objects || return 1
+        if grep 'its split is not complete' $dir/osd.*.log; then
+            hit=yes
+            break
+        fi
+    done
+    check_no_crash $dir || return 1
+
+    if [ $hit = no ]; then
+        echo "SETUP FAILED: no OSD was killed while it moved the objects"
         return 1
     fi
-    # compares the content, too
-    timeout 7200 rados -p $POOL bench 7200 seq -t 64 --run-name many \
-        > $dir/bench.out || return 1
+
+    # and back
+    ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
+    set_pg_num 1 || return 1
+    wait_for_clean || return 1
+    check_many $objects || return 1
     check_no_crash $dir || return 1
+}
+
+function TEST_ec_split_many_objects_kill_seastore() {
+    split_many_objects_kill_test $1 erasure
+}
+
+function TEST_replicated_split_many_objects_kill_seastore() {
+    split_many_objects_kill_test $1 replicated
 }
 
 main pg-split-stop "$@"
