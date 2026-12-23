@@ -516,4 +516,77 @@ function TEST_output_once_seastore() {
     output_once_test $1 seastore
 }
 
+# With fast_read the primary asks all shards, and takes the first answers that are
+# enough. A shard that does not have the object must say so: without data and
+# without an error, its answer counts as one of them, and there is nothing to
+# decode the object from.
+#
+# Shard 1 has lost the object, and the parity answers last, as its OSD stands
+# still.
+function fast_read_test() {
+    local dir=$1
+    local store=$2
+
+    local ORIG_ARGS=$CEPH_ARGS
+    CEPH_ARGS+=' --osd_pool_default_ec_fast_read=true '
+    setup_cluster $dir $store
+    local rc=$?
+    CEPH_ARGS=$ORIG_ARGS
+    if [ $rc != 0 ]; then
+        echo "SETUP FAILED: this says nothing about read errors"
+        return 1
+    fi
+    local name
+    for name in good data_1 lost; do
+        dd if=/dev/urandom of=$dir/$name.in bs=1024 count=64 2>/dev/null
+        timeout 120 rados -p $POOL put $name $dir/$name.in || return 1
+    done
+    local -a acting=($(get_osds $POOL lost))
+    local id=${acting[1]} parity=${acting[2]}
+    ceph osd set noout || return 1
+    local -a cmd
+    mapfile -d '' -t cmd < /proc/$(cat $dir/osd.$id.pid)/cmdline
+    kill_daemons $dir KILL osd.$id || return 1
+    ceph osd down $id || return 1
+    wait_for_osd down $id || return 1
+    local tool=ceph-objectstore-tool
+    [ $store = seastore ] && tool=crimson-objectstore-tool
+    if ! timeout 120 $tool --type $store --data-path $dir/$id --force lost remove; then
+        echo "SETUP FAILED: cannot remove shard 1 of the object"
+        return 1
+    fi
+    "${cmd[@]}" &
+    wait_for_osd up $id || return 1
+    wait_for_clean || return 1
+
+    # a stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$parity.pid) || return 1
+    expect_data $dir lost $dir/lost.in &
+    local reader=$!
+    # long enough for the answer of shard 1, and less than the read lease
+    sleep 4
+    kill -CONT $(cat $dir/osd.$parity.pid) || return 1
+    local result=0
+    wait $reader || result=1
+    ceph osd unset nodown || return 1
+    if ! grep -q ':::lost:head.* ENOENT reading, fast read' $dir/osd.$id.log; then
+        echo "SETUP FAILED: shard 1 was not asked, or it has the object"
+        result=1
+    fi
+    all_osds_run $dir || return 1
+
+    pg_still_works $dir || result=1
+    all_osds_run $dir || result=1
+    return $result
+}
+
+function TEST_fast_read_bluestore() {
+    fast_read_test $1 bluestore
+}
+
+function TEST_fast_read_seastore() {
+    fast_read_test $1 seastore
+}
+
 main ec-read-eio "$@"
