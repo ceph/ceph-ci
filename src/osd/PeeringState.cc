@@ -7283,8 +7283,14 @@ PeeringState::RepNotRecovering::react(const RequestBackfillPrio &evt)
 
   DECLARE_LOCALS;
 
+  // The primary sends what this shard had when the interval began, and only
+  // with its first request (see WaitRemoteBackfillReserved). Our own stats
+  // also have what arrived since: this may be a backfill that was suspended.
+  const int64_t local_num_bytes = std::max<int64_t>(
+    evt.local_num_bytes, ps->info.stats.stats.sum.num_bytes);
+
   if (!pl->try_reserve_recovery_space(
-	evt.primary_num_bytes, evt.local_num_bytes)) {
+	evt.primary_num_bytes, local_num_bytes)) {
     post_event(RejectTooFullRemoteReservation());
   } else {
     PGPeeringEventURef preempt;
