@@ -771,6 +771,19 @@ PGRecovery::recover_object_with_throttle(
   co_await pg->get_recovery_backend()->recover_object(soid, need);
 }
 
+PGRecovery::interruptible_future<>
+PGRecovery::recover_delete_with_throttle(
+  hobject_t soid,
+  eversion_t need)
+{
+  LOG_PREFIX(PGRecovery::recover_delete_with_throttle);
+  DEBUGDPP("{} {}", *pg->get_dpp(), soid, need);
+  auto releaser = co_await get_backfill_throttle();
+  DEBUGDPP("got throttle: {} {}", *pg->get_dpp(), soid, need);
+  // No client can create it again meanwhile: our caller marked it recovering.
+  co_await pg->get_recovery_backend()->recover_delete(soid, need);
+}
+
 void PGRecovery::enqueue_push(
   const hobject_t& obj,
   const eversion_t& v,
@@ -814,7 +827,7 @@ PGRecovery::push_for_backfill(hobject_t obj)
       }
       hobject_t soid = obj;
       eversion_t need = it->second.version;
-      if (obj.is_snap() &&
+      if (obj.is_snap() && !missing_loc.is_deleted(obj) &&
           peering_state.get_pg_log().get_missing().is_missing(obj.get_head())) {
         // the snaps of a clone come from the snap set of its head
         soid = obj.get_head();
@@ -837,7 +850,7 @@ PGRecovery::push_for_backfill(hobject_t obj)
         // Do not release the retry reservation here: get_backfill_throttle()
         // takes it over, or the same work would pay for QoS twice.
         auto fut = missing_loc.is_deleted(soid)
-          ? recovery_backend->recover_delete(soid, need)
+          ? recover_delete_with_throttle(soid, need)
           : recover_object_with_throttle(soid, need);
         co_await std::move(fut).handle_exception_interruptible(
           [FNAME, this, soid, attempt] (std::exception_ptr e) {
