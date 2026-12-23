@@ -437,11 +437,9 @@ void PG::on_local_recover(
   bool is_delete,
   ceph::os::Transaction *t)
 {
-  // Only the EC recovery backend gets here; its handle_push() waits for this
-  // before it commits *t. See: https://tracker.ceph.com/issues/84440
-  static_cast<ECRecoveryBackend&>(*recovery_backend).add_local_recover(
-    get_recovery_handler()->on_local_recover(
-      oid, recovery_info, is_delete, *t));
+  // Only the EC recovery backend gets here.
+  static_cast<ECRecoveryBackend&>(*recovery_backend).on_local_recover(
+    oid, recovery_info, is_delete, *t);
 }
 
 void PG::on_activate(interval_set<snapid_t> snaps)

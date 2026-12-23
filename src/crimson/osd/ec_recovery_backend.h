@@ -60,14 +60,16 @@ public:
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 
-  /// The on_local_recover() of the current push, which handle_push() waits for.
-  void add_local_recover(interruptible_future<>&& f) {
-    ceph_assert(!local_recover);
-    local_recover.emplace(std::move(f));
-  }
+  /// handle_recovery_push() has put soid into t, which completes the object
+  void on_local_recover(
+    const hobject_t& soid,
+    const ObjectRecoveryInfo& recovery_info,
+    bool is_delete,
+    ceph::os::Transaction& t);
 
 private:
-  std::optional<interruptible_future<>> local_recover;
+  /// from on_local_recover() to commit_txn_send_replies(), in the same step
+  std::optional<eversion_t> recovered_version;
 
   /// The primary could not load soid, or the head of the clone soid: mark it
   /// as missing on the primary and end the attempt to recover soid
