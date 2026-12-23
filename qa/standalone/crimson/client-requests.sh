@@ -163,6 +163,44 @@ must_be('the attribute', ioctx.get_xattr('obj', 'foo'), b'bar')
 EOF
 }
 
+# More large reads at once than an OSD with 512M has memory for. The client did
+# nothing wrong, so it must get its data, not an error.
+function TEST_reads_without_memory() {
+    local dir=$1
+    if ! setup_cluster $dir --crimson-memory=512M \
+            --seastore-cachepin-size-pershard=64M; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    # the client must not hold reads back
+    CEPH_ARGS="$CEPH_ARGS --objecter-inflight-op-bytes=4294967296" \
+        run_client $dir <<'EOF'
+MiB = 1024 * 1024
+SIZE = 32 * MiB
+names = [f'obj{i}' for i in range(10)]
+results = {}
+
+
+def done(name):
+    def callback(completion, data):
+        results[name] = (completion.get_return_value(),
+                         data is not None and data == name[-1].encode() * SIZE)
+    return callback
+
+
+for name in names:
+    for offset in range(0, SIZE, 4 * MiB):
+        ioctx.write(name, name[-1].encode() * (4 * MiB), offset)
+for i in range(3):
+    results.clear()
+    reads = [ioctx.aio_read(name, SIZE, 0, done(name)) for name in names]
+    for read in reads:
+        read.wait_for_complete_and_cb()
+    must_be(f'the reads of round {i}', results,
+            {name: (SIZE, True) for name in names})
+EOF
+}
+
 function TEST_too_big_write() {
     local dir=$1
     if ! setup_cluster $dir --osd_max_write_size=4; then
