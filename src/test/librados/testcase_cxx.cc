@@ -599,7 +599,7 @@ void RadosTestECPP::inject_ec_write_error(const std::string &objname, int error_
 
   ceph::messaging::osd::InjectECErrorRequest<
     io_exerciser::InjectOpType::WriteFailAndRollback>
-  injectErrorRequest(pool_name, "*", shard.id, error_type, 0, std::numeric_limits<int64_t>::max());
+  injectErrorRequest(pool_name, nspace + "/*", shard.id, error_type, 0, std::numeric_limits<int64_t>::max());
 
   JSONFormatter f;
   encode_json("WriteFailAndRollbackInject", injectErrorRequest, &f);
@@ -625,7 +625,7 @@ void RadosTestECPP::inject_ec_write_error_all_osds(const std::string &objname, i
 
     ceph::messaging::osd::InjectECErrorRequest<
       io_exerciser::InjectOpType::WriteFailAndRollback>
-    injectErrorRequest(pool_name, "*", shard.id, error_type, 0, std::numeric_limits<int64_t>::max());
+    injectErrorRequest(pool_name, nspace + "/*", shard.id, error_type, 0, std::numeric_limits<int64_t>::max());
 
     JSONFormatter f;
     encode_json("WriteFailAndRollbackInject", injectErrorRequest, &f);
@@ -644,7 +644,7 @@ void RadosTestECPP::clear_ec_write_error(const std::string &objname, int error_t
 
   ceph::messaging::osd::InjectECClearErrorRequest<
       io_exerciser::InjectOpType::WriteFailAndRollback>
-      clearErrorInject{pool_name, "*", shard.id, error_type};
+      clearErrorInject{pool_name, nspace + "/*", shard.id, error_type};
 
   JSONFormatter f;
   encode_json("WriteFailAndRollbackInject", clearErrorInject, &f);
@@ -670,7 +670,7 @@ void RadosTestECPP::clear_ec_write_error_all_osds(const std::string &objname, in
 
     ceph::messaging::osd::InjectECClearErrorRequest<
         io_exerciser::InjectOpType::WriteFailAndRollback>
-        clearErrorInject{pool_name, "*", shard.id, error_type};
+        clearErrorInject{pool_name, nspace + "/*", shard.id, error_type};
 
     JSONFormatter f;
     encode_json("WriteFailAndRollbackInject", clearErrorInject, &f);

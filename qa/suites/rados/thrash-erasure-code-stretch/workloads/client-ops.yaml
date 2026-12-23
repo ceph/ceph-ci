@@ -1,0 +1,28 @@
+# The op vectors of RGW, CephFS and RBD, also while reads of a shard fail and writes
+# are cut short
+teuthology:
+  requires:
+    - client-ops
+overrides:
+  stretch_zone_thrash:
+    inject_errors_time: 15
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+      - enough copies available
+      - but it is still running
+    conf:
+      osd:
+        osd class load list: "*"
+        osd class default list: "*"
+        bluestore debug inject read err: true
+tasks:
+  - rados:
+      use-pool-config: true
+      clients: [client.0]
+      erasure_code_use_overwrites: true
+      program: ceph_test_rados_client_ops
+      # for objects with omap, when the erasure coded pool has none
+      meta_pool: true
+      program_args:
+        runtime: 900

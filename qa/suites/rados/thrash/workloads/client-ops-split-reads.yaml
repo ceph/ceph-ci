@@ -1,0 +1,21 @@
+# The op vectors of RGW, CephFS and RBD. One of the clients of this program always
+# balances its reads over the replicas; here it also splits long ones between them.
+teuthology:
+  requires:
+    - client-ops
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+    conf:
+      client:
+        osd_min_split_replica_read_size: 16384
+      osd:
+        osd class load list: "*"
+        osd class default list: "*"
+tasks:
+  - rados:
+      clients: [client.0]
+      program: ceph_test_rados_client_ops
+      program_args:
+        runtime: 900

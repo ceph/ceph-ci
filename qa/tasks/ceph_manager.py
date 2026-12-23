@@ -904,6 +904,32 @@ class OSDThrasher(Thrasher):
             except CommandFailedError:
                 self.log('Failed to reset_purged_snaps_last, ignoring')
 
+    def inject_ec_read_errors(self):
+        """
+        Make shard reads of an erasure coded pool fail for a while.
+        """
+        if not self.dead_osds:
+            self.ceph_manager.inject_ec_read_errors(
+                self.live_osds, self.config.get('inject_errors_time', 15))
+
+    def inject_ec_write_interrupts(self):
+        """
+        Mark a primary down when a write only lacks the last commit.
+        """
+        if not self.dead_osds:
+            self.ceph_manager.inject_ec_write_interrupts(
+                self.live_osds, self.config.get('inject_errors_time', 15))
+
+    def inject_data_errors(self):
+        """
+        Make reads of some objects fail on the primary of a replicated pool.
+        A copy_from of such an object fails if its PG is not clean, so do not
+        combine this with actions that move PGs.
+        """
+        if not self.dead_osds:
+            self.ceph_manager.inject_data_errors(
+                self.config.get('inject_errors_time', 15))
+
     def trim_stale_osdmaps(self):
        """
        Trim stale osdmaps
@@ -1413,6 +1439,12 @@ class OSDThrasher(Thrasher):
             actions.append((self.reset_purged_snaps_last, self.chance_reset_purged_snaps_last))
         if self.chance_trim_stale_osdmaps > 0:
             actions.append((self.trim_stale_osdmaps, self.chance_trim_stale_osdmaps))
+        actions.append((self.inject_ec_read_errors,
+                        self.config.get('chance_inject_ec_read_errors', 0),))
+        actions.append((self.inject_ec_write_interrupts,
+                        self.config.get('chance_inject_ec_write_interrupts', 0),))
+        actions.append((self.inject_data_errors,
+                        self.config.get('chance_inject_data_errors', 0),))
 
         for key in ['heartbeat_inject_failure', 'filestore_inject_stall']:
             for scenario in [
@@ -1593,6 +1625,8 @@ class OSDThrasher(Thrasher):
             self.ceph_manager.inject_args(service, '*', opt, saved_value)
         self.saved_options = []
         self.all_up_in()
+        if self.config.get('chance_inject_data_errors', 0) > 0:
+            self.ceph_manager.disable_error_injection(self.live_osds)
 
 
 class ObjectStoreTool:
@@ -1683,6 +1717,9 @@ class CephManager:
         self.config = config
         self.controller = controller
         self.next_pool_id = 0
+        self.injection_enabled = False  # see _check_injection_enabled()
+        self.data_errors = set()    # objects that inject_data_errors() used
+        self.bad_objects = {}       # those of them that may still be bad
         self.cluster = cluster
 
         if (logger):
@@ -1913,14 +1950,21 @@ class CephManager:
     def flush_all_pg_stats(self):
         self.flush_pg_stats(range(len(self.get_osd_dump())))
 
-    def do_rados(self, cmd, pool=None, namespace=None, remote=None, **kwargs):
+    def do_rados(self, cmd, pool=None, namespace=None, remote=None,
+                 timeoutcmd=None, **kwargs):
         """
         Execute a remote rados command.
+
+        :param timeoutcmd: end the command after this many seconds. Without
+                           it, a command waits forever for a PG that no OSD
+                           serves.
         """
         if remote is None:
             remote = self.controller
 
         pre = self.RADOS_CMD + [] # deep-copying!
+        if timeoutcmd is not None:
+            pre = ['timeout', str(timeoutcmd)] + pre
         if pool is not None:
             pre += ['--pool', pool]
         if namespace is not None:
@@ -2433,6 +2477,249 @@ class CephManager:
             if pool_name in self.pools:
                 return self.pools[pool_name]
             return 0
+
+    def _pools_for_errors(self, erasure):
+        """
+        The pools to inject errors in. All need "bluestore debug inject read
+        err", and only inject while no object lacks a copy or a shard:
+        otherwise an object might have too few left.
+        """
+        pools = [p for p in self.get_osd_dump_json()['pools']
+                 if bool(p['erasure_code_profile']) == erasure and p['size'] > 1
+                 and not p['pool_name'].startswith('.')]
+        if not pools or not self.is_clean():
+            self.log('not injecting errors: no pool, or not clean')
+            return []
+        self._check_injection_enabled()
+        return pools
+
+    def _check_injection_enabled(self):
+        """
+        Fail if the option that all injections need is off. An OSD then still
+        answers "ok" to injectdataerr, but no read fails, and the job would
+        pass without having tested anything.
+        """
+        if self.injection_enabled:
+            return
+        option = 'bluestore_debug_inject_read_err'
+        for osd in self.get_osd_status()['live']:
+            proc = self.osd_admin_socket(osd, ['config', 'get', option],
+                                         check_status=False, timeout=30)
+            if proc.exitstatus == 0:
+                if json.loads(proc.stdout.getvalue())[option] != 'true':
+                    raise Exception('cannot inject errors: %s is off on osd.%d'
+                                    % (option, osd))
+                self.injection_enabled = True
+                return
+
+    def _inject(self, osd, *command):
+        """
+        Give an OSD a test command. It goes to the admin socket: an OSD that
+        is marked down answers there too, but not to a "tell". The OSD may
+        not run at all, and the pool may be gone by now, which the OSD says in
+        its answer. Neither is an error of the test, so log it and go on.
+
+        :returns: whether the OSD answered
+        """
+        proc = self.osd_admin_socket(osd, list(command), check_status=False,
+                                     timeout=30)
+        answer = proc.stdout.getvalue().strip()
+        if proc.exitstatus != 0 or \
+           not answer.startswith(('ok', 'no outstanding', '{')):
+            self.log('osd.%d: %s: exit status %s, answer "%s"' %
+                     (osd, ' '.join(command), proc.exitstatus, answer))
+        return proc.exitstatus == 0
+
+    def _clear(self, osd, *command):
+        """
+        End an injection. An OSD that is too busy to answer in time would go
+        on with it while the next action takes away shards, so try again. One
+        that does not run has nothing to clear.
+        """
+        daemon = self.ctx.daemons.get_daemon('osd', osd, self.cluster)
+        for _ in range(5):
+            if self._inject(osd, *command) or not daemon.running():
+                return
+            time.sleep(5)
+
+    def inject_ec_read_errors(self, osds, duration):
+        """
+        Make shard reads of an erasure coded pool fail for a while, so that
+        clients get data that the OSDs reconstructed. On each OSD, after up to
+        19 reads of the shard, the next 1 to 100 fail.
+
+        The errors are in one shard of every object: with more, objects of a
+        pool with m=1 could not be read. A pool with several zones has every
+        shard once per zone, and reads try those of one zone first, so there
+        the errors are in all of them.
+        """
+        pools = self._pools_for_errors(erasure=True)
+        if not pools:
+            return
+        pool = random.choice(pools)
+        num_shards = pool['size'] // pool.get('num_zones', 1)
+        shard = random.randrange(num_shards)
+        error = random.randrange(2)     # EIO, or as if the shard were missing
+        shards = [shard]
+        if error == 0:
+            shards = list(range(shard, pool['size'], num_shards))
+        self.log('injecting read errors of type %d in shards %s of pool %s' %
+                 (error, shards, pool['pool_name']))
+        targets = [(osd, [pool['pool_name'], '*', str(s), str(error)])
+                   for osd in osds for s in shards]
+        try:
+            for osd, args in targets:
+                # skip some reads, then fail some
+                self._inject(osd, 'injectecreaderr', *args,
+                             str(random.randrange(20)),
+                             str(random.randint(1, 100)))
+            time.sleep(duration)
+        finally:
+            for osd, args in targets:
+                self._clear(osd, 'injectecclearreaderr', *args)
+
+    def inject_ec_write_interrupts(self, osds, duration):
+        """
+        Have an OSD marked down when one of its writes to an erasure coded
+        pool has been committed by all shards but one. It goes on running, so
+        it is soon up again, but peering has to decide about that write.
+        """
+        pools = self._pools_for_errors(erasure=True)
+        if not pools:
+            return
+        pool = random.choice(pools)
+        osd = random.choice(osds)
+        self.log('having osd.%d marked down by a write to pool %s' %
+                 (osd, pool['pool_name']))
+        args = [pool['pool_name'], '*', '0', '2']
+        try:
+            self._inject(osd, 'injectecwriteerr', *args,
+                         str(random.randrange(200)), '1')
+            time.sleep(duration)
+        finally:
+            self._clear(osd, 'injectecclearwriteerr', *args)
+
+    def _locate(self, pool, nspace, obj):
+        """
+        :returns: the PG of an object and the OSD that is its primary, or -1
+        """
+        where = json.loads(self.raw_cluster_cmd(
+            'osd', 'map', pool, obj, nspace, '--format=json'))
+        return where['pgid'], where['acting_primary']
+
+    def _object_size(self, pool, nspace, obj):
+        """
+        :returns: the size of an object, or None if there is no such object
+        """
+        args = ['-N', nspace, 'stat', obj]
+        proc = self.do_rados(args, pool=pool, timeoutcmd=120,
+                             check_status=False, stdout=StringIO(),
+                             stderr=StringIO())
+        if proc.exitstatus == 0:
+            # "pool/object mtime ..., size N"
+            return int(proc.stdout.getvalue().split()[-1])
+        # the exit status is the same for all errors
+        if 'No such file or directory' in proc.stderr.getvalue():
+            return None
+        raise CommandFailedError(args, proc.exitstatus)
+
+    def _repair_bad_objects(self):
+        """
+        Read the objects that inject_data_errors() made bad, so that their
+        primary repairs them, and forget those that are good again.
+        """
+        for o, (osd, existed) in list(self.bad_objects.items()):
+            pool, nspace, obj = o
+            try:
+                # From the primary, whatever ceph.conf says: the other copies
+                # are good. Count the data, as a read of an empty object
+                # succeeds without a read of the bad copy.
+                got = self.do_rados(
+                    ['--rados_replica_read_policy=default', '-N', nspace,
+                     'get', obj, '-', run.Raw('|'), 'wc', '-c'],
+                    pool=pool, timeoutcmd=120, check_status=False,
+                    stdout=StringIO())
+                if int(got.stdout.getvalue() or 0) > 0:
+                    good = self._locate(*o)[1] == osd
+                else:
+                    # an object takes its error with it when it is deleted
+                    good = existed and self._object_size(*o) is None
+            except CommandFailedError as e:
+                self.log('cannot read %s/%s/%s: %s' % (*o, e))
+                continue
+            if good:
+                del self.bad_objects[o]
+            else:
+                self.log('%s/%s/%s may still be bad on osd.%d' % (*o, osd))
+
+    def inject_data_errors(self, duration, count=5):
+        """
+        Make reads of a few objects in replicated pools fail on the primary,
+        which then has to recover them before it can go on with the request.
+        That is the head object; clones and objects with a locator cannot be
+        named in the command.
+
+        Only for a cluster in which nothing else goes wrong meanwhile. A PG
+        repairs an object only while it is clean. A read waits for that, but
+        the source of a copy_from cannot, and fails with EIO. The repair
+        itself also makes the PG unclean for a moment, so there is at most
+        one bad object in a PG.
+        """
+        pools = [p['pool_name'] for p in self._pools_for_errors(erasure=False)]
+        if not pools:
+            return
+        self.bad_objects = {o: bad for o, bad in self.bad_objects.items()
+                            if o[0] in pools}
+        self._repair_bad_objects()
+        injected = 0
+        try:
+            pgs = {self._locate(*o)[0] for o in self.bad_objects}
+            objects = []
+            for pool in pools:
+                listed = self.do_rados(['ls', '--all'], pool=pool,
+                                       timeoutcmd=120, stdout=StringIO())
+                # "namespace TAB object", and a third field for a locator
+                for line in listed.stdout.getvalue().splitlines():
+                    o = (pool, *line.split('\t'))
+                    # Never twice: another OSD may be the primary now, while
+                    # the copy of the first one still has its error
+                    if len(o) == 3 and o not in self.data_errors:
+                        objects.append(o)
+            for o in random.sample(objects, min(4 * count, len(objects))):
+                if injected == count:
+                    break
+                pgid, osd = self._locate(*o)
+                # the error of an object without data would stay
+                if osd < 0 or pgid in pgs or not self._object_size(*o):
+                    continue
+                self.log('injecting data errors in %s/%s/%s on osd.%d' %
+                         (*o, osd))
+                self.data_errors.add(o)
+                self.bad_objects[o] = (osd, False)
+                pgs.add(pgid)
+                injected += 1
+                # with the slash also if there is no namespace: what is before
+                # the first one is taken for the namespace
+                self._inject(osd, 'injectdataerr', o[0], o[1] + '/' + o[2])
+                # If it was deleted just before that, the error waits for a
+                # new object of this name
+                self.bad_objects[o] = (osd, self._object_size(*o) is not None)
+        except CommandFailedError as e:
+            # the test may remove its pool at any moment
+            self.log('no more data errors: %s' % e)
+        if injected:
+            time.sleep(duration)
+            self._repair_bad_objects()
+
+    def disable_error_injection(self, osds):
+        """
+        Have the OSDs ignore the errors that are left, if any, so that the
+        scrub at the end of the job does not report them.
+        """
+        self.injection_enabled = False
+        for osd in osds:
+            self._clear(osd, 'config', 'set',
+                        'bluestore_debug_inject_read_err', 'false')
 
     def pool_supports_omap(self, pool_name):
         """

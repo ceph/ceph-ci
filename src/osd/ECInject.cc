@@ -259,17 +259,38 @@ namespace ECInject {
     return "ok - parity read inject cleared";
   }
 
-  static bool test_error(const ghobject_t& o,
+  /**
+   * @brief Find the error inject that applies to an object.
+   *
+   * One for the object itself goes first. The object name "*" stands for all
+   * objects of a namespace, and without a namespace for all objects of the
+   * pool. Both include clones and objects with a locator key.
+   */
+  static std::map<ghobject_t,std::pair<int64_t,int64_t>>::iterator find_error(
+    const ghobject_t& o,
     std::map<ghobject_t,std::pair<int64_t,int64_t>> *failures)
   {
-    std::lock_guard<ceph::recursive_mutex> l(lock);
     auto it = failures->find(o);
     if (it == failures->end()) {
       ghobject_t os = o;
       os.hobj.oid.name = "*";
+      os.hobj.set_key("");
+      os.hobj.snap = CEPH_NOSNAP;
       os.hobj.set_hash(0);
       it = failures->find(os);
+      if (it == failures->end()) {
+        os.hobj.nspace.clear();
+        it = failures->find(os);
+      }
     }
+    return it;
+  }
+
+  static bool test_error(const ghobject_t& o,
+    std::map<ghobject_t,std::pair<int64_t,int64_t>> *failures)
+  {
+    std::lock_guard<ceph::recursive_mutex> l(lock);
+    auto it = find_error(o, failures);
     if (it != failures->end()) {
       auto && [when,duration] = it->second;
       if (when > 0) {
@@ -303,21 +324,16 @@ namespace ECInject {
       write_failures0_reqid.erase(reqid);
       return true;
     }
-    auto it = write_failures0.find(os);
-    if (it == write_failures0.end()) {
-      os.hobj.oid.name = "*";
-      os.hobj.set_hash(0);
-      it = write_failures0.find(os);
-    }
+    auto it = find_error(os, &write_failures0);
     if (it != write_failures0.end()) {
       auto && [when, duration] = it->second;
-      auto shard = write_failures0_shard.find(os)->second;
+      auto shard = write_failures0_shard.find(it->first)->second;
       if (when > 0) {
         when--;
       } else {
         if (--duration <= 0) {
+	  write_failures0_shard.erase(it->first);
 	  write_failures0.erase(it);
-	  write_failures0_shard.erase(os);
         }
         // Error inject triggered - save reqid
         write_failures0_reqid.insert(reqid);

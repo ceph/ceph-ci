@@ -1,0 +1,70 @@
+# The op vectors of RGW, CephFS and RBD on a replicated pool, while the primary
+# cannot read some of the objects and has to repair them from another copy.
+#
+# Nothing else may go wrong here. A PG repairs an object only while it is clean,
+# and in one that is not, a copy_from of such an object fails with EIO. That is
+# why this is not a workload of the thrash suite, and why the thrasher has all
+# its other actions turned off.
+teuthology:
+  requires:
+    - client-ops
+roles:
+- - mon.a
+  - mgr.x
+  - osd.0
+  - osd.1
+  - osd.2
+- - osd.3
+  - osd.4
+  - osd.5
+  - client.0
+openstack:
+  - volumes: # attached to each instance
+      count: 3
+      size: 10 # GB
+tasks:
+- install:
+- ceph:
+    conf:
+      global:
+        osd pool default size: 3
+      osd:
+        osd class load list: "*"
+        osd class default list: "*"
+        bluestore debug inject read err: true
+    log-ignorelist:
+    - missing primary copy of
+    - had a read error
+    - objects unfound and apparently lost
+    - overall HEALTH_
+    - \(OSDMAP_FLAGS\)
+    - \(OSD_TOO_MANY_REPAIRS\)
+    - \(PG_DEGRADED\)
+    - \(PG_AVAILABILITY\)
+    - \(OBJECT_
+    - \(SLOW_OPS\)
+    - slow request
+    - \(POOL_APP_NOT_ENABLED\)
+- exec:
+    mon.a:
+      - while ! ceph balancer status ; do sleep 1 ; done
+      - ceph balancer off
+- thrashosds:
+    chance_inject_data_errors: 1
+    # all OSDs stay up and in, and no PG moves
+    min_in: 6
+    chance_down: 0
+    reweight_osd: 0
+    thrash_primary_affinity: false
+    chance_thrash_pg_upmap: 0
+    chance_thrash_cluster_full: 0
+    chance_force_recovery: 0
+    chance_inject_pause_short: 0
+    chance_reset_purged_snaps_last: 0
+    chance_trim_stale_osdmaps: 0
+    aggressive_pg_num_changes: false
+- rados:
+    clients: [client.0]
+    program: ceph_test_rados_client_ops
+    program_args:
+      runtime: 600

@@ -1,0 +1,24 @@
+# The op vectors of RGW, CephFS and RBD, with limits so small that a copy_from, the
+# recovery of an object with omap and the listing of omap need more than one step
+teuthology:
+  requires:
+    - client-ops
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+    conf:
+      osd:
+        osd class load list: "*"
+        osd class default list: "*"
+        osd copyfrom max chunk: 65536
+        osd recovery max omap entries per chunk: 100
+        # the program reads this one from ceph.conf, to know how much of a listing
+        # an OSD returns
+        osd max omap entries per request: 100
+tasks:
+  - rados:
+      clients: [client.0]
+      program: ceph_test_rados_client_ops
+      program_args:
+        runtime: 900
