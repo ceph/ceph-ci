@@ -16,6 +16,8 @@
 #ifndef ECBMSGTYPES_H
 #define ECBMSGTYPES_H
 
+#include <vector>
+
 #include <fmt/format.h>
 #if FMT_VERSION >= 90000
 #include <fmt/ostream.h>
@@ -151,6 +153,12 @@ struct ECSubReadReply {
   std::map<hobject_t, ceph::buffer::list> omap_headers_read;
   std::map<hobject_t, std::map<std::string, ceph::buffer::list>> omap_entries_read;
   std::map<hobject_t, bool> omaps_complete;
+
+  /// Turn attributes that recovery cannot use, such as a bad object info or
+  /// snapset, into a read error, so that another shard is read. Returns the
+  /// objects this was done for.
+  std::vector<hobject_t> reject_bad_attrs();
+
   void encode(ceph::buffer::list &bl) const;
   void encode(ceph::buffer::list &p_bl,
 	      ceph::buffer::list &d_pl,
