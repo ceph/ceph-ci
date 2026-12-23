@@ -3298,6 +3298,63 @@ TEST_P(LibRadosMiscPP, RollbackToRedirect) {
   ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
 }
 
+// A rollback waits until the chunks of its clone are promoted, while a read has
+// those of another clone promoted
+TEST_P(LibRadosMiscPP, RollbackDuringPromoteOfOtherSnap) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f'), newer(4096, 'n');
+  bufferlist bl = bl_of(data), newer_bl = bl_of(newer);
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  std::vector<std::string> oids;
+  for (int i = 0; i < 10; ++i) {
+    oids.push_back("foo" + std::to_string(i));
+    ASSERT_EQ(0, ioctx.write_full(oids.back(), bl));
+    for (const uint64_t offset : {0, 4096}) {
+      ObjectReadOperation set_chunk;
+      set_chunk.set_chunk(offset, 4096, ioctx, "chunk", offset,
+			  CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+      ASSERT_EQ(0, ioctx.operate(oids.back(), &set_chunk, nullptr));
+    }
+  }
+  // The second half stays a chunk
+  std::vector<uint64_t> snaps;
+  for (int i = 0; i < 2; ++i) {
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+    snaps.insert(snaps.begin(), snap);
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    for (const auto& oid : oids) {
+      ASSERT_EQ(0, ioctx.write(oid, newer_bl, newer_bl.length(), 0));
+    }
+  }
+
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  for (const auto& oid : oids) {
+    SCOPED_TRACE(oid);
+    for (const auto snap : snaps) {
+      at_snap.snap_set_read(snap);
+      ObjectReadOperation evict;
+      evict.tier_evict();
+      ASSERT_EQ(0, at_snap.operate(oid, &evict, nullptr));
+    }
+    at_snap.snap_set_read(snaps[0]);
+    std::unique_ptr<AioCompletion> completion{Rados::aio_create_completion()};
+    bufferlist read_bl;
+    ASSERT_EQ(0, at_snap.aio_read(oid, completion.get(), &read_bl, 65536, 0));
+    ObjectWriteOperation rollback;
+    rollback.selfmanaged_snap_rollback(snaps[1]);
+    EXPECT_EQ(0, operate_with_limit(ioctx, oid, rollback));
+    ASSERT_EQ(static_cast<int>(data.size()),
+	      wait_with_limit(ioctx, completion.get()));
+    ASSERT_EQ(newer + data.substr(newer.size()), read_bl.to_str());
+    check_object(ioctx, oid, data);
+  }
+  for (const auto snap : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
 // The range of a chunk has to be in the object
 TEST_P(LibRadosMiscPP, SetChunkRange) {
   SKIP_IF_CRIMSON();

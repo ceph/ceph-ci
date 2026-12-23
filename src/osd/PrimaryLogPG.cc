@@ -13862,10 +13862,10 @@ void PrimaryLogPG::kick_object_context_blocked(ObjectContextRef obc)
 
   requeue_op_blocked_by_object(soid);
 
+  // A rollback of the head can wait for another clone than this one
   map<hobject_t, ObjectContextRef>::iterator i =
     objects_blocked_on_snap_promotion.find(obc->obs.oi.soid.get_head());
-  if (i != objects_blocked_on_snap_promotion.end()) {
-    ceph_assert(i->second == obc);
+  if (i != objects_blocked_on_snap_promotion.end() && i->second == obc) {
     ObjectContextRef head_obc = get_object_context(i->first, false);
     head_obc->stop_block();
     // kick blocked ops (head)
