@@ -872,6 +872,15 @@ public:
     return peering_state.get_need_up_thru();
   }
   bool should_send_op(pg_shard_t peer, const hobject_t &hoid) final;
+
+  /// Call this just before a write that makes version v of head from clone is
+  /// sent. Backfill targets without clone cannot apply it: head counts as
+  /// missing there from now on. Returns them, to call
+  /// enqueue_push_for_backfill() once the write has committed.
+  std::vector<pg_shard_t> skip_rollback_on_backfill_targets(
+    const hobject_t &head,
+    const eversion_t &v,
+    const hobject_t &clone);
   epoch_t get_same_interval_since() const {
     return get_info().history.same_interval_since;
   }
