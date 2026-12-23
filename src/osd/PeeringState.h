@@ -2437,6 +2437,9 @@ public:
     bool preserve_local_num_bytes,
     ObjectStore::Transaction &t);
 
+  /// Take over the primary's stats; a backfill target keeps a lower num_bytes.
+  void update_replica_stats(const pg_stat_t &stats);
+
   /// Update info/stats to reflect completed backfill on hoid
   void update_complete_backfill_object_stats(
     const hobject_t &hoid,
