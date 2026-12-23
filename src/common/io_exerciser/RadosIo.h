@@ -48,6 +48,8 @@ class RadosIo : public Model {
   void start_io();
   void finish_io();
   void wait_for_io(int count);
+  Sequence get_sequence_id() const;
+  int get_sequence_step() const;
 
  public:
   RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
@@ -56,9 +58,11 @@ class RadosIo : public Model {
           ceph::condition_variable& cond, bool is_replicated_pool,
           bool ec_optimizations, int balanced_read_percentage,
           ceph::io_exerciser::data_generation::GenerationType data_generation_type,
-          std::shared_ptr<ceph::io_exerciser::IoSequence> seq = nullptr, bool delete_objects = true);
+          bool delete_objects = true);
 
   ~RadosIo();
+
+  void set_sequence(std::shared_ptr<IoSequence> new_seq) override;
 
   void allow_ec_overwrites(bool allow);
   void allow_ec_optimizations();

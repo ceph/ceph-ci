@@ -50,8 +50,7 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
                  uint64_t block_size, int seed, int threads, ceph::mutex& lock,
                  ceph::condition_variable& cond, bool is_replicated_pool,
                  bool ec_optimizations, int balanced_read_percentage,
-                 GenerationType data_generation_type,
-                 std::shared_ptr<ceph::io_exerciser::IoSequence> seq, bool delete_objects)
+                 GenerationType data_generation_type, bool delete_objects)
     : Model(primary_oid, secondary_oid, block_size, delete_objects),
       rados(rados),
       asio(asio),
@@ -63,7 +62,6 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
       lock(lock),
       cond(cond),
       outstanding_io(0),
-      seq(seq),
       rng(seed),
       balanced_read_percentage(balanced_read_percentage) {
   int rc;
@@ -76,6 +74,18 @@ RadosIo::RadosIo(librados::Rados& rados, boost::asio::io_context& asio,
 }
 
 RadosIo::~RadosIo() {}
+
+void RadosIo::set_sequence(std::shared_ptr<IoSequence> new_seq) {
+  seq = std::move(new_seq);
+}
+
+ceph::io_exerciser::Sequence RadosIo::get_sequence_id() const {
+  return seq ? seq->get_id() : Sequence::SEQUENCE_END;
+}
+
+int RadosIo::get_sequence_step() const {
+  return seq ? seq->get_step() : -1;
+}
 
 void RadosIo::start_io() {
   std::lock_guard l(lock);
@@ -283,14 +293,14 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
                readOp.length[i] * block_size, &op_info->bufferlist[i],
                nullptr);
     }
-    auto read_cb = [this, op_info](boost::system::error_code ec, version_t ver,
-                                   bufferlist bl) {
+    // By the time that the read completes, the sequence can be some steps on
+    auto read_cb = [this, op_info, seq_id = get_sequence_id(),
+                    step = get_sequence_step()](boost::system::error_code ec,
+                                                version_t ver, bufferlist bl) {
       ceph_assert(ec == boost::system::errc::success);
       for (int i = 0; i < N; i++) {
         ceph_assert(db->validate(op_info->bufferlist[i], op_info->offset[i],
-                                 op_info->length[i], pool,
-                                 seq ? seq->get_id() : Sequence::SEQUENCE_END,
-                                 seq ? seq->get_step() : -1));
+                                 op_info->length[i], pool, seq_id, step));
       }
       finish_io();
     };

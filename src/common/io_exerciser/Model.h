@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 /* Overview
@@ -16,6 +17,7 @@ namespace ceph {
 namespace io_exerciser {
 
 class IoOp;
+class IoSequence;
 
 class Model {
  protected:
@@ -37,6 +39,8 @@ class Model {
 
   virtual bool readyForIoOp(IoOp& op) = 0;
   virtual void applyIoOp(IoOp& op) = 0;
+  // The sequence that the next ops come from, for error messages
+  virtual void set_sequence(std::shared_ptr<IoSequence> seq) {}
   const std::string get_primary_oid() const;
   const std::string get_secondary_oid() const;
   void swap_primary_secondary_oid();

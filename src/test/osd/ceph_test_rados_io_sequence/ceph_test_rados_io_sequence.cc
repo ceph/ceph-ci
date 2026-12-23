@@ -1195,7 +1195,7 @@ ceph::io_sequence::tester::TestObject::TestObject(
         rados, asio, pool, primary_oid, secondary_oid, sbs.select(), model_seed,
         threads, lock, cond, spo.is_replicated_pool(),
         spo.get_allow_pool_ec_optimizations(), balanced_read_percentage,
-        data_generation_type, seq, delete_objects);
+        data_generation_type, delete_objects);
     dout(0) << "= " << primary_oid << " pool=" << pool << " threads=" << threads
             << " blocksize=" << exerciser_model->get_block_size() << " ="
             << dendl;
@@ -1212,6 +1212,7 @@ ceph::io_sequence::tester::TestObject::TestObject(
     seq = ceph::io_exerciser::IoSequence::generate_sequence(
         curseq, obj_size_range, seqseed.value_or(rng()), checkconsistency);
   }
+  exerciser_model->set_sequence(seq);
 
   op = seq->next();
   done = false;
@@ -1251,6 +1252,7 @@ bool ceph::io_sequence::tester::TestObject::next() {
           seq = ceph::io_exerciser::IoSequence::generate_sequence(
               curseq, obj_size_range, seqseed.value_or(rng()), checkconsistency);
         }
+        exerciser_model->set_sequence(seq);
 
         dout(0) << "== " << exerciser_model->get_primary_oid() << " " << curseq << " "
                 << seq->get_name_with_seqseed() << " ==" << dendl;
