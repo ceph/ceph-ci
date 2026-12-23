@@ -3,6 +3,7 @@
 
 #include "MonClient.h"
 
+#include <algorithm>
 #include <random>
 #include <fmt/ranges.h>
 #include <seastar/core/coroutine.hh>
@@ -899,8 +900,12 @@ seastar::future<> Client::handle_monmap(crimson::net::Connection &conn,
                                         Ref<MMonMap> m)
 {
   const auto old_auth_epoch = monmap.auth_epoch;
+  const auto old_epoch = monmap.get_epoch();
 
   monmap.decode(m->monmapbl);
+  if (monmap.get_epoch() != old_epoch) {
+    tried.clear();
+  }
   const auto peer_addr = conn.get_peer_addr();
   auto cur_mon = monmap.get_name(peer_addr);
   logger().info("got monmap {}, mon.{}, is now rank {}",
@@ -1054,7 +1059,7 @@ static entity_addr_t choose_client_addr(
   return entity_addr_t{};
 }
 
-std::vector<unsigned> Client::get_random_mons(unsigned n) const
+std::vector<unsigned> Client::get_random_mons(unsigned n)
 {
   // Only the monitors we can connect to: for a bare IP in mon_host the
   // monmap also has a v1-only "-legacy" entry, which must not take one of
@@ -1069,6 +1074,14 @@ std::vector<unsigned> Client::get_random_mons(unsigned n) const
   if (usable.empty()) {
     logger().warn("{}: no monitor in the monmap has a msgr2 address", __func__);
   }
+  const auto is_tried = [this](const auto& mon) {
+    return tried.contains(monmap.get_name(mon.first));
+  };
+  if (std::ranges::all_of(usable, is_tried)) {
+    // start over
+    tried.clear();
+  }
+  std::erase_if(usable, is_tried);
   uint16_t min_priority = std::numeric_limits<uint16_t>::max();
   for (const auto& [rank, priority] : usable) {
     min_priority = std::min(min_priority, priority);
@@ -1082,11 +1095,13 @@ std::vector<unsigned> Client::get_random_mons(unsigned n) const
   std::random_device rd;
   std::default_random_engine rng{rd()};
   std::shuffle(ranks.begin(), ranks.end(), rng);
-  if (n == 0 || n > ranks.size()) {
-    return ranks;
-  } else {
-    return {ranks.begin(), ranks.begin() + n};
+  if (n != 0 && n < ranks.size()) {
+    ranks.resize(n);
   }
+  for (auto rank : ranks) {
+    tried.insert(monmap.get_name(rank));
+  }
+  return ranks;
 }
 
 seastar::future<> Client::authenticate()

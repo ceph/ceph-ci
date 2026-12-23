@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,8 @@ class Client : public crimson::net::Dispatcher,
   // set when _finish_auth() makes a pending connection the active one, and
   // taken by the one reopen_session() that then opens its session
   bool session_to_open = false;
+  /// monitors that have had their turn. The next hunt takes others, if any.
+  std::set<std::string> tried;
   seastar::timer<seastar::lowres_clock> timer;
 
   crimson::net::Messenger& msgr;
@@ -228,7 +231,8 @@ private:
   //              is connected.
   // @return true if a connection to monitor is established
   seastar::future<bool> reopen_session(int rank);
-  std::vector<unsigned> get_random_mons(unsigned n) const;
+  /// up to n of the best monitors that were not tried yet
+  std::vector<unsigned> get_random_mons(unsigned n);
   seastar::future<> _add_conn(unsigned rank, uint64_t global_id);
   void _finish_auth(const seastar::shared_ptr<Connection>& mc);
   // the pending mon connection that owns conn, if any
