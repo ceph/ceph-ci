@@ -261,4 +261,73 @@ function TEST_version_of_stalled_write() {
     return $result
 }
 
+# A write that returns something. The client loses its connection, so it gets
+# the reply to a resent request. python-rados has no way to ask for this.
+function returnvec_client() {
+    cat > $1 <<'EOF_CLIENT'
+import ctypes
+import sys
+
+pool, obj = (arg.encode() for arg in sys.argv[1:])
+librados = ctypes.CDLL('librados.so.2')
+librados.rados_create_write_op.restype = ctypes.c_void_p
+RETURNVEC = 1024
+
+
+def check(what, ret):
+    if ret < 0:
+        sys.exit(f'WRONG {what} failed with {ret}')
+
+
+cluster = ctypes.c_void_p()
+ioctx = ctypes.c_void_p()
+check('create', librados.rados_create(ctypes.byref(cluster), None))
+check('parse', librados.rados_conf_parse_env(cluster, None))
+check('set', librados.rados_conf_set(
+    cluster, b'ms_connection_idle_timeout', b'2'))
+check('connect', librados.rados_connect(cluster))
+check('ioctx', librados.rados_ioctx_create(cluster, pool,
+                                           ctypes.byref(ioctx)))
+op = ctypes.c_void_p(librados.rados_create_write_op())
+returned = ctypes.c_int(-1)
+librados.rados_write_op_exec(op, b'hello', b'write_return_data', b'',
+                             ctypes.c_size_t(0), ctypes.byref(returned))
+result = librados.rados_write_op_operate(op, ioctx, obj, None, RETURNVEC)
+print(f'result {result}, the op returned {returned.value}')
+if result != 42 or returned.value != 42:
+    sys.exit('WRONG both should be 42')
+EOF_CLIENT
+}
+
+function TEST_resent_write_returns() {
+    local dir=$1
+
+    if ! setup_cluster $dir replicated; then
+        echo "SETUP FAILED: this says nothing about resent writes"
+        return 1
+    fi
+    returnvec_client $dir/client.py
+    local -a acting=($(get_osds $POOL returns))
+    local primary=${acting[0]}
+    local frozen=${acting[2]}
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    timeout 120 python3 $dir/client.py $POOL returns > $dir/client.out 2>&1 &
+    local client=$!
+    local i
+    for ((i = 0; i < 300; i++)); do
+        [ $(arrived $dir $primary returns) -ge 2 ] && break
+        sleep 0.2
+    done
+    if [ $i = 300 ]; then
+        cat $dir/client.out
+        echo "SETUP FAILED: the client did not send its request again in 60 seconds"
+        return 1
+    fi
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    local result=0
+    wait $client || result=1
+    cat $dir/client.out
+    return $result
+}
+
 main stalled-write "$@"
