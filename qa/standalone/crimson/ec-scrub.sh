@@ -1041,6 +1041,32 @@ function TEST_cluster_log_and_monitor_stop() {
     no_osd_crashed $dir || return 1
 }
 
+# There can be more to say than fits into one message to the monitor. The rest
+# must follow as soon as the monitor has acknowledged the first message, not
+# one message with each tick of the monitor client, which is every 10 seconds.
+function TEST_cluster_log_many_messages() {
+    local dir=$1
+    local OSD_ARGS="--mon_client_max_log_entries_per_message=1 --debug-monc=20"
+    local DAMAGED=$(printf 'obj%d_lost1 ' {1..12})
+    setup_cluster $dir bluestore || return 1
+    make_file $dir/data.64 64
+    local name
+    for name in $DAMAGED; do
+        timeout 120 rados -p $POOL put $name $dir/data.64 || return 1
+    done
+    with_shard_stopped $dir 1 damage_named || return 1
+
+    # an entry for each object, and then this one
+    pg_scrub $PG || return 1
+    local errors=$(scrub_errors)
+    if [ "$errors" -lt 12 ]; then
+        echo "SETUP FAILED: the scrub found $errors errors"
+        return 1
+    fi
+    in_cluster_log "$PG scrub [0-9]* errors" || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_state <pattern>: that the state of the PG matches this
 function wait_for_state() {
     local i state
