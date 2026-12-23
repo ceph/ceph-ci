@@ -2879,6 +2879,144 @@ TEST(TestScrubStats, InvalidStatsAreReplaced) {
 
 namespace {
 
+using crimson::osd::scrub::get_replicated_repair;
+using shards_t = std::set<pg_shard_t>;
+
+pg_shard_t osd_shard(int osd) {
+  return pg_shard_t(osd, shard_id_t::NO_SHARD);
+}
+
+/// a copy with this data, and with the digest that its object info has
+so_builder_t make_copy(
+  uint32_t digest,
+  std::optional<uint32_t> recorded_digest,
+  version_t version = 10)
+{
+  auto copy = so_builder_t::make_head("foo");
+  copy.set_size(64);
+  copy.digest_present = true;
+  copy.digest = digest;
+  copy.mut_oi([&](auto oi) {
+    oi->version = eversion_t(1, version);
+    if (recorded_digest) {
+      oi->set_data_digest(*recorded_digest);
+    } else {
+      oi->clear_data_digest();
+    }
+    return oi;
+  });
+  return copy;
+}
+
+/// the error that a repair finds, if osd.0 (the primary), osd.1, ... have
+/// these copies of an object
+inconsistent_obj_wrapper scrub_copies(const std::vector<so_builder_t> &copies)
+{
+  crimson::osd::scrub::chunk_validation_policy_t policy {
+    osd_shard(0),
+    TEST_MAX_OBJECT_SIZE,
+    std::string{TEST_INTERNAL_NAMESPACE},
+    TEST_OMAP_KEY_LIMIT,
+    TEST_OMAP_BYTES_LIMIT,
+    spg_t{},
+    "deep-scrub"
+  };
+  policy.is_repair = true;
+  crimson::osd::scrub::scrub_map_set_t maps;
+  for (size_t osd = 0; osd < copies.size(); ++osd) {
+    maps[osd_shard(osd)].objects[so_builder_t::make_hoid("foo")] =
+      copies[osd].get();
+  }
+  DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+  const auto ret = crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+  EXPECT_EQ(ret.object_errors.size(), 1);
+  return ret.object_errors.empty() ?
+    inconsistent_obj_wrapper{} : ret.object_errors.front();
+}
+
+} // namespace
+
+// Nothing tells which copy is wrong, so take the authoritative one.
+TEST(TestReplicatedRepair, DataDiffers) {
+  const auto repair = get_replicated_repair(scrub_copies({
+    make_copy(1, std::nullopt),
+    make_copy(2, std::nullopt)}));
+  ASSERT_TRUE(repair);
+  EXPECT_EQ(repair->source, osd_shard(0));
+  EXPECT_EQ(repair->bad_shards, shards_t{osd_shard(1)});
+  EXPECT_FALSE(repair->is_certain);
+}
+
+TEST(TestReplicatedRepair, AttributeDiffers) {
+  auto with_attr = make_copy(1, 1);
+  with_attr.add_attr("_colour", 5);
+  const auto repair = get_replicated_repair(scrub_copies({
+    with_attr, make_copy(1, 1), with_attr}));
+  ASSERT_TRUE(repair);
+  EXPECT_EQ(repair->source, osd_shard(0));
+  EXPECT_EQ(repair->bad_shards, shards_t{osd_shard(1)});
+  EXPECT_TRUE(repair->is_certain);
+}
+
+// Most copies agree, but not with the authoritative one.
+TEST(TestReplicatedRepair, MostCopiesDiffer) {
+  auto with_attr = make_copy(1, 1);
+  with_attr.add_attr("_colour", 5);
+  const auto repair = get_replicated_repair(scrub_copies({
+    with_attr, make_copy(1, 1), make_copy(1, 1)}));
+  ASSERT_TRUE(repair);
+  EXPECT_EQ(repair->source, osd_shard(0));
+  EXPECT_EQ(repair->bad_shards, (shards_t{osd_shard(1), osd_shard(2)}));
+  EXPECT_FALSE(repair->is_certain);
+}
+
+TEST(TestReplicatedRepair, MissedWrite) {
+  const auto repair = get_replicated_repair(scrub_copies({
+    make_copy(1, 1, 9), make_copy(2, 2, 10)}));
+  ASSERT_TRUE(repair);
+  EXPECT_EQ(repair->source, osd_shard(1));
+  EXPECT_EQ(repair->bad_shards, shards_t{osd_shard(0)});
+  EXPECT_TRUE(repair->is_certain);
+}
+
+TEST(TestReplicatedRepair, LastWriteIsDamaged) {
+  auto damaged = make_copy(2, 2, 10);
+  damaged.read_error = true;
+  const auto repair = get_replicated_repair(scrub_copies({
+    damaged, make_copy(1, 1, 9)}));
+  ASSERT_TRUE(repair);
+  EXPECT_EQ(repair->source, osd_shard(1));
+  EXPECT_EQ(repair->bad_shards, shards_t{osd_shard(0)});
+  EXPECT_FALSE(repair->is_certain);
+}
+
+// The digest shows that the authoritative copy is the wrong one. The others
+// differ from it, but they are good.
+TEST(TestReplicatedRepair, AuthoritativeCopyIsWrong) {
+  const auto repair = get_replicated_repair(scrub_copies({
+    make_copy(9, 1), make_copy(1, 1), make_copy(1, 1)}));
+  ASSERT_TRUE(repair);
+  EXPECT_EQ(repair->source, osd_shard(1));
+  EXPECT_EQ(repair->bad_shards, shards_t{osd_shard(0)});
+  EXPECT_TRUE(repair->is_certain);
+}
+
+TEST(TestReplicatedRepair, EveryCopyIsWrong) {
+  EXPECT_FALSE(get_replicated_repair(scrub_copies({
+    make_copy(8, 1), make_copy(9, 1)})));
+}
+
+// The copies are the same: it is the digest that is wrong.
+TEST(TestReplicatedRepair, RecordedDigestIsWrong) {
+  const auto repair = get_replicated_repair(scrub_copies({
+    make_copy(8, 1), make_copy(8, 1)}));
+  ASSERT_TRUE(repair);
+  EXPECT_EQ(repair->source, osd_shard(0));
+  EXPECT_EQ(repair->bad_shards, shards_t{osd_shard(1)});
+}
+
+namespace {
+
 class FakeScrubContext : public crimson::osd::scrub::ScrubContext {
   DoutPrefix dpp{nullptr, ceph_subsys_test, "test_crimson_scrub"};
   std::set<pg_shard_t> ids{pg_shard_t{0, shard_id_t::NO_SHARD}};
