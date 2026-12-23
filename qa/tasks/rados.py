@@ -102,6 +102,9 @@ def task(ctx, config):
                             defaults to 5s if balance_reads is set
           final_verify: after the run, read every object and compare the pool
                         listing with the model
+          io_sequence: run ceph_test_rados_io_sequence on the pool instead of
+                       ceph_test_rados, with io_sequence['args'] (the op and
+                       object options above are ignored)
           compact_before_verify: seconds to wait after compacting every OSD,
                                  before the final verification
           use-pool-config: if true, read pool configuration from overrides/ceph/pool-config
@@ -390,6 +393,18 @@ def task(ctx, config):
         args.extend([
             '--op', op, str(weight)
         ])
+
+    io_sequence = config.get('io_sequence')
+    if io_sequence is not None:
+        # same pools, runs and watchdog; the allow flags stop the tool
+        # changing cluster-wide settings under the thrasher
+        args = args[:args.index('ceph_test_rados')] + [
+            'ceph_test_rados_io_sequence',
+            '--allow_pool_autoscaling',
+            '--allow_pool_balancer',
+            '--allow_pool_scrubbing',
+            '--allow_pool_deep_scrubbing',
+        ] + [str(a) for a in io_sequence.get('args', [])]
         
 
     def thread():

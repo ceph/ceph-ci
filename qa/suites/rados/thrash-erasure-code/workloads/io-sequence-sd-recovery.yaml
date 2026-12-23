@@ -1,0 +1,12 @@
+# io_sequence SD sequences with injected EC read errors (--testrecovery)
+overrides:
+  thrashosds:
+    disable_objectstore_tool_tests: true
+tasks:
+  - rados:
+      use-pool-config: true
+      clients: [client.0]
+      erasure_code_use_overwrites: true
+      io_sequence:
+        args: [--sequence, '20,23', --parallel, '1', --testrecovery]
+  - print: "**** done io_sequence sd recovery"
