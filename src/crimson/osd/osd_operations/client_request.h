@@ -282,7 +282,8 @@ private:
     ::crimson::osd::IOInterruptCondition> process_op(
       instance_handle_t &ihref,
       Ref<PG> pg,
-      unsigned this_instance_id);
+      unsigned this_instance_id,
+      std::optional<OperationThrottler::ThrottleReleaser> &throttle);
   bool is_pg_op() const;
 
   CommonPGPipeline &client_pp(PG &pg);
