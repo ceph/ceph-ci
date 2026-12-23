@@ -419,6 +419,19 @@ public:
     uint32_t flags,
     object_copy_data_t& reply);
 
+  /// Whether our store can keep the size, the xattrs and the omap of chunk: 0
+  /// or a negative errno. Check it first, as a store transaction cannot fail.
+  seastar::future<int> check_copied_limits(
+    const object_copy_data_t& chunk);
+  /// Add a chunk from copy_get() to txn, without its xattrs. The first one
+  /// creates oid. written is the cursor before the chunk.
+  void write_copied_chunk(
+    const hobject_t& oid,
+    const object_copy_cursor_t& written,
+    const object_copy_data_t& chunk,
+    uint32_t flags,
+    ceph::os::Transaction& txn);
+
   // OMAP
   ll_read_ierrorator::future<> omap_get_keys(
     const ObjectState& os,
