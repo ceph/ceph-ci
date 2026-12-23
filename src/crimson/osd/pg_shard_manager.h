@@ -377,6 +377,10 @@ public:
   }
 
   seastar::future<> load_pgs(crimson::os::FuturizedStore& store);
+  /// leaves out the collections of splits that the OSD has not finished
+  seastar::future<std::vector<crimson::os::FuturizedStore::coll_core_t>>
+  skip_unfinished_splits(
+    std::vector<crimson::os::FuturizedStore::coll_core_t> colls);
   seastar::future<> stop_pgs();
 
   seastar::future<std::map<pg_t, pg_stat_t>> get_pg_stats() const;
