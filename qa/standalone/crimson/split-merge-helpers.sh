@@ -246,6 +246,19 @@ BULK_SNAPS=100
 LOCATOR=
 BULK_SAMPLE=$(seq -f 'bulk%g' 1 25 $BULK)
 
+# an object name for LOCATOR: the objects are then in PG $1, in hex
+function find_locator() {
+    local i
+    for i in $(seq 1 200); do
+        if [[ $(ceph osd map $POOL key$i -f json | jq -r '.pgid') == *.$1 ]]; then
+            echo key$i
+            return 0
+        fi
+    done
+    echo "no key in PG $1" >&2
+    return 1
+}
+
 function put_bulk() {
     seq 1 $BULK | xargs -P 16 -I{} timeout 60 rados -p $POOL \
         ${LOCATOR:+--object-locator $LOCATOR} put bulk{} $1
