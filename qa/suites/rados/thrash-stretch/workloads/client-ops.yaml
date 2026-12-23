@@ -1,0 +1,19 @@
+# The op vectors of RGW, CephFS and RBD
+teuthology:
+  requires:
+    - client-ops
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+    conf:
+      osd:
+        osd class load list: "*"
+        osd class default list: "*"
+tasks:
+  - rados:
+      use-pool-config: true
+      clients: [client.0]
+      program: ceph_test_rados_client_ops
+      program_args:
+        runtime: 900

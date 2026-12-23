@@ -16,17 +16,20 @@
 #   EC_OPT     0 to leave allow_ec_optimizations off on a single-zone EC pool
 #   OSD        number of OSDs (default 8)
 #   POOL       pool name (default chaos)
+#   OSD_SIZE   MiB of each OSD's device (default 4096); 5/32 of it on top for
+#              the DB and the WAL
+#   CEPH_PORT  first port of the cluster (default 30000)
 #   LOG_LEVELS    daemon log levels: low, default or high (run_chaos.sh -l)
 #   DEBUG_LEVELS  more levels, comma separated [osd:|mon:|mgr:]SUBSYS=LEVEL
 #                 (run_chaos.sh -D)
 set -ex
 . "$(dirname "$0")/env.sh"
-POOL_TYPE=${POOL_TYPE:-erasure} ZONES=${ZONES:-1} POOL=${POOL:-chaos} OSD=${OSD:-8}
+POOL_TYPE=${POOL_TYPE:-erasure} ZONES=${ZONES:-1} POOL=${POOL:-chaos} OSD=${OSD:-8} OSD_SIZE=${OSD_SIZE:-4096}
 case $POOL_TYPE in erasure|replicated) ;; *) echo "bad POOL_TYPE $POOL_TYPE"; exit 1 ;; esac
 case $ZONES in 1|2) ;; *) echo "ZONES must be 1 or 2"; exit 1 ;; esac
 die() { set +x; echo "setup_cluster.sh: $*" >&2; exit 1; }
 cd $CEPH_BUILD
-env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=30000 CEPH_ARGS='--bluestore_block_size=4294967296 --bluestore_block_wal_size=134217728 --bluestore_block_db_size=536870912' MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
+env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} CEPH_ARGS="--bluestore_block_size=$((OSD_SIZE << 20)) --bluestore_block_wal_size=$((OSD_SIZE << 15)) --bluestore_block_db_size=$((OSD_SIZE << 17))" MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
     -o 'osd_pool_default_pg_autoscale_mode=off'
 # Daemon log levels go in the config database, so that restarted daemons
 # keep them. ceph.conf would override it, so its monitor debug lines go;

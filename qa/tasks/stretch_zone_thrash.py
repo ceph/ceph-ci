@@ -37,6 +37,10 @@ class ZoneThrasher(Thrasher):
       thrash_delay       Seconds to sleep between iterations (default: 30)
       pool_timeout       Seconds to wait for a stretch pool to exist before
                          starting thrashing (default: 300)
+      inject_errors_time Seconds for which to make reads of a shard fail, and
+                         then to have an OSD marked down by a write, between
+                         iterations. This needs "bluestore debug inject read
+                         err" (default: 0, no errors)
 
     The zone topology is read from
     ``overrides.ceph.pool-config.crush_map_config``, which is injected by the
@@ -81,6 +85,8 @@ class ZoneThrasher(Thrasher):
         self.revive_timeout = float(self.config.get('revive_timeout', 600))
         self.thrash_delay = float(self.config.get('thrash_delay', 30))
         self.pool_timeout = float(self.config.get('pool_timeout', 300))
+        self.inject_errors_time = float(
+            self.config.get('inject_errors_time', 0))
 
         # Parse zone topology from crush_map_config injected by 2.yaml
         pool_config = self.config.get('pool_config', {})
@@ -315,6 +321,13 @@ class ZoneThrasher(Thrasher):
             self.log('=== iteration complete: zone {z} recovered ==='.format(
                 z=zone['name']))
 
+            if self.inject_errors_time > 0 and not self.stopping.is_set():
+                osds = [osd for z in self.zones for osd in z['osds']]
+                self.manager.inject_ec_read_errors(
+                    osds, self.inject_errors_time)
+                self.manager.inject_ec_write_interrupts(
+                    osds, self.inject_errors_time)
+
             if self.thrash_delay > 0 and not self.stopping.is_set():
                 self.log('sleeping {t}s before next iteration'.format(
                     t=self.thrash_delay))
@@ -352,6 +365,7 @@ def task(ctx, config):
     # Pull the crush_map_config from the pool-config overrides so the thrasher
     # knows which OSDs and monitors belong to each zone.
     overrides = ctx.config.get('overrides', {})
+    teuthology.deep_merge(config, overrides.get('stretch_zone_thrash', {}))
     pool_config = overrides.get('ceph', {}).get('pool-config', {})
     config['pool_config'] = pool_config
 

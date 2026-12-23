@@ -20,6 +20,8 @@
 #include "osd/ECCommon.h"
 #include "osd/ECBackend.h"
 #include "osd/ECCommonL.h"
+
+#include "osd/ECInject.h"
 #include "osd/ECMsgTypes.h"
 #include "osd/osd_perf_counters.h"
 #include "messages/MOSDECSubOpWrite.h"
@@ -2804,4 +2806,79 @@ TEST(ECCommonL, send_all_remaining_reads_other_copy_of_shard)
   rop.obj_to_source[hoid].insert(copy);
   rop.complete[hoid].errors[copy] = -EIO;
   EXPECT_EQ(-EIO, pipeline.send_all_remaining_reads(hoid, rop));
+}
+
+/// Which objects an error inject for the object name "*" applies to
+TEST(ECInject, wildcard)
+{
+  auto object = [] (const char *name, const char *nspace, const char *key = "",
+                    snapid_t snap = CEPH_NOSNAP, int64_t pool = 1) {
+    return ghobject_t(
+      hobject_t(object_t(name), key, snap, 0x1234, pool, nspace),
+      ghobject_t::NO_GEN, shard_id_t(2));
+  };
+  const std::vector<ghobject_t> in_ns = {
+    object("a", "ns"), object("a", "ns", "key"), object("a", "ns", "", 5)};
+  const std::vector<ghobject_t> others = {
+    object("a", ""), object("a", "", "key"), object("a", "", "", 5),
+    object("a", "other")};
+
+  // for one namespace
+  ECInject::read_error(object("*", "ns"), 0, 0, 100);
+  for (auto& o : in_ns) {
+    EXPECT_TRUE(ECInject::test_read_error0(o)) << o;
+    EXPECT_FALSE(ECInject::test_read_error1(o)) << o;
+  }
+  for (auto& o : others) {
+    EXPECT_FALSE(ECInject::test_read_error0(o)) << o;
+  }
+  EXPECT_EQ("ok - 97 injects cleared",
+            ECInject::clear_read_error(object("*", "ns"), 0));
+
+  // for the whole pool, but not another pool or shard
+  ECInject::read_error(object("*", ""), 0, 0, 100);
+  for (auto& o : in_ns) {
+    EXPECT_TRUE(ECInject::test_read_error0(o)) << o;
+  }
+  for (auto& o : others) {
+    EXPECT_TRUE(ECInject::test_read_error0(o)) << o;
+  }
+  EXPECT_FALSE(ECInject::test_read_error0(
+    object("a", "", "", CEPH_NOSNAP, 2)));
+  auto shard3 = object("a", "");
+  shard3.set_shard(shard_id_t(3));
+  EXPECT_FALSE(ECInject::test_read_error0(shard3));
+
+  // the object itself goes first
+  ECInject::read_error(others[0], 0, 0, 1);
+  EXPECT_TRUE(ECInject::test_read_error0(others[0]));
+  EXPECT_EQ("ok - 93 injects cleared",
+            ECInject::clear_read_error(object("*", ""), 0));
+  EXPECT_FALSE(ECInject::test_read_error0(others[0]));
+}
+
+/// A write error of type 0 for all objects: it drops the write to the shard that
+/// it was set up for, then has the OSD marked down and fails the resent write
+TEST(ECInject, wildcard_write_error)
+{
+  const ghobject_t all(
+    hobject_t(object_t("*"), "", CEPH_NOSNAP, 0, 1, ""),
+    ghobject_t::NO_GEN, shard_id_t(2));
+  const hobject_t o(object_t("a"), "key", CEPH_NOSNAP, 0x1234, 1, "ns");
+  const osd_reqid_t reqid(entity_name_t::CLIENT(1), 0, 1);
+
+  ECInject::write_error(all, 0, 1, 1);
+  EXPECT_FALSE(ECInject::test_write_error0(o, reqid)); // skipped
+  EXPECT_FALSE(ECInject::test_write_error1(
+    ghobject_t(o, ghobject_t::NO_GEN, shard_id_t(2))));
+  EXPECT_FALSE(ECInject::test_write_error0(o, reqid)); // set up
+  EXPECT_FALSE(ECInject::test_write_error1(
+    ghobject_t(o, ghobject_t::NO_GEN, shard_id_t(1))));
+  EXPECT_TRUE(ECInject::test_write_error1(
+    ghobject_t(o, ghobject_t::NO_GEN, shard_id_t(2))));
+  EXPECT_TRUE(ECInject::test_write_error2(o));
+  EXPECT_TRUE(ECInject::test_write_error0(o, reqid));  // sent again
+  EXPECT_FALSE(ECInject::test_write_error0(o, reqid));
+  EXPECT_EQ("no outstanding error injects",
+            ECInject::clear_write_error(all, 0));
 }
