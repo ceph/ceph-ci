@@ -8,6 +8,7 @@
 #include "include/rados/librados.hpp"
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
+#include "crimson_utils.h"
 
 using namespace librados;
 
@@ -882,6 +883,86 @@ TEST_P(LibRadosSnapshotsSelfManagedPP, Xattrs) {
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, Xattrs) {
   check_snap_xattrs(ioctx);
+}
+
+// The snap trimmer removes the whiteout of a deleted object with its last
+// clone. The next object of that name must not start with the snapset seq of
+// the old one.
+static void check_recreate_after_trim(IoCtx& ioctx)
+{
+  const std::string oid = "recreate_after_trim";
+  auto write = [&](const std::string& data, int flags = 0) {
+    bufferlist bl;
+    bl.append(data);
+    ObjectWriteOperation op;
+    op.write_full(bl);
+    return ioctx.operate(oid, &op, flags);
+  };
+  librados::snap_set_t ss;
+  auto list_clones = [&]() {
+    ioctx.snap_set_read(LIBRADOS_SNAP_DIR);
+    int r = ioctx.list_snaps(oid, &ss);
+    ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+    return r;
+  };
+
+  uint64_t older, newer;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&older));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&newer));
+  std::vector<uint64_t> none, one{older}, trimmed{newer};
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(0, none));
+  ASSERT_EQ(0, write("first"));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(newer, trimmed));
+  ASSERT_EQ(0, ioctx.remove(oid));
+  ASSERT_EQ(0, list_clones());
+  ASSERT_EQ(1u, ss.clones.size());
+  ASSERT_EQ(newer, ss.clones[0].cloneid);
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(newer));
+  int r = 0;
+  for (int i = 0; i < 600 && r == 0; ++i) {
+    sleep(1);
+    r = list_clones();
+  }
+  if (r == 0) {
+    // A PG trims only while it is clean. That can take longer if OSDs are
+    // stopped during the test.
+    ioctx.selfmanaged_snap_remove(older);
+    GTEST_SKIP() << "the clone was not trimmed in time";
+  }
+  ASSERT_EQ(-ENOENT, r);
+
+  // made again by clients that do not know of the newer snap
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(0, none));
+  EXPECT_EQ(0, write("second", librados::OPERATION_ORDERSNAP));
+  ASSERT_EQ(0, write("second"));
+  ASSERT_EQ(0, list_clones());
+  EXPECT_EQ(0u, ss.seq);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(older, one));
+  ASSERT_EQ(0, write("third"));
+  ASSERT_EQ(0, list_clones());
+  EXPECT_EQ(older, ss.seq);
+  EXPECT_EQ(2u, ss.clones.size());
+  bufferlist got;
+  ioctx.snap_set_read(older);
+  EXPECT_EQ(6, ioctx.read(oid, got, bufsize, 0));
+  EXPECT_EQ("second", got.to_str());
+  ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(older));
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedPP, RecreateAfterTrim) {
+  // crimson keeps the seq of a deleted object
+  SKIP_IF_CRIMSON();
+  check_recreate_after_trim(ioctx);
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedECPP, RecreateAfterTrim) {
+  // crimson keeps the seq of a deleted object
+  SKIP_IF_CRIMSON();
+  check_recreate_after_trim(ioctx);
 }
 
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosSnapshotsPP);
