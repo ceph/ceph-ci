@@ -196,6 +196,12 @@ run_chaos.sh options
    10 and ``debug_ms`` to 1 on every daemon, and ``-D osd:bluestore=1/20``
    sets ``debug_bluestore`` on the OSDs only.
 
+.. option:: -o KEY=VALUE
+
+   A ``ceph.conf`` option for every daemon, set before the cluster is
+   created, so that options read only at startup or at ``mkfs`` apply. Can
+   be repeated. For example, ``-o osd_pg_log_single_delete=true``.
+
 .. option:: -x
 
    Stop the cluster after the run. Default: leave it running.
@@ -221,7 +227,8 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
 
    Comma-separated ``action=weight`` pairs; leave an action out to disable
    it. The actions are ``mark_down``, ``out_in``, ``kill_restart``,
-   ``upmap_items``, ``rm_upmap``, ``repeer``, ``deep_scrub``, ``reweight``,
+   ``upmap_items``, ``rm_upmap``, ``repeer``, ``deep_scrub``, ``compact``
+   (an OSD's database), ``reweight``,
    ``primary_affinity``, ``pg_num`` and, with two zones, ``upmap_zone``,
    ``upmap_flip``, ``zone_partial`` (erasure coded only) and
    ``zone_failover``. ``out_in`` and ``reweight`` apply only where each zone
@@ -231,7 +238,22 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
 .. option:: --workloads LIST
 
    Default: ``rados,ioseq,rbd,probe``. ``ioseqrec`` adds a
-   ``ceph_test_rados_io_sequence --testrecovery`` client.
+   ``ceph_test_rados_io_sequence --testrecovery`` client. For RocksDB single
+   deletes, ``radossd`` adds a ``ceph_test_rados`` client that deletes and
+   recreates 16 objects (also with ``remove_create``) and checks every
+   object and the listing at the end, ``ioseqsd`` runs io_sequence
+   sequences 20 to 23, and ``ioseqsdrec`` runs them with ``--testrecovery``.
+
+.. option:: --quiesce-compact
+
+   At each quiesce, compact every OSD's database before the deep scrubs.
+   Run with ``-o bluestore_async_db_compaction=false`` to have each
+   compaction finish before the scrubs start.
+
+.. option:: --single-delete-check
+
+   At each quiesce, stop the run if an OSD's RocksDB single delete checker
+   (``rocksdb_single_delete_check``) counted a violation.
 
 .. option:: --read-policies LIST
 

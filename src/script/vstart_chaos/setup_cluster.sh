@@ -16,6 +16,8 @@
 #   EC_OPT     0 to leave allow_ec_optimizations off on a single-zone EC pool
 #   OSD        number of OSDs (default 8)
 #   POOL       pool name (default chaos)
+#   EXTRA_CONF    more ceph.conf options, ';' separated KEY=VALUE, passed to
+#                 vstart.sh -o (run_chaos.sh -o)
 #   LOG_LEVELS    daemon log levels: low, default or high (run_chaos.sh -l)
 #   DEBUG_LEVELS  more levels, comma separated [osd:|mon:|mgr:]SUBSYS=LEVEL
 #                 (run_chaos.sh -D)
@@ -26,8 +28,13 @@ case $POOL_TYPE in erasure|replicated) ;; *) echo "bad POOL_TYPE $POOL_TYPE"; ex
 case $ZONES in 1|2) ;; *) echo "ZONES must be 1 or 2"; exit 1 ;; esac
 die() { set +x; echo "setup_cluster.sh: $*" >&2; exit 1; }
 cd $CEPH_BUILD
+extra=()
+IFS=';' read -ra items <<< "${EXTRA_CONF:-}"
+for kv in "${items[@]}"; do
+    [ -n "$kv" ] && extra+=(-o "$kv")
+done
 env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=30000 CEPH_ARGS='--bluestore_block_size=4294967296 --bluestore_block_wal_size=134217728 --bluestore_block_db_size=536870912' MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
-    -o 'osd_pool_default_pg_autoscale_mode=off'
+    -o 'osd_pool_default_pg_autoscale_mode=off' "${extra[@]}"
 # Daemon log levels go in the config database, so that restarted daemons
 # keep them. ceph.conf would override it, so its monitor debug lines go;
 # the running monitors read those at startup and get overrides instead.

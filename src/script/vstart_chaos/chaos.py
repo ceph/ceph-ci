@@ -334,6 +334,30 @@ class Workloads:
                 f"--testrecovery --object ioseqrec --object_copy ioseqrec_copy "
                 f"--allow_pool_scrubbing --allow_pool_deep_scrubbing "
                 f"--balanced_read_percentage 0 --seed {{seed}}{ioseq_opts}")
+        if "radossd" in self.args.workloads:
+            # a few names deleted and recreated many times, then every object
+            # read and the listing compared with the model
+            specs["rados-sd"] = (
+                f"{BIN}/ceph_test_rados --pool {pool} --max-ops 4000 --objects 16 "
+                f"--max-in-flight 8 --size 65536 --min-stride-size 4096 "
+                f"--max-stride-size 16384{no_omap} --op read 50 --op write 50 "
+                f"--op append 50 --op delete 50 --op remove_create 30 "
+                f"--op snap_create 10 --op snap_remove 10 --op rollback 10 "
+                f"--op copy_from 20 --op setattr 20 --op rmattr 10 --final-verify")
+        if "ioseqsd" in self.args.workloads:
+            pct = 100 if "balance" in pols else 0
+            specs["ioseq-sd"] = (
+                f"{BIN}/ceph_test_rados_io_sequence --pool {pool} --parallel 4 "
+                f"--sequence 20,23 --object ioseqsd --object_copy ioseqsd_copy "
+                f"--allow_pool_scrubbing --allow_pool_deep_scrubbing "
+                f"--balanced_read_percentage {pct} --seed {{seed}}{ioseq_opts}")
+        if "ioseqsdrec" in self.args.workloads:
+            specs["ioseq-sd-rec"] = (
+                f"{BIN}/ceph_test_rados_io_sequence --pool {pool} --parallel 1 "
+                f"--sequence 20,23 --testrecovery --object ioseqsdrec "
+                f"--object_copy ioseqsdrec_copy "
+                f"--allow_pool_scrubbing --allow_pool_deep_scrubbing "
+                f"--balanced_read_percentage 0 --seed {{seed}}{ioseq_opts}")
         if "rbd" in self.args.workloads:
             specs["rbd"] = f"python3 {here}/rbd_roundtrip.py {{seed}} {pool}"
         if "probe" in self.args.workloads:
@@ -854,6 +878,13 @@ class Chaos:
             self.record(f"repeer {pg['pgid']}")
             ceph(f"pg repeer {pg['pgid']}")
 
+    def a_compact(self):
+        cands = self.candidates()
+        if cands:
+            o = random.choice(cands)
+            self.record(f"compact osd.{o}")
+            ceph(f"tell osd.{o} compact", timeout=600)
+
     def a_deep_scrub(self):
         pg = self._random_pg()
         if pg:
@@ -1017,6 +1048,12 @@ class Chaos:
             ceph(f"osd primary-affinity osd.{o} 1", quiet=True)
         if not self.wait_healthy(self.args.clean_timeout):
             return False
+        if self.args.quiesce_compact:
+            # before the deep scrubs, so that they see what compaction left
+            for o in self.cluster.all_osds:
+                ceph(f"tell osd.{o} compact", timeout=1800, quiet=True)
+        if self.args.single_delete_check and not self.single_delete_ok():
+            return False
         ceph("osd unset noscrub", quiet=True)
         ceph("osd unset nodeep-scrub", quiet=True)
         stamps = {p["pgid"]: p.get("last_deep_scrub_stamp") for p in self.cluster.all_pgs()}
@@ -1047,6 +1084,19 @@ class Chaos:
             self.finding("DUP_ACTING in clean PGs: " + ", ".join(
                 f"{p['pgid']} acting {p['acting']}" for p in dups), dups)
         return self.check()
+
+    def single_delete_ok(self):
+        """The RocksDB single delete checker's counters, summed over the OSDs."""
+        total = {"single_delete": 0, "single_delete_violations": 0}
+        for o in self.cluster.all_osds:
+            d = ceph_json(f"tell osd.{o} perf dump rocksdb", quiet=True) or {}
+            for k in total:
+                total[k] += d.get("rocksdb", {}).get(k, 0)
+        log(f"  single deletes: {total}")
+        if total["single_delete_violations"]:
+            self.fatal(f"SINGLE_DELETE_VIOLATION {total}")
+            return False
+        return True
 
     def finish(self):
         # client ops to a site without its monitor never finish
@@ -1157,6 +1207,7 @@ ACTIONS = {
     "rm_upmap": (2, any_pool),
     "repeer": (1, any_pool),
     "deep_scrub": (1, any_pool),
+    "compact": (1, any_pool),
     "reweight": (2, spare_osd),
     "primary_affinity": (1, any_pool),
     "pg_num": (1, any_pool),
@@ -1198,6 +1249,11 @@ def main():
                     help="stuck limit while a zone failover or zone_partial is in progress "
                          "(flap can legitimately block IO until the zone returns)")
     ap.add_argument("--quiesce-every", type=int, default=30)
+    ap.add_argument("--quiesce-compact", action="store_true",
+                    help="compact every OSD's database before the quiesce deep scrubs")
+    ap.add_argument("--single-delete-check", action="store_true",
+                    help="fatal if an OSD's RocksDB single delete checker counted "
+                         "a violation (checked at every quiesce)")
     ap.add_argument("--clean-timeout", type=int, default=1200)
     ap.add_argument("--rundir", default=None)
     ap.add_argument("--osd-full-pct", type=float, default=85.0)
