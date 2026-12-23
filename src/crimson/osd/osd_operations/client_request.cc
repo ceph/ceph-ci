@@ -797,6 +797,10 @@ ClientRequest::do_process(
   size_t inb = 0, outb = 0;
   // the versions that the reply to a write tells
   std::optional<std::pair<eversion_t, version_t>> written;
+  // As on the classic OSD: a request that has changed something only gets the
+  // output of its ops, and a result > 0, with RETURNVEC. One that has not is
+  // answered like a read.
+  bool ignore_out_data = false;
   {
     auto all_completed = interruptor::now();
     if (ret) {
@@ -823,9 +827,11 @@ ClientRequest::do_process(
 	version_t user_version;
 	int return_code;
 	std::vector<pg_log_op_return_item_t> op_returns;
-	if (!pg->check_in_progress_op(
+	if (pg->check_in_progress_op(
 	      m->get_reqid(), &version, &user_version, &return_code,
 	      &op_returns)) {
+	  ignore_out_data = !op_info.allows_returnvec();
+	} else {
 	  // it did not change anything, so the log has no entry for it
 	  const auto &info = pg->peering_state.get_info();
 	  version = info.last_update;
@@ -892,7 +898,7 @@ ClientRequest::do_process(
 	      0 : m->ops.back().op.flags & CEPH_OSD_OP_FLAG_FAILOK)) {
       result = 0;
     }
-    if (result > 0 && op_info.may_write() && !op_info.allows_returnvec()) {
+    if (result > 0 && ignore_out_data) {
       result = 0;
     }
     auto reply = crimson::make_message<MOSDOpReply>(
@@ -900,7 +906,7 @@ ClientRequest::do_process(
       result,
       pg->get_osdmap_epoch(),
       0,
-      false);
+      ignore_out_data);
     reply->add_flags(CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK);
     if (written) {
       reply->set_reply_versions(written->first, written->second);

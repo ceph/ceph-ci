@@ -148,12 +148,11 @@ OpsExecuter::call_ierrorator::future<> OpsExecuter::do_op_call(OSDOp& osd_op)
         osd_op.rval = -EOVERFLOW;
         return crimson::ct_error::value_too_large::make();
       }
-      // for write calls we never return data expect errors or RETURNVEC.
+      // ClientRequest::do_process() leaves the output out of the reply if the
+      // request has changed something and RETURNVEC is not set.
       // please refer cls/cls_hello.cc to details.
-      if (!op_info.may_write() || op_info.allows_returnvec() || ret < 0) {
-        osd_op.op.extent.length = outdata.length();
-        osd_op.outdata.claim_append(outdata);
-      }
+      osd_op.op.extent.length = outdata.length();
+      osd_op.outdata.claim_append(outdata);
       if (ret < 0) {
         return crimson::stateful_ec{
           std::error_code(-ret, std::generic_category()) };
