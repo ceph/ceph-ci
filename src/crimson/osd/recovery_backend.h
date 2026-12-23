@@ -108,6 +108,9 @@ public:
     hobject_t soid,
     eversion_t need);
 
+  /// The version that soid should have by the missing sets or the PG log
+  std::optional<eversion_t> get_known_version(const hobject_t& soid) const;
+
   interruptible_future<PrimaryBackfillInterval> scan_for_backfill_primary(
     const hobject_t from,
     std::int64_t min,
@@ -339,6 +342,13 @@ private:
     bool is_delete,
     ceph::os::Transaction&& txn,
     epoch_t epoch_to_freeze);
+  struct listed_object_t {
+    bool exists = true;
+    /// not set if the object has no info, or one that does not decode
+    std::optional<object_info_t> oi;
+  };
+  interruptible_future<listed_object_t> read_listed_object(hobject_t soid);
+
   interruptible_future<> local_recover_delete(
     hobject_t soid,
     eversion_t need,
