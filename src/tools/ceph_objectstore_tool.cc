@@ -1247,6 +1247,24 @@ int get_pg_num_history(ObjectStore *store, pool_pg_num_history_t *h)
   return 0;
 }
 
+// A crimson OSD does not record a history of pg_num. Find the changes for the
+// pool in the osdmaps from epoch first to last.
+void add_pg_num_changes(ObjectStore *store, int64_t pool, unsigned pg_num,
+			epoch_t first, epoch_t last, pool_pg_num_history_t *h)
+{
+  for (epoch_t e = first; e <= last; ++e) {
+    OSDMap osdmap;
+    bufferlist bl;
+    if (get_osdmap(store, e, osdmap, bl) < 0 || !osdmap.have_pg_pool(pool)) {
+      continue;
+    }
+    if (unsigned new_pg_num = osdmap.get_pg_num(pool); new_pg_num != pg_num) {
+      h->log_pg_num_change(e, pool, new_pg_num);
+      pg_num = new_pg_num;
+    }
+  }
+}
+
 int add_osdmap(ObjectStore *store, metadata_section &ms)
 {
   return get_osdmap(store, ms.map_epoch, ms.osdmap, ms.osdmap_bl);
@@ -2142,6 +2160,12 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 
       // make sure there are no conflicting splits or merges
       if (ms.osdmap.have_pg_pool(pgid.pgid.pool())) {
+	if (crimson_store) {
+	  add_pg_num_changes(
+	    store, pgid.pgid.pool(), ms.osdmap.get_pg_num(pgid.pgid.pool()),
+	    std::max<epoch_t>(ms.map_epoch + 1, sb.get_oldest_map()), sb.current_epoch,
+	    &pg_num_history);
+	}
 	auto p = pg_num_history.pg_nums.find(pgid.pgid.m_pool);
 	if (p != pg_num_history.pg_nums.end() &&
 	    !p->second.empty()) {
