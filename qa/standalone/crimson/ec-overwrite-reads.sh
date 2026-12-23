@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Partial-stripe overwrites on an EC pool of crimson OSDs on BlueStore. Each
-# one pre-reads the head and the tail of the stripes it touches, so a shard
-# gets a sub-read with two extents of the object, and AlienStore completes
-# the reads on its own threads: https://tracker.ceph.com/issues/84439
+# Partial-stripe overwrites on an EC pool of crimson OSDs. Each one pre-reads
+# the head and the tail of the stripes it touches, so a shard gets a sub-read
+# with two extents of the object. On BlueStore, AlienStore completes the reads
+# on its own threads: https://tracker.ceph.com/issues/84439
 # The EC extent cache is off, or it would serve the pre-reads.
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-overwrite-reads.sh
@@ -20,6 +20,12 @@ function run() {
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
     run_on_stores $dir "$@"
+}
+
+function check_obj() {
+    local dir=$1
+    timeout 60 rados -p ecpool get obj $dir/actual || return 1
+    cmp $dir/expected $dir/actual || return 1
 }
 
 function TEST_ec_overwrite_head_and_tail() {
@@ -65,6 +71,9 @@ function TEST_ec_overwrite_head_and_tail() {
         echo "no sub-read with two extents of an object"
         return 1
     fi
+
+    # the parity that the overwrites made
+    without_each_osd $dir "0 1 2" check_obj $dir || return 1
 
     for id in 0 1 2; do
         # a fatal signal, a failed assert included, logs "Aborting Got

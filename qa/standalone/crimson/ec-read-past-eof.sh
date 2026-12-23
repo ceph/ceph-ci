@@ -19,6 +19,20 @@ function run() {
     run_on_stores $dir "$@"
 }
 
+SIZES="1 9306 12288 12289 20000 42074"
+
+function check_objects() {
+    local dir=$1
+    local size
+    for size in $SIZES; do
+        timeout 60 rados -p ecpool get obj$size $dir/actual || return 1
+        if ! cmp $dir/expected$size $dir/actual; then
+            echo "obj$size differs"
+            return 1
+        fi
+    done
+}
+
 function TEST_ec_read_short_tail() {
     local dir=$1
 
@@ -37,15 +51,13 @@ function TEST_ec_read_short_tail() {
     # stripes of two 16 KiB chunks: tails that end in chunk 0 short of its
     # last page, and, for comparison, tails that reach it or chunk 1
     local size
-    for size in 1 9306 12288 12289 20000 $((32768 + 9306)); do
-        head -c $size /dev/urandom > $dir/expected
-        timeout 60 rados -p ecpool put obj$size $dir/expected || return 1
-        timeout 60 rados -p ecpool get obj$size $dir/actual || return 1
-        if ! cmp $dir/expected $dir/actual; then
-            echo "obj$size differs"
-            return 1
-        fi
+    for size in $SIZES; do
+        head -c $size /dev/urandom > $dir/expected$size
+        timeout 60 rados -p ecpool put obj$size $dir/expected$size || return 1
     done
+    check_objects $dir || return 1
+    # with the tail worked out from the parity
+    without_each_osd $dir "0 1 2" check_objects $dir || return 1
 
     for id in 0 1 2; do
         # a fatal signal, a failed assert included, logs "Aborting Got
