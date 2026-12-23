@@ -1065,9 +1065,9 @@ public:
     ObjectContextRef obc,
     int result,
     ceph_tid_t rep_tid);
-  /// Add entries that come without a transaction to the log of all shards.
-  /// Hold submit_lock from get_next_version() until this ends, then wait for
-  /// the other shards with complete_error_log().
+  /// Log entries without a transaction on all shards. Hold submit_lock from
+  /// get_next_version() until this returns. The future is for the commit here,
+  /// complete_error_log() waits for the other shards.
   interruptible_future<> submit_log_entries(
     mempool::osd_pglog::list<pg_log_entry_t> log_entries,
     ceph_tid_t rep_tid);
