@@ -146,6 +146,103 @@ TEST(LibRadosAio, PoolQuotaPP) {
   ASSERT_EQ(0, test_data.m_cluster.pool_delete(p.c_str()));
 }
 
+static int set_max_bytes(AioTestDataPP& test_data, uint64_t max_bytes)
+{
+  auto cmd = fmt::format(
+      R"({{"prefix": "osd pool set-quota", "pool": "{}", "field": "max_bytes", "val": "{}"}})",
+      test_data.m_pool_name, max_bytes);
+  return test_data.m_cluster.mon_command(std::move(cmd), {}, nullptr, nullptr);
+}
+
+// writes an object, which makes the pool full
+static void write_and_fill_pool(AioTestDataPP& test_data, bufferlist bl)
+{
+  ASSERT_EQ(0, test_data.m_ioctx.write_full(test_data.m_oid, bl));
+  ASSERT_EQ(0, set_max_bytes(test_data, bl.length()));
+  int r = 0;
+  for (int n = 0; r == 0; ++n) {
+    ASSERT_LT(n, 1024);
+    sleep(1);
+    ObjectWriteOperation op;
+    op.create(true);
+    r = test_data.m_ioctx.operate("filler" + stringify(n), &op,
+                                  librados::OPERATION_FULL_TRY);
+  }
+  ASSERT_EQ(-EDQUOT, r);
+  // make sure we have latest map that marked the pool full
+  test_data.m_cluster.wait_for_latest_osdmap();
+}
+
+// A write that waits for space in a full pool is applied after newer ones that
+// did not have to wait. This is no reason for osd_debug_op_order to complain.
+TEST(LibRadosAio, PoolQuotaOrderPP) {
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init());
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist first, waiting, newer;
+  first.append(std::string(4096, 'f'));
+  waiting.append(std::string(4096, 'w'));
+  newer.append(std::string(4096, 'n'));
+  ASSERT_NO_FATAL_FAILURE(write_and_fill_pool(test_data, first));
+
+  auto completion = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op;
+  op.write_full(waiting);
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, completion.get(), &op, 0));
+  // these do not make the object larger
+  for (int flag : {librados::OPERATION_FULL_TRY,
+                   librados::OPERATION_FULL_FORCE}) {
+    ObjectWriteOperation op2;
+    op2.write_full(newer);
+    ASSERT_EQ(0, ioctx.operate(test_data.m_oid, &op2, flag));
+  }
+  ASSERT_FALSE(completion->is_complete());
+
+  ASSERT_EQ(0, set_max_bytes(test_data, 0));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, completion->wait_for_complete());
+  }
+  ASSERT_EQ(0, completion->get_return_value());
+  bufferlist bl;
+  ASSERT_EQ(4096, ioctx.read(test_data.m_oid, bl, 4096, 0));
+  ASSERT_TRUE(bl.contents_equal(waiting));
+}
+
+// A write that was refused for want of space is not applied when it is sent
+// again, although it would not make the object larger any more.
+TEST(LibRadosAio, PoolQuotaResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist first, refused, newer;
+  first.append(std::string(4096, 'f'));
+  refused.append(std::string(8192, 'r'));
+  newer.append(std::string(16384, 'n'));
+  ASSERT_NO_FATAL_FAILURE(write_and_fill_pool(test_data, first));
+
+  auto completion = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto completion2 = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op, op2;
+  op.write(0, refused);
+  op2.write_full(newer);
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, completion.get(), &op,
+                                 librados::OPERATION_FULL_TRY));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, completion2.get(), &op2,
+                                 librados::OPERATION_FULL_FORCE));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, completion->wait_for_complete());
+    ASSERT_EQ(0, completion2->wait_for_complete());
+  }
+  EXPECT_EQ(-EDQUOT, completion->get_return_value());
+  EXPECT_EQ(0, completion2->get_return_value());
+  bufferlist bl;
+  ASSERT_EQ(16384, ioctx.read(test_data.m_oid, bl, 16384, 0));
+  EXPECT_TRUE(bl.contents_equal(newer));
+}
+
 TEST(LibRadosAio, SimpleWritePP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
@@ -2245,6 +2342,129 @@ TEST(LibRadosAio, RacingRemovePP) {
   ASSERT_EQ(-ENOENT, my_completion2->get_return_value());
   ASSERT_EQ(0, my_completion->get_return_value());
   ASSERT_EQ(0, test_data.m_ioctx.stat(test_data.m_oid, nullptr, nullptr));
+}
+
+// Two copies to an object, of which the first one fails as it has no source. It
+// is not made when it is sent again, although the source exists by then.
+TEST(LibRadosAio, CopyFromResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist bl;
+  bl.append("data");
+  ASSERT_EQ(0, ioctx.write_full(test_data.m_oid, bl));
+  // the OSD copies this in several steps
+  constexpr uint64_t step = 8 << 20, big = 4 * step;
+  bufferlist chunk;
+  chunk.append(std::string(step, 'b'));
+  for (uint64_t off = 0; off < big; off += step) {
+    ASSERT_EQ(0, ioctx.write("big", chunk, step, off));
+  }
+
+  auto failed = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto between = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto copied = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op, op2;
+  ObjectReadOperation read;
+  op.copy_from("source", ioctx, 0, 0);
+  read.assert_exists();
+  op2.copy_from("big", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, failed.get(), &op));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, between.get(), &read,
+                                 librados::OPERATION_ORDER_READS_WRITES,
+                                 nullptr));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, copied.get(), &op2));
+  TestAlarm alarm;
+  // The first copy has failed when the read is answered. It was sent again, and
+  // has to wait for the second one.
+  ASSERT_EQ(0, between->wait_for_complete());
+  ASSERT_EQ(0, between->get_return_value());
+  ASSERT_EQ(0, ioctx.write_full("source", bl));
+  ASSERT_EQ(0, failed->wait_for_complete());
+  ASSERT_EQ(0, copied->wait_for_complete());
+  EXPECT_EQ(-ENOENT, failed->get_return_value());
+  EXPECT_EQ(0, copied->get_return_value());
+  uint64_t size = 0;
+  ASSERT_EQ(0, ioctx.stat(test_data.m_oid, &size, nullptr));
+  EXPECT_EQ(big, size);
+}
+
+// A write with a snapshot context that is too old is refused. The same goes for
+// the second time, although the object is gone by then.
+TEST(LibRadosAio, OrderSnapResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  std::vector<snap_t> older(1), newer(1);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&older[0]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&newer[0]));
+  newer.push_back(older[0]);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(newer[0], newer));
+  bufferlist bl;
+  bl.append("data");
+  ASSERT_EQ(0, ioctx.write_full(test_data.m_oid, bl));
+
+  auto refused = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto removed = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op, op2;
+  op.write_full(bl);
+  op2.remove();
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, refused.get(), &op,
+                                 older[0], older, librados::OPERATION_ORDERSNAP,
+                                 nullptr));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, removed.get(), &op2));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, refused->wait_for_complete());
+    ASSERT_EQ(0, removed->wait_for_complete());
+  }
+  EXPECT_EQ(-EOLDSNAPC, refused->get_return_value());
+  EXPECT_EQ(0, removed->get_return_value());
+  EXPECT_EQ(-ENOENT, ioctx.stat(test_data.m_oid, nullptr, nullptr));
+}
+
+// Manifest ops that fail as the target is missing do so for the second time,
+// too, although a newer op has changed the manifest.
+TEST(LibRadosAio, ManifestResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist bl;
+  bl.append("data");
+  ASSERT_EQ(0, ioctx.write_full(test_data.m_oid, bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+
+  auto run_both = [&](ObjectWriteOperation& failing, ObjectWriteOperation& newer) {
+    auto failed = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+    auto done = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, failed.get(), &failing));
+    ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, done.get(), &newer));
+    TestAlarm alarm;
+    ASSERT_EQ(0, failed->wait_for_complete());
+    ASSERT_EQ(0, done->wait_for_complete());
+    EXPECT_EQ(-ENOENT, failed->get_return_value());
+    EXPECT_EQ(0, done->get_return_value());
+  };
+  {
+    SCOPED_TRACE("set_redirect");
+    ObjectWriteOperation op, op2;
+    op.set_redirect("missing", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    op2.set_redirect("target", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    run_both(op, op2);
+  }
+  {
+    SCOPED_TRACE("tier_promote");
+    ObjectWriteOperation op, op2, op3;
+    op.set_redirect("missing", ioctx, 0);
+    ASSERT_EQ(0, ioctx.operate("target", &op));
+    test_data.m_oid = "target";
+    op2.tier_promote();
+    op3.unset_manifest();
+    run_both(op2, op3);
+  }
 }
 
 TEST(LibRadosAio, RoundTripCmpExtPP) {

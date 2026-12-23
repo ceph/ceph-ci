@@ -371,7 +371,8 @@ public:
       if (r != -ECANCELED) { // on cancel just toss it out; client resends
 	if (ctx->op) {
 	  osd_op.rval = r; // was -EINPROGRESS
-	  ctx->pg->osd->reply_op_error(ctx->op, r);
+	  // for dup detection: the source may be readable by the next time
+	  ctx->pg->reply_and_log_error(ctx, r);
 	}
       } else if (results->should_requeue) {
 	if (ctx->op)
@@ -3321,6 +3322,12 @@ void PrimaryLogPG::record_write_error(OpRequestRef op, const hobject_t &soid,
 				   reqid, utime_t(), r));
   if (ctx_for_op_returns) {
     entries.back().set_op_returns(*ctx_for_op_returns->ops);
+    if (!orig_reply && !ctx_for_op_returns->op->allows_returnvec()) {
+      // the reply that is made below has no output data either
+      for (auto& i : entries.back().op_returns) {
+	i.bl.clear();
+      }
+    }
     dout(20) << __func__ << " op_returns=" << entries.back().op_returns << dendl;
   }
 
@@ -3359,6 +3366,16 @@ void PrimaryLogPG::record_write_error(OpRequestRef op, const hobject_t &soid,
       OnComplete(this, op, orig_reply, r)),
     op,
     r);
+}
+
+void PrimaryLogPG::reply_and_log_error(OpContext *ctx, int r)
+{
+  if (ctx->op->may_write()) {
+    record_write_error(ctx->op, ctx->obc->obs.oi.soid, nullptr, r, ctx);
+  } else {
+    // SET_CHUNK, for example, only may_cache()
+    osd->reply_op_error(ctx->op, r);
+  }
 }
 
 PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_cache_detail(
@@ -4062,7 +4079,7 @@ public:
       if (r != -ECANCELED) {
         if (ctx->op) {
           osd_op.rval = r; // was -EINPROGRESS
-          ctx->pg->osd->reply_op_error(ctx->op, r);
+          ctx->pg->reply_and_log_error(ctx, r);
         }
       } else if (requeue) {
         if (ctx->op)
@@ -4753,12 +4770,14 @@ class PromoteManifestCallback: public PrimaryLogPG::CopyCallback {
   PrimaryLogPG *pg;
   utime_t start;
   PrimaryLogPG::OpContext *ctx;
+  OSDOp& osd_op;
   PrimaryLogPG::CopyCallbackResults promote_results;
 public:
-  PromoteManifestCallback(ObjectContextRef obc_, PrimaryLogPG *pg_, PrimaryLogPG::OpContext *ctx)
+  PromoteManifestCallback(ObjectContextRef obc_, PrimaryLogPG *pg_,
+			  PrimaryLogPG::OpContext *ctx, OSDOp& osd_op)
     : obc(obc_),
       pg(pg_),
-      start(ceph_clock_now()), ctx(ctx) {}
+      start(ceph_clock_now()), ctx(ctx), osd_op(osd_op) {}
 
   void finish(PrimaryLogPG::CopyCallbackResults results) override {
     PrimaryLogPG::CopyResults *results_data = results.get<1>();
@@ -4771,8 +4790,10 @@ public:
       ctx->pg->execute_ctx(ctx);
     } else {
       if (r != -ECANCELED) { 
-	if (ctx->op)
-	  ctx->pg->osd->reply_op_error(ctx->op, r);
+	if (ctx->op) {
+	  osd_op.rval = r; // was -EINPROGRESS
+	  ctx->pg->reply_and_log_error(ctx, r);
+	}
       } else if (results_data->should_requeue) {
 	if (ctx->op)
 	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -4920,6 +4941,36 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
     });
 }
 
+/// The writes of a client to an object are applied in the order of their tids,
+/// but only those that are treated alike while a pool or an OSD is full, or
+/// writes are paused: some are held back then, by the client or by
+/// do_op_impl(), and newer ones with other flags go through.
+bool PrimaryLogPG::debug_check_op_order(const hobject_t& soid, const MOSDOp& m)
+{
+  int flags = m.get_flags() & (CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_TRY |
+			       CEPH_OSD_FLAG_FULL_FORCE);
+  if (!(flags & CEPH_OSD_FLAG_WRITE)) {
+    // A class method that writes, but was sent as a read. The client holds it
+    // back only if it has to be in order with writes.
+    flags |= m.get_flags() & CEPH_OSD_FLAG_RWORDERED;
+  }
+  ceph_tid_t t = m.get_tid();
+  client_t n = m.get_source().num();
+  auto p = debug_op_order[soid].try_emplace(make_pair(n, flags), t);
+  ceph_tid_t& last = p.first->second;
+  if (p.second) {
+    dout(20) << " op order client." << n << " tid " << t << " (first)" << dendl;
+    return true;
+  }
+  dout(20) << " op order client." << n << " tid " << t << " last was " << last << dendl;
+  if (last > t) {
+    derr << "bad op order, already applied " << last << " > this " << t << dendl;
+    return false;
+  }
+  last = t;
+  return true;
+}
+
 void PrimaryLogPG::execute_ctx(OpContext *ctx)
 {
   FUNCTRACE(cct);
@@ -4970,7 +5021,8 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       dout(10) << " ORDERSNAP flag set and snapc seq " << ctx->snapc.seq
 	       << " < snapset seq " << obc->ssc->snapset.seq
 	       << " on " << obc->obs.oi.soid << dendl;
-      reply_ctx(ctx, -EOLDSNAPC);
+      reply_and_log_error(ctx, -EOLDSNAPC);
+      close_op_ctx(ctx);
       return;
     }
 
@@ -5070,22 +5122,9 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
 
   // verify that we are doing this in order?
   if (cct->_conf->osd_debug_op_order && m->get_source().is_client() &&
-      !pool.info.is_tier() && !pool.info.has_tiers()) {
-    map<client_t,ceph_tid_t>& cm = debug_op_order[obc->obs.oi.soid];
-    ceph_tid_t t = m->get_tid();
-    client_t n = m->get_source().num();
-    map<client_t,ceph_tid_t>::iterator p = cm.find(n);
-    if (p == cm.end()) {
-      dout(20) << " op order client." << n << " tid " << t << " (first)" << dendl;
-      cm[n] = t;
-    } else {
-      dout(20) << " op order client." << n << " tid " << t << " last was " << p->second << dendl;
-      if (p->second > t) {
-	derr << "bad op order, already applied " << p->second << " > this " << t << dendl;
-	ceph_abort_msg("out of order op");
-      }
-      p->second = t;
-    }
+      !pool.info.is_tier() && !pool.info.has_tiers() &&
+      !debug_check_op_order(soid, *m)) {
+    ceph_abort_msg("out of order op");
   }
 
   if (ctx->update_log_only) {
@@ -8531,7 +8570,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  } else {
 	    ceph_abort_msg("unrecognized manifest type");
 	  }
-	  cb = new PromoteManifestCallback(ctx->obc, this, ctx);
+	  cb = new PromoteManifestCallback(ctx->obc, this, ctx, osd_op);
           ctx->op_finishers[ctx->current_osd_subop_num].reset(
             new PromoteFinisher(cb));
 	  unsigned flags = CEPH_OSD_COPY_FROM_FLAG_IGNORE_OVERLAY |
@@ -10291,6 +10330,7 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
 	       !client_resends_when_full(*m)) {
       // they tried, they failed.
       dout(20) << __func__ << " full, replying with an error" << dendl;
+      ctx->update_log_only = ctx->op->may_write();
       return pool.info.has_flag(pg_pool_t::FLAG_FULL_QUOTA) ? -EDQUOT : -ENOSPC;
     } else {
       // drop request
@@ -13342,13 +13382,30 @@ void PrimaryLogPG::submit_log_entries(
     on_complete = std::move(_on_complete);
   }
 
+  // On an EC pool the merge waits for earlier writes. Let an op that is sent
+  // again until then find its error. The other entries are for lost objects.
+  // They have no reqid, and what scans the logs for updates and deletes should
+  // not see them before the merge.
+  eversion_t last_error;
+  for (const auto& e : entries) {
+    if (e.is_error()) {
+      projected_log.add(e);
+      last_error = e.version;
+    }
+  }
+
   pgbackend->call_write_ordered(
-    [this, entries, repop, on_complete]() mutable {
+    [this, entries, repop, on_complete, last_error]() mutable {
       ObjectStore::Transaction t;
       eversion_t old_last_update = info.last_update;
       recovery_state.merge_new_log_entries(
 	entries, t, recovery_state.get_pg_trim_to(),
 	recovery_state.get_pg_committed_to());
+      if (last_error != eversion_t()) {
+	// as in log_operation(): the PG log has them now
+	projected_log.skip_can_rollback_to_to_head();
+	projected_log.trim(cct, last_error, nullptr, nullptr, nullptr);
+      }
 
       set<pg_shard_t> waiting_on;
       for (set<pg_shard_t>::const_iterator i = get_acting_recovery_backfill().begin();

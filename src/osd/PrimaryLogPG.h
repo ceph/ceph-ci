@@ -1095,8 +1095,10 @@ protected:
   ceph::mutex snapset_contexts_lock =
     ceph::make_mutex("PrimaryLogPG::snapset_contexts_lock");
 
-  // debug order that client ops are applied
-  std::map<hobject_t, std::map<client_t, ceph_tid_t>> debug_op_order;
+  // debug order that client ops are applied: the last tid by client and flags
+  std::map<hobject_t, std::map<std::pair<client_t, int>, ceph_tid_t>> debug_op_order;
+  /// \return false if a newer op was applied before this one
+  bool debug_check_op_order(const hobject_t& soid, const MOSDOp& m);
 
   void populate_obc_watchers(ObjectContextRef obc);
   void check_blocklisted_obc_watchers(ObjectContextRef obc);
@@ -1726,6 +1728,8 @@ public:
   void record_write_error(OpRequestRef op, const hobject_t &soid,
 			  MOSDOpReply *orig_reply, int r,
 			  OpContext *ctx_for_op_returns=nullptr);
+  /// fail an op that changed nothing. The error of a write goes into the PG log
+  void reply_and_log_error(OpContext *ctx, int r);
   void do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle = nullptr);
   void do_scan(
     OpRequestRef op,
