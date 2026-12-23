@@ -533,6 +533,8 @@ public:
   }
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
+  /// What info.stats has of writes that are not in the log of this shard yet
+  virtual object_stat_sum_t get_stats_not_logged() const { return {}; }
   virtual bool auto_repair_supported() const { return false; }
   /// false on an EC shard that cannot be the primary: it keeps only the
   /// object info, so its heads have no snapset

@@ -411,7 +411,7 @@ SnapTrimObjSubEvent::remove_or_update(
           stats.objects_trimmed += num_objects_trimmed;
         });
       }
-      pg->apply_stats(coid, delta_stats);
+      osd_op_p.delta_stats = delta_stats;
     }).si_then(
       [&txn] () mutable {
       return std::move(txn);

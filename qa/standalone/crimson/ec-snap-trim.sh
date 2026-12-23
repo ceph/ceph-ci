@@ -49,21 +49,23 @@ function write_objects() {
     done
 }
 
-# waits until the PGs hold $1 objects (clones included) and none is trimming
+# waits until the PGs of a pool hold $1 objects (clones included) and none is
+# trimming
 function wait_for_trim() {
     local expected=$1
+    local pool=${2:-ecpool}
     local try n
     for try in $(seq 1 60); do
-        n=$(ceph pg ls-by-pool ecpool -f json |
+        n=$(ceph pg ls-by-pool $pool -f json |
                 jq '[.pg_stats[].stat_sum.num_objects] | add')
         if [ "$n" = "$expected" ] &&
-               ! ceph pg ls-by-pool ecpool | grep -q snaptrim; then
+               ! ceph pg ls-by-pool $pool | grep -q snaptrim; then
             return 0
         fi
         sleep 2
     done
-    ceph pg ls-by-pool ecpool
-    echo "the pool has $n objects, not $expected, or a PG is still trimming"
+    ceph pg ls-by-pool $pool
+    echo "$pool has $n objects, not $expected, or a PG is still trimming"
     return 1
 }
 
@@ -259,6 +261,137 @@ function TEST_ec_snap_trim_new_primary() {
         return 1
     fi
     check_no_crash $dir || return 1
+}
+
+# Makes new intervals for the PGs while they trim, until each PG has had $3 of
+# them, or all is trimmed. Its arguments are the pool, the number of objects, and
+# that number. A fast host has trimmed all of them after a few intervals, and
+# gets more snapshots then.
+function trim_interrupter() {
+    cat > $1 <<'EOF_CLIENT'
+import json
+import sys
+import time
+import rados
+
+pool, count, wanted = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+ioctx = cluster.open_ioctx(pool)
+
+
+def write_all(data):
+    ops = []
+    for i in range(count):
+        ops.append(ioctx.aio_write_full(f'many{i}', data))
+        if len(ops) == 128:
+            ops.pop(0).wait_for_complete()
+    for op in ops:
+        op.wait_for_complete()
+
+
+def mon(**cmd):
+    ret, out, err = cluster.mon_command(json.dumps(dict(cmd, format='json')), b'')
+    if ret:
+        sys.exit(f'SETUP FAILED: {cmd}: {ret} {err}')
+    return out
+
+
+def clones():
+    # the mgr knows this a little late
+    ret, out, err = cluster.mgr_command(
+        json.dumps({'prefix': 'pg ls-by-pool', 'poolstr': pool, 'format': 'json'}), b'')
+    if ret:
+        sys.exit(f'SETUP FAILED: pg ls-by-pool: {ret} {err}')
+    return {pg['pgid']: pg['stat_sum']['num_object_clones']
+            for pg in json.loads(out)['pg_stats']}
+
+
+def wait_for_clones():
+    for _ in range(120):
+        if sum(clones().values()) > count * 0.9:
+            return
+        time.sleep(0.5)
+    sys.exit(f'SETUP FAILED: the PGs have {clones()} clones')
+
+
+def interrupt_trims():
+    for _ in range(wanted):
+        trimming = [pgid for pgid, left in clones().items() if left > 0]
+        if not trimming:
+            break
+        for pgid in trimming:
+            mon(prefix='pg repeer', pgid=pgid)
+            intervals[pgid] += 1
+        time.sleep(0.3)
+
+
+pool_id = cluster.pool_lookup(pool)
+pg_num = int(json.loads(mon(prefix='osd pool get', pool=pool, var='pg_num'))['pg_num'])
+intervals = {f'{pool_id}.{n:x}': 0 for n in range(pg_num)}
+write_all(b'a' * 4096)
+rounds = 0
+while rounds < 12 and sum(intervals.values()) < 10 * pg_num:
+    rounds += 1
+    ioctx.create_snap(f'many{rounds}')
+    write_all(b'b' * 4096)
+    wait_for_clones()
+    ioctx.remove_snap(f'many{rounds}')
+    interrupt_trims()
+print(f'new intervals during a trim, in {rounds} rounds: {intervals}')
+if sum(intervals.values()) < 10 * pg_num:
+    sys.exit('SETUP FAILED: there were too few')
+EOF_CLIENT
+}
+
+# The trim of a clone takes it out of the snap mapper of each shard. If a new
+# interval drops the trim, the snap mapper must still have the clone, or nobody
+# trims it later. The PG must not count that trim either, as it is done again.
+#
+# An interval has to change at the right moment for that, so do it many times.
+function trim_with_new_intervals() {
+    local dir=$1
+    local pool=$2
+
+    trim_interrupter $dir/interrupt.py
+    if ! timeout 900 python3 $dir/interrupt.py $pool 12000 60; then
+        check_no_crash $dir
+        return 1
+    fi
+    ceph osd set nosnaptrim || return 1
+    wait_for_clean || return 1
+    flush_pg_stats || return 1
+    local clones
+    clones=$(ceph pg ls-by-pool $pool -f json |
+                 jq '[.pg_stats[].stat_sum.num_object_clones] | add')
+    echo "$clones clones are left"
+    local result=0
+    # nothing is left in the end
+    ceph config set osd osd_pg_max_concurrent_snap_trims 16 || return 1
+    ceph osd unset nosnaptrim || return 1
+    if ! wait_for_trim 12000 $pool; then
+        echo "WRONG: clones are left, or the stats are wrong"
+        result=1
+    fi
+    check_no_crash $dir || result=1
+    return $result
+}
+
+function TEST_ec_snap_trim_with_new_intervals() {
+    local dir=$1
+
+    start_cluster $dir || return 1
+    trim_with_new_intervals $dir ecpool
+}
+
+function TEST_replicated_snap_trim_with_new_intervals() {
+    local dir=$1
+
+    start_cluster $dir || return 1
+    create_pool replicated 8 8 || return 1
+    wait_for_clean || return 1
+    trim_with_new_intervals $dir replicated
 }
 
 main ec-snap-trim "$@"
