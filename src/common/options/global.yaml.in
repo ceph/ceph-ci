@@ -3975,6 +3975,8 @@ options:
   type: bool
   level: dev
   desc: Abort when rocksdb_single_delete_check finds a SingleDelete contract violation
+  long_desc: Also abort when an OSD loads a PG log entry at or below the log tail, which
+    only a key that came back after its delete can give.
   default: false
   with_legacy: true
   see_also:
