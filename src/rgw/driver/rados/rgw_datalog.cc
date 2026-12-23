@@ -275,6 +275,11 @@ public:
       e.code() == ceph::buffer::errc::end_of_buffer) {
 	  continue;
 	}
+	ldpp_dout(dpp, 0) << __PRETTY_FUNCTION__ << ":" << __LINE__
+			  << ": failed to list " << oids[oid]
+			  << ": " << e.what() << dendl;
+	// The generation would be deleted if it counts as empty
+	co_return false;
       }
     }
     co_return true;
@@ -365,13 +370,24 @@ public:
     return std::string_view(max_mark);
   }
   asio::awaitable<bool> is_empty(const DoutPrefixProvider *dpp) override {
-    std::vector<fifo::entry> entrystore;
-    for (auto shard = 0u; shard < fifos.size(); ++shard) {
-      auto [lentries, outmark] =
-	co_await fifos[shard].list(dpp, {}, entrystore);
-      if (!lentries.empty()) {
-	co_return false;
+    // list() returns no more entries than fit in here
+    std::vector<fifo::entry> entrystore(1);
+    try {
+      for (auto shard = 0u; shard < fifos.size(); ++shard) {
+	auto [lentries, outmark] =
+	  co_await fifos[shard].list(dpp, {}, entrystore);
+	if (!lentries.empty()) {
+	  co_return false;
+	}
       }
+    } catch (const sys::system_error& e) {
+      if (e.code() == asio::error::operation_aborted) {
+	throw;
+      }
+      // Keep a generation that can't be read
+      ldpp_dout(dpp, -1) << __PRETTY_FUNCTION__
+			 << ": failed to list: " << e.what() << dendl;
+      co_return false;
     }
     co_return true;
   }
@@ -787,6 +803,10 @@ RGWDataChangesLog::renew_entries(const DoutPrefixProvider* dpp)
       push_failed = true;
       ldpp_dout(dpp, 5) << "RGWDataChangesLog::renew_entries(): Backend push failed "
 			<< "with exception: " << e.what() << dendl;
+      // Try again in the next cycle. A cycle without a failure decrements all
+      // the semaphores, so these entries have to be pushed by then.
+      std::scoped_lock rl{lock};
+      cur_cycle.insert(buckets.begin(), buckets.end());
     }
 
     auto expiration = now;
@@ -802,7 +822,6 @@ RGWDataChangesLog::renew_entries(const DoutPrefixProvider* dpp)
   // If we didn't error in pushing, we can now decrement the semaphores
   l.lock();
   for (auto index = 0u; index < unsigned(num_shards); ++index) {
-    using neorados::WriteOp;
     auto& keys = semaphores[index];
     while (!keys.empty()) {
       bc::flat_set<std::string> batch;
@@ -812,14 +831,24 @@ RGWDataChangesLog::renew_entries(const DoutPrefixProvider* dpp)
       auto to_copy = std::min<uint64_t>(sem_max_keys, keys.size());
       std::copy_n(keys.begin(), to_copy,
 		  std::inserter(batch, batch.end()));
-      auto op = WriteOp{}.exec(ss::decrement(std::move(batch)));
       l.unlock();
-      co_await rados->execute(get_sem_set_oid(index), loc, std::move(op),
-			      asio::use_awaitable);
+      auto left = batch;
+      std::exception_ptr failed;
+      try {
+	co_await decrement_batch(index, left, 0ns);
+      } catch (const std::exception&) {
+	failed = std::current_exception();
+      }
       l.lock();
-      auto iter = keys.cbegin();
-      std::advance(iter, to_copy);
-      keys.erase(keys.cbegin(), iter);
+      // If some failed, the others must not be decremented again
+      for (const auto& key : batch) {
+	if (!left.contains(key)) {
+	  keys.erase(key);
+	}
+      }
+      if (failed) {
+	std::rethrow_exception(failed);
+      }
     }
   }
   co_return;
@@ -922,6 +951,25 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
   rgw_bucket_shard bs(bucket, shard_id);
 
   int index = choose_oid(bs);
+
+  // Leave an entry to the next renew cycle. The semaphore is for recovery, in
+  // case this process ends before that. The cycle doesn't need it, so a failure
+  // is only logged. The caller has changed its object by now, and can't undo it.
+  auto renew_later = [&] {
+    auto bg = BucketGen{bs, gen.gen};
+    auto key = bg.get_key();
+    auto need_sem_set = register_renew(std::move(bg));
+    if (need_sem_set) try {
+      using neorados::WriteOp;
+      rados->execute(get_sem_set_oid(index), loc,
+		     WriteOp{}.exec(ss::increment(std::move(key))), y);
+    } catch (const std::exception& e) {
+      ldpp_dout(dpp, 0) << "ERROR: RGWDataChangesLog::add_entry(): Incrementing "
+			<< "the semaphore of " << bs << " failed with exception: "
+			<< e.what() << dendl;
+    }
+  };
+
   if (!(watchcookie && rados->check_watch(watchcookie))) {
     auto now = real_clock::now();
     ldpp_dout(dpp, 2) << "RGWDataChangesLog::add_entry(): "
@@ -939,8 +987,18 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
     encode(change, bl);
 
     auto be = bes->head();
-    // Failure on push is fatal if we're bypassing semaphores.
-    be->push(dpp, index, now, change.key, std::move(bl), y);
+    // Failure on push isn't fatal.
+    auto push_failed = false;
+    try {
+      be->push(dpp, index, now, change.key, std::move(bl), y);
+    } catch (const std::exception& e) {
+      push_failed = true;
+      ldpp_dout(dpp, 0) << "ERROR: RGWDataChangesLog::add_entry(): Backend push "
+			<< "failed with exception: " << e.what() << dendl;
+    }
+    if (push_failed) {
+      renew_later();
+    }
     return;
   }
 
@@ -959,18 +1017,10 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
 		     << " shard_id=" << shard_id << " now=" << now
 		     << " cur_expiration=" << status->cur_expiration << dendl;
 
-
   if (now < status->cur_expiration) {
     /* no need to send, recently completed */
     sl.unlock();
-    auto bg = BucketGen{bs, gen.gen};
-    auto key = bg.get_key();
-    auto need_sem_set = register_renew(std::move(bg));
-    if (need_sem_set) {
-      using neorados::WriteOp;
-      rados->execute(get_sem_set_oid(index), loc,
-		     WriteOp{}.exec(ss::increment(std::move(key))), y);
-    }
+    renew_later();
     return;
   }
 
@@ -1003,9 +1053,11 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
 
   auto be = bes->head();
   // Failure on push isn't fatal.
+  auto push_failed = false;
   try {
     be->push(dpp, index, now, change.key, std::move(bl), y);
   } catch (const std::exception& e) {
+    push_failed = true;
     ldpp_dout(dpp, 5) << "RGWDataChangesLog::add_entry(): Backend push failed "
 		      << "with exception: " << e.what() << dendl;
   }
@@ -1021,6 +1073,10 @@ void RGWDataChangesLog::add_entry(const DoutPrefixProvider* dpp,
   status->cur_expiration += make_timespan(cct->_conf->rgw_data_log_window);
   status->cond.notify(sl);
   sl.unlock();
+
+  if (push_failed) {
+    renew_later();
+  }
 
   return;
 }
@@ -1378,7 +1434,16 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
   renew_timer.emplace(co_await asio::this_coro::executor);
   std::string_view operation;
   const DoutPrefix dp(cct, dout_subsys, "rgw data changes log: ");
+  auto first = true;
   for (;;) try {
+      // Wait here and not at the end, so that it also happens after an error
+      if (!first) {
+	int interval = cct->_conf->rgw_data_log_window * 3 / 4;
+	renew_timer->expires_after(std::chrono::seconds(interval));
+	co_await renew_timer->async_wait(asio::use_awaitable);
+      }
+      first = false;
+
       ldpp_dout(&dp, 2) << "RGWDataChangesLog::ChangesRenewThread: start"
 			<< dendl;
       operation = "RGWDataChangesLog::renew_entries"sv;
@@ -1388,6 +1453,7 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
 	break;
 
       if (run == runs_per_prune) {
+        run = 0;
 	std::optional<uint64_t> through;
 	ldpp_dout(&dp, 2) << "RGWDataChangesLog::ChangesRenewThread: pruning old generations" << dendl;
 	operation = "trim_generations"sv;
@@ -1402,14 +1468,9 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
 	    << "RGWDataChangesLog::ChangesRenewThread: nothing to prune."
 	    << dendl;
 	}
-        run = 0;
       } else {
 	++run;
       }
-
-      int interval = cct->_conf->rgw_data_log_window * 3 / 4;
-      renew_timer->expires_after(std::chrono::seconds(interval));
-      co_await renew_timer->async_wait(asio::use_awaitable);
     } catch (sys::system_error& e) {
       if (e.code() == asio::error::operation_aborted) {
 	ldpp_dout(&dp, 10)
@@ -1418,8 +1479,8 @@ asio::awaitable<void> RGWDataChangesLog::renew_run() {
       } else {
 	ldpp_dout(&dp, 0)
 	  << "renew_thread: ERROR: "
-	  << (operation.empty() ? operation : "<unknown"sv)
-	  << "threw exception: " << e.what() << dendl;
+	  << (operation.empty() ? "<unknown>"sv : operation)
+	  << " threw exception: " << e.what() << dendl;
 	continue;
       }
     }
@@ -1585,12 +1646,51 @@ RGWDataChangesLog::gather_working_sets(
 }
 
 asio::awaitable<void>
+RGWDataChangesLog::decrement_batch(int index, bc::flat_set<std::string>& keys,
+				   ceph::timespan grace)
+{
+  auto found = true;
+  try {
+    co_await rados->execute(
+      get_sem_set_oid(index), loc,
+      neorados::WriteOp{}.exec(ss::decrement(keys, grace)),
+      asio::use_awaitable);
+  } catch (const sys::system_error& e) {
+    if (e.code() != sys::errc::no_such_file_or_directory) {
+      throw;
+    }
+    found = false;
+  }
+  if (found || keys.size() <= 1) {
+    keys.clear();
+    co_return;
+  }
+  // One of them doesn't exist: its increment failed or is still on the way, or
+  // recovery in another RGW was faster. Then the OSD didn't decrement any.
+  std::exception_ptr failed;
+  for (auto iter = keys.begin(); iter != keys.end();) {
+    bc::flat_set<std::string> one;
+    one.insert(*iter);
+    try {
+      co_await decrement_batch(index, one, grace);
+    } catch (const std::exception&) {
+      if (!failed) {
+	failed = std::current_exception();
+      }
+    }
+    iter = one.empty() ? keys.erase(iter) : std::next(iter);
+  }
+  if (failed) {
+    std::rethrow_exception(failed);
+  }
+}
+
+asio::awaitable<void>
 RGWDataChangesLog::decrement_sems(
   int index,
   ceph::mono_time fetch_time,
   bc::flat_map<std::string, uint64_t>&& semcount)
 {
-  namespace sem_set = neorados::cls::sem_set;
   while (!semcount.empty()) {
     bc::flat_set<std::string> batch;
     for (auto j = 0u; j < sem_max_keys && !semcount.empty(); ++j) {
@@ -1599,10 +1699,7 @@ RGWDataChangesLog::decrement_sems(
       semcount.erase(std::move(iter));
     }
     auto grace = ((ceph::mono_clock::now() - fetch_time) * 4) / 3;
-    co_await rados->execute(
-      get_sem_set_oid(index), loc, neorados::WriteOp{}.exec(
-	ss::decrement(std::move(batch), grace)),
-      asio::use_awaitable);
+    co_await decrement_batch(index, batch, grace);
   }
 }
 

@@ -203,6 +203,9 @@ int RGWSI_Cls::MFA::set_mfa(const DoutPrefixProvider *dpp, const string& oid, co
     op.remove();
     op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
     op.create(false);
+    // otp_set below reads the list of devices to add to it. without this it
+    // still finds that of the object that was removed
+    op.omap_clear();
   }
   prepare_mfa_write(&op, objv_tracker, mtime);
   rados::cls::otp::OTP::set(&op, entries);

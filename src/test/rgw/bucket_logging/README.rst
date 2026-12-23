@@ -57,6 +57,15 @@ Admin Commands
 * ``radosgw-admin bucket logging info --bucket <log bucket>``
 * ``radosgw-admin bucket logging flush --bucket <source bucket>``
 
+Commit Tests
+------------
+
+Tests that verify a log is committed once, and with all of its records, when:
+
+* The commit runs again
+* An earlier commit stopped while it copied the records (EC data pool)
+* The log is larger than the OSD accepts in one write (EC data pool)
+
 Cleanup Tests
 -------------
 

@@ -415,6 +415,7 @@ int RGWSI_BucketIndex_RADOS::cls_bucket_head(const DoutPrefixProvider *dpp,
 // we undo the creation of others. RevertibleWriter provides these semantics
 struct IndexInitWriter : rgwrados::shard_io::RadosRevertibleWriter {
   bool judge_support_logrecord;
+  std::set<int> existing; // shards that were there before
 
   IndexInitWriter(const DoutPrefixProvider& dpp,
                   boost::asio::any_io_executor ex,
@@ -434,12 +435,20 @@ struct IndexInitWriter : rgwrados::shard_io::RadosRevertibleWriter {
     }
   }
   void prepare_revert(int shard, librados::ObjectWriteOperation& op) override {
-    // on failure, remove any of the shards we successfully created
-    op.remove();
+    // on failure, remove any of the shards we successfully created. a shard
+    // that was there before may have entries, so leave it alone
+    if (existing.contains(shard)) {
+      op.assert_exists();
+    } else {
+      op.remove();
+    }
   }
-  Result on_complete(int, boost::system::error_code ec) override {
-    // ignore EEXIST
-    if (ec && ec != boost::system::errc::file_exists) {
+  Result on_complete(int shard, boost::system::error_code ec) override {
+    if (ec == boost::system::errc::file_exists) {
+      // not an error, but don't revert it either
+      existing.insert(shard);
+      return Result::Success;
+    } else if (ec) {
       return Result::Error;
     } else {
       return Result::Success;
