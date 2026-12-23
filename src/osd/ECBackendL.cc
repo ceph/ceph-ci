@@ -358,7 +358,7 @@ void ECBackendL::RecoveryBackend::handle_recovery_push_reply(
   continue_recovery_op(rop, m);
 }
 
-void ECBackendL::RecoveryBackend::handle_recovery_read_complete(
+bool ECBackendL::RecoveryBackend::handle_recovery_read_complete(
   const hobject_t &hoid,
   boost::tuple<uint64_t, uint64_t, map<pg_shard_t, bufferlist> > &to_read,
   std::optional<map<string, bufferlist, less<>> > attrs,
@@ -411,7 +411,9 @@ void ECBackendL::RecoveryBackend::handle_recovery_read_complete(
       map<string, bufferlist, less<>> sanitized_attrs(op.xattrs);
       sanitized_attrs.erase(ECUtilL::get_hinfo_key());
       op.obc = get_parent()->get_obc(hoid, sanitized_attrs);
-      ceph_assert(op.obc);
+      if (!op.obc) {
+	return false;
+      }
       op.recovery_info.size = op.obc->obs.oi.size;
       op.recovery_info.oi = op.obc->obs.oi;
     }
@@ -427,6 +429,7 @@ void ECBackendL::RecoveryBackend::handle_recovery_read_complete(
   ceph_assert(op.xattrs.size());
   ceph_assert(op.obc);
   continue_recovery_op(op, m);
+  return true;
 }
 
 struct SendPushReplies : public Context {
@@ -482,11 +485,20 @@ struct RecoveryReadCompleter : ECCommonL::ReadCompleter {
       return;
     }
     ceph_assert(res.returned.size() == 1);
-    backend.handle_recovery_read_complete(
-      hoid,
-      res.returned.back(),
-      res.attrs,
-      &rm);
+    if (!backend.handle_recovery_read_complete(
+	  hoid,
+	  res.returned.back(),
+	  res.attrs,
+	  &rm)) {
+      // Do without the shard that sent the attributes, the next attempt gets
+      // them from another one.
+      ceph_assert(res.attrs_from);
+      ldpp_dout(backend.get_parent()->get_dpp(), -1)
+	<< __func__ << ": " << *res.attrs_from << " sent a copy of " << hoid
+	<< " with attributes that are missing or cannot be decoded" << dendl;
+      res.errors.emplace(*res.attrs_from, -EIO);
+      backend._failed_push(hoid, res);
+    }
   }
 
   void finish(int priority) && override
@@ -1318,6 +1330,7 @@ void ECBackendL::handle_sub_read_reply(
     }
     rop.complete[i->first].attrs.emplace();
     (*(rop.complete[i->first].attrs)).swap(i->second);
+    rop.complete[i->first].attrs_from = from;
   }
   for (auto i = op.errors.begin();
        i != op.errors.end();

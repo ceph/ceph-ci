@@ -599,7 +599,7 @@ void PrimaryLogPG::clear_repop_obc(
     object_contexts.clear_range(
       e.soid.get_object_boundary(), e.soid.get_head());
     ceph_assert(
-      snapset_contexts.find(e.soid.get_head()) ==
+      snapset_contexts.find(e.soid.get_snapdir()) ==
       snapset_contexts.end());
   }
 }
@@ -683,6 +683,19 @@ void PrimaryLogPG::maybe_kick_recovery(
       prep_object_replica_deletes(soid, v, h, &work_started);
     } else {
       prep_object_replica_pushes(soid, v, h, &work_started);
+      if (is_missing_object(soid) || is_missing_object(soid.get_head())) {
+	// Our own copy, or that of the head, turned out to be damaged. Get it
+	// now as well, because recovery of the PG may have to wait.
+	recovery_state.get_missing_loc().needs_recovery(soid, &v);
+	if (osd->check_failsafe_full(get_dpp())) {
+	  // The OSD would abort when it gets the data.  DoRecovery is tried
+	  // again until there is space.
+	  dout(7) << "object " << soid << " v " << v
+		  << ", not recovering, out of space (failsafe)." << dendl;
+	} else {
+	  recover_missing(soid, v, CEPH_MSG_PRIO_HIGH, h);
+	}
+      }
     }
     pgbackend->run_recovery_op(h, CEPH_MSG_PRIO_HIGH);
   }
@@ -2817,6 +2830,14 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     m->has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE),
     &missing_oid);
 
+  if (r == -EIO && !is_primary()) {
+    // Our copy is damaged, the one of the primary may be good.
+    dout(10) << __func__ << ": copy of " << oid
+	     << " is damaged, bouncing to primary" << dendl;
+    osd->reply_op_error(op, -EAGAIN);
+    return;
+  }
+
   // LIST_SNAPS needs the ssc too
   if (obc &&
       m->get_snapid() == CEPH_SNAPDIR &&
@@ -3390,6 +3411,12 @@ PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_cache_detail(
     return cache_result_t::NOOP;
   }
 
+  if (r == -EIO) {
+    // Our copy is damaged. A promote would replace it, and it may have data
+    // that was not flushed yet.
+    return cache_result_t::NOOP;
+  }
+
   if (obc.get() && obc->obs.exists) {
     osd->logger->inc(l_osd_op_cache_hit);
     return cache_result_t::NOOP;
@@ -3636,7 +3663,6 @@ struct C_ProxyChunkRead : public Context {
   ObjectOperation *obj_op;
   int op_index = 0;
   uint64_t req_offset = 0;
-  ObjectContextRef obc;
   uint64_t req_total_len = 0;
   C_ProxyChunkRead(PrimaryLogPG *p, hobject_t o, epoch_t lpr,
 		   const PrimaryLogPG::ProxyReadOpRef& prd)
@@ -4552,7 +4578,6 @@ void PrimaryLogPG::do_proxy_chunked_read(OpRequestRef op, ObjectContextRef obc, 
   fin->obj_op = pobj_op;
   fin->op_index = op_index;
   fin->req_offset = req_offset;
-  fin->obc = obc;
   fin->req_total_len = req_total_len;
 
   ceph_tid_t tid = osd->objecter->read(
@@ -4826,6 +4851,13 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
   if (!obc) { // we need to create an ObjectContext
     ceph_assert(missing_oid != hobject_t());
     obc = get_object_context(missing_oid, true);
+    if (!obc) {
+      derr << __func__ << " " << missing_oid << " is damaged, not promoting it"
+	   << dendl;
+      if (op)
+	osd->reply_op_error(op, -EIO);
+      return;
+    }
   }
   if (promote_obc)
     *promote_obc = obc;
@@ -5374,7 +5406,7 @@ void PrimaryLogPG::do_backfill_remove(OpRequestRef op)
                                pg_whoami.shard) , &st);
       if (r == 0) {
         sub_local_num_bytes(st.st_size);
-        int64_t usersize;
+        int64_t usersize = 0;
         if (pool.info.is_erasure()) {
           bufferlist bv;
 	  int r = osd->store->getattr(
@@ -5383,12 +5415,16 @@ void PrimaryLogPG::do_backfill_remove(OpRequestRef op)
 	      OI_ATTR,
 	      bv);
 	  if (r >= 0) {
-	    object_info_t oi(bv);
-            usersize = oi.size * pgbackend->get_ec_data_chunk_count();
-          } else {
+	    try {
+	      object_info_t oi(bv);
+	      usersize = oi.size * pgbackend->get_ec_data_chunk_count();
+	    } catch (const ceph::buffer::error&) {
+	      r = -EIO;
+	    }
+          }
+	  if (r < 0) {
             dout(0) << __func__ << " " << ghobject_t(p.first, ghobject_t::NO_GEN, pg_whoami.shard)
                     << " can't get object info" << dendl;
-            usersize = 0;
           }
         } else {
           usersize = st.st_size;
@@ -9391,8 +9427,10 @@ int PrimaryLogPG::_verify_no_head_clones(const hobject_t& soid,
     clone_oid.snap = *p;
     if (is_missing_object(clone_oid))
       return -EBUSY;
-    ObjectContextRef clone_obc = get_object_context(clone_oid, false);
-    if (clone_obc && clone_obc->obs.exists) {
+    bool damaged = false;
+    ObjectContextRef clone_obc = get_object_context(
+      clone_oid, false, nullptr, &damaged);
+    if (damaged || (clone_obc && clone_obc->obs.exists)) {
       dout(10) << __func__ << " cannot evict head before clone "
 	       << clone_oid << dendl;
       return -EBUSY;
@@ -9543,6 +9581,11 @@ int PrimaryLogPG::_rollback_to(OpContext *ctx, OSDOp& op)
     dout(20) << "_rollback_to attempted to roll back to a missing or backfilling clone "
 	     << missing_oid << " (requested snapid: ) " << snapid << dendl;
     block_write_on_degraded_snap(missing_oid, ctx->op);
+    return ret;
+  }
+  if (ret == -EIO) {
+    dout(0) << "_rollback_to cannot roll back " << soid << " to snapid "
+	    << snapid << ", the attributes are damaged" << dendl;
     return ret;
   }
   /*
@@ -9869,12 +9912,20 @@ void PrimaryLogPG::make_writeable(OpContext *ctx)
     object_info_t *snap_oi;
     if (is_primary()) {
       ctx->clone_obc = object_contexts.lookup_or_create(static_snap_oi.soid);
-      ctx->clone_obc->destructor_callback =
-	new C_PG_ObjectContext(this, ctx->clone_obc.get());
+      // A clone of this name may have existed and been trimmed, and its obc
+      // may still be cached: it has a callback and a ref on the ssc already.
+      if (!ctx->clone_obc->destructor_callback) {
+	ctx->clone_obc->destructor_callback =
+	  new C_PG_ObjectContext(this, ctx->clone_obc.get());
+      }
       ctx->clone_obc->obs.oi = static_snap_oi;
       ctx->clone_obc->obs.exists = true;
+      SnapSetContext *old_ssc = ctx->clone_obc->ssc;
       ctx->clone_obc->ssc = ctx->obc->ssc;
       ctx->clone_obc->ssc->ref++;
+      if (old_ssc) {
+	put_snapset_context(old_ssc);
+      }
       if (pool.info.is_erasure())
 	ctx->clone_obc->attr_cache = ctx->obc->attr_cache;
       snap_oi = &ctx->clone_obc->obs.oi;
@@ -12554,8 +12605,14 @@ int PrimaryLogPG::start_flush(
 	  *pmissing = next;
 	return -ENOENT;
       }
-      ObjectContextRef older_obc = get_object_context(next, false);
-      if (older_obc) {
+      bool damaged = false;
+      ObjectContextRef older_obc = get_object_context(
+	next, false, nullptr, &damaged);
+      if (damaged) {
+	dout(10) << __func__ << " next oldest clone " << next
+		 << " is damaged, and may be dirty" << dendl;
+	return -EBUSY;
+      } else if (older_obc) {
 	dout(20) << __func__ << " next oldest clone is " << older_obc->obs.oi
 		 << dendl;
 	if (older_obc->obs.oi.is_dirty()) {
@@ -13566,7 +13623,8 @@ ObjectContextRef PrimaryLogPG::create_object_context(const object_info_t& oi,
 ObjectContextRef PrimaryLogPG::get_object_context(
   const hobject_t& soid,
   bool can_create,
-  const map<string, bufferlist, less<>> *attrs)
+  const map<string, bufferlist, less<>> *attrs,
+  bool *damaged)
 {
   auto it_objects = recovery_state.get_pg_log().get_log().objects.find(soid);
   ceph_assert(
@@ -13575,6 +13633,18 @@ ObjectContextRef PrimaryLogPG::get_object_context(
     (it_objects != recovery_state.get_pg_log().get_log().objects.end() &&
       it_objects->second->op ==
       pg_log_entry_t::LOST_REVERT));
+  if (attrs &&
+      (!attrs->contains(OI_ATTR) ||
+       (soid.has_snapset() && !attrs->contains(SS_ATTR)))) {
+    // The copy that another OSD sent is damaged. Check this before looking for
+    // cached contexts: with those nobody uses the attributes, but recovery
+    // writes them.
+    dout(0) << __func__ << ": no object_info or no snapset in the attributes of "
+	    << soid << dendl;
+    if (damaged)
+      *damaged = true;
+    return ObjectContextRef();
+  }
   ObjectContextRef obc = object_contexts.lookup(soid);
   osd->logger->inc(l_osd_object_ctx_cache_total);
   if (obc) {
@@ -13591,6 +13661,14 @@ ObjectContextRef PrimaryLogPG::get_object_context(
       bv = it_oi->second;
     } else {
       int r = pgbackend->objects_get_attr(soid, OI_ATTR, &bv);
+      if (r < 0 && r != -ENOENT && !soid.is_temp()) {
+	// The object is there. Only temp objects have no object_info.
+	dout(0) << __func__ << ": can't read object_info of " << soid << ": "
+		<< cpp_strerror(r) << dendl;
+	if (damaged)
+	  *damaged = true;
+	return ObjectContextRef();
+      }
       if (r < 0) {
 	if (!can_create) {
 	  dout(10) << __func__ << ": no obc for soid "
@@ -13621,19 +13699,30 @@ ObjectContextRef PrimaryLogPG::get_object_context(
       decode(oi, bliter);
     } catch (...) {
       dout(0) << __func__ << ": obc corrupt: " << soid << dendl;
-      return ObjectContextRef();   // -ENOENT!
+      if (damaged)
+	*damaged = true;
+      return ObjectContextRef();
     }
 
     ceph_assert(oi.soid.pool == (int64_t)info.pgid.pool());
+
+    // Get the snapset first: a context without it must not get into the
+    // cache, where it would hide a good copy that recovery brings later.
+    SnapSetContext *ssc = get_snapset_context(
+      soid, true,
+      soid.has_snapset() ? attrs : 0,
+      true, damaged);
+    if (!ssc) {
+      derr << __func__ << ": no snapset for " << soid
+	   << ", not returning context" << dendl;
+      return ObjectContextRef();
+    }
 
     obc = object_contexts.lookup_or_create(oi.soid);
     obc->destructor_callback = new C_PG_ObjectContext(this, obc.get());
     obc->obs.oi = oi;
     obc->obs.exists = true;
-
-    obc->ssc = get_snapset_context(
-      soid, true,
-      soid.has_snapset() ? attrs : 0);
+    obc->ssc = ssc;
 
     if (is_primary() && is_active())
       populate_obc_watchers(obc);
@@ -13653,10 +13742,11 @@ ObjectContextRef PrimaryLogPG::get_object_context(
 	     << dendl;
   }
 
-  // XXX: Caller doesn't expect this
   if (obc->ssc == NULL) {
     derr << __func__ << ": obc->ssc not available, not returning context" << dendl;
-    return ObjectContextRef();   // -ENOENT!
+    if (damaged)
+      *damaged = true;
+    return ObjectContextRef();
   }
 
   dout(10) << __func__ << ": " << *obc
@@ -13690,8 +13780,12 @@ void PrimaryLogPG::context_registry_on_change()
  * If we return -EAGAIN, we will always set *pmissing to the missing
  * object to wait for.
  *
- * If we return an error but do not set *pmissing, then we know the
+ * If we return -ENOENT but do not set *pmissing, then we know the
  * object does not exist.
+ *
+ * If we return -EIO, our copy is there, but its attributes cannot be
+ * decoded. *pmissing is not set: promoting the object would replace a
+ * copy that a repair may still save.
  */
 int PrimaryLogPG::find_object_context(const hobject_t& oid,
 				      ObjectContextRef *pobc,
@@ -13701,10 +13795,19 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 {
   FUNCTRACE(cct);
   ceph_assert(oid.pool == static_cast<int64_t>(info.pgid.pool()));
+  bool damaged = false;
+  auto damaged_error = [this](const hobject_t& soid) {
+    osd->clog->error() << info.pgid << " attributes of " << soid
+		       << " are missing or cannot be decoded, repair needed";
+    return -EIO;
+  };
+
   // want the head?
   if (oid.snap == CEPH_NOSNAP) {
-    ObjectContextRef obc = get_object_context(oid, can_create);
+    ObjectContextRef obc = get_object_context(oid, can_create, nullptr, &damaged);
     if (!obc) {
+      if (damaged)
+        return damaged_error(oid);
       if (pmissing)
         *pmissing = oid;
       return -ENOENT;
@@ -13721,7 +13824,10 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
   // we want a snap
 
   hobject_t head = oid.get_head();
-  SnapSetContext *ssc = get_snapset_context(oid, can_create);
+  SnapSetContext *ssc = get_snapset_context(
+    oid, can_create, nullptr, true, &damaged);
+  if (damaged)
+    return damaged_error(head);
   if (!ssc || !(ssc->exists || can_create)) {
     dout(20) << __func__ << " " << oid << " no snapset" << dendl;
     if (pmissing)
@@ -13737,12 +13843,15 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 	     << " map_snapid_to_clone=true" << dendl;
     if (oid.snap > ssc->snapset.seq) {
       // already must be readable
-      ObjectContextRef obc = get_object_context(head, can_create);
+      ObjectContextRef obc = get_object_context(
+	head, can_create, nullptr, &damaged);
       dout(10) << __func__ << " " << oid << " @" << oid.snap
 	       << " snapset " << ssc->snapset
 	       << " maps to head" << dendl;
       *pobc = obc;
       put_snapset_context(ssc);
+      if (damaged)
+	return damaged_error(head);
       return (obc && obc->obs.exists) ? 0 : -ENOENT;
     } else {
       vector<snapid_t>::const_iterator citer = std::find(
@@ -13771,7 +13880,12 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 	return -EAGAIN;
       }
 
-      ObjectContextRef obc = get_object_context(oid, can_create);
+      ObjectContextRef obc = get_object_context(
+	oid, can_create, nullptr, &damaged);
+      if (damaged) {
+	put_snapset_context(ssc);
+	return damaged_error(oid);
+      }
       if (!obc || (!can_create && !obc->obs.exists)) {
 	dout(10) << __func__ << " " << oid << " @" << oid.snap
 		 << " snapset " << ssc->snapset
@@ -13796,7 +13910,15 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 
   // head?
   if (oid.snap > ssc->snapset.seq) {
-    ObjectContextRef obc = get_object_context(head, false);
+    ObjectContextRef obc = get_object_context(head, false, nullptr, &damaged);
+    if (!obc) {
+      put_snapset_context(ssc);
+      if (damaged)
+	return damaged_error(head);
+      if (pmissing)
+	*pmissing = head;
+      return -ENOENT;
+    }
     dout(10) << __func__ << " " << head
 	     << " want " << oid.snap << " > snapset seq " << ssc->snapset.seq
 	     << " -- HIT " << obc->obs
@@ -13834,7 +13956,11 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
     return -EAGAIN;
   }
 
-  ObjectContextRef obc = get_object_context(soid, false);
+  ObjectContextRef obc = get_object_context(soid, false, nullptr, &damaged);
+  if (damaged) {
+    put_snapset_context(ssc);
+    return damaged_error(soid);
+  }
   if (!obc || !obc->obs.exists) {
     if (pmissing)
       *pmissing = soid;
@@ -13982,7 +14108,8 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
   const hobject_t& oid,
   bool can_create,
   const map<string, bufferlist, less<>> *attrs,
-  bool oid_existed)
+  bool oid_existed,
+  bool *damaged)
 {
   std::lock_guard l(snapset_contexts_lock);
   SnapSetContext *ssc;
@@ -14001,6 +14128,16 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
       if (!(oid.is_head() && !oid_existed)) {
 	r = pgbackend->objects_get_attr(oid.get_head(), SS_ATTR, &bv);
       }
+      if (r < 0 && r != -ENOENT &&
+	  !pool.info.is_nonprimary_shard(pg_whoami.shard)) {
+	// The head is there, so it must have a snapset. Only the EC shards
+	// that cannot become the primary do not store it.
+	dout(0) << __func__ << " Can't read snapset: " << cpp_strerror(r)
+		<< dendl;
+	if (damaged)
+	  *damaged = true;
+	return NULL;
+      }
       if (r < 0 && !can_create)
 	return NULL;
     } else {
@@ -14009,19 +14146,22 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
       bv = it_ss->second;
     }
     ssc = new SnapSetContext(oid.get_snapdir());
-    _register_snapset_context(ssc);
     if (bv.length()) {
       bufferlist::const_iterator bvp = bv.begin();
       try {
 	ssc->snapset.decode(bvp);
       } catch (const ceph::buffer::error& e) {
         dout(0) << __func__ << " Can't decode snapset: " << e.what() << dendl;
+	delete ssc;
+	if (damaged)
+	  *damaged = true;
 	return NULL;
       }
       ssc->exists = true;
     } else {
       ssc->exists = false;
     }
+    _register_snapset_context(ssc);
   }
   ceph_assert(ssc);
   ssc->ref++;
@@ -14118,10 +14258,18 @@ int PrimaryLogPG::recover_missing(
 	return PULL_NONE;
       }
     }
+    bool damaged = false;
     head_obc = get_object_context(
       head,
       false,
-      0);
+      0,
+      &damaged);
+    if (damaged) {
+      // The clone cannot be recovered without the snapset. Get a good copy of
+      // the head first.
+      replace_damaged_object(head, eversion_t());
+      return recover_missing(soid, v, priority, h);
+    }
     ceph_assert(head_obc);
   }
   start_recovery_op(soid);
@@ -14272,8 +14420,14 @@ void PrimaryLogPG::on_failed_pull(
   finish_degraded_object(soid);
 
   if (from.count(pg_whoami)) {
-    dout(0) << " primary missing oid " << soid << " version " << v << dendl;
-    primary_error(soid, v);
+    // When backfill recovers a shard of an optimized EC pool that took no part
+    // in the last writes, v is the older version of that shard. The primary
+    // takes part in all writes, so what it is missing is the newest version.
+    // Unlike what we note about the other shards, this stays in our missing set
+    // in the next interval.
+    eversion_t need = obc ? std::max(v, obc->obs.oi.version) : v;
+    dout(0) << " primary missing oid " << soid << " version " << need << dendl;
+    primary_error(soid, need);
     backfills_in_flight.erase(soid);
   }
 }
@@ -14689,6 +14843,14 @@ void PrimaryLogPG::on_shutdown()
 
   context_registry_on_change();
   object_contexts.clear();
+
+  // A timed out watch may wait here for its object to be recovered. The
+  // watches are discarded by now, so the callbacks only drop their refs.
+  for (auto i = callbacks_for_degraded_object.begin();
+       i != callbacks_for_degraded_object.end();
+    ) {
+    finish_degraded_object((i++)->first);
+  }
 
   clear_async_reads();
 
@@ -15544,9 +15706,19 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
 
       case pg_log_entry_t::LOST_REVERT:
 	{
-	  if (item.have == latest->reverting_to) {
-	    ObjectContextRef obc = get_object_context(soid, true);
+	  if (recovering.count(soid)) {
+	    // The first part of a pull leaves the context of the object that
+	    // we get, but our own copy is still on disk.
+	    break;
+	  }
 
+	  // no context if our copy is damaged: then pull it, as if we did not
+	  // have it
+	  ObjectContextRef obc;
+	  if (item.have == latest->reverting_to) {
+	    obc = get_object_context(soid, true);
+	  }
+	  if (obc) {
 	    if (obc->obs.oi.version == latest->version) {
 	      // I'm already reverting
 	      dout(10) << " already reverting " << soid << dendl;
@@ -15561,6 +15733,13 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
 		get_osdmap()->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
 	      ceph_assert(!pool.info.require_rollback());
 	      t.setattr(coll, ghobject_t(soid), OI_ATTR, b2);
+	      if (soid.has_snapset()) {
+		// The context can be from a pull that failed later. Then the
+		// snapset on disk may be the damaged one.
+		bufferlist bss;
+		encode(obc->ssc->snapset, bss);
+		t.setattr(coll, ghobject_t(soid), SS_ATTR, bss);
+	      }
 
 	      recovery_state.recover_got(
 		soid,
@@ -15663,6 +15842,51 @@ bool PrimaryLogPG::primary_error(
   return uhoh;
 }
 
+/**
+ * Our copy of soid is there, but its attributes cannot be decoded. Count it as
+ * missing, so that recovery replaces it with the copy of another OSD.
+ *
+ * The snapset is stored with the head. So for a clone, it may be the head that
+ * is damaged and has to be replaced. The version to get is in the object_info
+ * of the head; if that is damaged as well, we still abort.
+ *
+ * @param soid the object whose context could not be loaded
+ * @param v the version of soid
+ */
+void PrimaryLogPG::replace_damaged_object(hobject_t soid, eversion_t v)
+{
+  bool snapset_damaged = false;
+  SnapSetContext *ssc = get_snapset_context(
+    soid, false, nullptr, true, &snapset_damaged);
+  if (ssc)
+    put_snapset_context(ssc);
+  if (snapset_damaged && !soid.is_head()) {
+    soid = soid.get_head();
+    v = eversion_t();
+  }
+
+  // The caller may know only the version of another OSD. In an optimized EC
+  // pool that is older if its shard took no part in the last writes. The
+  // primary is in all of them, so take the version from its object_info, or
+  // from the log. A wrong one would stay in our missing set.
+  auto& log_objects = recovery_state.get_pg_log().get_log().objects;
+  if (auto p = log_objects.find(soid); p != log_objects.end()) {
+    v = p->second->version;
+  }
+  bufferlist bl;
+  if (pgbackend->objects_get_attr(soid, OI_ATTR, &bl) >= 0) {
+    try {
+      object_info_t oi(bl);
+      v = oi.version;
+    } catch (const ceph::buffer::error&) {
+      // this is the damaged attribute
+    }
+  }
+  ceph_assert(v != eversion_t());
+  primary_error(soid, v);
+  queue_recovery();
+}
+
 int PrimaryLogPG::prep_object_replica_deletes(
   const hobject_t& soid, eversion_t v,
   PGBackend::RecoveryHandle *h,
@@ -15722,7 +15946,13 @@ int PrimaryLogPG::prep_object_replica_pushes(
   }
 
   // NOTE: we know we will get a valid oloc off of disk here.
-  ObjectContextRef obc = get_object_context(soid, false);
+  bool damaged = false;
+  ObjectContextRef obc = get_object_context(soid, false, nullptr, &damaged);
+  if (damaged) {
+    replace_damaged_object(soid, v);
+    *work_started = true;
+    return 0;
+  }
   if (!obc) {
     primary_error(soid, v);
     return 0;
@@ -16123,9 +16353,17 @@ uint64_t PrimaryLogPG::recover_backfill(
 		 << " on peers " << keep_ver_targs << dendl;
 	//ceph_assert(!waiting_for_degraded_object.count(check));
       }
+      // the statistics below need the context even if there is nothing to push
+      bool damaged = false;
+      ObjectContextRef obc = get_object_context(
+	backfill_info.begin, false, nullptr, &damaged);
+      if (damaged) {
+	replace_damaged_object(backfill_info.begin, obj_v);
+	*work_started = true;
+	break;
+      }
+      ceph_assert(obc);
       if (!need_ver_targs.empty() || !missing_targs.empty()) {
-	ObjectContextRef obc = get_object_context(backfill_info.begin, false);
-	ceph_assert(obc);
 	if (obc->get_recovery_read()) {
 	  if (!need_ver_targs.empty()) {
 	    dout(20) << " BACKFILL replacing " << check
@@ -16621,10 +16859,22 @@ void PrimaryLogPG::scan_range_replica(
     if (r == -ENOENT)
       continue;
 
-    ceph_assert(r >= 0);
-    object_info_t oi(bl);
-    bi->objects[*p] = oi.version;
-    dout(20) << "  " << *p << " " << oi.version << dendl;
+    eversion_t version;
+    if (r >= 0) {
+      try {
+	object_info_t oi(bl);
+	version = oi.version;
+      } catch (const ceph::buffer::error&) {
+	r = -EIO;
+      }
+    }
+    if (r < 0) {
+      // No object has the version 0'0, so the primary will push this one.
+      dout(0) << __func__ << ": can't read object_info of " << *p << ": "
+	      << cpp_strerror(r) << dendl;
+    }
+    bi->objects[*p] = version;
+    dout(20) << "  " << *p << " " << version << dendl;
   }
 }
 
@@ -16674,9 +16924,19 @@ void PrimaryLogPG::scan_range_migration(
       if (r == -ENOENT)
         continue;
 
-      ceph_assert(r >= 0);
-      object_info_t oi(bl);
-      version = oi.version;
+      if (r >= 0) {
+	try {
+	  object_info_t oi(bl);
+	  version = oi.version;
+	} catch (const ceph::buffer::error&) {
+	  r = -EIO;
+	}
+      }
+      if (r < 0) {
+	// Keep it in the list, so that the migration stops at this object.
+	dout(0) << __func__ << ": can't read object_info of " << *p << ": "
+		<< cpp_strerror(r) << dendl;
+      }
     }
 
     dout(20) << __func__ << ": " << *p << " " << version << dendl;
@@ -17609,7 +17869,16 @@ uint64_t PrimaryLogPG::recover_pool_migration(
       soid = soid.get_head();
     }
 
-    ObjectContextRef obc = get_object_context(soid, false);
+    bool damaged = false;
+    ObjectContextRef obc = get_object_context(soid, false, nullptr, &damaged);
+    if (damaged) {
+      // Stop the migration in the same way as if the copy had failed, and
+      // keep the object. The next interval tries again.
+      osd->clog->error() << "pg " << info.pgid << " cannot migrate " << soid
+			 << ", its attributes are missing or cannot be decoded";
+      handle_pool_migration_copy_failure(soid, -EIO);
+      return ops;
+    }
     ceph_assert(obc);
 
     if (!obc->obs.exists) {
@@ -18116,7 +18385,12 @@ void PrimaryLogPG::hit_set_remove_all()
        ++p) {
     hobject_t oid = get_hit_set_archive_object(p->begin, p->end, p->using_gmt);
     ceph_assert(!is_degraded_or_backfilling_object(oid));
-    obc = get_object_context(oid, false);
+    bool damaged = false;
+    obc = get_object_context(oid, false, nullptr, &damaged);
+    if (damaged) {
+      // skip this, as for a degraded object
+      return;
+    }
   }
 
   if (obc && obc->obs.exists) {
@@ -18380,13 +18654,15 @@ void PrimaryLogPG::hit_set_trim(OpContextUPtr &ctx, unsigned max)
 
     --ctx->delta_stats.num_objects;
     --ctx->delta_stats.num_objects_hit_set_archive;
-    ctx->delta_stats.num_bytes -= obc->obs.oi.size;
-    ctx->delta_stats.num_bytes_hit_set_archive -= obc->obs.oi.size;
+    ctx->delta_stats.num_bytes -= size;
+    ctx->delta_stats.num_bytes_hit_set_archive -= size;
 
     // This is not the object of ctx, so nothing else updates its state, or tells
     // the scrub that it changed. The statistics are those of ctx.
-    obc->obs.exists = false;
-    obc->obs.oi = object_info_t(oid);
+    if (obc) {
+      obc->obs.exists = false;
+      obc->obs.oi = object_info_t(oid);
+    }
     m_scrubber->stats_of_handled_objects(object_stat_sum_t(), oid);
   }
 }
