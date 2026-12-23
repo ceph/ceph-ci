@@ -5540,6 +5540,26 @@ void PeeringState::update_backfill_progress(
   write_if_dirty(t);
 }
 
+void PeeringState::update_replica_stats(const pg_stat_t &stats)
+{
+  update_stats([this, &stats](auto &history, auto &local) {
+    const int64_t num_bytes = local.stats.sum.num_bytes;
+    local = stats;
+    if (info.is_incomplete()) {
+      // Two numbers for what this shard has, and both can be too high. The
+      // one of the primary has the old copies that backfill has replaced or
+      // removed here, as the primary does not know their size. Our own does
+      // not have what clients write or delete in the part that is complete.
+      // Take the smaller one. If that is too low it does no harm: backfill
+      // then asks for more space than it needs. The end of the backfill sets
+      // the right one, see update_backfill_progress().
+      local.stats.sum.num_bytes = std::max<int64_t>(
+	0, std::min<int64_t>(num_bytes, stats.stats.sum.num_bytes));
+    }
+    return false;
+  });
+}
+
 void PeeringState::adjust_purged_snaps(
   std::function<void(interval_set<snapid_t> &snaps)> f) {
   f(info.purged_snaps);
