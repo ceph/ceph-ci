@@ -27,6 +27,21 @@ spg_t make_pgid(uint32_t seed)
   return spg_t(pg_t(seed, 1));
 }
 
+// Lets a test have another number of store shards than of cores. Must run
+// inside a seastar thread, on shard 0.
+struct allow_mismatch_t {
+  allow_mismatch_t() {
+    // the test main() only starts the sharded conf; make its config
+    // visible on the other shards so that set_val() can propagate
+    crimson::common::sharded_conf().invoke_on(
+      0, &crimson::common::ConfigProxy::start).get();
+    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "false").get();
+  }
+  ~allow_mismatch_t() {
+    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "true").get();
+  }
+};
+
 // Must run inside a seastar thread, on shard 0.
 struct mapping_t {
   seastar::sharded<PGShardMapping> sharded;
@@ -48,6 +63,9 @@ struct mapping_t {
     return sharded.local().get_or_create_pg_mapping(
       make_pgid(seed), NULL_CORE, NULL_STORE_INDEX, is_primary, nullptr,
       merge_pg_num).get();
+  }
+  bool can_merge(uint32_t a, uint32_t b) {
+    return !sharded.local().in_different_stores(make_pgid(a), make_pgid(b));
   }
   // pin a pg to core, as load_pgs() does
   void add_on(uint32_t seed, core_id_t core, bool is_primary) {
@@ -269,5 +287,65 @@ TEST_F(pg_shard_mapping_test_t, merge_target_follows_its_sources)
     }
     EXPECT_EQ(others.size(), NUM_CORES - 1);
     EXPECT_FALSE(others.contains(core));
+  });
+}
+
+// With more cores than store shards, pgs that will merge only have to share the
+// store shard, and use all of its cores.
+TEST_F(pg_shard_mapping_test_t, merge_with_several_cores_per_store_shard)
+{
+  run_async([] {
+    if (seastar::this_smp_shard_count() != NUM_CORES) {
+      GTEST_SKIP() << "needs --smp " << NUM_CORES;
+    }
+    constexpr uint32_t store_shard_nums = NUM_CORES / 2;
+    allow_mismatch_t allow_mismatch;
+    mapping_t m(store_shard_nums);
+    const auto core = m.add(0, false);
+    m.add(1, false);
+    EXPECT_FALSE(m.can_merge(0, 1));
+    const auto sibling = m.add_for_merge(8, false, 8).first;
+    EXPECT_EQ(sibling % store_shard_nums, core % store_shard_nums);
+    EXPECT_NE(sibling, core);
+    EXPECT_TRUE(m.can_merge(0, 8));
+  });
+}
+
+// With fewer cores than store shards, a core has several of them, and pgs of
+// one core may be in different shards.
+TEST_F(pg_shard_mapping_test_t, merge_with_several_store_shards_per_core)
+{
+  run_async([] {
+    if (seastar::this_smp_shard_count() != NUM_CORES) {
+      GTEST_SKIP() << "needs --smp " << NUM_CORES;
+    }
+    constexpr uint32_t store_shard_nums = NUM_CORES * 2;
+    allow_mismatch_t allow_mismatch;
+    mapping_t m(store_shard_nums);
+    std::vector<std::pair<core_id_t, store_index_t>> locations;
+    for (uint32_t seed = 0; seed < store_shard_nums; ++seed) {
+      locations.push_back(m.add_for_merge(seed, false, 0));
+    }
+    for (uint32_t a = 0; a < store_shard_nums; ++a) {
+      for (uint32_t b = 0; b < a; ++b) {
+        EXPECT_FALSE(m.can_merge(a, b));
+      }
+    }
+    for (uint32_t seed = 0; seed < store_shard_nums; ++seed) {
+      const auto sibling = seed + store_shard_nums;
+      EXPECT_EQ(m.add_for_merge(sibling, false, store_shard_nums),
+                locations[seed]);
+      EXPECT_TRUE(m.can_merge(seed, sibling));
+    }
+    // a split maps the child to the store shard of its parent
+    for (uint32_t seed = 0; seed < store_shard_nums; ++seed) {
+      const auto child = seed + 2 * store_shard_nums;
+      const auto [core, store_index] = locations[seed];
+      core_id_t replaced = NULL_CORE;
+      m.sharded.local().get_or_create_pg_mapping(
+        make_pgid(child), core, store_index, false, &replaced).get();
+      EXPECT_EQ(replaced, NULL_CORE);
+      EXPECT_TRUE(m.can_merge(seed, child));
+    }
   });
 }

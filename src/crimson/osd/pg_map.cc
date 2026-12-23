@@ -229,6 +229,7 @@ seastar::future<std::pair<core_id_t, store_index_t>> PGShardMapping::get_or_crea
               shard_index_update = shard_iter->first; //find the store shard index on this core
             }  else {
               shard_iter = core_shard_iter->second.find(shard_index_update);
+              ceph_assert_always(shard_iter != core_shard_iter->second.end());
             }
             ++(shard_iter->second);
           }
