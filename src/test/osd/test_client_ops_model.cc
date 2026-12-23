@@ -17,9 +17,12 @@
 #include "cls/version/cls_version_ops.h"
 #ifdef WITH_RADOSGW
 #include "cls/2pc_queue/cls_2pc_queue_ops.h"
+#include "cls/fifo/cls_fifo_ops.h"
+#include "cls/otp/cls_otp_ops.h"
 #include "cls/queue/cls_queue_ops.h"
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw_gc/cls_rgw_gc_ops.h"
+#include "cls/sem_set/ops.h"
 #endif
 
 #include "client_ops/Checker.h"
@@ -1788,6 +1791,163 @@ TEST_F(ClientOpsUnknowns, TimeCutInTwoByTheEndOfARing)
       fill(window, fifths, false, false);
     }
   }
+}
+
+/// The methods that store or tell the time of the OSD, besides those of the
+/// other tests
+TEST_F(ClientOpsUnknowns, MethodsThatTakeTheTime)
+{
+  auto in = [] (const auto&... args) {
+    using ceph::encode;
+    bufferlist bl;
+    (encode(args, bl), ...);
+    return bl;
+  };
+  auto call = [] (const char *cls, const char *method, const auto& req) {
+    WOp op;
+    op.call(cls, method, req);
+    return op;
+  };
+  auto ask = [] (const char *cls, const char *method, const auto& req) {
+    ROp op;
+    op.call(cls, method, req);
+    return op;
+  };
+  const bufferlist none;
+  // After these, the op runs with some other clock
+  auto test = [&] (const char *what, auto op, auto... before) {
+    using namespace std::chrono;
+    constexpr auto sent = 5000ms, answered = 5010ms;
+    auto run_at = [&] (milliseconds ran) {
+      SCOPED_TRACE(fmt::format("{} at {} ms", what, ran.count()));
+      start_with({});
+      auto t = 0ms;
+      auto step = [&] (auto& o) {
+        t += 10ms;
+        EXPECT_EQ(0, run(o, {t, t + 5ms, t + 2ms}).rc);
+      };
+      (step(before), ...);
+      EXPECT_EQ("", wrong());
+      next_burst();
+      EXPECT_EQ(0, run(op, {sent, answered, ran}).rc);
+      return wrong();
+    };
+    for (auto ran : {sent - clock_skew + 1ms, sent, sent + 5ms, answered,
+                     answered + clock_skew - 1ms}) {
+      EXPECT_EQ("", run_at(ran)) << what << " at " << ran.count() << " ms";
+    }
+    for (auto ran : {sent - 2s, sent - clock_skew - 5ms, answered + clock_skew + 5ms,
+                     answered + 2s}) {
+      EXPECT_NE("", run_at(ran)) << what << " at " << ran.count() << " ms";
+    }
+  };
+
+  auto create = [&] {
+    return call("rbd", "create", in(uint64_t(1) << 30, uint8_t(22), uint64_t(1),
+                                    string("rbd_data.1"), int64_t(-1)));
+  };
+  test("rbd create", create());
+  test("rbd snapshot_add", call("rbd", "snapshot_add", in(string("snap"), uint64_t(4))),
+       create());
+  test("rbd set_access_timestamp", call("rbd", "set_access_timestamp", none), create());
+  test("rbd set_modify_timestamp", call("rbd", "set_modify_timestamp", none), create());
+  auto uuid = [&] { return call("rbd", "mirror_uuid_set", in(string("me"))); };
+  auto mode = [&] { return call("rbd", "mirror_mode_set", in(uint32_t(1))); };
+  test("rbd mirror_peer_ping",
+       call("rbd", "mirror_peer_ping", in(string("site"), string("fsid"), uint8_t(1))),
+       uuid(), mode());
+  // MirrorImage and MirrorImageSiteStatus: this does not link with their encode()
+  bufferlist image = in(string("image")), status = in(string("global"));
+  {
+    using ceph::encode;
+    ENCODE_START(2, 1, image);
+    encode(string("global"), image);
+    encode(uint8_t(1), image);                          // enabled
+    encode(uint8_t(0), image);                          // journal
+    ENCODE_FINISH(image);
+  }
+  {
+    using ceph::encode;
+    ENCODE_START(1, 1, status);
+    encode(uint8_t(4), status);                         // replaying
+    encode(string("description"), status);
+    encode(utime_t(), status);                          // last_update
+    encode(true, status);                               // up
+    ENCODE_FINISH(status);
+  }
+  test("rbd mirror_image_status_set", call("rbd", "mirror_image_status_set", status),
+       uuid(), mode(), call("rbd", "mirror_image_set", image));
+
+  namespace fifo = rados::cls::fifo::op;
+  fifo::init_part part;
+  part.params = {65536, 4096, 32768};
+  fifo::push_part push;
+  for (auto& data : {"first", "the second"}) {
+    push.data_bufs.push_back(bl(data));
+    push.total_len += push.data_bufs.back().length();
+  }
+  auto init_part = [&] { return call("fifo", fifo::INIT_PART, part); };
+  test("fifo init_part", init_part());
+  test("fifo push_part", call("fifo", fifo::PUSH_PART, push), init_part());
+
+  cls_otp_set_otp_op otp;
+  auto& device = otp.entries.emplace_back();
+  device.id = "device";
+  device.seed = "0123456789abcdef";
+  device.seed_type = rados::cls::otp::OTP_SEED_HEX;
+  auto set = [&] { return call("otp", "otp_set", otp); };
+  cls_otp_check_otp_op check;
+  check.id = "device";
+  check.val = "none";
+  check.token = "token";
+  test("otp check", call("otp", "otp_check", check), set());
+  test("otp get_current_time", ask("otp", "get_current_time", cls_otp_get_current_time_op()),
+       set());
+
+  namespace sem_set = cls::sem_set;
+  auto up = [&] { return call("sem_set", sem_set::INCREMENT, sem_set::increment("key")); };
+  test("sem_set decrement", call("sem_set", sem_set::DECREMENT, sem_set::decrement("key")),
+       up(), up());
+
+  auto index = [&] { return call("rgw", RGW_BUCKET_INIT_INDEX, none); };
+  bufferlist prepare;                   // rgw_cls_obj_prepare_op, see link_olh()
+  {
+    using ceph::encode;
+    ENCODE_START(7, 5, prepare);
+    encode(uint8_t(CLS_RGW_OP_ADD), prepare);
+    encode(string("tag"), prepare);
+    encode(string(), prepare);                          // locator
+    encode(false, prepare);                             // log_op
+    encode(cls_rgw_obj_key("key"), prepare);
+    encode(uint16_t(0), prepare);                       // bilog_flags
+    encode(std::set<string>(), prepare);                // zones_trace
+    ENCODE_FINISH(prepare);
+  }
+  test("rgw bucket_prepare_op", call("rgw", RGW_BUCKET_PREPARE_OP, prepare), index());
+  test("rgw bi_log_resync", call("rgw", RGW_BI_LOG_RESYNC, none), index());
+  test("rgw bi_log_stop", call("rgw", RGW_BI_LOG_STOP, none), index());
+
+  cls_rgw_gc_set_entry_op entry;
+  entry.expiration_secs = 3600;
+  entry.info.tag = "tag";
+  cls_rgw_gc_defer_entry_op defer;
+  defer.expiration_secs = 7200;
+  defer.tag = "tag";
+  auto set_entry = [&] { return call("rgw", RGW_GC_SET_ENTRY, entry); };
+  test("rgw gc_set_entry", set_entry());
+  test("rgw gc_defer_entry", call("rgw", RGW_GC_DEFER_ENTRY, defer), set_entry());
+
+  cls_rgw_gc_queue_init_op queue;
+  queue.size = 4096;
+  queue.num_deferred_entries = 10;
+  cls_rgw_gc_queue_defer_entry_op update;
+  update.expiration_secs = 7200;
+  update.info.tag = "tag";
+  auto init = [&] { return call("rgw_gc", RGW_GC_QUEUE_INIT, queue); };
+  auto enqueue = [&] { return gc_enqueue("tag", 3600); };
+  test("rgw_gc enqueue", enqueue(), init());
+  test("rgw_gc update_entry", call("rgw_gc", RGW_GC_QUEUE_UPDATE_ENTRY, update),
+       init(), enqueue());
 }
 
 /// The model runs each op once more, a moment later, to find what it made up in

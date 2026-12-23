@@ -86,8 +86,11 @@ if(WITH_RADOSGW)
     )
   add_dependencies(unittest_client_ops_model
     cls_2pc_queue
+    cls_fifo
+    cls_otp
     cls_rgw
     cls_rgw_gc
+    cls_sem_set
     )
 endif()
 target_link_libraries(unittest_client_ops_model
