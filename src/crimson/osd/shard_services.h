@@ -146,6 +146,9 @@ class PerShardState {
     logger.info("PerShardState::{}", __func__);
     stopping = true;
     break_merge_waits();
+    // Only a message from another OSD creates them, and none comes any more.
+    // If one has come, start_operation() refuses to go on with it from now on.
+    pg_map.stop_waits();
 
     return osdmap_gate.stop().then([this] {
       return interrupt_operations();
