@@ -1130,21 +1130,23 @@ PGScrubber::ifut<> PGScrubber::wait_scrub(
   }
 }
 
-bool PGScrubber::has_running_copies(
-  const hobject_t &begin, const hobject_t &end) const
+bool PGScrubber::has_running(
+  const std::multiset<hobject_t> &running,
+  const hobject_t &begin, const hobject_t &end)
 {
-  auto it = running_copies.lower_bound(begin);
-  return it != running_copies.end() && *it < end;
+  auto it = running.lower_bound(begin);
+  return it != running.end() && *it < end;
 }
 
-PGScrubber::ifut<> PGScrubber::wait_for_running_copies(
-  hobject_t begin, hobject_t end)
+PGScrubber::ifut<> PGScrubber::wait_for_running(
+  const std::multiset<hobject_t> &running, hobject_t begin, hobject_t end)
 {
-  LOG_PREFIX(PGScrubber::wait_for_running_copies);
-  // A new interval ends the copies, and so this wait.
-  while (has_running_copies(begin, end)) {
-    DEBUGDPP("in {} .. {}", pg, begin, end);
-    co_await interruptor::make_interruptible(copy_done.wait());
+  LOG_PREFIX(PGScrubber::wait_for_running);
+  // A new interval ends the writes, and so this wait.
+  while (has_running(running, begin, end)) {
+    DEBUGDPP("{} in {} .. {}", pg,
+	     &running == &running_copies ? "copies" : "writes", begin, end);
+    co_await interruptor::make_interruptible(write_done.wait());
   }
 }
 

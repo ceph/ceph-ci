@@ -1108,7 +1108,7 @@ function TEST_scrub_waits_for_copy() {
     local result=0
     local i
     for ((i = 0; i < 60; i++)); do
-        grep -q 'wait_for_running_copies: in ' $dir/osd.*.log && break
+        grep -q 'wait_for_running: copies in ' $dir/osd.*.log && break
         if [ "$(get_last_scrub_stamp $pgid last_deep_scrub_stamp)" != "$before" ]; then
             break
         fi
