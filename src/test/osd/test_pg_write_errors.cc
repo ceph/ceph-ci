@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include "common/Cond.h"
 #include "global/global_context.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
@@ -65,6 +66,7 @@ struct OrderedBackend : public ReplicatedBackend {
 struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::PrimaryLogPG;
   using PrimaryLogPG::already_complete;
+  using PrimaryLogPG::get_object_context;
 
   OrderedBackend *use_ordered_backend(ObjectStore *store) {
     auto *backend = new OrderedBackend(this, coll, ch, store, cct);
@@ -89,6 +91,15 @@ struct TestPG : public PrimaryLogPG {
   }
   bool in_pg_log(eversion_t version) const {
     return recovery_state.get_pg_log().get_head() >= version;
+  }
+  // Runs an op. If it waits for a copy, that one fails with r.
+  void run_with_failing_copy(const OpRequestRef &op, ObjectContextRef obc,
+                             int r) {
+    auto *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+    execute_ctx(new OpContext(op, m->get_reqid(), &m->ops, obc, this));
+    if (auto copy = copy_ops.find(obc->obs.oi.soid); copy != copy_ops.end()) {
+      process_copy_chunk(copy->first, copy->second->objecter_tid, r);
+    }
   }
   size_t num_projected() const {
     return projected_log.log.size();
@@ -172,19 +183,32 @@ protected:
     // as in unittest_osdscrub, the OSD was never init()ed and is not freed
   }
 
+  // the flush that belongs to peering is done when this returns; before that
+  // the PG must not have object contexts
+  void wait_for_flush() {
+    C_SaferCond done;
+    ObjectStore::Transaction t;
+    t.register_on_commit(&done);
+    ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+    done.wait();
+  }
+
   // the messages of commits are sent when this returns
   void wait_for_commits() {
     ASSERT_EQ(0, store->umount());
     store = nullptr;
   }
 
-  OpRequestRef write(ceph_tid_t tid, int flags = 0) {
+  OpRequestRef write(ceph_tid_t tid, int flags = 0,
+                     const vector<int> &opcodes = {CEPH_OSD_OP_READ,
+                                                   CEPH_OSD_OP_WRITE}) {
     spg_t pgid = pg->pg_id;
     auto *m = new MOSDOp(0, tid, foo, pgid, 1, CEPH_OSD_FLAG_WRITE | flags, 0);
     m->set_src(entity_name_t::CLIENT(4795));
     m->set_connection(con);
-    m->add_simple_op(CEPH_OSD_OP_READ, 0, 4);
-    m->add_simple_op(CEPH_OSD_OP_WRITE, 0, 1);
+    for (int opcode : opcodes) {
+      m->add_simple_op(opcode, 0, 0);
+    }
     auto op = tracker->create_request<OpRequest, Message*>(m);
     ceph_assert(op->maybe_init_op_info(*osdmap) == 0);
     return op;
@@ -263,4 +287,55 @@ TEST_F(WriteErrorsTest, BeforeTheMerge)
   ASSERT_EQ(2u, con->replies.size());
   EXPECT_EQ(-ENOENT, con->replies[0]->get_result());
   EXPECT_EQ(0, con->replies[1]->get_result());
+}
+
+// The error of a promote is the result of that op, also behind others that run
+// an op of their own, as APPEND does.
+TEST_F(WriteErrorsTest, TierPromote)
+{
+  // The Objecter has no map, and there is no mon that it could ask for one. Let
+  // it think that it has done so.
+  monc->sub_want("osdmap", 0, CEPH_SUBSCRIBE_ONETIME);
+  wait_for_flush();
+  {
+    scoped_lock l{*pg};
+    auto obc = pg->get_object_context(foo, true);
+    obc->obs.exists = true;
+    obc->obs.oi.set_flag(object_info_t::FLAG_MANIFEST);
+    obc->obs.oi.manifest.type = object_manifest_t::TYPE_REDIRECT;
+    obc->obs.oi.manifest.redirect_target = foo;
+    obc->obs.oi.manifest.redirect_target.oid = "missing";
+
+    auto alone = write(1, CEPH_OSD_FLAG_RETURNVEC, {CEPH_OSD_OP_TIER_PROMOTE});
+    pg->run_with_failing_copy(alone, obc, -ENOENT);
+    auto dup = pg->find_dup(alone);
+    ASSERT_TRUE(dup);
+    EXPECT_EQ(-ENOENT, dup->r);
+    ASSERT_EQ(1u, dup->op_returns.size());
+    EXPECT_EQ(-ENOENT, dup->op_returns[0].rval);
+
+    auto last = write(2, CEPH_OSD_FLAG_RETURNVEC,
+                      {CEPH_OSD_OP_APPEND, CEPH_OSD_OP_APPEND,
+                       CEPH_OSD_OP_APPEND, CEPH_OSD_OP_TIER_PROMOTE});
+    pg->run_with_failing_copy(last, obc, -ENOENT);
+    dup = pg->find_dup(last);
+    ASSERT_TRUE(dup);
+    EXPECT_GT(0, dup->r);
+    ASSERT_EQ(4u, dup->op_returns.size());
+    EXPECT_EQ(0, dup->op_returns[2].rval);
+    EXPECT_EQ(dup->r, dup->op_returns[3].rval);
+  }
+  wait_for_commits();
+  ASSERT_EQ(2u, con->replies.size());
+  for (auto &reply : con->replies) {
+    vector<OSDOp> ops;
+    reply->claim_ops(ops);
+    ASSERT_FALSE(ops.empty());
+    EXPECT_GT(0, reply->get_result());
+    EXPECT_EQ(reply->get_result(), ops.back().rval);
+    ops.pop_back();
+    for (auto &op : ops) {
+      EXPECT_EQ(0, op.rval);
+    }
+  }
 }

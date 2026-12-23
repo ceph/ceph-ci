@@ -3903,8 +3903,10 @@ public:
        // on cancel simply toss op out,
        // or requeue as requested
       if (r != -ECANCELED) {
-        if (ctx->op)
-          ctx->pg->osd->reply_op_error(ctx->op, r);
+        if (ctx->op) {
+          osd_op.rval = r; // was -EINPROGRESS
+          ctx->pg->reply_and_log_error(ctx, r);
+        }
       } else if (requeue) {
         if (ctx->op)
           ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -4559,12 +4561,14 @@ class PromoteManifestCallback: public PrimaryLogPG::CopyCallback {
   PrimaryLogPG *pg;
   utime_t start;
   PrimaryLogPG::OpContext *ctx;
+  OSDOp& osd_op;
   PrimaryLogPG::CopyCallbackResults promote_results;
 public:
-  PromoteManifestCallback(ObjectContextRef obc_, PrimaryLogPG *pg_, PrimaryLogPG::OpContext *ctx)
+  PromoteManifestCallback(ObjectContextRef obc_, PrimaryLogPG *pg_,
+			  PrimaryLogPG::OpContext *ctx, OSDOp& osd_op)
     : obc(obc_),
       pg(pg_),
-      start(ceph_clock_now()), ctx(ctx) {}
+      start(ceph_clock_now()), ctx(ctx), osd_op(osd_op) {}
 
   void finish(PrimaryLogPG::CopyCallbackResults results) override {
     PrimaryLogPG::CopyResults *results_data = results.get<1>();
@@ -4577,8 +4581,10 @@ public:
       ctx->pg->execute_ctx(ctx);
     } else {
       if (r != -ECANCELED) { 
-	if (ctx->op)
-	  ctx->pg->osd->reply_op_error(ctx->op, r);
+	if (ctx->op) {
+	  osd_op.rval = r; // was -EINPROGRESS
+	  ctx->pg->reply_and_log_error(ctx, r);
+	}
       } else if (results_data->should_requeue) {
 	if (ctx->op)
 	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -4765,7 +4771,8 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       dout(10) << " ORDERSNAP flag set and snapc seq " << ctx->snapc.seq
 	       << " < snapset seq " << obc->ssc->snapset.seq
 	       << " on " << obc->obs.oi.soid << dendl;
-      reply_ctx(ctx, -EOLDSNAPC);
+      reply_and_log_error(ctx, -EOLDSNAPC);
+      close_op_ctx(ctx);
       return;
     }
 
@@ -8075,7 +8082,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  } else {
 	    ceph_abort_msg("unrecognized manifest type");
 	  }
-	  cb = new PromoteManifestCallback(ctx->obc, this, ctx);
+	  cb = new PromoteManifestCallback(ctx->obc, this, ctx, osd_op);
           ctx->op_finishers[ctx->current_osd_subop_num].reset(
             new PromoteFinisher(cb));
 	  unsigned flags = CEPH_OSD_COPY_FROM_FLAG_IGNORE_OVERLAY |

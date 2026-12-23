@@ -2390,6 +2390,83 @@ TEST(LibRadosAio, CopyFromResendPP) {
   EXPECT_EQ(big, size);
 }
 
+// A write with a snapshot context that is too old is refused. The same goes for
+// the second time, although the object is gone by then.
+TEST(LibRadosAio, OrderSnapResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  std::vector<snap_t> older(1), newer(1);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&older[0]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&newer[0]));
+  newer.push_back(older[0]);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(newer[0], newer));
+  bufferlist bl;
+  bl.append("data");
+  ASSERT_EQ(0, ioctx.write_full(test_data.m_oid, bl));
+
+  auto refused = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  auto removed = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op, op2;
+  op.write_full(bl);
+  op2.remove();
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, refused.get(), &op,
+                                 older[0], older, librados::OPERATION_ORDERSNAP,
+                                 nullptr));
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, removed.get(), &op2));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, refused->wait_for_complete());
+    ASSERT_EQ(0, removed->wait_for_complete());
+  }
+  EXPECT_EQ(-EOLDSNAPC, refused->get_return_value());
+  EXPECT_EQ(0, removed->get_return_value());
+  EXPECT_EQ(-ENOENT, ioctx.stat(test_data.m_oid, nullptr, nullptr));
+}
+
+// Manifest ops that fail as the target is missing do so for the second time,
+// too, although a newer op has changed the manifest.
+TEST(LibRadosAio, ManifestResendPP) {
+  SKIP_IF_CRIMSON();
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init({{"objecter_retry_writes_after_first_reply", "true"}}));
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist bl;
+  bl.append("data");
+  ASSERT_EQ(0, ioctx.write_full(test_data.m_oid, bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+
+  auto run_both = [&](ObjectWriteOperation& failing, ObjectWriteOperation& newer) {
+    auto failed = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+    auto done = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, failed.get(), &failing));
+    ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, done.get(), &newer));
+    TestAlarm alarm;
+    ASSERT_EQ(0, failed->wait_for_complete());
+    ASSERT_EQ(0, done->wait_for_complete());
+    EXPECT_EQ(-ENOENT, failed->get_return_value());
+    EXPECT_EQ(0, done->get_return_value());
+  };
+  {
+    SCOPED_TRACE("set_redirect");
+    ObjectWriteOperation op, op2;
+    op.set_redirect("missing", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    op2.set_redirect("target", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    run_both(op, op2);
+  }
+  {
+    SCOPED_TRACE("tier_promote");
+    ObjectWriteOperation op, op2, op3;
+    op.set_redirect("missing", ioctx, 0);
+    ASSERT_EQ(0, ioctx.operate("target", &op));
+    test_data.m_oid = "target";
+    op2.tier_promote();
+    op3.unset_manifest();
+    run_both(op2, op3);
+  }
+}
+
 TEST(LibRadosAio, RoundTripCmpExtPP) {
   AioTestDataPP test_data;
   ASSERT_EQ("", test_data.init());
