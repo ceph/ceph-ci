@@ -122,6 +122,20 @@ private:
     hobject_t soid,
     eversion_t need);
 
+  /// Whether the copy of shard has all client writes up to need. Else say so in
+  /// the cluster log. A good copy can be older than need: older crimson OSDs
+  /// did not store the version of a digest update by a scrub.
+  bool check_copy_version(
+    pg_shard_t shard,
+    const object_info_t& oi,
+    eversion_t need);
+  /// Whether to recover soid from this copy now, see take_outdated_copies()
+  bool take_pulled_copy(
+    pg_shard_t from,
+    const hobject_t& soid,
+    const object_info_t& oi,
+    eversion_t need);
+
   /// load object context for recovery if it is not ready yet
   using load_obc_ertr = crimson::errorator<
     crimson::ct_error::object_corrupted>;

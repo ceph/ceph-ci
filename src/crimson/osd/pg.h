@@ -1011,6 +1011,8 @@ public:
 
   void handle_advance_map(cached_map_t next_map, PeeringCtx &rctx);
   void handle_activate_map(PeeringCtx &rctx);
+  /// Call this when another OSD may have answered, or been marked lost
+  void recover_outdated_copies();
   void handle_initialize(PeeringCtx &rctx);
 
   void update_snap_mapper_bits(uint32_t bits) {
