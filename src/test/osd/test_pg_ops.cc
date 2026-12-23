@@ -219,12 +219,22 @@ struct TestPG : public PrimaryLogPG {
     cop->results.user_version = 1;
     cop->rval = 0;
     process_copy_chunk(oid, tid, 0);
+    // it still has a reference to the PG
+    end_read_of_source(tid, -ECANCELED);
+  }
 
-    // The read itself never gets anywhere. It has a reference to the PG, which
-    // it drops in a thread that is not running, as the OSD was not init()ed.
+  // Ends the copy with an error of its first read of the source. The caller
+  // must not have the PG lock, as the completion of the read takes it.
+  void fail_copy(const hobject_t &oid, int r) {
+    end_read_of_source(copy_ops.at(oid)->objecter_tid, r);
+  }
+
+  // The read itself never gets anywhere. It is completed in a thread that is
+  // not running, as the OSD was not init()ed.
+  void end_read_of_source(ceph_tid_t tid, int r) {
     auto *finisher = osd->get_objecter_finisher(get_pg_shard());
     finisher->start();
-    osd->objecter->op_cancel(tid, -ECANCELED);
+    osd->objecter->op_cancel(tid, r);
     finisher->wait_for_empty();
     finisher->stop();
   }
@@ -402,6 +412,25 @@ protected:
     op.op.extent.offset = offset;
     op.op.extent.length = length;
     return op;
+  }
+
+  // Call let_objecter_wait() before one of these runs
+  static OSDOp copy_from(const string &source, uint32_t truncate_seq = 0,
+                         uint64_t truncate_size = 0) {
+    OSDOp op(CEPH_OSD_OP_COPY_FROM2);
+    op.op.copy_from.snapid = CEPH_NOSNAP;
+    op.op.copy_from.flags = CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ;
+    encode(object_t(source), op.indata);
+    encode(object_locator_t(pool_id), op.indata);
+    encode(truncate_seq, op.indata);
+    encode(truncate_size, op.indata);
+    return op;
+  }
+
+  // The Objecter has no map, and there is no mon that it could ask for one. Let
+  // it think that it has done so.
+  void let_objecter_wait() {
+    monc->sub_want("osdmap", 0, CEPH_SUBSCRIBE_ONETIME);
   }
 
   // The tids of different ops must rise, one with the same tid is a resend
@@ -707,19 +736,11 @@ TEST_F(PGOpsTest, WriteToUntruncatedCopy)
 // COPY_FROM2 must not store the pair
 TEST_F(PGOpsTest, CopyOfUntruncated)
 {
-  // The Objecter has no map, and there is no mon that it could ask for one. Let
-  // it think that it has done so.
-  monc->sub_want("osdmap", 0, CEPH_SUBSCRIBE_ONETIME);
-  OSDOp op(CEPH_OSD_OP_COPY_FROM2);
-  op.op.copy_from.snapid = CEPH_NOSNAP;
-  op.op.copy_from.flags = CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ;
-  encode(object_t("source"), op.indata);
-  encode(object_locator_t(pool_id), op.indata);
-  encode(untruncated_seq, op.indata);
-  encode(untruncated_size, op.indata);
+  let_objecter_wait();
   {
     scoped_lock l{*pg};
-    pg->run(request(1, "foo", {op}));
+    pg->run(request(1, "foo", {copy_from("source", untruncated_seq,
+                                         untruncated_size)}));
     pg->finish_copy(hoid("foo"), "data");
     auto obc = pg->get_object_context(hoid("foo"), false);
     ASSERT_TRUE(obc);
@@ -731,6 +752,80 @@ TEST_F(PGOpsTest, CopyOfUntruncated)
   wait_for_commits();
   ASSERT_EQ(1u, con->replies.size());
   EXPECT_EQ(0, con->replies[0]->get_result());
+}
+
+// A client that lost the connection sends a copy again. If it failed the first
+// time it must not run now: a newer write has changed the object since, and the
+// source may be there by now.
+TEST_F(PGOpsTest, FailedCopyIsNotRunAgain)
+{
+  let_objecter_wait();
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {copy_from("source")}));
+  }
+  pg->fail_copy(hoid("foo"), -ENOENT);
+  {
+    scoped_lock l{*pg};
+    pg->run(request(2, "foo", {write(0, "newer")}));
+  }
+  wait_for_commits();
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(-ENOENT, con->replies[0]->get_result());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+
+  scoped_lock l{*pg};
+  auto again = request(1, "foo", {copy_from("source")});
+  auto dup = pg->find_dup(again);
+  ASSERT_TRUE(dup) << "the copy would run again";
+  EXPECT_EQ(-ENOENT, dup->r);
+  pg->resend(again);
+  pg->run(request(3, "foo", {read(0, 0)}));
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 1, 3}), con->tids());
+  EXPECT_EQ(-ENOENT, con->replies[2]->get_result());
+  EXPECT_EQ("newer", con->replies[3]->get_ops()[0].outdata.to_str());
+}
+
+// Both replies to a copy that failed are the same: they have the output of the
+// other ops only if the client asked for it
+TEST_F(PGOpsTest, RepliesToFailedCopy)
+{
+  let_objecter_wait();
+  object_info_t oi(hoid("foo"));
+  oi.size = 10;
+  oi.version = eversion_t(1, 1);
+  put_object(oi);
+  ceph_tid_t tid = 0;
+  for (bool returnvec : {false, true}) {
+    auto copy = [&] {
+      return request(tid, "foo",
+                     {OSDOp(CEPH_OSD_OP_STAT), copy_from("source")},
+                     returnvec ? CEPH_OSD_FLAG_RETURNVEC : 0);
+    };
+    con->replies.clear();
+    ++tid;
+    {
+      scoped_lock l{*pg};
+      pg->run(copy());
+    }
+    pg->fail_copy(hoid("foo"), -ENOENT);
+    wait_for_commits();
+    {
+      scoped_lock l{*pg};
+      ASSERT_TRUE(pg->find_dup(copy()));
+      pg->resend(copy());
+    }
+    ASSERT_EQ(2u, con->replies.size());
+    for (auto &reply : con->replies) {
+      EXPECT_EQ(-ENOENT, reply->get_result());
+      auto &ops = reply->get_ops();
+      ASSERT_EQ(2u, ops.size());
+      EXPECT_EQ(0, ops[0].rval);
+      // size and mtime
+      EXPECT_EQ(returnvec ? 16u : 0u, ops[0].outdata.length());
+      EXPECT_EQ(-ENOENT, ops[1].rval);
+    }
+  }
 }
 
 // A write that returns too much with RETURNVEC fails. The object context must
