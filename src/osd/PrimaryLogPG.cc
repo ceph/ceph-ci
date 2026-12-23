@@ -18734,12 +18734,27 @@ void PrimaryLogPG::hit_set_trim(OpContextUPtr &ctx, unsigned max)
 
     ceph_assert(!is_degraded_or_backfilling_object(oid));
 
-    ObjectContextRef obc = get_object_context(oid, false);
-    if (!obc || !obc->obs.exists) {
+    bool damaged = false;
+    ObjectContextRef obc = get_object_context(oid, false, nullptr, &damaged);
+    if (!damaged && (!obc || !obc->obs.exists)) {
       // It may be gone already
       dout(5) << __func__ << " " << oid << " is not there" << dendl;
       updated_hit_set_hist.history.pop_front();
       continue;
+    }
+    uint64_t size = 0;
+    if (damaged) {
+      // It is removed anyway, only its size is needed. In a replicated pool
+      // that is the size of our copy.
+      struct stat st;
+      if (osd->store->stat(
+	    ch,
+	    ghobject_t(oid, ghobject_t::NO_GEN, pg_whoami.shard),
+	    &st) == 0) {
+	size = st.st_size;
+      }
+    } else {
+      size = obc->obs.oi.size;
     }
 
     dout(20) << __func__ << " removing " << oid << dendl;
