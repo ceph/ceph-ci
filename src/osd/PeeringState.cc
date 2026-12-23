@@ -3300,15 +3300,21 @@ void PeeringState::build_might_have_unfound()
 
   check_past_interval_bounds();
 
-  might_have_unfound = past_intervals.get_might_have_unfound(
+  add_might_have_unfound();
+
+  psdout(15) << ": built " << might_have_unfound << dendl;
+}
+
+/// Add the OSDs that may have objects of this PG as far as we know now
+void PeeringState::add_might_have_unfound()
+{
+  might_have_unfound.merge(past_intervals.get_might_have_unfound(
     pg_whoami,
-    pool.info.is_erasure());
+    pool.info.is_erasure()));
 
   // include any (stray) peers
   for (auto p = peer_info.begin(); p != peer_info.end(); ++p)
     might_have_unfound.insert(p->first);
-
-  psdout(15) << ": built " << might_have_unfound << dendl;
 }
 
 void PeeringState::activate(
@@ -5570,6 +5576,10 @@ void PeeringState::force_object_missing(
     pg_log.get_missing(),
     peer_missing,
     peer_info);
+
+  // The object may be unfound now. If the PG was activated without missing
+  // objects, no one has looked yet which other OSDs may have it.
+  add_might_have_unfound();
 }
 
 void PeeringState::pre_submit_op(

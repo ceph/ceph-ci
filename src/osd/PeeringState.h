@@ -2128,6 +2128,7 @@ private:
     pg_shard_t fromosd,
     PeeringCtxWrapper &rctx);
   void build_might_have_unfound();
+  void add_might_have_unfound();
   void log_weirdness();
   void activate(
     ObjectStore::Transaction& t,
