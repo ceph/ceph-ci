@@ -586,6 +586,11 @@ void ExtentCommitter::_share_prior_data_to_mutations() {
           }
         }
       });
+      // The crc also covers bytes behind the last mapping, e.g. what is left
+      // of removed ones. The replay applies the delta to "me", so do the same.
+      me.get_bptr().copy_out(
+        0, me.get_length(), mextent.get_bptr().c_str());
+      mextent.reapply_delta();
       // "me" is the actual prev of mextent, so before mextent enters
       // the "prepare" pipeline phase, its last_committed_crc should be
       // that of "me"'s
