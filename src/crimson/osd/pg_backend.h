@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <boost/container/flat_set.hpp>
 
@@ -108,17 +109,28 @@ public:
       ::crimson::osd::IOInterruptCondition,
       read_errorator>;
   // The ops of a request change os, but not the store: a read behind a write
-  // of the same request gets the old data. stored_size is the size of the
-  // object in the store, 0 if it does not exist there. A read must not ask
-  // for more.
+  // of the same request gets the old data. This is what the store has. For
+  // some reads the size is enough, they take it as stored_size.
+  struct stored_object_t {
+    /// 0 if the object does not exist. A read must not ask for more.
+    uint64_t size;
+    /// the digest of all its data, if it has one
+    std::optional<uint32_t> data_digest;
+
+    explicit stored_object_t(const object_info_t& oi) : size(oi.size) {
+      if (oi.is_data_digest()) {
+	data_digest = oi.data_digest;
+      }
+    }
+  };
   read_ierrorator::future<> read(
     const ObjectState& os,
-    uint64_t stored_size,
+    stored_object_t stored,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
   read_ierrorator::future<> sparse_read(
     const ObjectState& os,
-    uint64_t stored_size,
+    stored_object_t stored,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
   using checksum_errorator = ll_read_errorator::extend<

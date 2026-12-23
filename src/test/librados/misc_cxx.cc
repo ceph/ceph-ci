@@ -1505,6 +1505,65 @@ TEST_P(LibRadosMiscECPP, TrimTrunc) {
   check_trimtrunc(ioctx);
 }
 
+// librados has no function to read in a write operation, but a class method
+// can do the same.
+class ReadingWriteOperation : public ObjectWriteOperation {
+public:
+  void read(uint64_t off, uint64_t len, bufferlist* data, int* rval) {
+    impl->o.read(off, len, data, rval, nullptr);
+  }
+  void sparse_read(uint64_t off, uint64_t len,
+                   std::map<uint64_t, uint64_t>* extents, bufferlist* data,
+                   int* rval) {
+    impl->o.sparse_read(off, len, extents, data, rval);
+  }
+};
+
+// The read gets the data from before the request, so the OSD must not check it
+// against the digest of the new data.
+static void check_read_behind_write_full(IoCtx& ioctx)
+{
+  if (!is_crimson_cluster()) {
+    GTEST_SKIP() << "checks how crimson reads behind a write";
+  }
+  const std::string oid = "read_behind_write_full";
+  // small, as a write request returns little data
+  std::string data(32, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  char c = 'a';
+  for (size_t size : {32, 20, 32}) {
+    for (bool sparse : {false, true}) {
+      SCOPED_TRACE((sparse ? "sparse read, size " : "read, size ") +
+                   std::to_string(size));
+      const std::string old_data = data;
+      data.assign(size, ++c);
+      ReadingWriteOperation op;
+      op.write_full(bl_of(data));
+      bufferlist read_bl;
+      std::map<uint64_t, uint64_t> extents;
+      int rval = -1;
+      if (sparse) {
+        op.sparse_read(0, size, &extents, &read_bl, &rval);
+      } else {
+        op.read(0, size, &read_bl, &rval);
+      }
+      ASSERT_EQ(0, ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+      EXPECT_EQ(0, rval);
+      EXPECT_EQ(old_data.substr(0, size), read_bl.to_str());
+      ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadBehindWriteFull) {
+  check_read_behind_write_full(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReadBehindWriteFull) {
+  check_read_behind_write_full(ioctx);
+}
+
 static bufferlist tmap_set(const std::string& key, const std::string& val)
 {
   bufferlist bl;

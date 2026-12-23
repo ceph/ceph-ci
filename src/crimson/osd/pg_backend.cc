@@ -240,15 +240,21 @@ PGBackend::load_metadata(const hobject_t& oid)
     );
 }
 
+// If the request may have changed oi already, the caller has to give what is
+// stored: data is from there.
 static inline bool _read_verify_data(
   const object_info_t& oi,
-  const ceph::bufferlist& data)
+  const ceph::bufferlist& data,
+  std::optional<PGBackend::stored_object_t> stored = std::nullopt)
 {
-  if (oi.is_data_digest() && oi.size == data.length()) {
+  if (!stored) {
+    stored.emplace(oi);
+  }
+  if (stored->data_digest && stored->size == data.length()) {
     // whole object?  can we verify the checksum?
-    if (auto crc = data.crc32c(-1); crc != oi.data_digest) {
+    if (auto crc = data.crc32c(-1); crc != *stored->data_digest) {
       logger().error("full-object read crc {} != expected {} on {}",
-                     crc, oi.data_digest, oi.soid);
+                     crc, *stored->data_digest, oi.soid);
       // todo: mark soid missing, perform recovery, and retry
       return false;
     }
@@ -257,7 +263,7 @@ static inline bool _read_verify_data(
 }
 
 PGBackend::read_ierrorator::future<>
-PGBackend::read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op,
+PGBackend::read(const ObjectState& os, stored_object_t stored, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
 {
   const auto& oi = os.oi;
@@ -291,9 +297,9 @@ PGBackend::read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op,
       return read_errorator::now();
     }
   }
-  return _read(oi.soid, stored_size, offset, length, op.flags).safe_then_interruptible(
-    [&delta_stats, &oi, &osd_op](auto&& bl) -> read_errorator::future<> {
-    if (!_read_verify_data(oi, bl)) {
+  return _read(oi.soid, stored.size, offset, length, op.flags).safe_then_interruptible(
+    [&delta_stats, &oi, &osd_op, stored](auto&& bl) -> read_errorator::future<> {
+    if (!_read_verify_data(oi, bl, stored)) {
       // crc mismatches
       return crimson::ct_error::input_output_error::make();
     }
@@ -308,7 +314,7 @@ PGBackend::read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op,
 }
 
 PGBackend::read_ierrorator::future<>
-PGBackend::sparse_read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op,
+PGBackend::sparse_read(const ObjectState& os, stored_object_t stored, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
@@ -347,10 +353,10 @@ PGBackend::sparse_read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_o
       osd_op.op.extent.length = 0;
       return read_errorator::now();
     }
-    return _read(os.oi.soid, stored_size, offset, adjusted_length, op.flags
+    return _read(os.oi.soid, stored.size, offset, adjusted_length, op.flags
     ).safe_then_interruptible(
-      [&delta_stats, &os, &osd_op, offset](auto&& bl) -> read_errorator::future<> {
-      if (!_read_verify_data(os.oi, bl)) {
+      [&delta_stats, &os, &osd_op, offset, stored](auto&& bl) -> read_errorator::future<> {
+      if (!_read_verify_data(os.oi, bl, stored)) {
         // crc mismatches
         return crimson::ct_error::input_output_error::make();
       }
@@ -371,15 +377,15 @@ PGBackend::sparse_read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_o
     store, coll, ghobject_t{os.oi.soid},
     static_cast<uint64_t>(offset),
     static_cast<uint64_t>(adjusted_length),static_cast<uint32_t>(0))).safe_then_interruptible(
-    [&delta_stats, &os, &osd_op, this](auto&& m) {
+    [&delta_stats, &os, &osd_op, stored, this](auto&& m) {
     return seastar::do_with(interval_set<uint64_t>{std::move(m)},
-			    [&delta_stats, &os, &osd_op, this](auto&& extents) {
+			    [&delta_stats, &os, &osd_op, stored, this](auto&& extents) {
       return interruptor::make_interruptible(
         crimson::os::with_store<&crimson::os::FuturizedStore::Shard::readv>(
           store, coll, ghobject_t{os.oi.soid},
           std::ref(extents), osd_op.op.flags)).safe_then_interruptible(
-        [&delta_stats, &os, &osd_op, &extents](auto&& bl) -> read_errorator::future<> {
-        if (_read_verify_data(os.oi, bl)) {
+        [&delta_stats, &os, &osd_op, &extents, stored](auto&& bl) -> read_errorator::future<> {
+        if (_read_verify_data(os.oi, bl, stored)) {
           osd_op.op.extent.length = bl.length();
           // re-encode since it might be modified
           ceph::encode(extents, osd_op.outdata);

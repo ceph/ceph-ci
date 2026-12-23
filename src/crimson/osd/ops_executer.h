@@ -226,10 +226,11 @@ private:
   /// was before the request, as on the classic OSD.
   const bool initial_obs_exists;
 
-  /// obc->obs.oi.size as it was before the first op of this request, 0 if
-  /// the object did not exist. The writes of the request are only in txn, so
-  /// this is what a read of the request finds in the store.
-  const uint64_t initial_obs_size;
+  /// The size of the object, 0 if it did not exist, and the digest of its
+  /// data, as they were before the first op of this request. The writes of
+  /// the request are only in txn, so this is what a read of the request finds
+  /// in the store.
+  const PGBackend::stored_object_t initial_obs_stored;
 
   SnapContext snapc; // writer snap context
   struct CloningContext {
