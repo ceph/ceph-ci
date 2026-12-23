@@ -89,6 +89,9 @@ seastar::future<> PGAdvanceMap::advance()
   if (pg->is_deleted()) {
     DEBUG("{}: pg is deleted, skipping advance", *this);
     co_await pg->complete_rctx(std::move(rctx));
+    // The PG never gets this map. A message as new as the map must not find the
+    // PG, or it waits for ever, see PGShardManager::broadcast_map_to_pgs().
+    co_await pg->wait_for_removal();
     co_await handle.complete();
     exit_handle.cancel();
     co_return;
