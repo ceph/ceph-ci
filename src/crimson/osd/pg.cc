@@ -2024,6 +2024,8 @@ void PG::log_operation(
                            txn,
                            transaction_applied,
                            async);
+  // apply_stats() may have published the version before this one
+  stats_publish_dirty = true;
 }
 
 void PG::clear_repop_obc(
