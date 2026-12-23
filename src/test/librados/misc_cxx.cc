@@ -178,8 +178,30 @@ function change(input, output)
   output:append('data')
   return 7
 end
+function write(data)
+  local bl = bufferlist.new()
+  bl:append(data)
+  objclass.write_full(bl)
+end
+function look_long(input, output)
+  output:append(string.rep('data', 1000))
+  return 7
+end
+function change_long(input, output)
+  write('long')
+  output:append(string.rep('data', 1000))
+  return 7
+end
+function fail(input, output)
+  write('failed')
+  output:append('data')
+  return -39
+end
 objclass.register(look)
 objclass.register(change)
+objclass.register(look_long)
+objclass.register(change_long)
+objclass.register(fail)
 )";
   auto exec = [&](const string& handler, int flags, bufferlist *out,
 		  int *rval) {
@@ -236,6 +258,32 @@ objclass.register(change)
     EXPECT_EQ(7, rval);
     EXPECT_EQ("data", out.to_str());
   }
+  for (int flags : {0, (int)OPERATION_RETURNVEC}) {
+    SCOPED_TRACE(flags);
+    // only the output of a request that changes something is limited
+    bufferlist out;
+    int rval = 0;
+    EXPECT_EQ(7, exec_until_output("look_long", flags, &out, &rval));
+    EXPECT_EQ(7, rval);
+    EXPECT_EQ(4000u, out.length());
+
+    out.clear();
+    EXPECT_EQ(-39, exec("fail", flags, &out, &rval));
+    EXPECT_EQ(-39, rval);
+    EXPECT_EQ("data", out.to_str());
+  }
+  {
+    bufferlist out;
+    int rval = 0;
+    EXPECT_EQ(-EOVERFLOW,
+	      exec("change_long", OPERATION_RETURNVEC, &out, &rval));
+    EXPECT_EQ(-EOVERFLOW, rval);
+    EXPECT_EQ("", out.to_str());
+  }
+  // the last three have not written anything
+  bufferlist content;
+  EXPECT_EQ(5, ioctx.read("foo", content, 0, 0));
+  EXPECT_EQ("hello", content.to_str());
 }
 
 void set_completion_complete(rados_completion_t cb, void *arg)
