@@ -1503,6 +1503,8 @@ public:
   }
   /// `what` is pg_log_entry_t::LOST_DELETE or LOST_REVERT
   seastar::future<std::pair<int, std::string>> mark_unfound_lost(int what);
+  /// Give up recovery or backfill, as only unfound objects are left. It goes
+  /// on when one of them turns up at another peer.
   interruptible_future<> find_unfound(epoch_t epoch_started);
   bool have_unfound() const {
     return peering_state.have_unfound();
