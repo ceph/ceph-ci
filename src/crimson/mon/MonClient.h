@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -69,11 +70,17 @@ class Client : public crimson::net::Dispatcher,
   // build the authorizers for non-mon peers, as classic keeps its `auth`.
   // See: https://tracker.ceph.com/issues/84623
   seastar::shared_ptr<Connection> auth_con;
+  /// the last session that has the rotating keys, which auth_con may lack
+  seastar::shared_ptr<Connection> keys_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
   // set when _finish_auth() makes a pending connection the active one, and
   // taken by the one reopen_session() that then opens its session
   bool session_to_open = false;
+  /// monitors that have had their turn. The next hunt takes others, if any.
+  std::set<std::string> tried;
   seastar::timer<seastar::lowres_clock> timer;
+  /// grows with each hunt that finds no monitor, to give them more time
+  double hunt_interval_multiplier = 1;
 
   crimson::net::Messenger& msgr;
 
@@ -193,6 +200,10 @@ private:
   seastar::future<> _check_auth_tickets();
 
   void tick();
+  /// for the next keepalive, or for the end of the hunt
+  void arm_timer();
+  void back_off();
+  void un_back_off();
 
   std::optional<seastar::future<>> ms_dispatch(crimson::net::ConnectionRef conn,
                                                MessageRef m) override;
@@ -216,12 +227,15 @@ private:
   seastar::future<> _wipe_secrets_and_tickets();
 
   bool is_hunting() const;
+  /// true if the monitor has not answered for mon_client_ping_timeout
+  bool is_session_dead() const;
   // @param rank, rank of the monitor to be connected, if it is less than 0,
   //              try to connect to all monitors in monmap, until one of them
   //              is connected.
   // @return true if a connection to monitor is established
   seastar::future<bool> reopen_session(int rank);
-  std::vector<unsigned> get_random_mons(unsigned n) const;
+  /// up to n of the best monitors that were not tried yet
+  std::vector<unsigned> get_random_mons(unsigned n);
   seastar::future<> _add_conn(unsigned rank, uint64_t global_id);
   void _finish_auth(const seastar::shared_ptr<Connection>& mc);
   // the pending mon connection that owns conn, if any

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Messages that a crimson OSD gets too late: they are from before a split or
-# merge.
+# Messages that a crimson OSD gets too early or too late: they need an osdmap
+# that the OSD does not have yet, or they are from before a split or merge.
 #
 # A client that does nothing keeps the osdmap that it has, if it does not ask for
 # a new one every few seconds. An OSD that loses all its connections gets what the
@@ -113,6 +113,84 @@ function fail_sockets() {
 function newest_map() {
     CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$1) status |
         jq -r .newest_map
+}
+
+# A client has a newer osdmap than the OSD, and the monitor does not answer. The
+# OSD is told to stop while the request waits for the map.
+function TEST_stop_while_request_waits_for_map() {
+    local dir=$1
+    local OSDS="0 1"
+
+    # The OSDs tell each other about a new map with the heartbeats, so let there
+    # be few. No longer interval is allowed.
+    local -a args=(--debug-osd=20 --osd-heartbeat-interval=60
+                   --crimson-reactor-backend=epoll)
+    run_mon $dir a --osd_pool_default_size=1 --osd_pool_default_min_size=1 \
+        --osd_pool_default_crimson=true || return 1
+    run_mgr $dir x || return 1
+    local id
+    for id in $OSDS; do
+        run_crimson_osd $dir $id "${args[@]}" || return 1
+    done
+    create_pool $POOL 1 1 || return 1
+    wait_for_clean || return 1
+    save_command_lines $dir
+
+    # The monitor sends each new map to both OSDs. The one that has the PG loses
+    # its connections until the monitor stands still.
+    local osd=$(get_primary $POOL late1)
+    local i epoch client flag=set
+    for ((i = 0; i < 10; i++)); do
+        fail_sockets $osd 1 || return 1
+        ceph osd $flag noscrub || return 1
+        [ $flag = set ] && flag=unset || flag=set
+        epoch=$(ceph osd dump -f json | jq '.epoch')
+        rm -f $dir/ready
+        waiting_client $dir 1 5 &
+        client=$!
+        wait_for_file $dir/ready || return 1
+        kill -STOP $(cat $dir/mon.a.pid) || return 1
+        fail_sockets $osd 0 || return 1
+        [ "$(newest_map $osd)" -lt "$epoch" ] && break
+        # it got the map all the same
+        kill -CONT $(cat $dir/mon.a.pid) || return 1
+        kill $client
+    done
+    if [ $i = 10 ]; then
+        echo "SETUP FAILED: osd.$osd has got each map at once"
+        return 1
+    fi
+
+    local log=$dir/osd.$osd.log
+    local waits='evt epoch is [0-9]*, i have [0-9]*, will wait'
+    local before=$(count $log "$waits")
+    touch $dir/go
+    local result=0
+    wait_for_count $log "$waits" $((before + 1)) || result=1
+    local pid=$(cat $dir/osd.$osd.pid)
+    if [ $result = 0 ]; then
+        kill -TERM $pid || result=1
+        for ((i = 0; i < 60; i++)); do
+            kill -0 $pid 2>/dev/null || break
+            sleep 1
+        done
+        if [ $i = 60 ]; then
+            echo "WRONG: osd.$osd does not stop while a request waits for a map"
+            # teardown would wait for minutes
+            kill -KILL $pid
+            result=1
+        fi
+    fi
+    kill -CONT $(cat $dir/mon.a.pid) || return 1
+    [ $result = 0 ] || return 1
+
+    start_osds $osd || return 1
+    if ! wait $client; then
+        echo "WRONG: the write that had to wait failed"
+        return 1
+    fi
+    check_late_objects $dir 1 || return 1
+    check_no_crash $dir || return 1
 }
 
 # A client does not know that the PGs have merged. Its requests are for PGs that
