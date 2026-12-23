@@ -52,6 +52,13 @@ public:
   int64_t get_reserved() const {
     return reserved.load(std::memory_order_relaxed);
   }
+
+  /// Without what is reserved. 0 if the store has not been asked yet.
+  double get_used_ratio() const {
+    const auto all = static_cast<double>(total.load(std::memory_order_relaxed));
+    const auto now = static_cast<double>(used.load(std::memory_order_relaxed));
+    return all > 0 ? now / all : 0;
+  }
 };
 
 /// The StoreSpace for each entry of FuturizedStore::stat_by_shard()
