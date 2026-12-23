@@ -82,6 +82,10 @@ public:
 					   const ec_profile_t& ec_profile,
 					   DoutPrefixProvider &dpp,
 					   ECListener &eclistener);
+  virtual uint64_t object_size_to_shard_size(
+    uint64_t size, shard_id_t shard) const {
+    return size;
+  }
   // MissingLoc's recoverable and readable predicates; the caller owns them.
   virtual IsPGRecoverablePredicate *get_is_recoverable_predicate() const;
   virtual IsPGReadablePredicate *get_is_readable_predicate() const;
