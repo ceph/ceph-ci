@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <seastar/core/future.hh>
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/sleep.hh>
@@ -188,10 +190,17 @@ public:
     for (auto &op : m->ops) {
       if (op.op.op == CEPH_OSD_OP_ROLLBACK) {
 	ret.insert((snapid_t)op.op.snap.snapid);
+      } else if (op.op.op == CEPH_OSD_OP_COPY_FROM ||
+		 op.op.op == CEPH_OSD_OP_COPY_FROM2) {
+	if (auto snap = snap_of_target_to_copy(op); snap) {
+	  ret.insert(*snap);
+	}
       }
     }
     return ret;
   }
+  /// the snap if the source of a copy_from is the target itself at that snap
+  std::optional<snapid_t> snap_of_target_to_copy(const OSDOp& op) const;
 
   using ordering_hook_t = boost::intrusive::list_member_hook<>;
   ordering_hook_t ordering_hook;
