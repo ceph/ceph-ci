@@ -1205,6 +1205,9 @@ private:
 public:
   PeeringState peering_state;
 
+  /// Call this when soid, or the head of it, could not be loaded. If true,
+  /// wait for the recovery with do_recover_missing() and load it again.
+  interruptible_future<bool> recovers_failed_load(hobject_t soid);
   interruptible_future<bool> do_recover_missing(
     const hobject_t& soid,
     const osd_reqid_t& reqid);
@@ -1456,6 +1459,7 @@ private:
   bool can_discard_replica_op(const Message& m, epoch_t m_map_epoch) const;
   bool can_discard_op(const MOSDOp& m) const;
   void context_registry_on_change();
+public:
   bool is_missing_object(const hobject_t& soid) const final {
     return get_local_missing().is_missing(soid);
   }
@@ -1466,6 +1470,7 @@ private:
 	oid, get_actingset(), v);
   }
 
+private:
   // check if any head or clone of this object is missing
   bool is_missing_head_and_clones(const hobject_t &hoid);
 
