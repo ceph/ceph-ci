@@ -349,7 +349,9 @@ EOF_CLIENT
 # interval drops the trim, the snap mapper must still have the clone, or nobody
 # trims it later. The PG must not count that trim either, as it is done again.
 #
-# An interval has to change at the right moment for that, so do it many times.
+# An interval has to change at the right moment for that, so do it many times. A
+# scrub then compares the snap mapper of each shard with the clones that are
+# left, and the stats of the PG with its objects.
 function trim_with_new_intervals() {
     local dir=$1
     local pool=$2
@@ -367,10 +369,25 @@ function trim_with_new_intervals() {
                  jq '[.pg_stats[].stat_sum.num_object_clones] | add')
     echo "$clones clones are left"
     local result=0
-    # nothing is left in the end
+    local pgid
+    for pgid in $(ceph pg ls-by-pool $pool -f json | jq -r '.pg_stats[].pgid'); do
+        pg_scrub $pgid || return 1
+    done
+    if grep 'found snap mapper error' $dir/osd.*.log > $dir/errors; then
+        head $dir/errors
+        echo "WRONG: the snap mapper is wrong for $(wc -l < $dir/errors) clones"
+        result=1
+    fi
+    # the scrub corrects them
+    if grep 'stat mismatch, got' $dir/osd.*.log; then
+        echo "WRONG: the stats of a PG do not fit its objects"
+        result=1
+    fi
+
+    # and nothing is left in the end
     ceph config set osd osd_pg_max_concurrent_snap_trims 16 || return 1
     ceph osd unset nosnaptrim || return 1
-    if ! wait_for_trim 12000 $pool; then
+    if [ $result = 0 ] && ! wait_for_trim 12000 $pool; then
         echo "WRONG: clones are left, or the stats are wrong"
         result=1
     fi
