@@ -5,6 +5,9 @@
 
 #include <boost/iterator/counting_iterator.hpp>
 
+#include <seastar/core/preempt.hh>
+#include <seastar/util/later.hh>
+
 #include "test/crimson/gtest_seastar.h"
 #include "test/crimson/seastore/transaction_manager_test_state.h"
 
@@ -1909,6 +1912,272 @@ struct transaction_manager_test_t :
     });
   }
 
+  // As long as this exists, every wait lets the other tasks run first, even if
+  // its future is ready, like a task that has used up its time. With
+  // SEASTAR_DEBUG it's always like that.
+  struct always_preempt_t {
+    seastar::internal::preemption_monitor monitor;
+    const seastar::internal::preemption_monitor *prev;
+    always_preempt_t()
+      : prev(seastar::internal::get_need_preempt_var()) {
+      monitor.head = 1;
+      monitor.tail = 0;
+      seastar::internal::set_need_preempt_var(&monitor);
+    }
+    ~always_preempt_t() {
+      seastar::internal::set_need_preempt_var(prev);
+    }
+  };
+
+  // Starts first(), and second() the given number of steps later, and waits for
+  // both. Returns false if first() had already finished before second().
+  template <typename First, typename Second>
+  bool run_overlapped(unsigned steps, First &&first, Second &&second) {
+    always_preempt_t always_preempt;
+    seastar::future<> first_fut = first();
+    for (unsigned i = 0; i < steps; ++i) {
+      seastar::yield().get();
+    }
+    const bool overlap = !first_fut.available();
+    seastar::future<> second_fut = second();
+    first_fut.get();
+    second_fut.get();
+    return overlap;
+  }
+
+  // The commit of a rewrite transaction corrects the addresses in the LBA leaf
+  // nodes of the other open transactions, it doesn't restart them. Let the
+  // rewrite of the extent at addr commit at each step of change(), and compare
+  // the result with the new address of the extent. The LBA leaf node is full,
+  // so change() has to split it before it adds a mapping. gap is left unused.
+  template <typename Change, typename Check>
+  void test_change_during_rewrite(
+    laddr_t addr,
+    extent_len_t len,
+    extent_len_t gap,
+    Change &&change,
+    Check &&check_change) {
+    constexpr extent_len_t BSIZE = 4096;
+    {
+      auto t = create_transaction();
+      alloc_extent(t, addr, len);
+      submit_transaction(std::move(t));
+    }
+    auto start_change = [&](Transaction &t) -> seastar::future<bool> {
+      using ertr = with_trans_ertr<base_iertr>;
+      auto pin = lookup_pin(t, addr);
+      return with_trans_intr(t, [&](auto &trans) {
+	return change(trans, std::move(pin));
+      }).safe_then([] {
+	return ertr::make_ready_future<bool>(true);
+      }).handle_error(
+	[](const crimson::ct_error::eagain &e) {
+	  return seastar::make_ready_future<bool>(false);
+	},
+	crimson::ct_error::assert_all("the change hit invalid error"));
+    };
+    auto start_submit = [this](Transaction &t) -> seastar::future<> {
+      return with_trans_intr(t, [this](auto &trans) {
+	return tm->submit_transaction_direct(trans);
+      }).handle_error(
+	crimson::ct_error::assert_all("the rewrite hit invalid error"));
+    };
+
+    bool leaf_full = false;
+    for (unsigned i = 0; !leaf_full; ++i) {
+      ASSERT_LT(i, crimson::os::seastore::lba::LEAF_NODE_CAPACITY);
+      {
+	auto t = create_transaction();
+	alloc_extent(
+	  t, (addr + (len + gap + i * BSIZE)).checked_to_laddr(), BSIZE);
+	submit_transaction(std::move(t));
+      }
+      auto t = create_mutate_transaction();
+      ASSERT_TRUE(start_change(*t).get());
+      leaf_full = t->get_lba_tree_stats().extents_num_delta > 0;
+    }
+
+    unsigned checked = 0;
+    auto run_both = [&](bool change_first, unsigned steps) {
+      std::vector<CachedExtentRef> extents;
+      {
+	auto t = create_read_test_transaction();
+	extents.emplace_back(get_extent(t, addr, len));
+      }
+      auto rewrite = tm->create_transaction(
+	Transaction::src_t::CLEANER_MAIN,
+	"test_change_during_rewrite",
+	CACHE_HINT_NOCACHE);
+      with_trans_intr(*rewrite, [&](auto &trans) {
+	return tm->rewrite_extents(
+	  trans,
+	  extents,
+	  MIN_REWRITE_GENERATION,
+	  PLACEMENT_HINT_NULL,
+	  seastar::lowres_system_clock::now());
+      }).unsafe_get();
+
+      auto t = create_mutate_transaction();
+      bool changed = false;
+      auto run_change = [&] {
+	return start_change(*t).then([&changed](bool ret) { changed = ret; });
+      };
+      auto run_submit = [&] { return start_submit(*rewrite); };
+      const bool overlap = change_first
+	? run_overlapped(steps, run_change, run_submit)
+	: run_overlapped(steps, run_submit, run_change);
+
+      if (changed && !t->is_conflicted()) {
+	SCOPED_TRACE(fmt::format(
+	  "change_first={}, steps={}", change_first, steps));
+	EXPECT_GT(t->get_lba_tree_stats().extents_num_delta, 0);
+	auto read_t = create_read_transaction();
+	check_change(*t, lookup_pin(*read_t, addr).get_val());
+	++checked;
+      }
+      t.reset();
+      rewrite.reset();
+      epm->run_background_work_until_halt().get();
+      return overlap;
+    };
+    for (unsigned steps = 0; run_both(true, steps); ++steps) {}
+    for (unsigned steps = 0; run_both(false, steps); ++steps) {}
+    EXPECT_GT(checked, 0U);
+    check();
+  }
+
+  LBAMapping lookup_pin(Transaction &t, laddr_t laddr) {
+    return with_trans_intr(t, [&](auto &trans) {
+      return tm->get_pin(trans, laddr);
+    }).unsafe_get();
+  }
+
+  void test_remap_pin_during_rewrite() {
+    run_async([this] {
+      disable_max_extent_size();
+      constexpr extent_len_t LEN = 12 << 10;
+      constexpr extent_len_t PIECE = 4 << 10;
+      constexpr extent_len_t RIGHT = LEN - PIECE;
+      const laddr_t addr = get_laddr_hint(0);
+      test_change_during_rewrite(
+	addr, LEN, 0,
+	[this](Transaction &t, LBAMapping pin) {
+	  return tm->remap_pin<TestBlock>(
+	    t, std::move(pin), std::array{
+	      remap_entry_t(0, PIECE),
+	      remap_entry_t(RIGHT, PIECE)}
+	  ).discard_result();
+	},
+	[this, addr](Transaction &t, paddr_t paddr) {
+	  EXPECT_EQ(lookup_pin(t, addr).get_val(), paddr);
+	  EXPECT_EQ(
+	    lookup_pin(t, get_laddr_hint(RIGHT)).get_val(),
+	    paddr.add_offset(RIGHT));
+	});
+      enable_max_extent_size();
+    });
+  }
+
+  // The mapping behind pin, or the end of the tree
+  base_iertr::future<LBAMapping> get_next_pin(
+    Transaction &t, LBAMapping &pin, bool end) {
+    if (!end) {
+      return pin.next();
+    }
+    return lba_manager->get_end_mapping(t
+    ).si_then([](auto cursor) {
+      return base_iertr::make_ready_future<LBAMapping>(
+	LBAMapping::create_direct(std::move(cursor)));
+    });
+  }
+
+  // Moves the mapping behind pin to dst, like move_region() does. to_end: dst
+  // is behind all other mappings, else it's right behind pin.
+  base_iertr::future<> move_pin(
+    Transaction &t, LBAMapping pin, laddr_t dst, bool to_end) {
+    return seastar::do_with(
+      std::move(pin),
+      [this, dst, to_end, &t](auto &pin) {
+      return get_next_pin(t, pin, to_end
+      ).si_then([this, dst, &t, &pin](auto next) {
+	return seastar::do_with(
+	  std::move(next),
+	  [this, dst, &t, &pin](auto &next) {
+	  return tm->relocate_logical_extent(t, pin, dst
+	  ).si_then([this, dst, &t, &pin, &next](auto extent) {
+	    return lba_manager->move_direct_mapping(
+	      t,
+	      pin.get_effective_cursor_ref(),
+	      dst,
+	      next.get_effective_cursor_ref(),
+	      *extent);
+	  });
+	});
+      }).discard_result();
+    });
+  }
+
+  // Removes the extent at addr, and puts a new one there
+  base_iertr::future<> replace_extent(
+    Transaction &t, laddr_t addr, extent_len_t len) {
+    co_await tm->remove(t, addr).handle_error_interruptible(
+      base_iertr::pass_further{},
+      crimson::ct_error::assert_all("remove hit invalid error"));
+    auto extents = co_await tm->alloc_data_extents<TestBlock>(
+      t, laddr_hint_t::create_as_fixed(addr), len
+    ).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      base_iertr::pass_further{});
+    ceph_assert(extents.size() == 1);
+    ceph_assert(extents.front()->get_laddr() == addr);
+  }
+
+  enum class move_t {
+    IN_LEAF,		// to another place in the same LBA leaf node
+    TO_END,		// the same, the mapping becomes the last one of the node
+    IN_CHANGED_LEAF	// like IN_LEAF, but the transaction has changed another
+			// mapping of the node before
+  };
+
+  // With IN_CHANGED_LEAF, the node that is split belongs to the transaction.
+  // Once it is split, the commit of a rewrite corrects only the nodes that it
+  // was split into. A node that the transaction has not changed is shared with
+  // all others, and is corrected in any case.
+  void test_move_pin_during_rewrite(move_t move) {
+    run_async([this, move] {
+      constexpr extent_len_t LEN = 4 << 10;
+      // behind all that test_change_during_rewrite() allocates
+      constexpr extent_len_t END =
+	(crimson::os::seastore::lba::LEAF_NODE_CAPACITY + 2) * LEN;
+      const bool to_end = (move == move_t::TO_END);
+      const laddr_t src = get_laddr_hint(0);
+      const laddr_t dst = get_laddr_hint(to_end ? END : LEN);
+      // the first one that test_change_during_rewrite() adds
+      const laddr_t other = get_laddr_hint(2 * LEN);
+      test_change_during_rewrite(
+	src, LEN, LEN,
+	[this, dst, other, move, to_end](Transaction &t, LBAMapping pin)
+	  -> base_iertr::future<> {
+	  if (move != move_t::IN_CHANGED_LEAF) {
+	    return move_pin(t, std::move(pin), dst, to_end);
+	  }
+	  return seastar::do_with(
+	    std::move(pin),
+	    [this, dst, other, &t](auto &pin) {
+	    return replace_extent(t, other, LEN
+	    ).si_then([&pin] {
+	      return pin.refresh();
+	    }).si_then([this, dst, &t](auto pin) {
+	      return move_pin(t, std::move(pin), dst, /* to_end: */ false);
+	    });
+	  });
+	},
+	[this, dst](Transaction &t, paddr_t paddr) {
+	  EXPECT_EQ(lookup_pin(t, dst).get_val(), paddr);
+	});
+    });
+  }
+
   void test_overwrite_pin_concurrent() {
     run_async([this] {
       disable_max_extent_size();
@@ -3217,6 +3486,26 @@ TEST_P(tm_single_device_test_t, test_overwrite_pin)
 TEST_P(tm_single_device_intergrity_check_test_t, test_remap_pin_concurrent)
 {
   test_remap_pin_concurrent();
+}
+
+TEST_P(tm_single_device_test_t, test_remap_pin_during_rewrite)
+{
+  test_remap_pin_during_rewrite();
+}
+
+TEST_P(tm_single_device_test_t, test_move_pin_during_rewrite)
+{
+  test_move_pin_during_rewrite(move_t::IN_LEAF);
+}
+
+TEST_P(tm_single_device_test_t, test_move_pin_in_changed_leaf_during_rewrite)
+{
+  test_move_pin_during_rewrite(move_t::IN_CHANGED_LEAF);
+}
+
+TEST_P(tm_single_device_test_t, test_move_pin_to_end_during_rewrite)
+{
+  test_move_pin_during_rewrite(move_t::TO_END);
 }
 
 TEST_P(tm_single_device_test_t, test_overwrite_pin_concurrent)
