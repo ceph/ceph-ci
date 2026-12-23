@@ -238,6 +238,7 @@ public:
     object_stat_sum_t& delta_stats);
   using rollback_ertr = crimson::errorator<
     crimson::ct_error::enoent,
+    crimson::ct_error::ebusy,
     crimson::ct_error::input_output_error>;
   using rollback_iertr =
     ::crimson::interruptible::interruptible_errorator<
@@ -508,6 +509,7 @@ public:
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
+    osd_op_params_t &osd_op_params,
     object_stat_sum_t& delta_stats);
   omap_remove_iertr::future<> omap_remove_key(
     ObjectState& os,
