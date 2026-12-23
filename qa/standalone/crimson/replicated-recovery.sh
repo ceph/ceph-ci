@@ -667,6 +667,108 @@ function TEST_repair_of_copies_that_differ() {
     no_osd_crashed $dir || return 1
 }
 
+# A deep scrub as the OSD starts it by itself: only such a scrub repairs
+# automatically if there are few errors.
+function periodic_deep_scrub() {
+    # from the primary: what 'ceph pg dump' shows is some seconds old
+    local last_scrub=$(get_last_scrub_stamp $PG last_scrub_stamp query)
+    [ -n "$last_scrub" ] || return 1
+    timeout 60 ceph pg $PG schedule-deep-scrub || return 1
+    wait_for_scrub $PG "$last_scrub"
+}
+
+# An automatic repair repairs all errors, or nothing if there are more than
+# osd_scrub_auto_repair_num_errors: also if a scrub finds them one by one.
+function TEST_auto_repair_has_a_limit() {
+    local dir=$1
+
+    local SIZE=3
+    local OSD_ARGS="--osd-scrub-auto-repair=true --osd-scrub-chunk-max=1"
+    OSD_ARGS+=" --osd-scrub-auto-repair-num-errors=2"
+    setup_cluster $dir || return 1
+    put_objects $dir lost1 lost2 lost3 kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local id=${acting[1]}
+    sleep 5
+    stop_osd $dir $id || return 1
+    local name
+    for name in lost1 lost2 lost3; do
+        store_tool $dir $id $name remove || return 1
+    done
+    start_osd $id || return 1
+    wait_for_clean || return 1
+
+    periodic_deep_scrub || return 1
+    wait_for_pg_state inconsistent || return 1
+    if [ $(count_in_logs $dir 'Marked object .* as missing') != 0 ]; then
+        echo "WRONG $PG: there was a repair in spite of 3 damaged objects"
+        return 1
+    fi
+    if [ $(count_in_logs $dir 'no automatic repair: 3 damaged') = 0 ]; then
+        echo "WRONG $PG: the log does not say why there was no repair"
+        return 1
+    fi
+
+    for id in $OSDS; do
+        set_config osd $id osd_scrub_auto_repair_num_errors 3 || return 1
+    done
+    periodic_deep_scrub || return 1
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    if [[ "$(pg_state)" == *inconsistent* ]]; then
+        echo "WRONG $PG: it is still inconsistent"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
+# The object is written again and again after its own scrub, and so also at the
+# end of the scrub of the PG, when the repair starts. A copy that a write is on
+# its way to must not be marked as missing. So the repair waits for a scrub
+# without such writes.
+function TEST_auto_repair_of_an_object_in_use() {
+    local dir=$1
+
+    local SIZE=3
+    local OSD_ARGS="--osd-scrub-auto-repair=true --osd-scrub-chunk-max=1"
+    OSD_ARGS+=" --osd-scrub-sleep=1"
+    setup_cluster $dir || return 1
+    put_unnoticed $dir || return 1
+    # by their hashes, 6 of the objects are scrubbed after otherattr
+    put_objects $dir $(seq -f obj%g 1 8) || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local id=${acting[1]}
+    sleep 5
+    stop_osd $dir $id || return 1
+    echo -n red > $dir/red
+    store_tool $dir $id otherattr set-attr _colour $dir/red || return 1
+    start_osd $id || return 1
+    wait_for_clean || return 1
+
+    timeout 60 ceph pg $PG schedule-deep-scrub || return 1
+    # there is a second scrub right after the first one
+    local i skipped
+    for ((i = 0; i < 600; i++)); do
+        timeout 60 rados -p $POOL put otherattr $dir/part --offset 4096 || return 1
+        skipped=$(count_in_logs $dir 'not repairing .*:otherattr:head')
+        [ $skipped -ge 2 ] && break
+        sleep 0.2
+    done
+    if [ $i = 600 ]; then
+        echo "WRONG otherattr: $skipped scrubs have left it alone, not 2"
+        return 1
+    fi
+    dd if=$dir/part of=$dir/otherattr.data bs=1024 seek=4 conv=notrunc \
+        2>/dev/null || return 1
+    no_osd_crashed $dir || return 1
+
+    periodic_deep_scrub || return 1
+    wait_for_clean || return 1
+    is_repaired $dir $id || return 1
+    check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_backfillfull <0 or 1>: until the osdmap has all or none of $OSDS
 # as too full for a backfill
 function wait_for_backfillfull() {
