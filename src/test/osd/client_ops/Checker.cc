@@ -154,8 +154,13 @@ Checker::Match Checker::match(int record, const World& before, const Chance& cha
   OpEnv env = r.env;
   const Time now = env.now = chance.now;
   env.seed = r.start + (chance.random << 40);
+  // A read may be given a time from before the last write, for a replica whose
+  // clock is behind: see times(). That says what had expired there, but the
+  // times that the writes have stored are known no less well for it.
+  const Time known = r.may_write || state.asked.empty() ? now
+    : std::max(now, state.clock + std::chrono::microseconds(1));
   env.slack.earlier = now - std::min(now, window.from - skew);
-  env.slack.later = std::max(now, window.to + skew) - now;
+  env.slack.later = std::max(known, window.to + skew) - known;
   // Errors use up versions too, so it was perhaps not the one before this one
   const bool made = r.may_write && version && !r.unknown;
   env.cls_version = chance.cls_version.value_or(made ? version - 1 : state.version);
