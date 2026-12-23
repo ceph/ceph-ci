@@ -405,6 +405,13 @@ function damage_is_seen() {
             cat $dir/err
             result=1
         fi
+        # nor may a new object take its place
+        if timeout 60 rados -p $POOL create $name 2> $dir/err ||
+                ! grep -q '(5) Input/output error' $dir/err; then
+            echo "WRONG $name: a create did not get EIO"
+            cat $dir/err
+            result=1
+        fi
     done
     return $result
 }

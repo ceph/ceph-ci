@@ -148,12 +148,14 @@ PGBackend::decode_metadata2(
       return corrupted();
     }
   } else {
+    // Whatever creates an object sets this in the same transaction. Only temp
+    // objects can be without, and those are not loaded. Do not say that the
+    // object does not exist: a client could then create it, on top of the old
+    // data.
     logger().error(
       "load_metadata: object {} present but missing object info",
       oid);
-    return tl::unexpected(
-      ErrorHelper<load_metadata_ertr>::to_error(
-        crimson::ct_error::enoent::make()));
+    return corrupted();
   }
 
   if (oid.is_head()) {

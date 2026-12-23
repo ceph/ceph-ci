@@ -387,6 +387,7 @@ function damage_copies() {
     # the store takes this as good, but it does not match the digest
     head -c 65536 /dev/urandom > $dir/wrong
     store_op $dir $id --force digest set-bytes $dir/wrong || return 1
+    store_op $dir $id --force noinfo rm-attr _ || return 1
     # says that much more follows than there is
     printf '\377\001\377\377\377\377\377' > $dir/garbage
     store_op $dir $id --force info set-attr _ $dir/garbage || return 1
@@ -422,7 +423,7 @@ function TEST_damaged_replica() {
         return 1
     fi
     local name
-    for name in digest info checksum; do
+    for name in good digest noinfo info checksum; do
         head -c 65536 /dev/urandom > $dir/$name.data
         timeout 120 rados -p $POOL put $name $dir/$name.data || return 1
     done
@@ -438,7 +439,7 @@ function TEST_damaged_replica() {
         run_client $dir <<'EOF' || return 1
 import os
 
-for name in 'digest', 'info', 'checksum':
+for name in 'digest', 'noinfo', 'info', 'checksum':
     with open(f'{os.path.dirname(__file__)}/{name}.data', 'rb') as f:
         data = f.read()
     # the client picks an OSD at random: get at both
@@ -456,7 +457,7 @@ for name in 'digest', 'info', 'checksum':
 EOF
 
     local i
-    for name in digest info checksum; do
+    for name in digest noinfo info checksum; do
         for ((i = 0; i < 30; i++)); do
             timeout 60 ceph log last 1000 error cluster > $dir/cluster_log
             grep -q "osd\.$replica .*:$name:head from this replica" \
