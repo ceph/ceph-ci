@@ -271,17 +271,12 @@ public:
     /// adds up to 12 KiB to the journal record, which has to fit in a segment.
     static constexpr std::size_t MAX_ONODES_TO_MOVE = 1024;
 
-    /**
-     * move_onodes_ahead
-     *
-     * If ext_t splits or merges collections with many objects, moves these in
-     * transactions of their own, so that ext_t does not get too large. Only
-     * ext_t moves the metadata objects of the PGs. If the store stops before
-     * ext_t is committed, it has to be submitted again before the collections
-     * are used.
-     *
-     * @param max_steps for tests: return after that many transactions
-     */
+    /// If ext_t moves too many objects for a split or a merge, moves them ahead
+    /// in transactions of their own. If the store stops before ext_t is
+    /// committed, submit it again before the collections are used: only ext_t
+    /// moves the metadata objects of the PGs, and temporary objects. It must
+    /// not use any other object that moves before the split or the merge.
+    /// @param max_steps for tests: return after that many transactions
     seastar::future<> move_onodes_ahead(
       ceph::os::Transaction &ext_t,
       std::size_t max_steps = std::numeric_limits<std::size_t>::max());
@@ -590,6 +585,15 @@ public:
     static onode_move_t make_merge_move(
       const coll_t &cid,
       const coll_t &dest_cid);
+    /// Whether move_onodes_ahead() leaves the object to ext_t
+    static bool is_moved_last(const ghobject_t &oid) {
+      return oid.is_pgmeta() || oid.is_internal_pg_local() ||
+        oid.hobj.is_temp();
+    }
+    /// Whether ext_t has an op on an object before the move that moves it
+    static bool uses_moved_objects(
+      ceph::os::Transaction &ext_t,
+      const std::vector<onode_move_t> &moves);
     /// Returns the number moved. Leaves is_moved_last() ones unless all is set.
     tm_iertr::future<std::size_t> _move_onodes(
       Transaction &t,
