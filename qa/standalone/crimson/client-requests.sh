@@ -148,4 +148,43 @@ must_be('the data', ioctx.read('obj', 16), bytes(16))
 EOF
 }
 
+# An object that was removed after a snapshot was taken: every read must say
+# that it does not exist.
+function TEST_removed_object_with_clone() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF'
+def say_hello():
+    ioctx.execute('obj', 'hello', 'say_hello', b'')
+
+
+ioctx.write_full('obj', b'data')
+say_hello()
+ioctx.create_snap('snap1')
+ioctx.remove_object('obj')
+must_fail('a read', errno.ENOENT, ioctx.read, 'obj')
+must_fail('a class method', errno.ENOENT, say_hello)
+ioctx.set_read(ioctx.lookup_snap('snap1').snap_id)
+must_be('the snapshot', ioctx.read('obj'), b'data')
+EOF
+    local result=$?
+    local command
+    for command in getomapheader listwatchers listomapkeys listxattr stat; do
+        if timeout 60 rados -p $POOL $command obj 2> $dir/err; then
+            echo "WRONG $command: the object is gone"
+            result=1
+        elif ! grep -q '(2) No such file or directory' $dir/err; then
+            echo "WRONG $command: another error"
+            cat $dir/err
+            result=1
+        fi
+    done
+    # this is about the clones
+    timeout 60 rados -p $POOL listsnaps obj || result=1
+    return $result
+}
+
 main client-requests "$@"

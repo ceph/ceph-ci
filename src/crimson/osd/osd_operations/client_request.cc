@@ -690,7 +690,10 @@ ClientRequest::do_process(
     co_return;
   }
 
-  if (!obc->obs.exists && !op_info.may_write()) {
+  // A removed object that still has clones leaves a whiteout.
+  if (!op_info.may_write() &&
+      (!obc->obs.exists ||
+       (obc->obs.oi.is_whiteout() && m->get_snapid() != CEPH_SNAPDIR))) {
     co_await reply_op_error(
       pg, overtaken_by_write(*pg, read_version) ? -EAGAIN : -ENOENT);
     co_return;
