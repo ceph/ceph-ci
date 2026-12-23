@@ -28,10 +28,8 @@ function start_cluster() {
     # The balancer would move PGs that are all on the same OSDs, once a minute.
     # The mgr does not know its options yet, therefore --force.
     ceph config set mgr mgr/balancer/active false --force || return 1
-    # The balancer would move PGs that are all on the same OSDs, once a minute.
-    # The mgr does not know its options yet, therefore --force.
-    ceph config set mgr mgr/balancer/active false --force || return 1
-    run_mgr $dir x || return 1
+    # the mgr changes pg_num step by step, and each step waits for the stats
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     # a scrub would repair a snap mapper that lost keys
     ceph osd set noscrub || return 1
     ceph osd set nodeep-scrub || return 1
