@@ -53,17 +53,26 @@ PACED_BACKFILL="$SHORT_PG_LOG --osd-backfill-scan-min=4 --osd-backfill-scan-max=
 --osd-mclock-scheduler-background-best-effort-lim=1 \
 --osd-mclock-max-capacity-iops-hdd=200 --osd-mclock-max-capacity-iops-ssd=200"
 
-# wait_until_moved <pool> <osd>: until the PGs are clean without this OSD,
-# which has been marked out. The last reports may still be from before that, and
-# wait_for_clean returns at once then.
+# wait_until_moved <pool> <osd> [<dir>]: until the PGs are clean without this
+# OSD, which has been marked out. The last reports may still be from before
+# that, and wait_for_clean returns at once then.
+#
+# With <dir>, give up as soon as an OSD has crashed. wait_for_clean would wait
+# for its answer for a long time.
 function wait_until_moved() {
     local pool=$1
     local osd=$2
+    local dir=$3
+    local states=.
+    [ -z "$dir" ] || states='^active\+clean'
     local i
     for ((i = 0; i < 150; i++)); do
+        [ -z "$dir" ] || no_osd_crashed $dir || return 1
         if ceph pg ls-by-pool $pool -f json |
-                jq -e --argjson osd $osd '.pg_stats | length > 0 and
-                    all(.acting | index($osd) == null)' > /dev/null; then
+                jq -e --argjson osd $osd --arg states "$states" \
+                    '.pg_stats | length > 0 and
+                    all((.acting | index($osd) == null) and
+                        (.state | test($states)))' > /dev/null; then
             wait_for_clean
             return
         fi
