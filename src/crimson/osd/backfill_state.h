@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 
 #include <boost/statechart/custom_reaction.hpp>
 #include <boost/statechart/event.hpp>
@@ -346,6 +347,10 @@ public:
   /// enqueue_standalone_push() follows: do not move last_backfill past obj
   void expect_standalone_push(const hobject_t &obj);
 
+  /// Call this before the PG log is trimmed: takes the entries that our list
+  /// of the primary's objects still needs, unless the backfill is suspended.
+  void on_log_trim(const eversion_t& trim_to);
+
   void post_event(boost::intrusive_ptr<const sc::event_base> evt) {
     backfill_machine.post_event(*std::move(evt));
   }
@@ -387,8 +392,15 @@ private:
     ceph_assert(is_suspended());
     backfill_suspend_state.should_go_enqueuing = true;
   }
+  /// applies the new log entries, or adds them to changes_during_scan
+  void take_log_entries();
+  void apply_log_entry(const pg_log_entry_t& e);
+
   hobject_t last_backfill_started;
   PrimaryBackfillInterval backfill_info;
+  /// Set while the primary is being scanned: log entries that the new list may
+  /// miss and that the log may not have any more, up to backfill_info.version
+  std::optional<std::vector<pg_log_entry_t>> changes_during_scan;
   std::map<pg_shard_t, ReplicaBackfillInterval> peer_backfill_info;
   BackfillMachine backfill_machine;
   std::unique_ptr<ProgressTracker> progress_tracker;
@@ -441,7 +453,6 @@ struct BackfillState::PeeringFacade {
   virtual hobject_t earliest_backfill() const = 0;
   virtual const std::set<pg_shard_t>& get_backfill_targets() const = 0;
   virtual const hobject_t& get_peer_last_backfill(pg_shard_t peer) const = 0;
-  virtual const PGLog& get_pg_log() const = 0;
   virtual eversion_t get_pg_committed_to() const = 0;
   virtual const eversion_t& get_log_tail() const = 0;
 
