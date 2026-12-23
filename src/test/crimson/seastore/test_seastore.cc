@@ -1631,6 +1631,55 @@ TEST_P(seastore_test_t, collection_split_and_merge_in_steps)
   });
 }
 
+// The PG is so large that a record with all of its objects does not fit in a
+// segment. The split and the merge have to find that out on their own.
+TEST_P(seastore_test_t, collection_split_and_merge_larger_than_a_segment)
+{
+  if (std::string_view(std::get<0>(GetParam())) != "segmented") {
+    GTEST_SKIP() << "only a segment limits the size of a record";
+  }
+  run_async([this] {
+    constexpr int64_t POOL = 7;
+    // Each of them adds at least its name and its onode to the record, that is
+    // about 1.5 KiB, and a segment has 16 MiB here.
+    constexpr int NUM_OBJECTS = 16000;
+    constexpr size_t NAME_LEN = 1024;
+    const auto parent_cid = make_coll(POOL, 0);
+    const auto child_cid = make_coll(POOL, 1);
+
+    const auto parent = create_collection(parent_cid, 0);
+    std::set<ghobject_t> oids;
+    for (int i = 0; i < NUM_OBJECTS; ++i) {
+      auto oid = make_hashed_oid(POOL, i);
+      oid.hobj.oid.name.resize(NAME_LEN, 'x');
+      // all of them move
+      oid.hobj.set_hash(oid.hobj.get_hash() | 1);
+      oids.insert(oid);
+    }
+    ASSERT_EQ(oids.size(), size_t(NUM_OBJECTS));
+    ASSERT_EQ(select_objects(oids, 1, 1), oids);
+    touch_all(parent_cid, oids);
+
+    const auto child =
+      sharded_seastore->create_new_collection(child_cid).get();
+    {
+      CTransaction t;
+      t.create_collection(child_cid, 1);
+      t.split_collection(parent_cid, 1, 1, child_cid);
+      do_transaction(std::move(t));
+    }
+    EXPECT_TRUE(list_all(parent).empty());
+    EXPECT_TRUE(list_all(child) == oids);
+
+    {
+      CTransaction t;
+      t.merge_collection(child_cid, parent_cid, 0);
+      do_transaction(std::move(t));
+    }
+    EXPECT_TRUE(list_all(parent) == oids);
+  });
+}
+
 TEST_P(seastore_test_t, collection_merge)
 {
   run_async([this] {
