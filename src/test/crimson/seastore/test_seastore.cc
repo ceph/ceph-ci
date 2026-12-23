@@ -14,6 +14,7 @@
 #include "crimson/os/seastore/onode.h"
 
 #include "common/strtol.h" // for ritoa()
+#include "include/ceph_features.h"
 
 using namespace crimson;
 using namespace crimson::os;
@@ -2872,6 +2873,77 @@ TEST_P(seastore_test_t, list_objects_up_to_locator_key)
     check("a", {make_oid(0)});
     // make_oid(1) is in front of the end, as its name is less than the key
     check("z", {make_oid(0), make_oid(1)});
+  });
+}
+
+// Objects are listed with their locator keys. The key is in front of the name
+// in the order of the objects, and other objects can have the same hash.
+TEST_P(seastore_test_t, list_objects_with_locator_key)
+{
+  run_async([this] {
+    std::vector<ghobject_t> objs;
+    auto create = [this, &objs](
+      CTransaction &t, int hash, const std::string &name,
+      const std::string &key) {
+      auto oid = make_oid(hash);
+      oid.hobj.oid.name = name;
+      oid.hobj.set_key(key);
+      bufferlist bl;
+      object_info_t(oid.hobj).encode(bl, CEPH_FEATURES_ALL);
+      t.touch(coll_name, oid);
+      t.setattr(coll_name, oid, OI_ATTR, bl);
+      objs.push_back(oid);
+    };
+    // page by page, and each of the pages that starts in the middle
+    auto check = [this, &objs](uint64_t limit) {
+      std::sort(objs.begin(), objs.end());
+      ghobject_t start;
+      for (size_t pos = 0; pos < objs.size(); pos += limit) {
+        const auto end = std::min<size_t>(pos + limit, objs.size());
+        auto [listed, next] = sharded_seastore->list_objects(
+          coll, start, ghobject_t::get_max(), limit).get();
+        ASSERT_EQ(listed, std::vector<ghobject_t>(
+          objs.begin() + pos, objs.begin() + end)) << "limit " << limit;
+        ASSERT_EQ(next, end < objs.size() ? objs[end] : ghobject_t::get_max());
+        start = next;
+      }
+    };
+    {
+      CTransaction t;
+      for (int hash = 0; hash < 3; ++hash) {
+        create(t, hash, "a", "z");
+        create(t, hash, "b", "y");
+        create(t, hash, "c", "");
+        create(t, hash, "d", "y");
+        create(t, hash, "e", "a");
+        create(t, hash, "f", "x");
+      }
+      // this object info is not in the onode, but in the tree of the xattrs
+      create(t, 3, std::string(200, 'n'), std::string(200, 'k'));
+      do_transaction(std::move(t));
+    }
+    for (uint64_t limit : {1, 2, 5, 6, 7, 100}) {
+      check(limit);
+    }
+    for (size_t i = 0; i < objs.size(); ++i) {
+      for (size_t j = i; j < objs.size(); ++j) {
+        auto [listed, next] = sharded_seastore->list_objects(
+          coll, objs[i], objs[j], 100).get();
+        EXPECT_EQ(listed, std::vector<ghobject_t>(
+          objs.begin() + i, objs.begin() + j)) << i << " to " << j;
+        EXPECT_EQ(next, objs[j]);
+      }
+    }
+
+    // more objects with the same key than are put in order
+    for (int i = 0; i < 12; ++i) {
+      CTransaction t;
+      for (int j = 0; j < 100; ++j) {
+        create(t, 4, "many" + std::to_string(1000 + i * 100 + j), "shared");
+      }
+      do_transaction(std::move(t));
+    }
+    check(300);
   });
 }
 
