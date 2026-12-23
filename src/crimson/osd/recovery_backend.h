@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include <seastar/core/future.hh>
 
 #include "crimson/common/type_helpers.h"
@@ -138,7 +140,7 @@ public:
       recovery_waiter->drop_clone_locks();
       recovery_waiter->stop();
     }
-    for (auto& [soid, promise] : unfound) {
+    for (auto& [soid, promise] : std::exchange(unfound, {})) {
       promise.set_exception(
 	crimson::common::system_shutdown_exception());
     }

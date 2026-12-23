@@ -29,6 +29,7 @@ public:
   PGActivationBlocker(PG *pg) : pg(pg) {}
   void unblock();
   seastar::future<> wait(PGActivationBlocker::BlockingEvent::TriggerI&&);
+  /// Fails those that wait, and those that will. May be called again.
   seastar::future<> stop();
 };
 
@@ -49,6 +50,7 @@ public:
   void unblock();
   /// Resolves with the next unblock(). Check again: the PG may be unreadable.
   seastar::future<> wait(PGReadableBlocker::BlockingEvent::TriggerI&&);
+  /// Fails those that wait, and those that will. May be called again.
   seastar::future<> stop();
 };
 
