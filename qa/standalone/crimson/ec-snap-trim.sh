@@ -85,18 +85,20 @@ function check_objects() {
     done
 }
 
-# waits until each clone of obj1..objN belongs to snapshot $2 only
+# waits until obj1..objN have one clone each, and that belongs to snapshot $2
+# only
 function wait_for_clone_snaps() {
     local last=$1
     local snap=$2
     local snapid try i ok
     snapid=$(rados -p ecpool lssnap | awk -v s=$snap '$2 == s {print $1}')
+    [ -n "$snapid" ] || return 1
     for try in $(seq 1 60); do
         ok=yes
         for i in $(seq 1 $last); do
-            if rados -p ecpool listsnaps obj$i |
-                    awk -v id=$snapid '$1 ~ /^[0-9]+$/ && $2 != id {bad=1}
-                                       END {exit !bad}'; then
+            if ! timeout 60 rados -p ecpool listsnaps obj$i |
+                    awk -v id=$snapid '$1 ~ /^[0-9]+$/ {n++; if ($2 == id) good++}
+                                       END {exit !(n == 1 && good == 1)}'; then
                 ok=no
                 break
             fi
@@ -114,9 +116,13 @@ function wait_for_clone_snaps() {
 # counts the clones of obj1..objN: listsnaps lines that start with a clone id
 function count_clones() {
     local last=$1
-    local i n=0
+    local i out n=0
     for i in $(seq 1 $last); do
-        n=$((n + $(rados -p ecpool listsnaps obj$i | grep -c '^[0-9]')))
+        if ! out=$(timeout 60 rados -p ecpool listsnaps obj$i); then
+            echo "cannot list the clones of obj$i" >&2
+            return 1
+        fi
+        n=$((n + $(grep -c '^[0-9]' <<< "$out")))
     done
     echo $n
 }
