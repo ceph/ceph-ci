@@ -192,7 +192,7 @@ public:
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
-  interruptible_future<> write_same(
+  write_iertr::future<> write_same(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
@@ -205,6 +205,7 @@ public:
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
   using append_errorator = crimson::errorator<
+    crimson::ct_error::file_too_large,
     crimson::ct_error::invarg>;
   using append_ierrorator =
     ::crimson::interruptible::interruptible_errorator<

@@ -562,6 +562,9 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
   object_stat_sum_t& delta_stats,
   unsigned flags)
 {
+  if (!is_offset_and_length_valid(0, bl.length())) {
+    return crimson::ct_error::file_too_large::make();
+  }
   const bool existing = maybe_create_new_object(os, txn, delta_stats);
   if (existing && is_erasure()) {
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, 0);
@@ -830,7 +833,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
   return seastar::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::write_same(
+PGBackend::write_iertr::future<> PGBackend::write_same(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -845,7 +848,11 @@ PGBackend::interruptible_future<> PGBackend::write_same(
   if (op.writesame.data_length == 0 ||
       len % op.writesame.data_length != 0 ||
       op.writesame.data_length != osd_op.indata.length()) {
-    throw crimson::osd::invalid_argument();
+    return crimson::ct_error::invarg::make();
+  }
+  // before the data is repeated: len comes from the client and can be huge
+  if (!is_offset_and_length_valid(op.writesame.offset, len)) {
+    return crimson::ct_error::file_too_large::make();
   }
   ceph::bufferlist repeated_indata;
   for (uint64_t size = 0; size < len; size += op.writesame.data_length) {
@@ -890,9 +897,6 @@ PGBackend::write_iertr::future<> PGBackend::writefull(
   const ceph_osd_op& op = osd_op.op;
   if (op.extent.length != osd_op.indata.length()) {
     return crimson::ct_error::invarg::make();
-  }
-  if (!is_offset_and_length_valid(op.extent.offset, op.extent.length)) {
-    return crimson::ct_error::file_too_large::make();
   }
 
   return _writefull(
@@ -1037,6 +1041,9 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
   const ceph_osd_op& op = osd_op.op;
   if (op.extent.length != osd_op.indata.length()) {
     return crimson::ct_error::invarg::make();
+  }
+  if (!is_offset_and_length_valid(os.oi.size, op.extent.length)) {
+    return crimson::ct_error::file_too_large::make();
   }
   maybe_create_new_object(os, txn, delta_stats);
   if (op.extent.length) {
