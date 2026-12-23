@@ -8,6 +8,9 @@
 # its connection because it is told to drop connections that were idle for two
 # seconds, and nothing comes in while it waits for the write.
 #
+# The last tests are about the messages between the OSDs: what arrives after
+# the PG has got into a new interval must be ignored.
+#
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-resent-write.sh
 
@@ -81,6 +84,13 @@ function up_from() {
     ceph osd dump -f json | jq ".osds[] | select(.osd == $1) | .up_from"
 }
 
+# Has the OSD booted since it was up from epoch $2? An empty epoch does not
+# tell: the command has failed.
+function has_booted() {
+    local now=$(up_from $1)
+    [ -n "$now" ] && [ -n "$2" ] && [ "$now" != "$2" ]
+}
+
 # Wait for each to boot: with nodown set, the map can call it up all along.
 function start_osds() {
     local -A before
@@ -92,7 +102,7 @@ function start_osds() {
     for id in "$@"; do
         local i
         for ((i = 0; i < 90; i++)); do
-            [ "$(up_from $id)" != ${before[$id]} ] && break
+            has_booted $id ${before[$id]} && break
             sleep 1
         done
         if [ $i = 90 ]; then
@@ -219,11 +229,19 @@ function check_data() {
     fi
 }
 
-# With each OSD down in turn, so that every shard's data is used
 function check_data_on_every_shard() {
+    on_every_shard $1 check_data "$@"
+}
+
+# on_every_shard <dir> <command>...
+#
+# Run the command with all OSDs up, and with each OSD down in turn, so that
+# every shard's data is used
+function on_every_shard() {
     local dir=$1
+    shift
     local result=0
-    check_data "$@" || result=1
+    "$@" || result=1
     local id
     for id in $OSDS; do
         echo "without osd.$id"
@@ -231,7 +249,7 @@ function check_data_on_every_shard() {
         ceph osd down $id || return 1
         wait_for_osd down $id || return 1
         wait_for_peered || return 1
-        check_data "$@" || result=1
+        "$@" || result=1
         start_osds $id || return 1
         wait_for_clean || return 1
     done
@@ -390,6 +408,232 @@ function TEST_resent_error_bluestore() {
 
 function TEST_resent_error_seastore() {
     resent_error_test $1 seastore
+}
+
+# wait_until <seconds> <command>...
+function wait_until() {
+    local end=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        [ $SECONDS -ge $end ] && return 1
+        sleep 0.2
+    done
+}
+
+function has_committed() {
+    [ $(commits $1 $2) -ge $3 ]
+}
+
+# how many operations that failed osd.$2 has logged
+function logged_errors() {
+    grep -c 'PG::submit_error_log: ' $1/osd.$2.log
+}
+
+function has_logged_errors() {
+    [ $(logged_errors $1 $2) -ge $3 ]
+}
+
+LATE=$(seq -f late%g 1 32)
+
+# start_late_writes <dir> <primary> <osd to stop> <the other osd>
+#
+# Stop an OSD with SIGSTOP. Then the primary sends it the log entry of an
+# operation that fails, and 32 writes. They are so large that most of it is
+# still on its way when the OSD goes on.
+#
+# Sets failing and clients of the caller
+function start_late_writes() {
+    local dir=$1
+    local primary=$2
+    local frozen=$3
+    local other=$4
+
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    local errors=$(logged_errors $dir $primary)
+    timeout 400 rados -p $POOL rm missing 2> $dir/missing.err &
+    failing=$!
+    if ! wait_until 60 has_logged_errors $dir $primary $((errors + 1)); then
+        echo "SETUP FAILED: the error was not logged"
+        return 1
+    fi
+    local before=$(commits $dir $other)
+    local name
+    clients=()
+    for name in $LATE; do
+        dd if=/dev/urandom of=$dir/$name.data bs=1M count=4 2>/dev/null
+        timeout 400 rados -p $POOL put $name $dir/$name.data &
+        clients+=($!)
+    done
+    if ! wait_until 120 has_committed $dir $other $((before + 32)); then
+        echo "SETUP FAILED: osd.$other did not commit the writes"
+        return 1
+    fi
+}
+
+# every client has to get the right answer in the end
+function late_clients_end() {
+    local dir=$1
+    local result=0
+    local pid
+    for pid in ${clients[@]}; do
+        if ! wait $pid; then
+            echo "WRONG: a write failed"
+            result=1
+        fi
+    done
+    if wait $failing ||
+       ! grep -q '(2) No such file or directory' $dir/missing.err; then
+        cat $dir/missing.err
+        echo "WRONG missing: the error is not ENOENT"
+        result=1
+    fi
+    return $result
+}
+
+function check_late_objects() {
+    local dir=$1
+    local result=0
+    local name
+    for name in $LATE; do
+        check_data $dir $name $dir/$name.data || result=1
+    done
+    return $result
+}
+
+# How many EC messages osd.$2 dropped because they came too late. There are two
+# checks, the interruption and wait_and_check_stale(). An interruption can also
+# hit a message that was in the PG already when the interval changed, and that
+# is another case: the message has to come after the change, which logs the old
+# and the new primary. The lines of several messages can be mixed.
+function came_too_late() {
+    awk '/acting_primary -?[0-9]+ -> / { intervals++; next }
+         !match($0, /ecrep_request\(id=[0-9]+/) { next }
+         { id = substr($0, RSTART, RLENGTH) }
+         /: ECRepRequest::with_pg$/ { came[id] = intervals + 0 }
+         /: ECRepRequest::exception handling$/ {
+             if (id in came && came[id] == intervals + 0) n++
+         }
+         /: dropping a message of epoch / { n++ }
+         END { print n + 0 }' $1/osd.$2.log
+}
+
+# One of three OSDs stands still, and another one goes down. So there is a new
+# interval, but the PG cannot peer yet. When the first one goes on, it
+#
+# - answers the log update: the primary has forgotten about that
+# - tells the primary how far its log goes, as soon as it has the new osdmap.
+#   What it gets after that from the earlier interval must not be added.
+#
+# This depends on what the OSD gets first, so try it more than once.
+function late_messages_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about late messages"
+        return 1
+    fi
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]} frozen=${acting[1]} other=${acting[2]}
+    local failing
+    local -a clients
+    local round writes=0 replies=0
+    # The OSD that goes on gets the log update and the new osdmap at the same
+    # time. SeaStore has always committed the map first, so there is no answer.
+    local min_replies=1
+    [ $store = seastore ] && min_replies=0
+    for round in 1 2 3 4 5 6 7 8; do
+        start_late_writes $dir $primary $frozen $other || return 1
+        kill -KILL $(cat $dir/osd.$other.pid)
+        ceph osd down $other || return 1
+        wait_for_osd down $other || return 1
+        # for the primary to get the map
+        sleep 3
+        kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+        if ! late_clients_end $dir; then
+            no_osd_crashed $dir
+            return 1
+        fi
+        start_osds $other || return 1
+        wait_for_clean || return 1
+        no_osd_crashed $dir || return 1
+        check_late_objects $dir || return 1
+
+        writes=$(came_too_late $dir $frozen)
+        replies=$(grep -c 'dropping a reply of an earlier interval' \
+            $dir/osd.$primary.log)
+        echo "round $round: $writes sub-writes and $replies replies to a log" \
+            "update came too late"
+        [ $writes -ge 3 ] && [ $replies -ge $min_replies ] && break
+    done
+    if [ $writes -lt 3 ] || [ $replies -lt $min_replies ]; then
+        echo "SETUP FAILED: too few messages came too late"
+        return 1
+    fi
+    on_every_shard $dir check_late_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_late_messages_bluestore() {
+    late_messages_test $1 bluestore
+}
+
+function TEST_late_messages_seastore() {
+    late_messages_test $1 seastore
+}
+
+# The OSD that stands still is marked down, and the others write to the same
+# objects without it. When it goes on, it first gets the old writes, and then
+# finds out that it is down. It must end up with what the others have.
+function late_writes_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about late messages"
+        return 1
+    fi
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]} frozen=${acting[1]} other=${acting[2]}
+    local failing
+    local -a clients
+    start_late_writes $dir $primary $frozen $other || return 1
+    local before=$(up_from $frozen)
+    # this works with nodown, too
+    ceph osd down $frozen || return 1
+    wait_for_osd down $frozen || return 1
+    late_clients_end $dir || return 1
+    local name
+    for name in $LATE; do
+        # every second object gets shorter, the others only change
+        if [ $((${name#late} % 2)) = 0 ]; then
+            make_file $dir/$name.data
+            timeout 120 rados -p $POOL put $name $dir/$name.data || return 1
+        else
+            make_file $dir/piece
+            timeout 120 rados -p $POOL put $name $dir/piece \
+                --offset 1048576 || return 1
+            dd if=$dir/piece of=$dir/$name.data bs=1024 seek=1024 \
+                conv=notrunc 2>/dev/null || return 1
+        fi
+    done
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    if ! wait_until 90 has_booted $frozen "$before"; then
+        no_osd_crashed $dir
+        echo "WRONG osd.$frozen did not boot again"
+        return 1
+    fi
+    wait_for_clean || return 1
+    on_every_shard $dir check_late_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_late_writes_bluestore() {
+    late_writes_test $1 bluestore
+}
+
+function TEST_late_writes_seastore() {
+    late_writes_test $1 seastore
 }
 
 main ec-resent-write "$@"
