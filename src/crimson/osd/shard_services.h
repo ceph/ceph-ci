@@ -147,8 +147,9 @@ class PerShardState {
     stopping = true;
     break_merge_waits();
 
-    // The messengers are stopped, so the map that an operation waits for may
-    // never come.
+    // The messengers are stopped, so what an operation waits for may never
+    // come: a map, an activation, or a new read lease.
+    fail_pg_waits();
     return osdmap_gate.stop().then([this] {
       // First throttler stop and then call registry stop
       return throttler.stop();
@@ -161,6 +162,9 @@ class PerShardState {
   /// Releases the PGs that wait for merge sources: with the OSD shutting
   /// down, a source may have given up before it got to the merge.
   void break_merge_waits();
+
+  /// Fails the operations that wait for a PG to be ready for them
+  void fail_pg_waits();
 
   // PGMap state
   PGMap pg_map;

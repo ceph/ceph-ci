@@ -341,6 +341,93 @@ function TEST_stopped_primary() {
     cmp $dir/data $dir/out || return 1
 }
 
+# An OSD has to stop also while it holds a read back that nothing will let go
+# any more, because the other OSDs are gone.
+#
+# stop_while_waiting_test <dir> <laggy or inactive>
+function stop_while_waiting_test() {
+    local dir=$1
+    local reason=$2
+
+    if ! setup_cluster $dir replicated; then
+        echo "SETUP FAILED: this says nothing about the shutdown"
+        return 1
+    fi
+    make_file $dir/data
+    timeout 60 rados -p $POOL put obj $dir/data || return 1
+    local pgid=$(get_pg $POOL obj)
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]}
+    ceph osd set nodown || return 1
+    local id
+    for id in ${acting[1]} ${acting[2]}; do
+        kill -STOP $(cat $dir/osd.$id.pid) || return 1
+    done
+    if [ $reason = inactive ]; then
+        ceph osd unset nodown || return 1
+        ceph osd down ${acting[1]} ${acting[2]} || return 1
+        wait_for_state $pgid peered || return 1
+    else
+        # a lease is for 16 seconds
+        sleep 18
+    fi
+
+    timeout 300 rados -p $POOL get obj $dir/out &
+    local client=$!
+    sleep 5
+    if ! kill -0 $client; then
+        echo "SETUP FAILED: the read did not have to wait"
+        return 1
+    fi
+    if [ $reason = laggy ]; then
+        wait_for_state $pgid laggy || return 1
+    fi
+
+    local result=0
+    if ! kill_daemon $dir/osd.$primary.pid TERM "1 1 2 3 5 5 10 10"; then
+        echo "WRONG osd.$primary does not stop while a read waits"
+        result=1
+    fi
+    if grep 'Stopping all shards' $dir/osd.$primary.log; then
+        echo "WRONG osd.$primary did not stop cleanly"
+        result=1
+    fi
+
+    # the others can answer the read
+    for id in ${acting[1]} ${acting[2]}; do
+        kill -CONT $(cat $dir/osd.$id.pid) || return 1
+    done
+    [ $result = 0 ] || return 1
+    ceph osd unset nodown || return 1
+    ceph osd down --definitely-dead $primary || return 1
+    if ! wait $client; then
+        echo "WRONG the read failed"
+        return 1
+    fi
+    cmp $dir/data $dir/out || return 1
+}
+
+# wait_for_state <pgid> <pattern>
+function wait_for_state() {
+    local state
+    local i
+    for ((i = 0; i < 60; i++)); do
+        state=$(timeout 60 ceph pg $1 query | jq -r .state)
+        [[ $state = *$2* ]] && return 0
+        sleep 1
+    done
+    echo "SETUP FAILED: PG $1 is $state, not $2"
+    return 1
+}
+
+function TEST_stop_while_laggy() {
+    stop_while_waiting_test $1 laggy
+}
+
+function TEST_stop_while_inactive() {
+    stop_while_waiting_test $1 inactive
+}
+
 # requests for object $3 that osd.$2 has begun to execute
 function executed() {
     grep 'loaded and locked, calling do_process' $1/osd.$2.log | \

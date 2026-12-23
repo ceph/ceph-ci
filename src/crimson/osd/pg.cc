@@ -2648,6 +2648,14 @@ bool PG::can_discard_replica_op(const Message& m, epoch_t m_map_epoch) const
   return old_peering_msg(m_map_epoch, m_map_epoch);
 }
 
+void PG::fail_waits()
+{
+  // these are ready futures
+  std::ignore = osdmap_gate.stop();
+  std::ignore = wait_for_active_blocker.stop();
+  std::ignore = wait_for_readable_blocker.stop();
+}
+
 seastar::future<> PG::stop()
 {
   // The commit of a delete can remove us from the PG map in the meantime.
