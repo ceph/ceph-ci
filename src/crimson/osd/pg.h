@@ -642,6 +642,12 @@ public:
   /// Call it with the new osdmap, but before split_colls(). Can be repeated.
   seastar::future<> split_snap_mapper(const std::set<spg_t> &children);
 
+  /// Copies the sources' snap mapper keys to this PG's, and removes keys there
+  /// that the merge makes wrong. Call it before merge_from(). Can be repeated.
+  seastar::future<> merge_snap_mappers(
+    merge_source_map_t &sources,
+    unsigned old_pg_num);
+
   void clear_ready_to_merge() final {
     LOG_PREFIX(PG::clear_ready_to_merge);
     SUBDEBUGDPP(osd, "", *this);
@@ -1201,7 +1207,8 @@ private:
     crimson::os::BackendStore store,
     crimson::os::CollectionRef coll,
     ghobject_t oid,
-    std::function<void(snap_mapper_entries_t&, ceph::os::Transaction&)> f);
+    std::function<
+      seastar::future<>(snap_mapper_entries_t&, ceph::os::Transaction&)> f);
   interruptible_future<> repair_object(
     const hobject_t& oid,
     eversion_t& v);
