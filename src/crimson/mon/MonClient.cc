@@ -505,7 +505,11 @@ seastar::future<> Client::start() {
     }
     // TODO: register rotate-key and wipe-rotating-secrets
     //       asock commands
+    first_session.emplace();
+    auto opened = first_session->get_future();
     co_await authenticate();
+    // authenticate() also returns when a tick replaced its hunt by another
+    co_await std::move(opened);
   } catch (...) {
     ep = std::current_exception();
   }
@@ -1196,6 +1200,10 @@ seastar::future<> Client::do_stop()
       std::make_tuple(-ECANCELED, std::string{}, ceph::bufferlist{}));
   }
   mon_commands.clear();
+  if (first_session) {
+    first_session->set_value();
+    first_session.reset();
+  }
   auto fut = gates.close_all();
   timer.cancel();
   ready_to_send = false;
@@ -1243,7 +1251,8 @@ seastar::future<bool> Client::reopen_session(int rank)
     mons = get_random_mons(parallel);
   }
   pending_conns.reserve(mons.size());
-  return seastar::parallel_for_each(mons, [this](auto rank) {
+  auto refused = seastar::make_lw_shared<std::exception_ptr>();
+  return seastar::parallel_for_each(mons, [this, refused](auto rank) {
     auto peer = choose_client_addr(msgr.get_myaddrs(),
                                    monmap.get_addrs(rank));
     if (peer == entity_addr_t{}) {
@@ -1261,13 +1270,20 @@ seastar::future<bool> Client::reopen_session(int rank)
         _finish_auth(mc);
       }
       logger().debug("reopen_session mon connection attempts complete");
-    }).handle_exception([](auto ep) {
+    }).handle_exception([refused](auto ep) {
       logger().error("mon connections failed with ep {}", ep);
-      return seastar::make_exception_future(ep);
+      // As in the classic MonClient, another monitor may still accept us: a
+      // new key does not reach all of them at the same moment.
+      *refused = ep;
     });
-  }).then([this] {
+  }).then([this, refused] {
     if (!active_con) {
       logger().warn("cannot establish the active_con with any mon");
+      if (*refused && first_session) {
+        first_session->set_exception(*refused);
+        first_session.reset();
+      }
+      // else tick() goes on with the hunt
       return false;
     }
     // Hunts overlap: tick() starts one while an earlier one still waits for
@@ -1400,6 +1416,10 @@ seastar::future<> Client::on_session_opened()
   });
   if (active_con != con) {
     co_return;
+  }
+  if (first_session) {
+    first_session->set_value();
+    first_session.reset();
   }
   // what the last monitor has not acknowledged may be lost
   co_await send_log(log_flushing_t::FLUSH);
