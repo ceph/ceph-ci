@@ -5,6 +5,10 @@
 
 #include <errno.h>
 
+#include <algorithm>
+#include <optional>
+#include <unordered_map>
+
 #include "objclass/objclass.h"
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw/cls_rgw_types.h"
@@ -15,6 +19,7 @@
 #include "cls/queue/cls_queue_src.h"
 
 #define GC_LIST_DEFAULT_MAX 128
+#define GC_LIST_MAX_PAGE 1024
 
 using std::string;
 
@@ -90,6 +95,39 @@ static int cls_rgw_gc_queue_enqueue(cls_method_context_t hctx, bufferlist *in, b
   return queue_write_head(hctx, head);
 }
 
+using cls_rgw_gc_deferred_map = std::unordered_map<string, ceph::real_time>;
+
+// Read the tags of the deferred entries that did not fit into the head
+static int read_xattr_urgent_data(cls_method_context_t hctx, const char *caller,
+                                  cls_rgw_gc_deferred_map& xattr_urgent_data_map)
+{
+  bufferlist bl_xattrs;
+  int ret = cls_cxx_getxattr(hctx, "cls_queue_urgent_data", &bl_xattrs);
+  if (ret == -ENOENT || ret == -ENODATA) {
+    return 0;
+  }
+  if (ret < 0) {
+    CLS_LOG(0, "ERROR: %s(): cls_cxx_getxattrs() returned %d", caller, ret);
+    return ret;
+  }
+  auto iter = bl_xattrs.cbegin();
+  try {
+    decode(xattr_urgent_data_map, iter);
+  } catch (ceph::buffer::error& err) {
+    CLS_LOG(1, "ERROR: %s(): failed to decode xattrs urgent data map\n", caller);
+    return -EINVAL;
+  }
+  return 0;
+}
+
+// The number of entries to ask the queue for, when missing entries are still
+// needed after a page with deferred ones. Each call reads up to 4 MiB, so do
+// not go on in small steps behind a lot of deferred entries.
+static uint64_t next_page_size(uint64_t page_size, uint64_t missing)
+{
+  return std::max(missing, std::min<uint64_t>(page_size * 2, GC_LIST_MAX_PAGE));
+}
+
 static int cls_rgw_gc_queue_list_entries(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
@@ -131,6 +169,7 @@ static int cls_rgw_gc_queue_list_entries(cls_method_context_t hctx, bufferlist *
   bool is_truncated = true;
   bool reached_unexpired = false;
   string next_marker;
+  std::optional<cls_rgw_gc_deferred_map> xattr_urgent_data_map;
   do {
     cls_queue_list_ret op_ret;
     int ret = queue_list_entries(hctx, list_op, op_ret, head);
@@ -143,6 +182,12 @@ static int cls_rgw_gc_queue_list_entries(cls_method_context_t hctx, bufferlist *
   
     if (op_ret.entries.size()) {
       for (auto it : op_ret.entries) {
+        if (num_entries == op.max) {
+          // a page can have more entries than are missing: go on from here
+          is_truncated = true;
+          next_marker = it.marker;
+          break;
+        }
         cls_rgw_gc_obj_info info;
         try {
           decode(info, it.data);
@@ -162,29 +207,19 @@ static int cls_rgw_gc_queue_list_entries(cls_method_context_t hctx, bufferlist *
         }
         //Search in xattrs
         if (! found && urgent_data.num_xattr_urgent_entries > 0) {
-          bufferlist bl_xattrs;
-          int ret = cls_cxx_getxattr(hctx, "cls_queue_urgent_data", &bl_xattrs);
-          if (ret < 0 && (ret != -ENOENT && ret != -ENODATA)) {
-            CLS_LOG(0, "ERROR: %s(): cls_cxx_getxattrs() returned %d", __func__, ret);
-            return ret;
-          }
-          if (ret != -ENOENT && ret != -ENODATA) {
-            std::unordered_map<string,ceph::real_time> xattr_urgent_data_map;
-            auto iter = bl_xattrs.cbegin();
-            try {
-              decode(xattr_urgent_data_map, iter);
-            } catch (ceph::buffer::error& err) {
-              CLS_LOG(1, "ERROR: cls_rgw_gc_queue_list_entries(): failed to decode xattrs urgent data map\n");
-              return -EINVAL;
-            } //end - catch
-            auto xattr_iter = xattr_urgent_data_map.find(info.tag);
-            if (xattr_iter != xattr_urgent_data_map.end()) {
-              if (xattr_iter->second > info.time) {
-                CLS_LOG(1, "INFO: cls_rgw_gc_queue_list_entries(): tag found in xattrs urgent data map: %s\n", info.tag.c_str());
-                continue;
-              }
+          if (! xattr_urgent_data_map) {
+            int ret = read_xattr_urgent_data(hctx, __func__, xattr_urgent_data_map.emplace());
+            if (ret < 0) {
+              return ret;
             }
-          } // end - ret != ENOENT && ENODATA
+          }
+          auto xattr_iter = xattr_urgent_data_map->find(info.tag);
+          if (xattr_iter != xattr_urgent_data_map->end()) {
+            if (xattr_iter->second > info.time) {
+              CLS_LOG(1, "INFO: cls_rgw_gc_queue_list_entries(): tag found in xattrs urgent data map: %s\n", info.tag.c_str());
+              continue;
+            }
+          }
         } // end - if not found
         if (op.expired_only && info.time > ceph::real_clock::now()) {
           // Stop here: cls_rgw_gc_queue_remove_entries() removes entries from
@@ -203,7 +238,7 @@ static int cls_rgw_gc_queue_list_entries(cls_method_context_t hctx, bufferlist *
       }
       CLS_LOG(10, "INFO: cls_rgw_gc_queue_list_entries(): num_entries: %u and op.max: %u\n", num_entries, op.max);
       if (num_entries < op.max) {
-        list_op.max = (op.max - num_entries);
+        list_op.max = next_page_size(list_op.max, op.max - num_entries);
         list_op.start_marker = op_ret.next_marker;
         out->clear();
       } else {
@@ -263,6 +298,7 @@ static int cls_rgw_gc_queue_remove_entries(cls_method_context_t hctx, bufferlist
   bool is_truncated = true;
   uint32_t total_num_entries = 0, num_entries = 0;
   string end_marker;
+  std::optional<cls_rgw_gc_deferred_map> xattr_urgent_data_map;
   do {
     cls_queue_list_ret op_ret;
     int ret = queue_list_entries(hctx, list_op, op_ret, head);
@@ -302,35 +338,29 @@ static int cls_rgw_gc_queue_remove_entries(cls_method_context_t hctx, bufferlist
         }//end-if map end
         if (! found && urgent_data.num_xattr_urgent_entries > 0) {
           //Search in xattrs
-          bufferlist bl_xattrs;
-          int ret = cls_cxx_getxattr(hctx, "cls_queue_urgent_data", &bl_xattrs);
-          if (ret < 0 && (ret != -ENOENT && ret != -ENODATA)) {
-            CLS_LOG(0, "ERROR: %s(): cls_cxx_getxattrs() returned %d", __func__, ret);
-            return ret;
-          }
-          if (ret != -ENOENT && ret != -ENODATA) {
-            std::unordered_map<string,ceph::real_time> xattr_urgent_data_map;
-            auto iter = bl_xattrs.cbegin();
-            try {
-              decode(xattr_urgent_data_map, iter);
-            } catch (ceph::buffer::error& err) {
-              CLS_LOG(5, "ERROR: cls_rgw_gc_queue_remove_entries(): failed to decode xattrs urgent data map\n");
-              return -EINVAL;
-            } //end - catch
-            auto xattr_iter = xattr_urgent_data_map.find(info.tag);
-            if (xattr_iter != xattr_urgent_data_map.end()) {
-              if (xattr_iter->second > info.time) {
-                CLS_LOG(10, "INFO: cls_rgw_gc_queue_remove_entries(): tag found in xattrs urgent data map: %s\n", info.tag.c_str());
-                continue;
-              } else if (xattr_iter->second == info.time) {
-                CLS_LOG(10, "INFO: cls_rgw_gc_queue_remove_entries(): erasing tag from xattrs urgent data: %s\n", info.tag.c_str());
-                xattr_urgent_data_map.erase(info.tag); //erase entry from map, as it will be removed later
-                urgent_data.num_xattr_urgent_entries -= 1;
-              }
+          if (! xattr_urgent_data_map) {
+            int ret = read_xattr_urgent_data(hctx, __func__, xattr_urgent_data_map.emplace());
+            if (ret < 0) {
+              return ret;
             }
-          } // end - ret != ENOENT && ENODATA
+          }
+          auto xattr_iter = xattr_urgent_data_map->find(info.tag);
+          if (xattr_iter != xattr_urgent_data_map->end()) {
+            if (xattr_iter->second > info.time) {
+              CLS_LOG(10, "INFO: cls_rgw_gc_queue_remove_entries(): tag found in xattrs urgent data map: %s\n", info.tag.c_str());
+              continue;
+            } else if (xattr_iter->second == info.time) {
+              CLS_LOG(10, "INFO: cls_rgw_gc_queue_remove_entries(): erasing tag from xattrs urgent data: %s\n", info.tag.c_str());
+              xattr_urgent_data_map->erase(info.tag); //erase entry from map, as it will be removed later
+              urgent_data.num_xattr_urgent_entries -= 1;
+            }
+          }
         }// search in xattrs
         num_entries++;
+        if (num_entries == op.num_entries + 1) {
+          // a page can have more entries than are missing: this is the end marker
+          break;
+        }
       }//end-for
 
       if (num_entries < (op.num_entries + 1)) {
@@ -339,7 +369,7 @@ static int cls_rgw_gc_queue_remove_entries(cls_method_context_t hctx, bufferlist
           CLS_LOG(10, "INFO: cls_rgw_gc_queue_remove_entries(): not truncated and end offset is %s\n", end_marker.c_str());
           break;
         } else {
-          list_op.max = ((op.num_entries + 1) - num_entries);
+          list_op.max = next_page_size(list_op.max, (op.num_entries + 1) - num_entries);
           list_op.start_marker = op_ret.next_marker;
           out->clear();
         }

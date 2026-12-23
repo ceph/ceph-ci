@@ -613,6 +613,78 @@ TEST_P(TestClsRgwGc, gc_queue_list_deferred_full)
   }
 }
 
+TEST_P(TestClsRgwGc, gc_queue_deferred_runs)
+{
+  // Runs of deferred entries, with one that is not deferred behind each. The
+  // class reads more entries at once behind deferred ones than are missing, and
+  // still has to stop at the right one.
+  string queue_name = "my-deferred-runs-queue";
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_rgw_gc_queue_init(op, 1024*1024, 1);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  auto make_info = [](const string& tag) {
+    cls_rgw_gc_obj_info info;
+    cls_rgw_obj obj1;
+    create_obj(obj1, 0, 1);
+    info.chain.objs.push_back(obj1);
+    info.tag = tag;
+    return info;
+  };
+  // an op for each entry: a class method does not see what the same op wrote
+  auto enqueue = [&](const cls_rgw_gc_obj_info& info) {
+    cls_rgw_gc_queue_enqueue(op, 0, info);
+    ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  };
+  const auto deferred = make_info("deferred");
+  vector<string> tags;
+  for (int run : {0, 1, 5, 2, 0, 0, 20, 3}) {
+    for (int i = 0; i < run; i++) {
+      enqueue(deferred);
+    }
+    tags.push_back("chain-" + to_string(tags.size()));
+    enqueue(make_info(tags.back()));
+  }
+  enqueue(deferred);
+  cls_rgw_gc_queue_defer_entry(op, 3600, deferred);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  auto list_from = [&](uint32_t max, vector<string>& result) {
+    string marker, next_marker;
+    bool truncated = true;
+    while (truncated) {
+      list<cls_rgw_gc_obj_info> list_info;
+      ASSERT_EQ(0, cls_rgw_gc_queue_list_entries(ioctx, queue_name, marker, max, false, list_info, truncated, next_marker));
+      ASSERT_GE(max, list_info.size());
+      if (truncated) {
+        ASSERT_EQ(max, list_info.size());
+      }
+      for (const auto& info : list_info) {
+        result.push_back(info.tag);
+      }
+      marker = next_marker;
+    }
+  };
+  for (uint32_t max : {1, 2, 3, 100}) {
+    vector<string> result;
+    list_from(max, result);
+    ASSERT_EQ(tags, result);
+  }
+
+  // remove counts only the entries that are not deferred
+  while (!tags.empty()) {
+    const size_t num = std::min<size_t>(tags.size(), 1 + tags.size() % 3);
+    librados::ObjectWriteOperation remove_op;
+    cls_rgw_gc_queue_remove_entries(remove_op, num);
+    ASSERT_EQ(0, ioctx.operate(queue_name, &remove_op));
+    tags.erase(tags.begin(), tags.begin() + num);
+    vector<string> result;
+    list_from(1, result);
+    ASSERT_EQ(tags, result);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(, TestClsRgwGc,
   ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
   [](const ::testing::TestParamInfo<PoolType>& info) {
