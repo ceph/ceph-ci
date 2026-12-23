@@ -5640,6 +5640,22 @@ void PeeringState::update_backfill_progress(
   write_if_dirty(t);
 }
 
+void PeeringState::update_replica_stats(const pg_stat_t &stats)
+{
+  update_stats([this, &stats](auto &history, auto &local) {
+    const int64_t num_bytes = local.stats.sum.num_bytes;
+    local = stats;
+    if (info.is_incomplete()) {
+      // Take the smaller one. That of the primary also counts old copies which
+      // backfill has replaced or removed here, ours misses what clients delete.
+      // Too low does no harm: backfill asks for more space than it needs.
+      local.stats.sum.num_bytes = std::max<int64_t>(
+	0, std::min<int64_t>(num_bytes, stats.stats.sum.num_bytes));
+    }
+    return false;
+  });
+}
+
 void PeeringState::adjust_purged_snaps(
   std::function<void(interval_set<snapid_t> &snaps)> f) {
   f(info.purged_snaps);
@@ -7373,8 +7389,13 @@ PeeringState::RepNotRecovering::react(const RequestBackfillPrio &evt)
 
   DECLARE_LOCALS;
 
+  // The primary's number is from the start of the interval. Our own stats have
+  // what arrived since, as this may be a backfill that was suspended.
+  const int64_t local_num_bytes = std::max<int64_t>(
+    evt.local_num_bytes, ps->info.stats.stats.sum.num_bytes);
+
   if (!pl->try_reserve_recovery_space(
-	evt.primary_num_bytes, evt.local_num_bytes)) {
+	evt.primary_num_bytes, local_num_bytes)) {
     post_event(RejectTooFullRemoteReservation());
   } else {
     PGPeeringEventURef preempt;
