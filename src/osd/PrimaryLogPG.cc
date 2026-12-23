@@ -858,6 +858,35 @@ bool PrimaryLogPG::maybe_await_blocked_head(
   return false;
 }
 
+/// Is this a read of a running copy to the object, or to the clone that a
+/// rollback of the object waits for? A redirect passes on the reqid of an op.
+bool PrimaryLogPG::is_read_of_own_copy(const hobject_t& head,
+				       const MOSDOp& m) const
+{
+  const osd_reqid_t reqid = m.get_reqid();
+  if (reqid.name != osd->get_cluster_msgr_name() ||
+      reqid.inc != osd->objecter->get_client_incarnation()) {
+    return false;
+  }
+  auto sent_by_copy_to = [&] (const hobject_t& dest) {
+    auto p = copy_ops.find(dest);
+    if (p == copy_ops.end()) {
+      return false;
+    }
+    const CopyOp& cop = *p->second;
+    return reqid.tid == cop.objecter_tid ||
+      reqid.tid == cop.objecter_tid2 ||
+      std::any_of(cop.chunk_cops.begin(), cop.chunk_cops.end(),
+		  [&] (const auto& chunk) {
+		    return reqid.tid == chunk.second->objecter_tid;
+		  });
+  };
+  auto promoted_clone = objects_blocked_on_snap_promotion.find(head);
+  return sent_by_copy_to(head) ||
+    (promoted_clone != objects_blocked_on_snap_promotion.end() &&
+     sent_by_copy_to(promoted_clone->second->obs.oi.soid));
+}
+
 void PrimaryLogPG::wait_for_blocked_object(const hobject_t& soid, OpRequestRef op)
 {
   dout(10) << __func__ << " " << soid << " " << *op->get_req() << dendl;
@@ -2548,6 +2577,15 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
   }
 
+  if (!m->has_flag(CEPH_OSD_FLAG_FLUSH) && is_read_of_own_copy(head, *m)) {
+    // The copy blocks the object until it has read its source: the two would
+    // wait for each other
+    dout(10) << __func__ << " the source of the copy to " << head
+	     << " leads back to it: " << *m << dendl;
+    osd->reply_op_error(op, -EINVAL);
+    return;
+  }
+
   if (write_ordered) {
     // degraded object?
     if (is_degraded_or_backfilling_object(head)) {
@@ -3688,13 +3726,20 @@ void PrimaryLogPG::do_proxy_read(OpRequestRef op, ObjectContextRef obc)
 
   C_ProxyRead *fin = new C_ProxyRead(this, soid, get_last_peering_reset(),
 				     prdop);
-  ceph_tid_t tid = osd->objecter->read(
+  Objecter::Op *o = osd->objecter->prepare_read_op(
     soid.oid, oloc, obj_op,
     m->get_snapid(), NULL,
-    flags, new C_OnFinisher(fin, osd->get_objecter_finisher(get_pg_shard())),
+    flags, ~0,
+    new C_OnFinisher(fin, osd->get_objecter_finisher(get_pg_shard())),
     &prdop->user_version,
-    &prdop->data_offset,
-    m->get_features());
+    &prdop->data_offset);
+  if (m->get_features()) {
+    o->features = m->get_features();
+  }
+  // As for a write: is_read_of_own_copy() needs it
+  o->reqid = m->get_reqid();
+  ceph_tid_t tid;
+  osd->objecter->op_submit(o, &tid);
   fin->tid = tid;
   prdop->objecter_tid = tid;
   proxyread_ops[tid] = prdop;

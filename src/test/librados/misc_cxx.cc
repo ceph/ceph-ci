@@ -3144,6 +3144,127 @@ TEST_P(LibRadosMiscECPP, PromoteFromSnap) {
   check_promote_from_snap(ioctx);
 }
 
+// Does not wait for ever
+static int wait_with_limit(IoCtx& ioctx, AioCompletion* completion)
+{
+  for (int i = 0; i < 600 && !completion->is_complete(); ++i) {
+    usleep(100000);
+  }
+  if (!completion->is_complete()) {
+    ioctx.aio_cancel(completion);
+  }
+  completion->wait_for_complete();
+  return completion->get_return_value();
+}
+
+static int operate_with_limit(IoCtx& ioctx, const std::string& oid,
+			      ObjectWriteOperation& op)
+{
+  std::unique_ptr<AioCompletion> completion{Rados::aio_create_completion()};
+  EXPECT_EQ(0, ioctx.aio_operate(oid, completion.get(), &op));
+  return wait_with_limit(ioctx, completion.get());
+}
+
+// The object is blocked while it is copied to. Its source can lead back to it.
+static void check_copy_in_a_circle(IoCtx& ioctx)
+{
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.create("foo", true));
+  ASSERT_EQ(0, ioctx.create("bar", true));
+  ObjectWriteOperation to_bar, to_foo, promote, unset_foo, unset_bar;
+  to_bar.set_redirect("bar", ioctx, 0);
+  to_foo.set_redirect("foo", ioctx, 0);
+  promote.tier_promote();
+  unset_foo.unset_manifest();
+  unset_bar.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("foo", &to_bar));
+  ASSERT_EQ(0, ioctx.operate("bar", &to_foo));
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", promote));
+  ASSERT_EQ(0, ioctx.operate("foo", &unset_foo));
+
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  check_object(ioctx, "bar", data);
+  ObjectWriteOperation copy_from_redirect;
+  copy_from_redirect.copy_from("bar", ioctx, 0, 0);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", copy_from_redirect));
+  check_object(ioctx, "foo", data);
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
+
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  const std::string newer(8192, 'n');
+  bufferlist newer_bl = bl_of(newer);
+  ASSERT_EQ(0, ioctx.write_full("foo", newer_bl));
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  ObjectWriteOperation copy_from_snap;
+  copy_from_snap.copy_from("foo", at_snap, 0, 0);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", copy_from_snap));
+  check_object(ioctx, "foo", newer);
+  check_object(at_snap, "foo", data);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosMiscPP, CopyInACircle) {
+  SKIP_IF_CRIMSON();
+  check_copy_in_a_circle(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyInACircle) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_in_a_circle(ioctx);
+}
+
+// As above, with a source that is a chunk. An EC pool does not have these.
+TEST_P(LibRadosMiscPP, PromoteChunksInACircle) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f'), newer(4096, 'n');
+  bufferlist bl = bl_of(data), newer_bl = bl_of(newer);
+  for (const std::string oid : {"foo", "bar", "chunk"}) {
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  }
+  for (const auto& [offset, oid] : std::map<uint64_t, std::string>{
+	 {0, "bar"}, {4096, "chunk"}}) {
+    ObjectReadOperation set_chunk;
+    set_chunk.set_chunk(offset, 4096, ioctx, oid, offset,
+			CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+  }
+  ObjectWriteOperation to_foo, promote;
+  to_foo.set_redirect("foo", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("bar", &to_foo));
+  promote.tier_promote();
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", promote));
+  check_object(ioctx, "foo", data);
+
+  // A rollback promotes the clone, and blocks the head until that is done
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write("foo", newer_bl, newer_bl.length(), 0));
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  ObjectReadOperation evict;
+  evict.tier_evict();
+  ASSERT_EQ(0, at_snap.operate("foo", &evict, nullptr));
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", rollback));
+  check_object(ioctx, "foo", newer + data.substr(newer.size()));
+
+  ObjectWriteOperation unset_bar;
+  unset_bar.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

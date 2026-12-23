@@ -2110,6 +2110,7 @@ public:
   void block_write_on_degraded_snap(const hobject_t& oid, OpRequestRef op);
   void block_write_on_unreadable_snap(const hobject_t& snap, OpRequestRef op);
 
+  bool is_read_of_own_copy(const hobject_t& head, const MOSDOp& m) const;
   bool maybe_await_blocked_head(const hobject_t &soid, OpRequestRef op);
   void wait_for_blocked_object(const hobject_t& soid, OpRequestRef op);
   void kick_object_context_blocked(ObjectContextRef obc);
