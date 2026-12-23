@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <unistd.h>
@@ -194,15 +195,41 @@ struct TestPG : public PrimaryLogPG {
   }
 
   // What do_op() does with an op after its checks. These would stop it, as
-  // the PG does not get as far as being active.
+  // the PG does not get as far as being active. An op that has to wait for the
+  // writes before it is run again by run_requeued().
   void run(const OpRequestRef &op) {
     auto *m = static_cast<MOSDOp*>(op->get_nonconst_req());
     auto obc = get_object_context(m->get_hobj(), op->may_write());
     ceph_assert(obc);
     auto *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
-    bool locked = get_rw_locks(op->rwordered(), ctx);
-    ceph_assert(locked);
+    if (!get_rw_locks(op->rwordered(), ctx)) {
+      close_op_ctx(ctx);
+      return;
+    }
     execute_ctx(ctx);
+  }
+
+  // Runs the ops that the PG has put back into the queue of the OSD. No other
+  // thread takes them, as the OSD was not init()ed.
+  void run_requeued(OSD &osd) {
+    list<OpRequestRef> ops;
+    for (auto *shard : osd.shards) {
+      scoped_lock l{shard->shard_lock};
+      while (!shard->scheduler->empty()) {
+        auto work = shard->scheduler->dequeue();
+        auto *item = std::get_if<ceph::osd::scheduler::OpSchedulerItem>(&work);
+        if (!item) {
+          // nothing left that is due, as an op that was put back always is
+          break;
+        }
+        if (auto op = item->maybe_get_op()) {
+          ops.push_back(*op);
+        }
+      }
+    }
+    for (auto &op : ops) {
+      run(op);
+    }
   }
 
   // Ends the copy that an op waits for, as if its first read of the source had
@@ -414,6 +441,16 @@ protected:
     return op;
   }
 
+  // The size in the output of a STAT
+  static uint64_t stat_size(const OSDOp &op) {
+    uint64_t size = 0;
+    utime_t mtime;
+    auto p = op.outdata.cbegin();
+    decode(size, p);
+    decode(mtime, p);
+    return size;
+  }
+
   // Call let_objecter_wait() before one of these runs
   static OSDOp copy_from(const string &source, uint32_t truncate_seq = 0,
                          uint64_t truncate_size = 0) {
@@ -524,6 +561,81 @@ TEST_F(PGOpsTest, ResentBeforeCommitOutOfOrder)
   backend.commit(first);
   EXPECT_EQ((vector<ceph_tid_t>{2, 2, 1, 1}), con->tids());
   EXPECT_TRUE(pg->waiting_for_ondisk.empty());
+}
+
+// A write that is not committed can still be lost, so an ordered read that
+// comes after it must not be answered before it
+TEST_F(PGOpsTest, OrderedStatWaitsForCommit)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  pg->run(request(1, "foo", {write(0, string(100, 'x'))}));
+  pg->run(request(2, "foo", {OSDOp(CEPH_OSD_OP_STAT)},
+                  CEPH_OSD_FLAG_RWORDERED));
+  pg->run_requeued(*osd);
+  ASSERT_EQ(1u, backend.held_commits.size());
+  ASSERT_EQ(vector<ceph_tid_t>{}, con->tids())
+    << "the STAT did not wait for the commit";
+
+  backend.commit(backend.held_commits.begin()->first);
+  pg->run_requeued(*osd);
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+  EXPECT_EQ(100u, stat_size(con->replies[1]->get_ops()[0]));
+
+  // now there is nothing to wait for
+  pg->run(request(3, "foo", {OSDOp(CEPH_OSD_OP_STAT)},
+                  CEPH_OSD_FLAG_RWORDERED));
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3}), con->tids());
+  EXPECT_EQ(100u, stat_size(con->replies[2]->get_ops()[0]));
+}
+
+// It is the same without the flag
+TEST_F(PGOpsTest, StatWaitsForCommit)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  pg->run(request(1, "foo", {write(0, string(100, 'x'))}));
+  pg->run(request(2, "foo", {OSDOp(CEPH_OSD_OP_STAT)}));
+  pg->run_requeued(*osd);
+  ASSERT_EQ(1u, backend.held_commits.size());
+  ASSERT_EQ(vector<ceph_tid_t>{}, con->tids());
+
+  backend.commit(backend.held_commits.begin()->first);
+  pg->run_requeued(*osd);
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+  EXPECT_EQ(100u, stat_size(con->replies[1]->get_ops()[0]));
+}
+
+// RBD sends a STAT with each write to a clone. Such writes run side by side:
+// their replies wait for their own commits anyway.
+TEST_F(PGOpsTest, StatAndWriteDoNotWait)
+{
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  backend.hold_commits = true;
+  const OSDOp stat(CEPH_OSD_OP_STAT);
+  pg->run(request(1, "foo", {write(0, string(100, 'x'))}));
+  pg->run(request(2, "foo", {stat, write(100, string(100, 'x'))},
+                  CEPH_OSD_FLAG_RETURNVEC));
+  pg->run(request(3, "foo", {stat, write(200, string(100, 'x'))},
+                  CEPH_OSD_FLAG_RETURNVEC | CEPH_OSD_FLAG_RWORDERED));
+  ASSERT_EQ(3u, backend.held_commits.size()) << "a write waited";
+  EXPECT_EQ(vector<ceph_tid_t>{}, con->tids());
+
+  while (!backend.held_commits.empty()) {
+    backend.commit(backend.held_commits.begin()->first);
+  }
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3}), con->tids());
+  for (auto &reply : con->replies) {
+    EXPECT_EQ(0, reply->get_result());
+  }
+  EXPECT_EQ(100u, stat_size(con->replies[1]->get_ops()[0]));
+  EXPECT_EQ(200u, stat_size(con->replies[2]->get_ops()[0]));
 }
 
 // The user versions of an object rise, also if a write of it runs after a
