@@ -331,7 +331,9 @@ weight 50.
      - Append data that asserts the object already exists.
    * - ``set_redirect``
      - Yes
-     - Set redirect manifest to low-tier pool.
+     - Set redirect manifest to low-tier pool: copy the object there, and
+       redirect it to the copy (requires ``--set_redirect``). Does nothing if
+       the object is deleted.
    * - ``unset_redirect``
      - Yes
      - Remove redirect manifest.

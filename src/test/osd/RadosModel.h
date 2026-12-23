@@ -2896,6 +2896,14 @@ public:
   void _begin() override
   {
     std::lock_guard l{context->state_lock};
+    context->find_object(oid, &src_value);
+    if (src_value.deleted()) {
+      /* there is nothing to copy to the new target */
+      context->cout_prefix() << num << ":  oid " << oid << " is deleted" << std::endl;
+      context->kick();
+      done = 1;
+      return;
+    }
     context->oid_in_use.insert(oid);
     context->oid_not_in_use.erase(oid);
     context->oid_redirect_in_use.insert(oid_tgt);
@@ -2903,8 +2911,8 @@ public:
 
     if (tgt_pool_name.empty()) ceph_abort();
 
-    context->find_object(oid, &src_value); 
-    if(!context->redirect_objs[oid].empty()) {
+    /* the target of the first redirect is a copy of the object already */
+    if (context->redirect_objs.count(oid)) {
       /* copy_from oid --> oid_tgt */
       comp = context->rados.aio_create_completion();
       std::string src = context->prefix+oid;
@@ -2935,8 +2943,10 @@ public:
       }
       comp->release();
 
-      context->oid_redirect_not_in_use.insert(context->redirect_objs[oid]);
-      context->oid_redirect_in_use.erase(context->redirect_objs[oid]);
+      if (!context->redirect_objs[oid].empty()) {
+	context->oid_redirect_not_in_use.insert(context->redirect_objs[oid]);
+	context->oid_redirect_in_use.erase(context->redirect_objs[oid]);
+      }
     }
 
     comp = context->rados.aio_create_completion();
