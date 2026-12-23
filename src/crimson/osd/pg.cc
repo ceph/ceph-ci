@@ -2777,10 +2777,12 @@ void PG::send_message_osd_cluster(int osd, MOSDPGPush* msg, epoch_t from_epoch)
 {
   logger().debug("{}: MOSDPGPush from_epoch {} to osd.{}",
                  __func__, from_epoch, osd);
-  if (whoami_shard().osd == osd) {
-    // the rest of handle_push() may finish after this returns
+  // another shard of this PG can be on this OSD
+  if (whoami_shard() == pg_shard_t(osd, msg->pgid.shard)) {
+    // This may finish later. The message comes with one reference, our own.
     std::ignore =
-      static_cast<ECRecoveryBackend&>(*recovery_backend).handle_push(msg);
+      static_cast<ECRecoveryBackend&>(*recovery_backend).handle_push(
+	Ref<MOSDPGPush>{msg, false});
   } else {
     std::vector wrapped_msg {
       std::make_pair(osd, static_cast<Message*>(msg))
