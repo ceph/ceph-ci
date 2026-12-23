@@ -122,6 +122,13 @@ void BackfillState::on_log_trim(const eversion_t& trim_to)
   const auto& pg = *backfill_machine.pg;
   DEBUGDPP("the log is trimmed to {}, our list is from {}",
 	   pg, trim_to, backfill_info.version);
+  take_log_entries();
+}
+
+void BackfillState::take_log_entries()
+{
+  // Also raise the version for entries that change no object, such as errors.
+  // The log can be trimmed up to one of them, and our list is not too old then.
   auto func = [this](const pg_log_entry_t& e) {
     if (changes_during_scan) {
       changes_during_scan->push_back(e);
@@ -132,7 +139,7 @@ void BackfillState::on_log_trim(const eversion_t& trim_to)
   };
   backfill_machine.peering_state->scan_log_after(backfill_info.version, func);
   const eversion_t in_log = backfill_info.version;
-  pg.get_projected_log().scan_log_after(in_log, func);
+  backfill_machine.pg->get_projected_log().scan_log_after(in_log, func);
 }
 
 void BackfillState::apply_log_entry(const pg_log_entry_t& e)
@@ -208,29 +215,14 @@ void BackfillState::Enqueuing::maybe_update_range()
     INFODPP("bi is current", pg());
     ceph_assert(primary_bi.version == pg().get_projected_last_update());
   } else if (primary_bi.version >= peering_state().get_log_tail()) {
-    if (peering_state().get_pg_log().get_log().empty() &&
-        pg().get_projected_log().empty()) {
-      /* Because we don't move log_tail on split, the log might be
-       * empty even if log_tail != last_update.  However, the only
-       * way to get here with an empty log is if log_tail is actually
-       * eversion_t(), because otherwise the entry which changed
-       * last_update since the last scan would have to be present.
-       */
-      ceph_assert(primary_bi.version == eversion_t());
-      return;
-    }
     DEBUGDPP("bi is old, ({}) can be updated with log to {}",
 	     pg(),
 	     primary_bi.version,
 	     pg().get_projected_last_update());
-    auto func = [this](const pg_log_entry_t& e) {
-      backfill_state().apply_log_entry(e);
-    };
-    DEBUGDPP("scanning pg log first", pg());
-    peering_state().scan_log_after(primary_bi.version, func);
-    DEBUGDPP("scanning projected log", pg());
-    pg().get_projected_log().scan_log_after(primary_bi.version, func);
-    primary_bi.version = pg().get_projected_last_update();
+    // The newest entry can be in neither log yet, see PG::submit_log_entries().
+    // Then the version stays below projected_last_update, and the next call
+    // takes the entry. After a split, both logs can even be empty.
+    backfill_state().take_log_entries();
   } else {
     ceph_abort_msg(
       "scan_range should have raised primary_bi.version past log_tail");

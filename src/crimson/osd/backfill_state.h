@@ -394,6 +394,9 @@ private:
     ceph_assert(is_suspended());
     backfill_suspend_state.should_go_enqueuing = true;
   }
+  /// brings backfill_info up to date with the entries of the PG log and of the
+  /// projected log, or adds them to changes_during_scan
+  void take_log_entries();
   /// changes backfill_info as the log entry says
   void apply_log_entry(const pg_log_entry_t& e);
 
@@ -455,7 +458,6 @@ struct BackfillState::PeeringFacade {
   virtual hobject_t earliest_backfill() const = 0;
   virtual const std::set<pg_shard_t>& get_backfill_targets() const = 0;
   virtual const hobject_t& get_peer_last_backfill(pg_shard_t peer) const = 0;
-  virtual const PGLog& get_pg_log() const = 0;
   virtual eversion_t get_pg_committed_to() const = 0;
   virtual const eversion_t& get_log_tail() const = 0;
 
