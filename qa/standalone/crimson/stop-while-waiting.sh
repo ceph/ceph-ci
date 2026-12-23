@@ -108,7 +108,8 @@ function stops_cleanly() {
         tail -20 $dir/osd.$id.log
         return 1
     fi
-    if grep 'Stopping all shards' $dir/osd.$id.log; then
+    if grep 'Stopping all shards\|error while stopping osd' \
+            $dir/osd.$id.log; then
         echo "WRONG osd.$id did not stop cleanly"
         return 1
     fi
