@@ -3,8 +3,10 @@
 
 #pragma once
 
-#include <string>
 #include <map>
+#include <optional>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "common/config_proxy.h"
@@ -159,6 +161,23 @@ chunk_result_t validate_chunk(
   DoutPrefixProvider &dpp,
   const chunk_validation_policy_t &policy,
   const scrub_map_set_t &in);
+
+struct object_repair_t {
+  pg_shard_t source;               ///< has the copy that is taken as good
+  std::set<pg_shard_t> bad_shards; ///< have to get that copy
+  /// if not, a repair can destroy the right copy: only if an operator asks
+  bool is_certain{true};
+};
+
+/// As in classic, a copy that differs from the good one is bad, too. Nothing if
+/// every copy has an error, as it is not known which one is the best.
+std::optional<object_repair_t> get_replicated_repair(
+  const inconsistent_obj_wrapper &object);
+
+/// Whether a shard has a later version of the object than source. Then only
+/// damaged shards have the last write, and a repair from source undoes it.
+bool has_later_version(
+  const inconsistent_obj_wrapper &object, const pg_shard_t &source);
 
 /**
  * iterate_scrub_checked_stats
