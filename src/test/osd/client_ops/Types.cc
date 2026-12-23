@@ -239,6 +239,17 @@ std::optional<Hole> explain(const string& a, size_t i, size_t a_from,
   if (later(read_number(Hole::time_ns, a, i), read_number(Hole::time_ns, b, j))) {
     return hole(Hole::time_ns, 0, 8, 8);
   }
+  // Printed by other_version_text(): "12.3" and "12/.3"
+  if (a.compare(i, 1, ".") == 0 && b.compare(j, 2, "/.") == 0) {
+    size_t back = 0;
+    while (i > a_from + back && j > b_from + back && is_digit(a[i - back - 1])) {
+      ++back;
+    }
+    auto x = read_number(Hole::version_text, a, i - back);
+    if (x && b.compare(j - back, back + 1, other_version_text(x->value)) == 0) {
+      return hole(Hole::version_text, back, back, back + 1);
+    }
+  }
   if (a.size() != b.size()) {
     auto x = number_at<uint32_t>(a, i), y = number_at<uint32_t>(b, j);
     const int64_t longer = int64_t(b.size()) - int64_t(a.size());

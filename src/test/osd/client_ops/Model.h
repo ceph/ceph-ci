@@ -106,8 +106,13 @@ public:
     }
   }
 
-  /// Turn the bits of random numbers the other way round
-  void other_run() { random_mask = other_random; }
+  /// Turn the bits of random numbers the other way round. The version in env is
+  /// another one than this, if there is one.
+  void other_run(std::optional<uint64_t> guess) {
+    random_mask = other_random;
+    guessed_version = guess;
+  }
+  std::optional<uint64_t> get_guessed_version() const { return guessed_version; }
   /// The result depends on something that only the OSD knows
   bool has_made_up() const { return made_up; }
   bool has_random() const { return used_random; }
@@ -140,6 +145,7 @@ private:
   bool made_up = false;
   bool used_random = false;
   unsigned char random_mask = 0;
+  std::optional<uint64_t> guessed_version;
   std::mt19937_64 random;
   unsigned clock_reads = 0;
   int depth = 0;               ///< of do_ops(): above 1 in a class method

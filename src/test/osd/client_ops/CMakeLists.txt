@@ -11,6 +11,10 @@ add_library(client_ops_model OBJECT
   ${CMAKE_SOURCE_DIR}/src/objclass/class_api.cc
   ${CMAKE_SOURCE_DIR}/src/osd/ClassHandler.cc
   )
+# ClsHost.cc has a function with this name, which calls the one of the OSD
+set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/objclass/class_api.cc
+  APPEND PROPERTY COMPILE_DEFINITIONS
+  cls_cxx_subop_version=cls_cxx_subop_version_of_osd)
 target_link_libraries(client_ops_model
   librados
   global

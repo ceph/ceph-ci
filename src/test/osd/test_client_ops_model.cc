@@ -1459,7 +1459,8 @@ TEST_F(ClientOpsUnknowns, ListOfEntriesThatWereRaisedToOneTime)
     errors = errors_before;     // the model does not know that it is lower for these
     run(two, {20ms, 30ms, 25ms}, 1);
     if (with_info) {
-      run(info, {40ms, 50ms, 45ms});    // tells the version of the second op only
+      // It tells the version of the one that has the last name, not of the other
+      run(info, {40ms, 50ms, 45ms});
     }
     auto& r = run(op, {60ms, 70ms, 65ms});
     cls::log::ops::list_ret real;
@@ -1492,11 +1493,72 @@ TEST_F(ClientOpsUnknowns, ListOfEntriesThatWereRaisedToOneTime)
   for (uint64_t errors_before : {0, 2}) {
     for (bool many_first : {false, true}) {
       for (auto [first, second] : {std::pair(0, 1), std::pair(0, 4), std::pair(1, 2),
-                                   std::pair(1, 10), std::pair(8, 9), std::pair(9, 10),
-                                   std::pair(10, 100), std::pair(99, 100)}) {
+                                   std::pair(1, 10), std::pair(1, 100), std::pair(8, 9),
+                                   std::pair(9, 10), std::pair(10, 100), std::pair(99, 100)}) {
         check(first, second, many_first, errors_before, false);
+        check(first, second, many_first, errors_before, true);
       }
-      check(0, 1, many_first, errors_before, true);
+    }
+  }
+}
+
+TEST_F(ClientOpsUnknowns, KnownVersionThatBeginsWithAGuessedOne)
+{
+  // All have one time. The last marker tells the version of the second op, and
+  // none that of the first.
+  cls::log::ops::list_op all;
+  all.from_time = begin - 1h;
+  all.to_time = begin + 1h;
+  ROp info, list;
+  info.call("log", "info", cls::log::ops::info_op());
+  list.call("log", "list", all);
+  for (auto [first, second] : {std::pair(1, 10), std::pair(1, 100), std::pair(10, 100),
+                               std::pair(12, 120), std::pair(12, 1200)}) {
+    for (uint64_t errors_before : {0, 2}) {
+      SCOPED_TRACE(fmt::format("versions {} and {}, {} errors", first, second, errors_before));
+      auto one = log_add(begin + 1s, {"first"});
+      auto two = log_add(begin, {"second", "third"});
+      start_with({});
+      pg_version = first;
+      run(one, {0ms, 10ms, 5ms});
+      pg_version = second;
+      errors = errors_before;
+      run(two, {20ms, 30ms, 25ms}, 1);
+      cls::log::ops::info_ret told;
+      auto p = run(info, {40ms, 50ms, 45ms}).outs[0].cbegin();
+      decode(told, p);
+
+      // Nothing comes after that marker
+      auto after_it = all;
+      after_it.marker = told.header.max_marker;
+      ROp rest;
+      rest.call("log", "list", after_it);
+      auto& r = run(rest, {60ms, 70ms, 65ms});
+      cls::log::ops::list_ret real;
+      p = r.outs[0].cbegin();
+      decode(real, p);
+      ASSERT_EQ(0u, real.entries.size());
+      EXPECT_EQ("", wrong());
+      const auto right = r.outs[0];
+      real.entries.emplace_back(begin + 1s, "section", "first", bl("data of first"));
+      r.outs[0].clear();
+      encode(real, r.outs[0]);
+      EXPECT_NE("", wrong());
+      r.outs[0] = right;
+
+      // A clone has the same keys
+      auto write = write_op(0, "head");
+      run(write, {80ms, 90ms, 85ms}, 0, SnapContext(5, {5}));
+      auto& c = run(list, {100ms, 110ms, 105ms}, 0, {}, 5);
+      p = c.outs[0].cbegin();
+      decode(real, p);
+      ASSERT_EQ(3u, real.entries.size());
+      EXPECT_EQ("first", real.entries.front().name);
+      EXPECT_EQ("", wrong(audit({5})));
+      std::swap(real.entries.front(), real.entries.back());
+      c.outs[0].clear();
+      encode(real, c.outs[0]);
+      EXPECT_NE("", wrong(audit({5})));
     }
   }
 }
@@ -2842,9 +2904,56 @@ TEST(ClientOpsSame, OtherVersionsHaveTheSameOrder)
       EXPECT_EQ(v < w, other_version(v) < other_version(w)) << v << " " << w;
       EXPECT_EQ(name(v) < name(w), name(other_version(v)) < name(other_version(w)))
         << v << " " << w;
+      // A printed one also has it among those that a reply has told
+      const string other = other_version_text(v) + ".1";
+      EXPECT_EQ(name(v) < name(w), other < other_version_text(w) + ".1") << v << " " << w;
+      if (v != w) {
+        EXPECT_EQ(name(v) < name(w), other < name(w)) << v << " " << w;
+      }
+      EXPECT_NE(other, name(w));
     }
     EXPECT_NE(v, other_version(v));
   }
+}
+
+TEST(ClientOpsSame, PrintedVersions)
+{
+  // Of 46 bytes, so that the length before it looks like a dot, after a digit
+  auto value = [] (const string& version) {
+    return encoded(string("name1"), string(41, 'x') + "_" + version + ".2", uint32_t(7));
+  };
+  const string guess = value("12"), other = value(other_version_text(12));
+  ASSERT_EQ("1.", guess.substr(8, 2));
+  ASSERT_EQ("1/", other.substr(8, 2));
+  const Slack slack{0s, 0s, 10, 90};
+  auto fits = [&] (const string& real) {
+    Learned learned;
+    if (!same(guess, &other, real, slack, learned)) {
+      return false;
+    }
+    auto fixed = learn(make_value(bl(guess), bl(other)), learned);
+    if (real.size() == guess.size()) {
+      EXPECT_FALSE(fixed->soft());
+      EXPECT_EQ(real, fixed->bl.to_str());
+    } else {
+      // The lengths before it would change: it stays a guess, but only what was
+      // learned fits from now on
+      EXPECT_TRUE(fixed->soft());
+      EXPECT_FALSE(same(guess, &other, guess, slack, learned));
+      EXPECT_FALSE(same(guess, &other, value("3"), slack, learned));
+    }
+    EXPECT_TRUE(same(guess, &other, real, slack, learned));
+    return true;
+  };
+  EXPECT_TRUE(fits(guess));
+  EXPECT_TRUE(fits(value("13")));
+  EXPECT_TRUE(fits(value("2")));
+  EXPECT_TRUE(fits(value("102")));
+  EXPECT_FALSE(fits(value("1")));
+  EXPECT_FALSE(fits(value("103")));
+  EXPECT_FALSE(fits(other));
+  EXPECT_FALSE(fits(value("12x")));
+  EXPECT_FALSE(fits(value("")));
 }
 
 TEST(ClientOpsSame, WhereItDiffers)

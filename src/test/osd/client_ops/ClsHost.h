@@ -6,7 +6,8 @@
  * (libcls_*.so) on the model.
  *
  * osd/ClassHandler.cc and objclass/class_api.cc are the OSD's own. ClsHost.cc
- * takes the place of osd/objclass.cc, whose functions call do_osd_ops().
+ * takes the place of osd/objclass.cc, whose functions call do_osd_ops(). It also
+ * has a cls_cxx_subop_version() around the one of class_api.cc.
  */
 
 #pragma once

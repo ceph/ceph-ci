@@ -1420,11 +1420,13 @@ OpResult run_model(const World& in, const vector<OSDOp>& ops,
     OpEnv other_env = env;
     other_env.now += later;
     // 0 is no guess if the real one cannot be higher
+    std::optional<uint64_t> guess;
     if (env.cls_version || env.slack.above) {
-      other_env.cls_version = other_version(env.cls_version);
+      guess = env.cls_version;
+      other_env.cls_version = other_version(*guess);
     }
     auto run = std::make_unique<Exec>(in.other(), ops, other_env);
-    run->other_run();
+    run->other_run(guess);
     auto r = run->run(version, nullptr);
     if (r.rc != result.rc || r.rvals != result.rvals || r.modified != result.modified ||
         first.touched.size() != run->touched.size()) {

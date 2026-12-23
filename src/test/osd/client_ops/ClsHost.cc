@@ -553,6 +553,17 @@ int cls_current_subop_num(cls_method_context_t hctx)
   return exec_of(hctx).current_subop_num();
 }
 
+/// The one in class_api.cc: see CMakeLists.txt
+void cls_cxx_subop_version_of_osd(cls_method_context_t hctx, string *s);
+
+void cls_cxx_subop_version(cls_method_context_t hctx, string *s)
+{
+  cls_cxx_subop_version_of_osd(hctx, s);
+  if (auto guess = exec_of(hctx).get_guessed_version(); s && guess) {
+    s->replace(0, s->find('.'), client_ops::other_version_text(*guess));
+  }
+}
+
 uint64_t cls_get_features(cls_method_context_t hctx)
 {
   return CEPH_FEATURES_SUPPORTED_DEFAULT;

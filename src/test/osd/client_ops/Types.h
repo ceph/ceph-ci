@@ -76,11 +76,16 @@ inline ValueRef of_other_run(const Value& v)
 
 /// The other run of the model has a clock that is this much later, random bytes
 /// with these bits changed, and another version: one that comes before or after
-/// others where the real one does, also when they are compared as strings. In
-/// those a dot follows, and "1." is before "10.", so only zeros can be added.
+/// others that were made up, too, where the real one does, also when they are
+/// compared as strings.
 constexpr std::chrono::nanoseconds other_clock{1237};
 constexpr unsigned char other_random = 0x55;
 constexpr uint64_t other_version(uint64_t v) { return v ? v * 100 : 10; }
+/// What cls_cxx_subop_version() prints for it, before a dot. Compared with any
+/// other version, "1/." comes before or after it where "1." does. A number would
+/// not when a reply has told the other one, which then is the real one in both
+/// runs: nothing with only digits is between "1." and "10.".
+inline std::string other_version_text(uint64_t v) { return std::to_string(v) + '/'; }
 
 /// How far a time or a version that the model made up may be from the real one
 struct Slack {
