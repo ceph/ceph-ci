@@ -2567,6 +2567,25 @@ TEST_P(log_manager_large_value_test_t, large_dup_in_many_keys)
   });
 }
 
+// The next log entry goes over a _fastinfo at the end of the head, but not if
+// that is only the last chunk of it.
+TEST_P(log_manager_large_value_test_t, large_fastinfo)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    auto kvs = log_write(LOG_VAL);
+    const auto key = log_manager::get_ow_key();
+    kvs[key] = rand_buffer(max_val_length(root, key) + 1);
+    set(root, kvs);
+    check(root);
+    set(root, log_write(LOG_VAL));
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
