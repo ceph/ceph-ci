@@ -769,8 +769,8 @@ int Client::handle_auth_request(crimson::net::Connection &conn,
     logger().info("skipping challenge on {}", conn);
     authorizer_challenge = nullptr;
   }
-  if (!active_con) {
-    logger().info("auth request during inactivity period");
+  if (!keys_con) {
+    logger().info("auth request before the first session");
     // let's instruct the client to come back later
     return -EBUSY;
   }
@@ -779,7 +779,7 @@ int Client::handle_auth_request(crimson::net::Connection &conn,
   AuthCapsInfo caps_info;
   bool is_valid = ah->verify_authorizer(
     &cct,
-    active_con->get_keys(),
+    keys_con->get_keys(),
     payload,
     auth_meta.get_connection_secret_length(),
     reply,
@@ -1150,6 +1150,9 @@ seastar::future<> Client::_wipe_secrets_and_tickets()
   if (active_con && active_con != auth_con) {
     active_con->_wipe_secrets_and_tickets();
   }
+  if (keys_con && keys_con != auth_con && keys_con != active_con) {
+    keys_con->_wipe_secrets_and_tickets();
+  }
   if (!active_con) {
     // hunting: the next session authenticates afresh
     return seastar::now();
@@ -1202,6 +1205,7 @@ seastar::future<> Client::do_stop()
     // after the gates are closed, so that no reopen_session() can set it
     // again
     auth_con = nullptr;
+    keys_con = nullptr;
   });
 }
 
@@ -1359,6 +1363,7 @@ seastar::future<> Client::on_session_opened()
     logger().info("on_session_opened {}: connection closed", __LINE__);
     co_return;
   }
+  keys_con = con;
   for (auto& m : pending_messages) {
     (void) active_con->get_conn()->send(std::move(m.msg));
     m.pr.set_value();

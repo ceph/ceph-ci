@@ -74,6 +74,9 @@ class Client : public crimson::net::Dispatcher,
   // points to the Connection's rotating keyring. Ticket renewal stays on
   // active_con.
   seastar::shared_ptr<Connection> auth_con;
+  /// Has the rotating keys to verify who connects to us: the session, or the
+  /// last one until the next one has them. auth_con is too early for that.
+  seastar::shared_ptr<Connection> keys_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
   // set when _finish_auth() makes a pending connection the active one, and
   // taken by the one reopen_session() that then opens its session
