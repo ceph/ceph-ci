@@ -1204,9 +1204,14 @@ public:
   /// Call this when soid, or the head of it, could not be loaded. If true,
   /// wait for the recovery with do_recover_missing() and load it again.
   interruptible_future<bool> recovers_failed_load(hobject_t soid);
+  /// @param also_async also wait if only an async recovery target misses soid
   interruptible_future<bool> do_recover_missing(
     const hobject_t& soid,
-    const osd_reqid_t& reqid);
+    const osd_reqid_t& reqid,
+    bool also_async = false);
+  bool waits_for_recovery(
+    const hobject_t& soid,
+    bool also_async = false) const;
 
   // scrub state
   friend class ScrubScan;
