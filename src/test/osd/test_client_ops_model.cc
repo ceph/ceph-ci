@@ -2951,6 +2951,8 @@ TEST(ClientOpsSame, PrintedVersions)
   EXPECT_TRUE(fits(value("102")));
   EXPECT_FALSE(fits(value("1")));
   EXPECT_FALSE(fits(value("103")));
+  EXPECT_FALSE(fits(value("012")));
+  EXPECT_FALSE(fits(value("02")));
   EXPECT_FALSE(fits(other));
   EXPECT_FALSE(fits(value("12x")));
   EXPECT_FALSE(fits(value("")));

@@ -725,8 +725,9 @@ bool Checker::solve(vector<int> writers, vector<int> unknown, vector<int> copies
                     const vector<int>& unknown, const vector<int>& copies) {
     const Chance likely{times(w, cur, latest_first).front(), {}};
     vector<Chance> chances{likely};
-    // Classes compare names with versions in them as strings. A lower one with
-    // as many digits makes no difference to that, but 99 for 100 does.
+    // Classes compare names with versions in them as strings. What changes their
+    // order most is one with fewer digits: 99 for 100. One with as many can do
+    // it, too: 11 for 12, if there is a 117. Those are not tried.
     vector<uint64_t> digits;
     bool fits = false;                  // with one of the chances before
     for (size_t i = 0; i < chances.size() && !(fits && !changes_left); ++i) {

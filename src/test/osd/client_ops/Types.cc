@@ -448,7 +448,8 @@ bool same(const string& guess, const string *other, const string& real,
     }
     auto x = read_number(h.kind, guess, i), y = read_number(h.kind, real, k);
     if (!x || !y || x->unit != y->unit || !in_range(*x, *y, slack) ||
-        (h.kind != Hole::version_text && x->len != y->len)) {
+        (h.kind != Hole::version_text ? x->len != y->len :
+         std::to_string(y->value).size() != y->len)) {  // it has no zeros in front
       return wrong();
     }
     const auto known = learned.find(x->unit, x->value);
