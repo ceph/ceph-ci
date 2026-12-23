@@ -38,6 +38,7 @@ function TEST_ec_direct_reads() {
         crush-failure-domain=osd || return 1
     create_pool ecpool 8 8 erasure ecprofile || return 1
     ceph osd pool set ecpool allow_ec_optimizations true || return 1
+    ceph osd pool set ecpool allow_ec_overwrites true || return 1
     wait_for_clean || return 1
     ceph osd pool ls detail | grep "'ecpool'" | grep -q split_reads || return 1
 
