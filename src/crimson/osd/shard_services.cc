@@ -80,11 +80,16 @@ void PerShardState::break_merge_waits()
   });
 }
 
-void PerShardState::fail_pg_waits()
+seastar::future<> PerShardState::interrupt_operations()
 {
-  for_each_pg([](const auto &, const auto &pg) {
-    pg->fail_waits();
-  });
+  assert_core();
+  return seastar::parallel_for_each(
+    pg_map.get_pgs(),
+    [](auto& p) {
+      // an operation that ends can take the PG out of the map
+      Ref<PG> pg = p.second;
+      return pg->stop().finally([pg] {});
+    });
 }
 
 void PerShardState::track_pg_change(seastar::future<> &&change)
