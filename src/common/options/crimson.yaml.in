@@ -314,8 +314,11 @@ options:
 - name: seastore_max_data_allocation_size
   type: size
   level: advanced
-  desc: Max size in bytes that an extent can be, 0 to disable
-  default: 0
+  desc: Max size in bytes that a new data extent can be, 0 to disable. With
+        seastore_full_integrity_check, this is what a small read or overwrite
+        may have to read from the device. Extents that are on the disk already
+        stay as large as they are until they are written again
+  default: 64_K
 - name: seastore_cachepin_size_pershard
   type: size
   level: advanced
