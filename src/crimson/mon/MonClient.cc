@@ -128,7 +128,6 @@ private:
   seastar::shared_promise<Ref<MAuthReply>> auth_reply;
   // v2
   using clock_t = seastar::lowres_system_clock;
-  clock_t::time_point auth_start;
   crimson::auth::method_t auth_method = 0;
   std::optional<seastar::promise<auth_result_t>> auth_done;
   const AuthRegistry& auth_registry;
@@ -315,7 +314,6 @@ Connection::do_auth(Connection::request_t what) {
 
 seastar::future<Connection::auth_result_t> Connection::authenticate_v2()
 {
-  auth_start = seastar::lowres_system_clock::now();
   return conn->send(crimson::make_message<MMonGetMap>()).then([this] {
     if (closed) {
       // close() came first and had no auth_done to cancel
@@ -408,7 +406,9 @@ Connection::handle_auth_done(uint64_t new_global_id,
   secret_t connection_secret;
   int r = auth->handle_response(0, p, &session_key, &connection_secret);
   authenticated = (r == 0);
-  conn->set_last_keepalive_ack(auth_start);
+  // The monitor was alive just now. The start of the attempt may be long ago,
+  // and is_session_dead() would drop the new session at the first tick.
+  conn->set_last_keepalive_ack(seastar::lowres_system_clock::now());
   if (auth_done) {
     auth_done->set_value(auth_result_t::success);
     auth_done.reset();
@@ -601,7 +601,7 @@ bool Client::is_session_dead() const
     return false;
   }
   // The answer has the time when the ping was sent. Until there is one, this
-  // is the time when the authentication started.
+  // is the time when the authentication was done.
   const std::chrono::duration<double> silence =
     seastar::lowres_system_clock::now() -
     active_con->get_conn()->get_last_keepalive_ack();
