@@ -102,6 +102,41 @@ void OpInfo::set_primary_only() { set_rmw_flags(CEPH_OSD_RMW_FLAG_PRIMARY_ONLY);
 bool OpInfo::is_primary_only() const { return check_rmw(CEPH_OSD_RMW_FLAG_PRIMARY_ONLY); }
 
 
+/// Is the data of an op as long as the names and values that it should have?
+/// The lengths come from the client, like the data.
+static bool has_names_and_values(const OSDOp& osd_op)
+{
+  const ceph_osd_op& op = osd_op.op;
+  uint64_t len = 0;
+  switch (op.op) {
+  case CEPH_OSD_OP_CALL:
+    len = (uint64_t)op.cls.class_len + op.cls.method_len + op.cls.indata_len;
+    break;
+  case CEPH_OSD_OP_SETXATTR:
+  case CEPH_OSD_OP_CMPXATTR:
+    len = (uint64_t)op.xattr.name_len + op.xattr.value_len;
+    break;
+  case CEPH_OSD_OP_GETXATTR:
+  case CEPH_OSD_OP_RMXATTR:
+    // value_len is not for the OSD to read: it returns it for a GETXATTR
+    len = op.xattr.name_len;
+    break;
+  }
+  return len <= osd_op.indata.length();
+}
+
+/// Does an op change an xattr with a NUL in its name?
+static bool changes_xattr_with_nul(const OSDOp& osd_op)
+{
+  if (osd_op.op.op != CEPH_OSD_OP_SETXATTR &&
+      osd_op.op.op != CEPH_OSD_OP_RMXATTR) {
+    return false;
+  }
+  std::string name;
+  osd_op.indata.cbegin().copy(osd_op.op.xattr.name_len, name);
+  return name.find('\0') != std::string::npos;
+}
+
 int OpInfo::set_from_op(
   const MOSDOp *m,
   const OSDMap &osdmap)
@@ -125,8 +160,18 @@ int OpInfo::set_from_op(
 {
   vector<OSDOp>::const_iterator iter;
 
+  if (ops.empty()) {
+    return -EINVAL;
+  }
+
   // set bits based on op codes, called methods.
   for (iter = ops.begin(); iter != ops.end(); ++iter) {
+    if (!has_names_and_values(*iter)) {
+      return -EINVAL;
+    }
+    if (changes_xattr_with_nul(*iter)) {
+      return -EINVAL;
+    }
     if ((iter->op.op == CEPH_OSD_OP_WATCH &&
 	 iter->op.watch.op == CEPH_OSD_WATCH_OP_PING)) {
       /* This a bit odd.  PING isn't actually a write.  It can't
@@ -294,7 +339,9 @@ int OpInfo::set_from_op(
     }
   }
 
-  if (rmw_flags == 0)
+  // All ops read or write, or have to wait for writes. There may be bits that
+  // do not say this, as RETURNVEC, and then no lock fits the op.
+  if (rmw_flags == 0 || (!may_read() && !rwordered()))
     return -EINVAL;
 
   return 0;

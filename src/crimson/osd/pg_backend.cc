@@ -796,7 +796,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
   return seastar::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::write_same(
+PGBackend::write_iertr::future<> PGBackend::write_same(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -811,12 +811,26 @@ PGBackend::interruptible_future<> PGBackend::write_same(
   if (op.writesame.data_length == 0 ||
       len % op.writesame.data_length != 0 ||
       op.writesame.data_length != osd_op.indata.length()) {
-    throw crimson::osd::invalid_argument();
+    return crimson::ct_error::invarg::make();
+  }
+  // The client sends only the data to repeat, so check the length before there
+  // is a buffer for all of it.
+  if (!is_offset_and_length_valid(op.writesame.offset, len)) {
+    return crimson::ct_error::file_too_large::make();
+  }
+  // The data can be a single byte. To refer to it again and again would take
+  // much more memory than to copy it.
+  ceph::bufferptr buf = ceph::buffer::create_small_page_aligned(len);
+  char *p = buf.c_str();
+  uint64_t done = op.writesame.data_length;
+  osd_op.indata.begin().copy(done, p);
+  while (done < len) {
+    const uint64_t n = std::min(done, len - done);
+    memcpy(p + done, p, n);
+    done += n;
   }
   ceph::bufferlist repeated_indata;
-  for (uint64_t size = 0; size < len; size += op.writesame.data_length) {
-    repeated_indata.append(osd_op.indata);
-  }
+  repeated_indata.push_back(std::move(buf));
   maybe_create_new_object(os, txn, delta_stats);
 
   // Compute data digest before the write consumes repeated_indata

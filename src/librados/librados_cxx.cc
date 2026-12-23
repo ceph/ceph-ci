@@ -603,7 +603,8 @@ void librados::ObjectWriteOperation::copy_from2(const std::string& src,
   ceph_assert(impl);
   ::ObjectOperation *o = &impl->o;
   o->copy_from2(object_t(src), src_ioctx.io_ctx_impl->snap_seq,
-	        src_ioctx.io_ctx_impl->oloc, src_version, 0,
+	        src_ioctx.io_ctx_impl->oloc, src_version,
+	        CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ,
 	        truncate_seq, truncate_size, src_fadvise_flags);
 }
 

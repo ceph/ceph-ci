@@ -87,7 +87,8 @@ class MockPgScrubBeListener : public Scrub::PgScrubBeListener {
   void force_object_missing(ScrubberPasskey,
                             const std::set<pg_shard_t>& peer,
                             const hobject_t& oid,
-                            eversion_t version) override {}
+                            eversion_t version,
+                            bool changed) override {}
 
   const pg_info_t& get_pg_info(ScrubberPasskey) const override { return info; }
 
@@ -118,8 +119,6 @@ class MockPgScrubBeListener : public Scrub::PgScrubBeListener {
   ECUtil::stripe_info_t get_ec_sinfo() const override {
     return backend->ec_get_sinfo();
   }
-
-  bool is_waiting_for_unreadable_object() const override { return false; }
 
   bool get_is_nonprimary_shard(const pg_shard_t& shard) const override {
     return backend->get_is_nonprimary_shard(shard.shard);

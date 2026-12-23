@@ -1136,6 +1136,44 @@ class TestIoctx(object):
         ret, buf = self.ioctx.execute("foo", "hello", "say_hello", b"nose")
         eq(buf, b"Hello, nose!")
 
+    def test_execute_write_method_on_full_pool(self):
+        # execute() is for methods that read, but cannot tell what a method
+        # does. One that writes must get an answer when the pool is full, as
+        # the client neither holds it back nor sends it again.
+        if os.getenv("CRIMSON_COMPAT") is not None:
+            pytest.skip("crimson answers EAGAIN, and the client tries for ever")
+        cmd = {"prefix": "osd pool set-quota", "pool": "test_pool",
+               "field": "max_objects", "val": "1"}
+        ret, _, _ = self.rados.mon_command(json.dumps(cmd), b'')
+        eq(ret, 0)
+        self.ioctx.write("foo", b"bar")
+
+        def is_full():
+            cmd = {"prefix": "osd dump", "format": "json"}
+            ret, buf, _ = self.rados.mon_command(json.dumps(cmd), b'')
+            eq(ret, 0)
+            return any(p["pool_name"] == "test_pool" and
+                       "full_quota" in p["flags_names"].split(",")
+                       for p in json.loads(buf)["pools"])
+        for _ in range(120):
+            if is_full():
+                break
+            time.sleep(1)
+        else:
+            assert False, "the pool did not get full"
+        eq(self.rados.wait_for_latest_osdmap(), 0)
+
+        comp = self.ioctx.aio_execute("new", "hello", "record_hello", b"me")
+        for _ in range(30):
+            if comp.is_complete():
+                break
+            time.sleep(1)
+        assert comp.is_complete()
+        eq(comp.get_return_value(), -errno.EDQUOT)
+        # A method that reads still works
+        ret, buf = self.ioctx.execute("foo", "hello", "say_hello", b"")
+        eq(buf, b"Hello, world!")
+
     def test_aio_execute(self):
         count = [0]
         retval = [None]

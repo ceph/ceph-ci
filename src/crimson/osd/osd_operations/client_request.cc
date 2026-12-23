@@ -272,9 +272,12 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
       pg.get_perf_logger().inc(l_osd_replica_read_redirect_conflict);
       co_await reply_op_error(pgref, -EAGAIN);
       co_return;
-    } else if (op_info.is_primary_only()) {
+    } else if (op_info.is_primary_only() ||
+               pg.get_pgpool().info.is_erasure()) {
       // some requests such as watch/notify/notify_ack can only be handled by the primary,
       // fail these with EAGAIN to get the client to retry against the primary.
+      // The same goes for every read of an EC pool: the primary collects the
+      // data from the shards.
       DEBUGDPP("{}.{}: op must be processed by primary, bouncing to primary",
 	       pg, *this, this_instance_id);
       co_await reply_op_error(pgref, -EAGAIN);
@@ -360,11 +363,20 @@ seastar::future<> ClientRequest::with_pg(
   ShardServices &_shard_services, Ref<PG> pgref)
 {
   shard_services = &_shard_services;
-  pgref->client_request_orderer.add_request(*this);
 
-  if (m->finish_decode()) {
-    m->clear_payload();
+  try {
+    if (m->finish_decode()) {
+      m->clear_payload();
+    }
+  } catch (const ceph::buffer::error& e) {
+    LOG_PREFIX(ClientRequest::with_pg);
+    // Without its ops there is nothing to answer
+    WARNDPP("{}: dropping an op that cannot be decoded: {}",
+            *pgref, *this, e.what());
+    get_handle().exit();
+    return seastar::now();
   }
+  pgref->client_request_orderer.add_request(*this);
 
   auto ret = on_complete.get_future();
   std::ignore = with_pg_process(std::move(pgref));

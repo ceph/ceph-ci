@@ -288,7 +288,8 @@ public:
     RefCountCallback *cb = nullptr;
     ceph_tid_t objecter_tid = 0;
     OpRequestRef op;
-    std::map<uint64_t, int> results;
+    std::map<uint64_t, int> results; ///< by offset of the chunk
+    int error = 0;                   ///< of a chunk that failed
     std::map<uint64_t, ceph_tid_t> tids; 
     std::map<hobject_t, std::pair<uint64_t, uint64_t>> chunks;
     uint64_t num_chunks = 0;
@@ -710,6 +711,9 @@ public:
     /// Set when a COPY_FROM on an EC pool renames its temp object to the
     /// object: no stripe from this offset on has data of the temp object.
     std::optional<uint64_t> source_end;
+    /// An op of this vector waited for another object by itself, such as
+    /// COPY_FROM, and is done (see check_wait_for_object()).
+    bool waited_for_object = false;
     bool use_replace_op = false;  ///< use REPLACE op type instead of MODIFY/DELETE (set by finish_copyfrom)
     bool pool_migration;  ///< true if this is a pool migration copy — suppresses clone_overlap update in make_writeable
     ObjectCleanRegions clean_regions;
@@ -1661,8 +1665,8 @@ protected:
   snapid_t do_recover_adjacent_clones(ObjectContextRef obc, OpRequestRef op);
   void get_adjacent_clones(ObjectContextRef src_obc, 
 			   ObjectContextRef& _l, ObjectContextRef& _g);
-  bool inc_refcount_by_set(OpContext* ctx, object_manifest_t& tgt,
-			   OSDOp& osd_op);
+  int inc_refcount_by_set(OpContext* ctx, object_manifest_t& tgt,
+			  OSDOp& osd_op);
   int do_cdc(const object_info_t& oi, std::map<uint64_t, chunk_info_t>& chunk_map,
 	     std::map<uint64_t, bufferlist>& chunks);
   int start_dedup(OpRequestRef op, ObjectContextRef obc);
@@ -2106,6 +2110,7 @@ public:
   void block_write_on_degraded_snap(const hobject_t& oid, OpRequestRef op);
   void block_write_on_unreadable_snap(const hobject_t& snap, OpRequestRef op);
 
+  bool is_sent_by_own_op(const hobject_t& head, const MOSDOp& m) const;
   bool maybe_await_blocked_head(const hobject_t &soid, OpRequestRef op);
   void wait_for_blocked_object(const hobject_t& soid, OpRequestRef op);
   void kick_object_context_blocked(ObjectContextRef obc);
@@ -2152,6 +2157,12 @@ public:
     }
   }
   int rep_repair_primary_object(const hobject_t& soid, OpContext *ctx);
+
+  void force_object_missing(ScrubberPasskey,
+			    const std::set<pg_shard_t>& peers,
+			    const hobject_t& soid,
+			    eversion_t version,
+			    bool changed) final;
 
   // attr cache handling
   void setattr_maybe_cache(

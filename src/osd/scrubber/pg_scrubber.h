@@ -923,6 +923,9 @@ class PgScrubber : public ScrubPgIF,
 
   std::string_view get_op_mode_text() const final;
 
+  /// the object is written to or deleted while we are scrubbing the PG
+  void object_changed(const hobject_t& soid);
+
  private:
   /**
    * initiate a deep-scrub after the current scrub ended with errors.

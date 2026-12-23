@@ -7788,7 +7788,9 @@ bool OSD::heartbeat_dispatch(Message *m)
     break;
 
   default:
-    dout(0) << "dropping unexpected message " << *m << " from " << m->get_source_inst() << dendl;
+    // Only the type, as in _dispatch()
+    dout(0) << "dropping unexpected message of type " << m->get_type() << " ("
+	    << m->get_type_name() << ") from " << m->get_source_inst() << dendl;
     m->put();
   }
 
@@ -7884,8 +7886,13 @@ void OSD::dispatch_session_waiting(const ceph::ref_t<Session>& session, OSDMapRe
     spg_t pgid;
     if (m->get_type() == CEPH_MSG_OSD_OP &&
 	!m->get_connection()->has_features(CEPH_FEATUREMASK_RESEND_ON_SPLIT)) {
-      pg_t actual_pgid = osdmap->raw_pg_to_pg(
-	static_cast<const MOSDOp*>(m)->get_pg());
+      const pg_t raw_pgid = static_cast<const MOSDOp*>(m)->get_pg();
+      if (!osdmap->have_pg_pool(raw_pgid.pool())) {
+	dout(10) << __func__ << " dropping " << *m << ": there is no pool "
+		 << raw_pgid.pool() << " in e" << osdmap->get_epoch() << dendl;
+	continue;
+      }
+      pg_t actual_pgid = osdmap->raw_pg_to_pg(raw_pgid);
       if (!osdmap->get_primary_shard(actual_pgid, &pgid)) {
 	continue;
       }
@@ -8006,6 +8013,12 @@ void OSD::ms_fast_dispatch(Message *m)
     (con->get_peer_type() == CEPH_ENTITY_TYPE_CLIENT &&
      !con->has_features(CEPH_FEATUREMASK_OSD_STRETCH_ZONES));
   spg_t spg = static_cast<MOSDFastDispatchOp*>(m)->get_spg();
+  if (spg.shard < shard_id_t::NO_SHARD) {
+    dout(10) << __func__ << " dropping " << m->get_type_name() << " from "
+	     << m->get_source_inst() << ": there is no shard " << spg.shard
+	     << dendl;
+    return;
+  }
   if (legacy) {
     // Optimization - replica pools and EC shard 0 are never remapped
     if ((spg.shard == shard_id_t::NO_SHARD) ||
@@ -8105,6 +8118,13 @@ void OSD::_dispatch(Message *m)
   case MSG_COMMAND:
     handle_command(static_cast<MCommand*>(m));
     return;
+
+  default:
+    // Log only the type and the source
+    dout(1) << __func__ << " dropping unexpected message of type "
+	    << m->get_type() << " (" << m->get_type_name() << ") from "
+	    << m->get_source_inst() << dendl;
+    m->put();
   }
 }
 

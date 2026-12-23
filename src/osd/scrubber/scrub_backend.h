@@ -363,6 +363,9 @@ class ScrubBackend {
 
   int scrub_process_inconsistent();
 
+  /// the object is written to or deleted while the scrub is still running
+  void object_changed(const hobject_t& soid);
+
   const omap_stat_t& this_scrub_omapstats() const { return m_omap_stats; }
 
   /**
@@ -418,6 +421,9 @@ class ScrubBackend {
 
   /// Maps from objects with errors to inconsistent peers
   HobjToShardSetMapping m_inconsistent;  // used by scrub_process_inconsistent()
+
+  /// Objects with errors that have changed since they were compared
+  std::set<hobject_t> m_changed;  // used by scrub_process_inconsistent()
 
   /// Cleaned std::map pending snap metadata scrub
   ScrubMap m_cleaned_meta_map{};

@@ -4399,7 +4399,7 @@ struct OSDOp {
 		 op.op.cls.class_len &&
 		 op.indata.length() >
 	         (op.op.cls.class_len + op.op.cls.method_len)) {
-	__u8 len = op.op.cls.class_len + op.op.cls.method_len;
+	unsigned len = op.op.cls.class_len + op.op.cls.method_len;
 	ceph::buffer::list bl;
 	bl.push_back(ceph::buffer::ptr_node::create(len));
 	bl.begin().copy_in(len, op.indata);
@@ -5463,6 +5463,10 @@ struct object_copy_cursor_t {
   bool is_complete() const {
     return attr_complete && data_complete && omap_complete;
   }
+  /// Does it ask for data that an object of this size cannot have?
+  bool is_beyond(uint64_t size) const {
+    return !data_complete && data_offset > size;
+  }
 
   static std::list<object_copy_cursor_t> generate_test_instances();
   void encode(ceph::buffer::list& bl) const;
@@ -5470,6 +5474,12 @@ struct object_copy_cursor_t {
   void dump(ceph::Formatter *f) const;
 };
 WRITE_CLASS_ENCODER(object_copy_cursor_t)
+
+/// Is offset + length more than end? The sum can be too large for 64 bits.
+inline bool extends_beyond(uint64_t offset, uint64_t length, uint64_t end)
+{
+  return length > end || offset > end - length;
+}
 
 /**
  * object_copy_data_t

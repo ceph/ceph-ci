@@ -321,6 +321,7 @@ void PrimaryLogScrub::stats_of_handled_objects(
   // accounting yet, so they will be included when the scrubber gets to that
   // object.
   if (is_primary() && is_scrub_active()) {
+    object_changed(soid);
     if (soid < m_start) {
 
       dout(20) << fmt::format(

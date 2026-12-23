@@ -1838,6 +1838,11 @@ CEPH_RADOS_API int rados_stat2(rados_ioctx_t io, const char *o, uint64_t *psize,
  * methods. The input and output formats are defined by the class.
  * Classes in ceph.git can be found in src/cls subdirectories
  *
+ * This is for methods that only read. The call is sent as a read, with
+ * no snapshot context, and it fails with -EDQUOT or -ENOSPC where a
+ * write would wait until the pool or the cluster is not full any more.
+ * Use rados_write_op_exec() for methods that write.
+ *
  * @param io the context in which to call the method
  * @param oid the object to call the method on
  * @param cls the name of the class

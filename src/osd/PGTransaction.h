@@ -311,12 +311,14 @@ public:
     const hobject_t &hoid          ///< [in] obj to remove
     ) {
     auto &op = get_object_op_for_modify(hoid);
-    if (!op.is_fresh_object()) {
+    ceph_assert(!op.is_rename());
+    if (!op.is_fresh_object() || op.delete_first) {
+      // There was an object before this transaction, even if it has been
+      // removed and made again since
       ceph_assert(!op.updated_snaps);
       op = ObjectOperation();
       op.delete_first = true;
     } else {
-      ceph_assert(!op.is_rename());
       op_map.erase(hoid); // make it a noop if it's a fresh object
     }
   }

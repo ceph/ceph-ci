@@ -465,7 +465,12 @@ Operations:
 
   Returns ``ENOENT`` if the object does not exist
 
-  For a redirect manifest, copies data to head.
+  For a redirect manifest, copies data to head.  The object keeps its own clones,
+  and does not get those of the target.  If the target was written to after a
+  snapshot that the object has no clone for, reads at that snapshot return
+  ``ENOENT`` from then on.
+
+  Returns ``EINVAL`` if the target is the head of another redirect.
 
   TODO: Promote on a redirect object needs to clear the redirect.
 

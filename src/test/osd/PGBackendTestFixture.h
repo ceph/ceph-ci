@@ -1071,5 +1071,23 @@ public:
     object_tracker.reset();
   }
 
+  /**
+   * Record an object without data, or that it is gone.
+   *
+   * For tests that submit transactions of their own, so that the scrub at the
+   * end of the test knows the object.
+   */
+  void record_empty_object(const std::string& obj_name, bool exists,
+                           const eversion_t& version) {
+    if (!object_tracker) {
+      return;
+    }
+    if (exists) {
+      object_tracker->record_create(obj_name, "", version);
+    } else {
+      object_tracker->record_delete(obj_name, version);
+    }
+  }
+
 };
 

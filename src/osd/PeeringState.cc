@@ -7744,6 +7744,15 @@ PeeringState::Recovering::react(const AllReplicasRecovered &evt)
 {
   DECLARE_LOCALS;
   psdout(10) << "handling AllReplicasRecovered" << dendl;
+  if (ps->needs_recovery()) {
+    // Since the event was queued, a repair has ended that had found bad copies.
+    // The DoRecovery that it has queued does nothing in this state.
+    psdout(10) << "objects are missing again, going on" << dendl;
+    ps->state_set(PG_STATE_RECOVERING);
+    pl->publish_stats_to_osd();
+    pl->on_recovery_reserved();
+    return discard_event();
+  }
   ps->state_clear(PG_STATE_FORCED_RECOVERY);
   release_reservations();
   pl->cancel_local_background_io_reservation();

@@ -9601,7 +9601,7 @@ int BlueStore::_do_read(
     buffered = true;
   }
 
-  if (offset + length > o->onode.size) {
+  if (length > o->onode.size - offset) {
     length = o->onode.size - offset;
   }
 
@@ -9861,7 +9861,7 @@ int BlueStore::_fiemap(
     if (offset >= o->onode.size)
       goto out;
 
-    if (offset + length > o->onode.size) {
+    if (length > o->onode.size - offset) {
       length = o->onode.size - offset;
     }
 
@@ -10247,7 +10247,7 @@ int BlueStore::getattrs(
     }
     aset.clear();
     for (auto& i : o->onode.attrs) {
-      aset.emplace(i.first.c_str(), i.second);
+      aset.emplace(std::string_view(i.first), i.second);
     }
     r = 0;
   }
@@ -14581,7 +14581,7 @@ int BlueStore::_zero(TransContext *txc,
 	   << dendl;
   auto start = mono_clock::now();
   int r = 0;
-  if (offset + length >= OBJECT_MAX_SIZE) {
+  if (offset >= OBJECT_MAX_SIZE || length >= OBJECT_MAX_SIZE - offset) {
     r = -E2BIG;
   } else {
     _assign_nid(txc, o);
@@ -14865,7 +14865,7 @@ int BlueStore::_setattr(TransContext *txc,
 	   << dendl;
   auto start = mono_clock::now();
   int r = 0;
-  auto& b = o->onode.attrs[name.c_str()];
+  auto& b = o->onode.attrs[{name.data(), name.size()}];
   if (val.length() == 0) {
     b = bufferptr("", 0);
   } else {
@@ -14897,11 +14897,11 @@ int BlueStore::_setattrs(TransContext *txc,
   for (map<string,bufferptr>::const_iterator p = aset.begin();
        p != aset.end(); ++p) {
     if (p->second.is_partial()) {
-      auto& b = o->onode.attrs[p->first.c_str()] =
+      auto& b = o->onode.attrs[{p->first.data(), p->first.size()}] =
 	bufferptr(p->second.c_str(), p->second.length());
       b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
     } else {
-      auto& b = o->onode.attrs[p->first.c_str()] = p->second;
+      auto& b = o->onode.attrs[{p->first.data(), p->first.size()}] = p->second;
       b.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);
     }
   }
@@ -14923,7 +14923,7 @@ int BlueStore::_rmattr(TransContext *txc,
 	   << " " << name << dendl;
   auto start = mono_clock::now();
   int r = 0;
-  auto it = o->onode.attrs.find(name.c_str());
+  auto it = o->onode.attrs.find({name.data(), name.size()});
   if (it == o->onode.attrs.end())
     goto out;
 

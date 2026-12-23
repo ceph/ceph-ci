@@ -350,6 +350,15 @@ void ScrubBackend::update_authoritative()
 }
 
 
+void ScrubBackend::object_changed(const hobject_t& soid)
+{
+  if (m_auth_peer.contains(soid)) {
+    dout(10) << fmt::format("{}: {}", __func__, soid) << dendl;
+    m_changed.insert(soid);
+  }
+}
+
+
 int ScrubBackend::scrub_process_inconsistent()
 {
   dout(20) << fmt::format(
@@ -422,13 +431,12 @@ void ScrubBackend::repair_object(
   }
 
   if (bad_peers.contains(m_pg_whoami)) {
-    // We should only be scrubbing if the PG is clean.
-    ceph_assert(!m_pg.is_waiting_for_unreadable_object());
     dout(10) << fmt::format("{}: note: primary marked as missing", __func__)
              << dendl;
   }
 
-  m_pg.force_object_missing(ScrubberPasskey{}, bad_peers, soid, oi.version);
+  m_pg.force_object_missing(ScrubberPasskey{}, bad_peers, soid, oi.version,
+			    m_changed.contains(soid));
 }
 
 

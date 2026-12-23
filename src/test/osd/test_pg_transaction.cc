@@ -130,3 +130,42 @@ TEST(pgtransaction, clone_safe_create_traverse3)
       ++num;
     });
 }
+
+// An object that was there before the transaction is still to be deleted when
+// the transaction makes it again and then removes it once more.
+TEST(pgtransaction, remove_of_recreated_object_is_a_delete)
+{
+  const hobject_t h(object_t("head"), "", CEPH_NOSNAP, 1, 1, "");
+  hobject_t clone = h;
+  clone.snap = 1;
+  {
+    PGTransaction t;
+    t.remove(h);
+    t.create(h);
+    t.remove(h);
+    ASSERT_TRUE(t.op_map.contains(h));
+    ASSERT_TRUE(t.op_map.at(h).is_delete());
+    t.create(h);
+    ASSERT_TRUE(t.op_map.at(h).deletes_first());
+    ASSERT_TRUE(t.op_map.at(h).is_fresh_object());
+  }
+  {
+    // rolled back, and rolled back again
+    PGTransaction t;
+    t.remove(h);
+    t.clone(h, clone);
+    t.remove(h);
+    ASSERT_TRUE(t.op_map.contains(h));
+    ASSERT_TRUE(t.op_map.at(h).is_delete());
+    t.clone(h, clone);
+    ASSERT_TRUE(t.op_map.at(h).deletes_first());
+    ASSERT_TRUE(t.op_map.at(h).has_source());
+  }
+  {
+    // One that this transaction makes was never there
+    PGTransaction t;
+    t.create(h);
+    t.remove(h);
+    ASSERT_TRUE(t.empty());
+  }
+}

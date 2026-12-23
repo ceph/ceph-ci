@@ -820,6 +820,43 @@ TEST_P(LibRadosMiscPP, WriteSamePP) {
 	    ioctx.writesame("ws", bl, sizeof(buf), 0));
 }
 
+// The data to repeat is a single byte
+TEST_P(LibRadosMiscPP, WriteSameByte) {
+  bufferlist bl;
+  bl.append('x');
+  for (uint64_t len : {1ull << 40, 1ull << 63}) {
+    ObjectWriteOperation op;
+    op.writesame(0, len, bl);
+    ASSERT_EQ(-EFBIG, ioctx.operate("ws", &op));
+  }
+  ASSERT_EQ(-ENOENT, ioctx.stat("ws", nullptr, nullptr));
+
+  const size_t len = 1 << 20;
+  ASSERT_EQ(0, ioctx.writesame("ws", bl, len, 1));
+  bufferlist out;
+  ASSERT_EQ((int)len + 1, ioctx.read("ws", out, 0, 0));
+  ASSERT_EQ(std::string(1, '\0') + std::string(len, 'x'), out.to_str());
+
+  // SeaStore has a lower limit for the size of an object than
+  // osd_max_object_size, and the OSD has to look at that one
+  bufferlist page;
+  page.append(std::string(4096, 'y'));
+  const size_t max = 16 << 20;
+  for (auto [length, offset] :
+	 {std::pair{max + page.length(), size_t{0}}, {page.length(), max}}) {
+    const int r = ioctx.writesame("ws", page, length, offset);
+    if (is_crimson_cluster() && r == -EFBIG) {
+      continue;
+    }
+    ASSERT_EQ(0, r);
+    out.clear();
+    ASSERT_EQ((int)page.length(),
+	      ioctx.read("ws", out, page.length(), offset + length - page.length()));
+    ASSERT_TRUE(out.contents_equal(page));
+  }
+  ASSERT_EQ(0, ioctx.stat("ws", nullptr, nullptr));
+}
+
 template <typename T>
 class LibRadosChecksum : public RadosTestPPNS {
 public:
@@ -1217,6 +1254,44 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
 }
 
+// One op that removes the object, makes it, and removes it again
+static void check_remove_twice_in_one_op(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of(std::string(20000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  ObjectWriteOperation replace;
+  replace.remove();
+  replace.create(false);
+  replace.remove();
+  replace.write_full(bl_of(std::string(100, 'b')));
+  ASSERT_EQ(0, ioctx.operate("foo", &replace));
+  bufferlist read_bl;
+  ASSERT_EQ(100, ioctx.read("foo", read_bl, 0, 0));
+  ASSERT_EQ(std::string(100, 'b'), read_bl.to_str());
+
+  ObjectWriteOperation remove;
+  remove.remove();
+  remove.create(false);
+  remove.remove();
+  ASSERT_EQ(0, ioctx.operate("foo", &remove));
+  ASSERT_EQ(-ENOENT, ioctx.stat("foo", nullptr, nullptr));
+  // The list shows what is on disk
+  for (auto i = ioctx.nobjects_begin(); i != ioctx.nobjects_end(); ++i) {
+    ASSERT_NE("foo", i->get_oid());
+  }
+}
+
+TEST_P(LibRadosMiscPP, RemoveTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_remove_twice_in_one_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, RemoveTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_remove_twice_in_one_op(ioctx);
+}
+
 // Reads around the call of a class method that reads too: each gets its own
 // data, also where the reads of the op are done later, as on an EC pool.
 static void check_reads_around_calls(IoCtx& ioctx)
@@ -1441,6 +1516,129 @@ TEST_P(LibRadosMiscECPP, WriteAndRead) {
   check_write_and_read(ioctx);
 }
 
+// A read and then an op that waits for another object. On an EC pool the read
+// waits too; both waits must not run at the same time.
+static void check_read_and_wait_for_object(IoCtx& ioctx, const std::string& ns)
+{
+  const std::string before(20000, 'a'), source(30000, 's');
+  bufferlist before_bl = bl_of(before), source_bl = bl_of(source);
+
+  // a write may return no more than osd_max_write_op_reply_len
+  bufferlist out;
+  std::map<uint64_t, uint64_t> extents;
+  const bufferlist compare = bl_of(before.substr(0, 50));
+  bufferlist crc;
+  encode(static_cast<uint32_t>(-1), crc);
+  const std::vector<std::pair<std::string,
+                              std::function<void(RawWriteOperation&, int*)>>>
+    reads{
+      {"read", [&] (auto& op, int* rval) {
+        op.raw().read(0, 50, &out, rval, nullptr); }},
+      {"sparse_read", [&] (auto& op, int* rval) {
+        op.raw().sparse_read(0, 20, &extents, &out, rval); }},
+      {"cmpext", [&] (auto& op, int* rval) {
+        op.cmpext(0, compare, rval); }},
+      {"checksum", [&] (auto& op, int* rval) {
+        op.raw().checksum(CEPH_OSD_CHECKSUM_OP_TYPE_CRC32C, crc, 0, 4096, 0,
+                          &out, rval, nullptr); }}};
+  for (const auto& [name, add_read] : reads) {
+    for (const bool copy : {true, false}) {
+      const std::string oid = name + (copy ? "_copy" : "_redirect");
+      const std::string other = oid + "_source";
+      SCOPED_TRACE(oid);
+      ASSERT_EQ(0, ioctx.write_full(other, source_bl));
+      ASSERT_EQ(0, ioctx.write_full(oid, before_bl));
+      RawWriteOperation op;
+      int rval = 1;
+      out.clear();
+      add_read(op, &rval);
+      if (copy) {
+        op.copy_from(other, ioctx, 0, 0);
+      } else {
+        op.raw().set_redirect(object_t(other), CEPH_NOSNAP,
+                              object_locator_t(ioctx.get_id(), ns), 0,
+                              CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+      }
+      ASSERT_EQ(0, ioctx.operate(oid, &op, OPERATION_RETURNVEC));
+      ASSERT_EQ(0, rval);
+      if (name == "read") {
+        ASSERT_EQ(before.substr(0, 50), out.to_str());
+      } else if (name == "sparse_read") {
+        ASSERT_EQ(before.substr(0, 20), out.to_str());
+      }
+      bufferlist now;
+      ASSERT_EQ(30000, ioctx.read(oid, now, 0, 0));
+      ASSERT_EQ(source, now.to_str());
+      if (!copy) {
+        // so that the end of the test can remove the object itself
+        RawWriteOperation unset;
+        unset.raw().unset_manifest();
+        ASSERT_EQ(0, ioctx.operate(oid, &unset));
+      }
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadAndWaitForObject) {
+  SKIP_IF_CRIMSON();
+  check_read_and_wait_for_object(ioctx, nspace);
+}
+
+TEST_P(LibRadosMiscECPP, ReadAndWaitForObject) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_read_and_wait_for_object(ioctx, nspace);
+}
+
+// A read after a copy gets what was there before the op, as after any write
+static void check_copy_from_and_read(IoCtx& ioctx)
+{
+  bufferlist source = bl_of(std::string(30000, 's'));
+  ASSERT_EQ(0, ioctx.write_full("source", source));
+  const std::string before(30, 'a');
+  for (const bool exists : {false, true}) {
+    for (const bool sparse : {false, true}) {
+      const std::string oid = std::string(exists ? "shorter" : "new") +
+        (sparse ? "_sparse" : "");
+      SCOPED_TRACE(oid);
+      if (exists) {
+        bufferlist bl = bl_of(before);
+        ASSERT_EQ(0, ioctx.write_full(oid, bl));
+      }
+      RawWriteOperation op;
+      op.copy_from("source", ioctx, 0, 0);
+      bufferlist out;
+      std::map<uint64_t, uint64_t> extents;
+      int rval = 1;
+      if (sparse) {
+        op.raw().sparse_read(0, 20000, &extents, &out, &rval);
+      } else {
+        op.raw().read(0, 20000, &out, &rval, nullptr);
+      }
+      const int expected = exists ? 0 : -ENOENT;
+      ASSERT_EQ(expected, ioctx.operate(oid, &op, OPERATION_RETURNVEC));
+      uint64_t size = 0;
+      ASSERT_EQ(expected, ioctx.stat(oid, &size, nullptr));
+      if (exists) {
+        ASSERT_EQ(0, rval);
+        ASSERT_EQ(before, out.to_str());
+        ASSERT_EQ(30000u, size);
+      }
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, CopyFromAndRead) {
+  SKIP_IF_CRIMSON();
+  check_copy_from_and_read(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFromAndRead) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from_and_read(ioctx);
+}
+
 // What a CephFS client does for copy_file_range() and a write after it. It
 // sends (1, -1) as (truncate_seq, truncate_size) if the file was never
 // truncated.
@@ -1629,6 +1827,369 @@ TEST_P(LibRadosMiscECPP, CopyFromInParts) {
   ASSERT_NO_FATAL_FAILURE(check(data + std::string(100, 'C')));
 }
 
+// The rename of the temporary object that a large copy uses cannot be undone
+// by a later op of the same operation
+static void check_undo_large_copy(Rados& cluster, IoCtx& ioctx)
+{
+  std::string chunk;
+  ASSERT_EQ(0, cluster.conf_get("osd_copyfrom_max_chunk", chunk));
+  bufferlist bl = bl_of(std::string(std::stoull(chunk) + 12345, 'l'));
+  ASSERT_EQ(0, ioctx.write_full("large", bl));
+  bufferlist before = bl_of("before"), after = bl_of("after");
+  ASSERT_EQ(0, ioctx.write_full("foo", before));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write_full("foo", after));
+
+  const std::vector<std::pair<const char*,
+                              std::function<void(ObjectWriteOperation&)>>>
+    undos{
+      {"remove", [&] (auto& op) { op.remove(); }},
+      {"rollback", [&] (auto& op) { op.selfmanaged_snap_rollback(snap); }}};
+  for (const std::string oid : {"foo", "new"}) {
+    for (const auto& [name, add_undo] : undos) {
+      ObjectWriteOperation op;
+      op.copy_from("large", ioctx, 0, 0);
+      add_undo(op);
+      ASSERT_EQ(-EOPNOTSUPP, ioctx.operate(oid, &op)) << oid << " " << name;
+    }
+  }
+  bufferlist now;
+  ASSERT_EQ(5, ioctx.read("foo", now, 0, 0));
+  ASSERT_EQ("after", now.to_str());
+  ASSERT_EQ(-ENOENT, ioctx.stat("new", nullptr, nullptr));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosMiscPP, UndoLargeCopyInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_undo_large_copy(cluster, ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, UndoLargeCopyInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_undo_large_copy(cluster, ioctx);
+}
+
+// An op that waits for another object by itself, to copy it or to get a
+// reference to it. The number is its position in the vector.
+using WaitForObject =
+  std::pair<std::string, std::function<void(RawWriteOperation&, int)>>;
+
+// A vector with two of them is refused: it does nothing, and the object can be
+// used as before
+static void check_wait_for_two_objects(IoCtx& ioctx, const std::string& oid,
+                                       const WaitForObject& first,
+                                       const WaitForObject& second)
+{
+  SCOPED_TRACE(oid + ": " + first.first + ", " + second.first);
+  bufferlist before;
+  ASSERT_LE(0, ioctx.read(oid, before, 0, 0));
+  RawWriteOperation op;
+  first.second(op, 0);
+  second.second(op, 1);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate(oid, &op));
+  bufferlist now;
+  ASSERT_EQ(static_cast<int>(before.length()), ioctx.read(oid, now, 0, 0));
+  ASSERT_TRUE(before.contents_equal(now));
+  bufferlist value = bl_of("value");
+  ASSERT_EQ(0, ioctx.setxattr(oid, "name", value));
+}
+
+static void check_wait_twice(Rados& cluster, IoCtx& ioctx,
+                             const std::string& ns, bool chunks)
+{
+  std::string max_chunk;
+  ASSERT_EQ(0, cluster.conf_get("osd_copyfrom_max_chunk", max_chunk));
+  bufferlist before = bl_of(std::string(20000, 'b')),
+    small = bl_of(std::string(30000, 's')),
+    large = bl_of(std::string(std::stoull(max_chunk) + 12345, 'l'));
+  ASSERT_EQ(0, ioctx.write_full("small", small));
+  ASSERT_EQ(0, ioctx.write_full("large", large));
+
+  const object_locator_t oloc(ioctx.get_id(), ns);
+  const WaitForObject
+    copy{"copy", [&] (auto& op, int) {
+      op.copy_from("small", ioctx, 0, 0); }},
+    large_copy{"large copy", [&] (auto& op, int) {
+      op.copy_from("large", ioctx, 0, 0); }},
+    redirect{"redirect", [&] (auto& op, int) {
+      op.raw().set_redirect(object_t("small"), CEPH_NOSNAP, oloc, 0,
+                            CEPH_OSD_OP_FLAG_WITH_REFERENCE); }},
+    chunk{"chunk", [&] (auto& op, int i) {
+      op.raw().set_chunk(i * 8192, 8192, oloc, object_t("small"), 0,
+                         CEPH_OSD_OP_FLAG_WITH_REFERENCE); }},
+    promote{"promote", [&] (auto& op, int) {
+      op.raw().tier_promote(); }},
+    flush{"flush", [&] (auto& op, int) {
+      op.raw().tier_flush(); }};
+  std::vector<WaitForObject> waits{copy, large_copy, redirect};
+  if (chunks) {
+    waits.push_back(chunk);
+  }
+  ASSERT_EQ(0, ioctx.write_full("foo", before));
+  for (const auto& first : waits) {
+    for (const auto& second : waits) {
+      ASSERT_NO_FATAL_FAILURE(
+        check_wait_for_two_objects(ioctx, "foo", first, second));
+    }
+  }
+  // The first one has not started, so it did not get a reference
+  bufferlist refs;
+  ASSERT_EQ(-ENODATA, ioctx.getxattr("small", "chunk_refs", refs));
+  for (const auto& first : waits) {
+    // Only as the second one: a flush runs for itself, not as a part of the op
+    ASSERT_NO_FATAL_FAILURE(
+      check_wait_for_two_objects(ioctx, "foo", first, flush));
+  }
+
+  // The object is a redirect first, and has its own copy in the end. Both read
+  // the same.
+  ASSERT_EQ(0, ioctx.write_full("promoted", before));
+  RawWriteOperation make_redirect;
+  make_redirect.raw().set_redirect(object_t("small"), CEPH_NOSNAP, oloc, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("promoted", &make_redirect));
+  ASSERT_NO_FATAL_FAILURE(
+    check_wait_for_two_objects(ioctx, "promoted", copy, promote));
+  ASSERT_NO_FATAL_FAILURE(
+    check_wait_for_two_objects(ioctx, "promoted", promote, copy));
+  // so that the end of the test can remove the object itself
+  RawWriteOperation unset;
+  unset.raw().unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("promoted", &unset));
+
+  if (chunks) {
+    // Only the older of two snapshots has a chunk, so a rollback to it needs a
+    // reference
+    ASSERT_EQ(0, ioctx.write_full("old", before));
+    RawWriteOperation set_chunk;
+    chunk.second(set_chunk, 0);
+    ASSERT_EQ(0, ioctx.operate("old", &set_chunk));
+    std::vector<uint64_t> snaps;
+    for (int i = 0; i < 2; ++i) {
+      uint64_t snap;
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+      snaps.insert(snaps.begin(), snap);
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+      ASSERT_EQ(0, ioctx.write("old", before, before.length(), 0));
+    }
+    const WaitForObject rollback{"rollback", [&] (auto& op, int) {
+      op.selfmanaged_snap_rollback(snaps.back()); }};
+    ASSERT_NO_FATAL_FAILURE(
+      check_wait_for_two_objects(ioctx, "old", copy, rollback));
+    ASSERT_NO_FATAL_FAILURE(
+      check_wait_for_two_objects(ioctx, "old", rollback, copy));
+    for (const uint64_t snap : snaps) {
+      ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, WaitTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  check_wait_twice(cluster, ioctx, nspace, true);
+}
+
+TEST_P(LibRadosMiscECPP, WaitTwiceInOneOp) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  // an EC pool has no chunks
+  check_wait_twice(cluster, ioctx, nspace, false);
+}
+
+// An op that needs no new reference does not wait, so another op can. This is so
+// when the snapshot next to the object has the same chunk.
+TEST_P(LibRadosMiscPP, WaitOnceWithSharedChunks) {
+  SKIP_IF_CRIMSON();
+  const std::string data = std::string(4096, '1') + std::string(4096, '2') +
+    std::string(4096, '3');
+  bufferlist bl = bl_of(data), newer = bl_of(std::string(12288, 'n'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  auto set_chunk = [&] (RawWriteOperation& op, int i, const std::string& chunk) {
+    op.raw().set_chunk(i * 4096, 4096, object_locator_t(ioctx.get_id(), nspace),
+                       object_t(chunk), 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  };
+  std::map<std::string, bufferlist> refs;
+  for (int i = 0; i < 2; ++i) {
+    const std::string chunk = "shared" + std::to_string(i);
+    bufferlist chunk_bl = bl_of(data.substr(i * 4096, 4096));
+    ASSERT_EQ(0, ioctx.write_full(chunk, chunk_bl));
+    RawWriteOperation op;
+    set_chunk(op, i, chunk);
+    ASSERT_EQ(0, ioctx.operate("foo", &op));
+    ASSERT_LT(0, ioctx.getxattr(chunk, CHUNK_REFCOUNT_ATTR, refs[chunk]));
+  }
+  for (const std::string chunk : {"other1", "other2"}) {
+    bufferlist chunk_bl = bl_of(std::string(4096, 'o'));
+    ASSERT_EQ(0, ioctx.write_full(chunk, chunk_bl));
+  }
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+
+  // From here on only the snapshot has the chunks
+  ASSERT_EQ(0, ioctx.write_full("foo", newer));
+  RawWriteOperation none_waits;
+  set_chunk(none_waits, 0, "shared0");
+  set_chunk(none_waits, 1, "shared1");
+  ASSERT_EQ(0, ioctx.operate("foo", &none_waits));
+
+  ASSERT_EQ(0, ioctx.write_full("foo", newer));
+  RawWriteOperation second_waits;
+  set_chunk(second_waits, 0, "shared0");
+  set_chunk(second_waits, 1, "other1");
+  ASSERT_EQ(0, ioctx.operate("foo", &second_waits));
+
+  ASSERT_EQ(0, ioctx.write_full("foo", newer));
+  RawWriteOperation after_rollback;
+  after_rollback.selfmanaged_snap_rollback(snap);
+  set_chunk(after_rollback, 2, "other2");
+  ASSERT_EQ(0, ioctx.operate("foo", &after_rollback));
+  bufferlist now;
+  ASSERT_EQ(static_cast<int>(bl.length()), ioctx.read("foo", now, 0, 0));
+  ASSERT_TRUE(bl.contents_equal(now));
+
+  for (const auto& [chunk, before] : refs) {
+    bufferlist after;
+    ASSERT_LT(0, ioctx.getxattr(chunk, CHUNK_REFCOUNT_ATTR, after));
+    ASSERT_TRUE(before.contents_equal(after)) << chunk;
+  }
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+// A copy replaces the chunks of an object like any other data
+TEST_P(LibRadosMiscPP, CopyFromToObjectWithChunk) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = bl_of(std::string(8192, 'a'));
+  bufferlist source = bl_of(std::string(20000, 's'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ASSERT_EQ(0, ioctx.write_full("source", source));
+  RawWriteOperation set_chunk;
+  set_chunk.raw().set_chunk(0, 8192, object_locator_t(ioctx.get_id(), nspace),
+                            object_t("chunk"), 0,
+                            CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk));
+
+  ObjectWriteOperation copy;
+  copy.copy_from("source", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &copy));
+  bufferlist now;
+  ASSERT_EQ(20000, ioctx.read("foo", now, 0, 0));
+  ASSERT_TRUE(source.contents_equal(now));
+
+  // The OSD drops the reference after the reply. It was the only one, which
+  // removes the chunk.
+  int r = 0;
+  for (int i = 0; i < 60 && r == 0; ++i) {
+    r = ioctx.stat("chunk", nullptr, nullptr);
+    if (r == 0) {
+      sleep(1);
+    }
+  }
+  ASSERT_EQ(-ENOENT, r);
+}
+
+// The same after a rollback to a snapshot, both with the chunk of the object
+TEST_P(LibRadosMiscPP, CopyFromAfterRollbackToChunk) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'a'), source(20000, 's');
+  bufferlist bl = bl_of(data), source_bl = bl_of(source),
+    newer = bl_of(std::string(4096, 'n'));
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ASSERT_EQ(0, ioctx.write_full("source", source_bl));
+  RawWriteOperation set_chunk;
+  set_chunk.raw().set_chunk(0, 4096, object_locator_t(ioctx.get_id(), nspace),
+                            object_t("chunk"), 0,
+                            CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write("foo", newer, newer.length(), 4096));
+
+  ObjectWriteOperation rollback_and_copy;
+  rollback_and_copy.selfmanaged_snap_rollback(snap);
+  rollback_and_copy.copy_from("source", ioctx, 0, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &rollback_and_copy));
+  bufferlist now;
+  ASSERT_EQ(20000, ioctx.read("foo", now, 0, 0));
+  ASSERT_TRUE(source_bl.contents_equal(now));
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  bufferlist old;
+  ASSERT_EQ(8192, at_snap.read("foo", old, 0, 0));
+  ASSERT_TRUE(bl.contents_equal(old));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+// A promote writes to the object by itself, so no other op can be with it
+static void check_promote_with_read(IoCtx& ioctx, const std::string& ns,
+                                    bool chunks)
+{
+  bufferlist bl = bl_of(std::string(8192, 's'));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  const object_locator_t oloc(ioctx.get_id(), ns);
+  std::vector<std::pair<std::string,
+                        std::function<void(RawWriteOperation&)>>> manifests{
+    {"redirect", [&] (auto& op) {
+      op.raw().set_redirect(object_t("target"), CEPH_NOSNAP, oloc, 0, 0); }}};
+  if (chunks) {
+    manifests.emplace_back("chunk", [&] (auto& op) {
+      op.raw().set_chunk(0, 8192, oloc, object_t("target"), 0,
+                         CEPH_OSD_OP_FLAG_WITH_REFERENCE); });
+  }
+  bufferlist out;
+  const std::vector<std::pair<const char*,
+                              std::function<void(RawWriteOperation&)>>> reads{
+    {"read", [&] (auto& op) { op.raw().read(0, 10, &out, nullptr, nullptr); }},
+    {"cmpxattr", [&] (auto& op) {
+      op.cmpxattr("name", LIBRADOS_CMPXATTR_OP_EQ, bufferlist()); }}};
+  for (const auto& [oid, make_manifest] : manifests) {
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+    RawWriteOperation make;
+    make_manifest(make);
+    ASSERT_EQ(0, ioctx.operate(oid, &make));
+    for (const auto& [name, add_read] : reads) {
+      SCOPED_TRACE(oid + ": " + name);
+      RawWriteOperation op;
+      add_read(op);
+      op.tier_promote();
+      ASSERT_EQ(-EOPNOTSUPP, ioctx.operate(oid, &op));
+    }
+    SCOPED_TRACE(oid);
+    ObjectWriteOperation promote;
+    promote.tier_promote();
+    ASSERT_EQ(0, ioctx.operate(oid, &promote));
+    bufferlist now;
+    ASSERT_EQ(8192, ioctx.read(oid, now, 0, 0));
+    ASSERT_TRUE(bl.contents_equal(now));
+    // so that the end of the test can remove the object itself. The promote of a
+    // redirect has made an ordinary object of it already.
+    ObjectWriteOperation unset;
+    unset.unset_manifest();
+    ASSERT_EQ(oid == "redirect" ? -EOPNOTSUPP : 0, ioctx.operate(oid, &unset));
+  }
+}
+
+TEST_P(LibRadosMiscPP, PromoteWithRead) {
+  SKIP_IF_CRIMSON();
+  check_promote_with_read(ioctx, nspace, true);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteWithRead) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  // an EC pool has no chunks
+  check_promote_with_read(ioctx, nspace, false);
+}
+
 // Every write to an object gets a new version, also when it was deleted
 // while writes to it were in flight. The user version of a PG is larger than
 // its version once it has a copy of an object that was written more often.
@@ -1745,6 +2306,1434 @@ TEST_P(LibRadosMiscPP, ExtendAndRead) {
 TEST_P(LibRadosMiscECPP, ExtendAndRead) {
   SKIP_IF_CRIMSON();
   check_extend_and_read(ioctx);
+}
+
+// The same for the other ops that read, and for a class method
+static void check_extend_and_compare(IoCtx& ioctx, bool class_can_read)
+{
+  const std::string before(30, 'a');
+  const std::string and_zeros = before + std::string(50000 - 30, '\0');
+  bufferlist crc, in, out;
+  encode(static_cast<uint32_t>(-1), crc);
+  using AddRead = std::function<void(RawWriteOperation&)>;
+  auto compare = [] (uint64_t off, const std::string& with) -> AddRead {
+    return [=] (auto& op) { op.cmpext(off, bl_of(with), nullptr); };
+  };
+  auto checksum = [&] (uint64_t off, uint64_t len) -> AddRead {
+    return [&crc, &out, off, len] (auto& op) {
+      op.raw().checksum(CEPH_OSD_CHECKSUM_OP_TYPE_CRC32C, crc, off, len, 0,
+                        &out, nullptr, nullptr);
+    };
+  };
+  struct Case {
+    std::string name;
+    bool exists;
+    AddRead add_read;
+    int result;
+  };
+  std::vector<Case> cases{
+    {"compare new", false, compare(0, std::string(50, '\0')), 0},
+    {"compare behind", true, compare(65536, std::string(50, '\0')), 0},
+    {"compare over", true, compare(0, and_zeros), 0},
+    {"compare written", true, compare(65536, std::string(50, 'b')),
+     -MAX_ERRNO},
+    {"checksum new", false, checksum(0, 50), -ENOENT},
+    {"checksum behind", true, checksum(65536, 50), -EINVAL},
+    {"checksum over", true, checksum(0, 50000), -EINVAL}};
+  if (class_can_read) {
+    // It reads more than the object had before
+    AddRead call = [&] (auto& op) {
+      op.raw().call("hello", "replay", in, &out, nullptr, nullptr); };
+    cases.push_back({"class new", false, call, -ENOENT});
+    cases.push_back({"class over", true, call, 0});
+  }
+  bufferlist before_bl = bl_of(before);
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (c.exists) {
+      ASSERT_EQ(0, ioctx.write_full(c.name, before_bl));
+    }
+    RawWriteOperation op;
+    op.write_full(bl_of(std::string(100000, 'b')));
+    out.clear();
+    c.add_read(op);
+    ASSERT_EQ(c.result, ioctx.operate(c.name, &op, OPERATION_RETURNVEC));
+    uint64_t size = 0;
+    const int r = ioctx.stat(c.name, &size, nullptr);
+    if (c.result == 0) {
+      ASSERT_EQ(0, r);
+      ASSERT_EQ(100000u, size);
+    } else if (c.exists) {
+      ASSERT_EQ(0, r);
+      ASSERT_EQ(30u, size);
+    } else {
+      ASSERT_EQ(-ENOENT, r);
+    }
+    if (c.name == "class over") {
+      ASSERT_EQ(before, out.to_str());
+    }
+  }
+
+  // New data of the same size has another checksum
+  ASSERT_EQ(0, ioctx.write_full("same size", before_bl));
+  bufferlist expected;
+  RawReadOperation read;
+  read.raw().checksum(CEPH_OSD_CHECKSUM_OP_TYPE_CRC32C, crc, 0, 30, 0,
+                      &expected, nullptr, nullptr);
+  ASSERT_EQ(0, ioctx.operate("same size", &read, nullptr));
+  for (const auto& add_read : {checksum(0, 30), compare(0, before)}) {
+    ASSERT_EQ(0, ioctx.write_full("same size", before_bl));
+    RawWriteOperation op;
+    op.write_full(bl_of(std::string(30, 'b')));
+    out.clear();
+    add_read(op);
+    ASSERT_EQ(0, ioctx.operate("same size", &op, OPERATION_RETURNVEC));
+    if (out.length()) {
+      ASSERT_TRUE(expected.contents_equal(out));
+    }
+  }
+
+  // A client that knows of a newer truncate, to more than the object has
+  ASSERT_EQ(0, ioctx.write_full("truncate", before_bl));
+  RawReadOperation newer;
+  bufferlist and_zeros_bl = bl_of(and_zeros);
+  newer.raw().cmpext(0, and_zeros_bl, nullptr);
+  newer.raw().ops[0].op.extent.truncate_size = 40000;
+  newer.raw().ops[0].op.extent.truncate_seq = 1;
+  ASSERT_EQ(0, ioctx.operate("truncate", &newer, nullptr));
+}
+
+TEST_P(LibRadosMiscPP, ExtendAndCompare) {
+  SKIP_IF_CRIMSON();
+  check_extend_and_compare(ioctx, true);
+}
+
+TEST_P(LibRadosMiscECPP, ExtendAndCompare) {
+  SKIP_IF_CRIMSON();
+  // the other EC pools do not let a class read data
+  check_extend_and_compare(ioctx, fast_ec);
+}
+
+// An update of a tmap: add key with this value
+static bufferlist tmap_set(const std::string& key, const std::string& val)
+{
+  bufferlist bl;
+  encode((__u8)CEPH_OSD_TMAP_SET, bl);
+  encode(key, bl);
+  encode(bl_of(val), bl);
+  return bl;
+}
+
+// The write of the changed tmap fails
+TEST_P(LibRadosMiscPP, TmapUpdateTooLarge) {
+  SKIP_IF_CRIMSON();
+  std::string max;
+  ASSERT_EQ(0, cluster.conf_get("osd_max_object_size", max));
+  const size_t len = std::stoull(max) * 5 / 8;
+  bufferlist set = tmap_set("a", std::string(len, '1'));
+  ASSERT_EQ(0, ioctx.tmap_update("foo", set));
+  uint64_t size;
+  ASSERT_EQ(0, ioctx.stat("foo", &size, nullptr));
+  ASSERT_LT(len, size);
+
+  set = tmap_set("b", std::string(len, '2'));
+  ASSERT_EQ(-EFBIG, ioctx.tmap_update("foo", set));
+  // Keys out of order take another way through the code
+  set = tmap_set("c", std::string(len, '3'));
+  set.append(tmap_set("b", "4"));
+  ASSERT_EQ(-EFBIG, ioctx.tmap_update("foo", set));
+  uint64_t size_after;
+  ASSERT_EQ(0, ioctx.stat("foo", &size_after, nullptr));
+  ASSERT_EQ(size, size_after);
+}
+
+// An ordered read that comes after a write sees it, so it must be answered
+// after it: a write that is not committed can still be lost.
+static void check_ordered_read_waits_for_commit(const std::string& pool_name)
+{
+  // Of its own, with one thread, so that completions keep their order
+  Rados cluster;
+  ASSERT_EQ("", connect_cluster_pp(cluster, {{"librados_thread_count", "1"}}));
+  IoCtx ioctx;
+  ASSERT_EQ(0, cluster.ioctx_create(pool_name.c_str(), ioctx));
+
+  const uint64_t len = 16384;
+  for (int i = 0; i < 100; ++i) {
+    bufferlist bl = bl_of(std::string(len, 'a' + i % 26));
+    auto write = std::unique_ptr<AioCompletion>{
+      Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_write("foo", write.get(), bl, len, i * len));
+
+    uint64_t size = 0;
+    ObjectReadOperation op;
+    bufferlist in, out;
+    if (i % 2) {
+      op.stat(&size, nullptr, nullptr);
+    } else {
+      op.exec(cls::version::method::read, in, &out, nullptr);
+    }
+    auto read = std::unique_ptr<AioCompletion>{
+      Rados::aio_create_completion()};
+    ASSERT_EQ(0, ioctx.aio_operate("foo", read.get(), &op,
+				   OPERATION_ORDER_READS_WRITES, nullptr));
+    read->wait_for_complete();
+    ASSERT_EQ(0, read->get_return_value());
+    ASSERT_TRUE(write->is_complete()) << "op " << i;
+    ASSERT_EQ(0, write->get_return_value());
+    if (i % 2) {
+      ASSERT_EQ((i + 1) * len, size);
+    }
+  }
+  ASSERT_EQ(0, ioctx.remove("foo"));
+}
+
+TEST_P(LibRadosMiscPP, OrderedReadWaitsForCommit) {
+  SKIP_IF_CRIMSON();
+  check_ordered_read_waits_for_commit(pool_name);
+}
+
+TEST_P(LibRadosMiscECPP, OrderedReadWaitsForCommit) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_ordered_read_waits_for_commit(pool_name);
+}
+
+static void check_object(IoCtx& ioctx, const std::string& oid,
+                         const std::string& data)
+{
+  bufferlist bl;
+  ASSERT_EQ((int)data.size(), ioctx.read(oid, bl, 0, 0));
+  ASSERT_EQ(data, bl.to_str());
+}
+
+// The copy gets the truncate_seq and truncate_size given to copy_from2(), so a
+// write from before that truncate cannot make it larger.
+static void check_copy_from2_truncate_seq(IoCtx& ioctx)
+{
+  const std::string data(8192, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("src", bl));
+  ObjectWriteOperation copy;
+  copy.copy_from2("src", ioctx, 0, 5, data.size(), 0);
+  ASSERT_EQ(0, ioctx.operate("dst", &copy));
+  // librados writes with a truncate_seq of 0
+  ASSERT_EQ(0, ioctx.write("dst", bl, bl.length(), data.size()));
+  check_object(ioctx, "dst", data);
+}
+
+TEST_P(LibRadosMiscPP, CopyFrom2TruncateSeq) {
+  SKIP_IF_CRIMSON();
+  check_copy_from2_truncate_seq(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyFrom2TruncateSeq) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_from2_truncate_seq(ioctx);
+}
+
+// A copy that fails says so in the result of its own op too
+static void check_copy_error_of_op(IoCtx& ioctx)
+{
+  RawWriteOperation copy;
+  copy.create(false);
+  copy.copy_from("nosuch", ioctx, 0, 0);
+  int rval[2] = {1, 1};
+  copy.raw().out_rval[0] = &rval[0];
+  copy.raw().out_rval[1] = &rval[1];
+  ASSERT_EQ(-ENOENT, ioctx.operate("dst", &copy));
+  ASSERT_EQ(0, rval[0]);
+  ASSERT_EQ(-ENOENT, rval[1]);
+}
+
+TEST_P(LibRadosMiscPP, CopyErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  check_copy_error_of_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  check_copy_error_of_op(ioctx);
+}
+
+// The same goes for an op that waits for a reference count to change
+TEST_P(LibRadosMiscPP, ReferenceErrorOfOp) {
+  SKIP_IF_CRIMSON();
+  const std::string data = "hi there";
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  bufferlist bad = bl_of("not a reference count");
+  ASSERT_EQ(0, ioctx.setxattr("target", CHUNK_REFCOUNT_ATTR, bad));
+
+  RawWriteOperation op;
+  op.set_redirect("target", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  int rval = 1;
+  op.raw().out_rval[0] = &rval;
+  ASSERT_EQ(-EIO, ioctx.operate("foo", &op));
+  ASSERT_EQ(-EIO, rval);
+  check_object(ioctx, "foo", data);
+}
+
+// A chunk that does not start at 0, with a target whose reference count cannot
+// be changed
+TEST_P(LibRadosMiscPP, SetChunkReferenceError) {
+  SKIP_IF_CRIMSON();
+  const std::string data = "hi there";
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  bufferlist bad = bl_of("not a reference count");
+  ASSERT_EQ(0, ioctx.setxattr("target", CHUNK_REFCOUNT_ATTR, bad));
+
+  ObjectReadOperation op;
+  op.set_chunk(2, 2, ioctx, "target", 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  auto completion = std::unique_ptr<AioCompletion>{
+    Rados::aio_create_completion()};
+  ASSERT_EQ(0, ioctx.aio_operate("foo", completion.get(), &op,
+				 OPERATION_NOFLAG, nullptr));
+  for (int i = 0; i < 30 && !completion->is_complete(); ++i) {
+    sleep(1);
+  }
+  if (!completion->is_complete()) {
+    ioctx.aio_cancel(completion.get());
+    completion->wait_for_complete();
+    FAIL() << "no answer";
+  }
+  ASSERT_EQ(-EIO, completion->get_return_value());
+  // foo is not blocked
+  check_object(ioctx, "foo", data);
+}
+
+// Set the truncate_seq and truncate_size of the last op, as CephFS does
+static void set_truncate(RawWriteOperation& op, uint32_t seq, uint64_t size)
+{
+  auto& extent = op.raw().ops.back().op.extent;
+  extent.truncate_seq = seq;
+  extent.truncate_size = size;
+}
+
+// A TRUNCATE whose two sizes differ is an error, a ZERO does not use the second
+static void check_truncate_to_two_sizes(IoCtx& ioctx)
+{
+  const std::string data(8192, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  RawWriteOperation truncate;
+  truncate.truncate(4096);
+  set_truncate(truncate, 5, 0);
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &truncate));
+  check_object(ioctx, "foo", data);
+
+  RawWriteOperation zero;
+  zero.zero(4096, 4096);
+  set_truncate(zero, 5, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &zero));
+  check_object(ioctx, "foo", data.substr(0, 4096));
+
+  // truncate_seq is still 0, or this would be an old write past the end
+  bufferlist more = bl_of(std::string(4096, 'b'));
+  ASSERT_EQ(0, ioctx.write("foo", more, 4096, 4096));
+  check_object(ioctx, "foo", data.substr(0, 4096) + std::string(4096, 'b'));
+}
+
+TEST_P(LibRadosMiscPP, TruncateToTwoSizes) {
+  SKIP_IF_CRIMSON();
+  check_truncate_to_two_sizes(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, TruncateToTwoSizes) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_truncate_to_two_sizes(ioctx);
+}
+
+// A write that comes before a truncate to more than an object can have
+static void check_write_before_huge_truncate(IoCtx& ioctx)
+{
+  const std::string data(8192, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  uint32_t seq = 5;
+  for (uint64_t truncate_size : {1ull << 40, 200ull << 20}) {
+    RawWriteOperation write;
+    write.write(0, bl_of(std::string(4096, 'b')));
+    set_truncate(write, seq++, truncate_size);
+    ASSERT_EQ(0, ioctx.operate("foo", &write));
+    check_object(ioctx, "foo", std::string(4096, 'b') + data.substr(0, 4096));
+  }
+
+  // A write from before that is kept as a whole, also behind the end
+  RawWriteOperation older;
+  older.write(6144, bl_of(std::string(4096, 'o')));
+  set_truncate(older, 3, 4096);
+  ASSERT_EQ(0, ioctx.operate("foo", &older));
+  check_object(ioctx, "foo", std::string(4096, 'b') + data.substr(0, 2048) +
+	       std::string(4096, 'o'));
+
+  // One that an object can have still makes the object as large as that
+  RawWriteOperation write;
+  write.write(0, bl_of(std::string(4096, 'c')));
+  set_truncate(write, seq, 12288);
+  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  const std::string now = std::string(4096, 'c') + data.substr(0, 2048) +
+    std::string(4096, 'o') + std::string(2048, '\0');
+  check_object(ioctx, "foo", now);
+  // and then what an older write has behind the end was cut off
+  RawWriteOperation too_old;
+  too_old.write(12288, bl_of(std::string(4096, 'd')));
+  set_truncate(too_old, 3, 4096);
+  ASSERT_EQ(0, ioctx.operate("foo", &too_old));
+  check_object(ioctx, "foo", now);
+
+  // The same if the write with the huge truncate_size makes the object
+  RawWriteOperation create;
+  create.write(0, bl_of(std::string(4096, 'c')));
+  set_truncate(create, 5, 200ull << 20);
+  ASSERT_EQ(0, ioctx.operate("new", &create));
+  check_object(ioctx, "new", std::string(4096, 'c'));
+  RawWriteOperation older_than_create;
+  older_than_create.write(8192, bl_of(std::string(4096, 'o')));
+  set_truncate(older_than_create, 3, 4096);
+  ASSERT_EQ(0, ioctx.operate("new", &older_than_create));
+  check_object(ioctx, "new", std::string(4096, 'c') + std::string(4096, '\0') +
+	       std::string(4096, 'o'));
+}
+
+TEST_P(LibRadosMiscPP, WriteBeforeHugeTruncate) {
+  SKIP_IF_CRIMSON();
+  check_write_before_huge_truncate(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, WriteBeforeHugeTruncate) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_write_before_huge_truncate(ioctx);
+}
+
+TEST_P(LibRadosMiscPP, TmapUpdateBadInput) {
+  SKIP_IF_CRIMSON();
+  // Here comes a new header, but it does not
+  bufferlist no_header = bl_of(std::string(1, CEPH_OSD_TMAP_HDR));
+  ASSERT_EQ(-EINVAL, ioctx.tmap_update("foo", no_header));
+
+  // The object is not a tmap, or has more in it than its count of keys says.
+  // Keys out of order take another way through the code.
+  bufferlist more_than_keys;
+  encode(bufferlist(), more_than_keys);
+  encode((uint32_t)0, more_than_keys);
+  encode(std::string("key"), more_than_keys);
+  encode(bl_of("val"), more_than_keys);
+  for (auto& data : {bl_of(std::string(100, '\xff')), more_than_keys}) {
+    bufferlist bl = data;
+    ASSERT_EQ(0, ioctx.write_full("foo", bl));
+    bufferlist set = tmap_set("b", "1");
+    set.append(tmap_set("a", "2"));
+    ASSERT_EQ(-EINVAL, ioctx.tmap_update("foo", set));
+    check_object(ioctx, "foo", data.to_str());
+  }
+}
+
+TEST_P(LibRadosMiscPP, TmapPutBadInput) {
+  SKIP_IF_CRIMSON();
+  auto put = [this] (const bufferlist& tmap) {
+    bufferlist bl = tmap;
+    RawWriteOperation op;
+    op.raw().add_data(CEPH_OSD_OP_TMAPPUT, 0, bl.length(), bl);
+    return ioctx.operate("foo", &op);
+  };
+  using keys_t = std::vector<std::pair<std::string, bufferlist>>;
+  auto tmap_of = [] (const keys_t& keys) {
+    bufferlist bl;
+    encode(bl_of("header"), bl);
+    encode(keys, bl);
+    return bl;
+  };
+
+  const bufferlist sorted = tmap_of({{"a", bl_of("1")}, {"b", bl_of("2")}});
+  ASSERT_EQ(0, put(sorted));
+  check_object(ioctx, "foo", sorted.to_str());
+
+  // Ends within the header, or within a key
+  bufferlist part;
+  for (unsigned len : {6u, sorted.length() - 3}) {
+    part.substr_of(sorted, 0, len);
+    ASSERT_EQ(-EINVAL, put(part));
+  }
+
+  // Out of order, with something after the last key
+  bufferlist unsorted = tmap_of({{"b", bl_of("3")}, {"a", bl_of("4")}});
+  unsorted.append("x");
+  ASSERT_EQ(-EINVAL, put(unsorted));
+  check_object(ioctx, "foo", sorted.to_str());
+
+  // Out of order, with a key that occurs twice: the first one counts
+  ASSERT_EQ(0, put(tmap_of({{"b", bl_of("5")}, {"a", bl_of("6")},
+			    {"a", bl_of("7")}})));
+  check_object(ioctx, "foo",
+	       tmap_of({{"a", bl_of("6")}, {"b", bl_of("5")}}).to_str());
+}
+
+// Ops with less data than the names and values that they should have. The OSD
+// must answer them, and must be able to print them after that.
+static void check_too_little_data(Rados& cluster, IoCtx& ioctx,
+				  const std::string& pool_name,
+				  const std::string& nspace)
+{
+  bufferlist bl = bl_of("value");
+  ASSERT_EQ(0, ioctx.setxattr("foo", "name", bl));
+
+  bufferlist out;
+  RawReadOperation getxattr;
+  getxattr.getxattr("name", &out, nullptr);
+  getxattr.raw().ops[0].op.xattr.name_len = 10;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &getxattr, nullptr));
+
+  RawReadOperation cmpxattr;
+  cmpxattr.cmpxattr("name", CEPH_OSD_CMPXATTR_OP_EQ, bl);
+  cmpxattr.raw().ops[0].op.xattr.value_len = 10;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &cmpxattr, nullptr));
+
+  RawWriteOperation setxattr;
+  setxattr.setxattr("name", bl);
+  setxattr.raw().ops[0].op.xattr.value_len = 10;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &setxattr));
+
+  RawWriteOperation rmxattr;
+  rmxattr.rmxattr("name");
+  rmxattr.raw().ops[0].op.xattr.name_len = 0xffffffff;
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &rmxattr));
+
+  for (auto [class_len, method_len, indata_len] :
+	 {std::tuple{200, 4, 0}, {7, 200, 0}, {7, 4, 1}}) {
+    RawReadOperation call;
+    bufferlist in;
+    call.exec(cls::version::method::read, in, &out, nullptr);
+    auto& cls = call.raw().ops[0].op.cls;
+    ASSERT_EQ(7, cls.class_len);
+    ASSERT_EQ(4, cls.method_len);
+    cls.class_len = class_len;
+    cls.method_len = method_len;
+    cls.indata_len = indata_len;
+    ASSERT_EQ(-EINVAL, ioctx.operate("foo", &call, nullptr));
+  }
+
+  // Names that are longer than 255 bytes together
+  RawReadOperation long_name;
+  const std::string name(200, 'n');
+  bufferlist in = bl_of("input");
+  long_name.raw().call(name.c_str(), name.c_str(), in);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &long_name, nullptr));
+
+  // The OSD can print them.  Only the one that got them has them in its history,
+  // so this cannot be done where OSDs are stopped during the test.
+  if (!std::getenv("CEPH_TEST_EXTERNAL_ERROR_INJECT")) {
+    ceph::consistency::RadosCommands commands(cluster);
+    const int primary = commands.get_primary_osd(pool_name, "foo", nspace);
+    bufferlist history;
+    ASSERT_EQ(0, cluster.osd_command(primary,
+				     R"({"prefix": "dump_historic_ops"})",
+				     {}, &history, nullptr));
+    ASSERT_LT(0u, history.length());
+  }
+
+  // The attr is as it was
+  out.clear();
+  ASSERT_EQ(5, ioctx.getxattr("foo", "name", out));
+  ASSERT_EQ("value", out.to_str());
+}
+
+TEST_P(LibRadosMiscPP, TooLittleData) {
+  SKIP_IF_CRIMSON();
+  check_too_little_data(cluster, ioctx, pool_name, nspace);
+}
+
+TEST_P(LibRadosMiscECPP, TooLittleData) {
+  SKIP_IF_CRIMSON();
+  check_too_little_data(cluster, ioctx, pool_name, nspace);
+}
+
+// The message says that an op has data, but has none. There is no answer to
+// one that cannot be decoded, but the OSD goes on.
+static void check_too_short_message(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of("data");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  RawReadOperation bad;
+  bad.stat(nullptr, nullptr, nullptr);
+  bad.raw().ops[0].op.payload_len = 100;
+  auto completion = std::unique_ptr<AioCompletion>{
+    Rados::aio_create_completion()};
+  ASSERT_EQ(0, ioctx.aio_operate("foo", completion.get(), &bad, nullptr));
+  // This one comes after it
+  check_object(ioctx, "foo", "data");
+  ASSERT_FALSE(completion->is_complete());
+  ASSERT_EQ(0, ioctx.aio_cancel(completion.get()));
+  completion->wait_for_complete();
+  ASSERT_EQ(-ECANCELED, completion->get_return_value());
+}
+
+TEST_P(LibRadosMiscPP, TooShortMessage) {
+  SKIP_IF_CRIMSON();
+  check_too_short_message(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, TooShortMessage) {
+  SKIP_IF_CRIMSON();
+  check_too_short_message(ioctx);
+}
+
+// An op with nothing to do. operate() does not send it, but aio_operate() does.
+static void check_empty_op(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of("data");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+
+  const int returnvec = OPERATION_RETURNVEC;
+  const int ordered = OPERATION_ORDER_READS_WRITES;
+  for (const std::string oid : {"foo", "nosuch"}) {
+    for (int flags : {0, returnvec, ordered, returnvec | ordered}) {
+      SCOPED_TRACE(oid + " " + std::to_string(flags));
+      ObjectReadOperation read;
+      auto completion = std::unique_ptr<AioCompletion>{
+	Rados::aio_create_completion()};
+      ASSERT_EQ(0, ioctx.aio_operate(oid, completion.get(), &read, flags,
+				     nullptr));
+      completion->wait_for_complete();
+      ASSERT_EQ(-EINVAL, completion->get_return_value());
+
+      ObjectWriteOperation write;
+      completion.reset(Rados::aio_create_completion());
+      ASSERT_EQ(0, ioctx.aio_operate(oid, completion.get(), &write, flags));
+      completion->wait_for_complete();
+      ASSERT_EQ(-EINVAL, completion->get_return_value());
+    }
+  }
+
+  // A code that is not for an op, and says neither that it reads nor that it
+  // writes
+  RawReadOperation bad;
+  bad.stat(nullptr, nullptr, nullptr);
+  bad.raw().ops[0].op.op = 0;
+  for (int flags : {0, returnvec}) {
+    ASSERT_EQ(-EINVAL, ioctx.operate("foo", &bad, nullptr, flags));
+  }
+  check_object(ioctx, "foo", "data");
+}
+
+TEST_P(LibRadosMiscPP, EmptyOp) {
+  check_empty_op(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, EmptyOp) {
+  check_empty_op(ioctx);
+}
+
+// Reads of all that comes after an offset
+static void check_read_to_end(IoCtx& ioctx)
+{
+  const std::string tail(4096, 'b');
+  bufferlist bl = bl_of(std::string(4096, 'a') + tail);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  bufferlist crc_init;
+  encode(static_cast<uint32_t>(-1), crc_init);
+
+  for (const uint64_t len : {~0ull, ~0ull - 4095}) {
+    SCOPED_TRACE(len);
+    bufferlist out;
+    int rval = 1;
+    ObjectReadOperation read;
+    read.read(4096, len, &out, &rval);
+    ASSERT_EQ(0, ioctx.operate("foo", &read, nullptr));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(tail, out.to_str());
+
+    // There is nothing at the end of the object, or after it
+    for (const uint64_t off : {8192, 8193}) {
+      ObjectReadOperation read_nothing;
+      read_nothing.read(off, len, &out, &rval);
+      ASSERT_EQ(0, ioctx.operate("foo", &read_nothing, nullptr));
+      ASSERT_EQ(0u, out.length());
+    }
+
+    std::map<uint64_t, uint64_t> extents;
+    ObjectReadOperation sparse_read;
+    sparse_read.sparse_read(4096, len, &extents, &out, &rval);
+    ASSERT_EQ(0, ioctx.operate("foo", &sparse_read, nullptr));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(tail, out.to_str());
+
+    // The client knows about a truncate that the OSD has not seen
+    ObjectReadOperation truncated;
+    truncated.sparse_read(4096, len, &extents, &out, &rval, 5000, 1);
+    ASSERT_EQ(0, ioctx.operate("foo", &truncated, nullptr));
+    ASSERT_EQ(0, rval);
+    ASSERT_EQ(tail.substr(0, 5000 - 4096), out.to_str());
+
+    ObjectReadOperation checksum;
+    checksum.checksum(LIBRADOS_CHECKSUM_TYPE_CRC32C, crc_init, 4096, len, 0,
+		      &out, &rval);
+    ASSERT_EQ(0, ioctx.operate("foo", &checksum, nullptr));
+    ASSERT_EQ(0, rval);
+    auto p = out.cbegin();
+    uint32_t count, crc;
+    decode(count, p);
+    decode(crc, p);
+    ASSERT_EQ(1u, count);
+    ASSERT_EQ(bl_of(tail).crc32c(-1), crc);
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadToEnd) {
+  SKIP_IF_CRIMSON();
+  check_read_to_end(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReadToEnd) {
+  SKIP_IF_CRIMSON();
+  check_read_to_end(ioctx);
+}
+
+// A redirect does not need to have a reference to its target
+static void check_clone_of_redirect(IoCtx& ioctx)
+{
+  bufferlist bl = bl_of(std::string(8192, 't'));
+  std::vector<uint64_t> no_snaps;
+  for (const auto& [oid, flag] : std::map<std::string, int>{
+	 {"plain", 0}, {"counted", CEPH_OSD_OP_FLAG_WITH_REFERENCE}}) {
+    SCOPED_TRACE(oid);
+    ASSERT_EQ(0, ioctx.write_full("target", bl));
+    ASSERT_EQ(0, ioctx.create(oid, true));
+    ObjectWriteOperation redirect;
+    redirect.set_redirect("target", ioctx, 0, flag);
+    ASSERT_EQ(0, ioctx.operate(oid, &redirect));
+
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+    std::vector<uint64_t> snaps{snap};
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    ObjectWriteOperation unset;
+    unset.unset_manifest();
+    ASSERT_EQ(0, ioctx.operate(oid, &unset));
+    ioctx.snap_set_read(LIBRADOS_SNAP_DIR);
+    snap_set_t clones;
+    const int r = ioctx.list_snaps(oid, &clones);
+    ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+    ASSERT_EQ(0, r);
+    ASSERT_EQ(2u, clones.clones.size());
+    check_object(ioctx, oid, "");
+
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(0, no_snaps));
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+    ASSERT_EQ(0, ioctx.remove(oid));
+  }
+}
+
+TEST_P(LibRadosMiscPP, CloneOfRedirect) {
+  SKIP_IF_CRIMSON();
+  check_clone_of_redirect(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CloneOfRedirect) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_clone_of_redirect(ioctx);
+}
+
+// A redirect can be to a snapshot of an object. The snapshots of that object
+// are then not those of the one that is promoted.
+static void check_promote_from_snap(IoCtx& ioctx)
+{
+  const std::string before(8192, 'b'), after(4096, 'a');
+  bufferlist before_bl = bl_of(before), after_bl = bl_of(after);
+  ASSERT_EQ(0, ioctx.write_full("target", before_bl));
+  ASSERT_EQ(0, ioctx.write_full("foo", after_bl));
+  // Nothing is written between these two, so there is one clone for both
+  std::vector<uint64_t> snaps(2);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snaps[1]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snaps[0]));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snaps[0], snaps));
+  ASSERT_EQ(0, ioctx.write_full("target", after_bl));
+
+  // The hash of a locator is not a part of the name of an object
+  RawWriteOperation redirect_with_hash;
+  redirect_with_hash.raw().set_redirect(
+    object_t("foo"), CEPH_NOSNAP,
+    object_locator_t(ioctx.get_id(), ioctx.get_namespace(), 12345), 0, 0);
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &redirect_with_hash));
+
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  for (const auto snap : snaps) {
+    SCOPED_TRACE(snap == snaps[0] ? "newer snapshot" : "older snapshot");
+    at_snap.snap_set_read(snap);
+    ObjectWriteOperation redirect_to_self;
+    redirect_to_self.set_redirect("foo", at_snap, 0);
+    ASSERT_EQ(-EINVAL, ioctx.operate("foo", &redirect_to_self));
+
+    ObjectWriteOperation redirect;
+    redirect.set_redirect("target", at_snap, 0);
+    ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+    ObjectWriteOperation promote;
+    promote.tier_promote();
+    ASSERT_EQ(0, ioctx.operate("foo", &promote));
+    check_object(ioctx, "foo", before);
+    check_object(at_snap, "foo", after);
+    check_object(ioctx, "target", after);
+    // It is an ordinary object now
+    ObjectWriteOperation unset;
+    unset.unset_manifest();
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &unset));
+  }
+
+  // A client can write to the redirect itself. The clone of that does not have
+  // the data that a promote gets from the target.
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", at_snap, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+  ObjectWriteOperation write;
+  write.write(0, bl_of(std::string(8192, 'w')));
+  ASSERT_EQ(0, ioctx.operate("foo", &write, OPERATION_IGNORE_REDIRECT));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  snaps.insert(snaps.begin(), snap);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ObjectWriteOperation write_half;
+  write_half.write(0, bl_of(std::string(4096, 'x')));
+  ASSERT_EQ(0, ioctx.operate("foo", &write_half, OPERATION_IGNORE_REDIRECT));
+
+  auto get_overlap = [&] (std::vector<std::pair<uint64_t, uint64_t>> *overlap) {
+    at_snap.snap_set_read(LIBRADOS_SNAP_DIR);
+    snap_set_t clones;
+    ASSERT_EQ(0, at_snap.list_snaps("foo", &clones));
+    for (const auto& clone : clones.clones) {
+      if (clone.cloneid == static_cast<snap_t>(snap)) {
+	*overlap = clone.overlap;
+	return;
+      }
+    }
+    FAIL() << "there is no clone";
+  };
+  std::vector<std::pair<uint64_t, uint64_t>> overlap;
+  ASSERT_NO_FATAL_FAILURE(get_overlap(&overlap));
+  const std::vector<std::pair<uint64_t, uint64_t>> other_half{{4096, 4096}};
+  ASSERT_EQ(other_half, overlap);
+  ObjectWriteOperation promote;
+  promote.tier_promote();
+  ASSERT_EQ(0, ioctx.operate("foo", &promote));
+  check_object(ioctx, "foo", before);
+  ASSERT_NO_FATAL_FAILURE(get_overlap(&overlap));
+  ASSERT_TRUE(overlap.empty());
+
+  for (const auto s : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(s));
+  }
+}
+
+TEST_P(LibRadosMiscPP, PromoteFromSnap) {
+  SKIP_IF_CRIMSON();
+  check_promote_from_snap(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteFromSnap) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_promote_from_snap(ioctx);
+}
+
+// A redirect to a head does not have the snapshots of it, either
+static void check_promote_keeps_snaps(IoCtx& ioctx)
+{
+  const std::string oldest(8192, 'o'), newer(8192, 'n');
+  const std::string target(8192, 't'), newer_target(8192, 'u');
+  auto write_full = [&] (const std::string& oid, const std::string& data) {
+    bufferlist bl = bl_of(data);
+    return ioctx.write_full(oid, bl);
+  };
+  std::vector<uint64_t> snaps;
+  auto take_snap = [&] {
+    uint64_t snap;
+    if (int r = ioctx.selfmanaged_snap_create(&snap); r < 0) {
+      return r;
+    }
+    snaps.insert(snaps.begin(), snap);
+    return ioctx.selfmanaged_snap_set_write_ctx(snap, snaps);
+  };
+  auto redirect_foo = [&] {
+    ObjectWriteOperation op;
+    op.set_redirect("target", ioctx, 0);
+    return ioctx.operate("foo", &op);
+  };
+  auto promote_foo = [&] {
+    ObjectWriteOperation op;
+    op.tier_promote();
+    return ioctx.operate("foo", &op);
+  };
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+
+  ASSERT_EQ(0, write_full("target", target));
+  ASSERT_EQ(0, write_full("foo", oldest));
+  ASSERT_EQ(0, take_snap());
+  ASSERT_EQ(0, write_full("foo", newer));
+  const uint64_t first = snaps[0];
+  ASSERT_EQ(0, redirect_foo());
+  ASSERT_EQ(0, promote_foo());
+  check_object(ioctx, "foo", target);
+  at_snap.snap_set_read(first);
+  check_object(at_snap, "foo", oldest);
+
+  // The data that the target had at this snapshot is not in foo
+  ASSERT_EQ(0, redirect_foo());
+  ASSERT_EQ(0, take_snap());
+  const uint64_t second = snaps[0];
+  ASSERT_EQ(0, write_full("target", newer_target));
+  ASSERT_EQ(0, promote_foo());
+  check_object(ioctx, "foo", newer_target);
+  check_object(at_snap, "foo", oldest);
+  bufferlist bl;
+  at_snap.snap_set_read(second);
+  ASSERT_EQ(-ENOENT, at_snap.read("foo", bl, 0, 0));
+
+  // A write makes a clone for the snapshots after the promote only
+  ASSERT_EQ(0, take_snap());
+  ASSERT_EQ(0, write_full("foo", newer));
+  at_snap.snap_set_read(snaps[0]);
+  check_object(at_snap, "foo", newer_target);
+  at_snap.snap_set_read(second);
+  ASSERT_EQ(-ENOENT, at_snap.read("foo", bl, 0, 0));
+  at_snap.snap_set_read(first);
+  check_object(at_snap, "foo", oldest);
+
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(first);
+  ASSERT_EQ(0, ioctx.operate("foo", &rollback));
+  check_object(ioctx, "foo", oldest);
+
+  // A target that is a redirect itself does not tell which snapshots it has
+  ASSERT_EQ(0, ioctx.create("between", true));
+  ObjectWriteOperation redirect_between, redirect_to_between;
+  redirect_between.set_redirect("target", ioctx, 0);
+  redirect_to_between.set_redirect("between", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("between", &redirect_between));
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect_to_between));
+  ASSERT_EQ(-EINVAL, promote_foo());
+  check_object(ioctx, "foo", newer_target);
+  check_object(at_snap, "foo", oldest);
+
+  // The OSDs need not know of a snapshot before a client writes after it
+  const uint64_t unknown = 1 << 30;
+  std::vector<uint64_t> no_snaps;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(unknown, no_snaps));
+  ASSERT_EQ(0, write_full("late", target));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snaps[0], snaps));
+  ASSERT_EQ(0, ioctx.create("bar", true));
+  ObjectWriteOperation redirect_to_late, promote_bar;
+  redirect_to_late.set_redirect("late", ioctx, 0);
+  promote_bar.tier_promote();
+  ASSERT_EQ(0, ioctx.operate("bar", &redirect_to_late));
+  ASSERT_EQ(0, ioctx.operate("bar", &promote_bar));
+  check_object(ioctx, "bar", target);
+  at_snap.snap_set_read(unknown);
+  ASSERT_EQ(-ENOENT, at_snap.read("late", bl, 0, 0));
+  ASSERT_EQ(-ENOENT, at_snap.read("bar", bl, 0, 0));
+  for (const auto snap : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
+TEST_P(LibRadosMiscPP, PromoteKeepsSnaps) {
+  SKIP_IF_CRIMSON();
+  check_promote_keeps_snaps(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteKeepsSnaps) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_promote_keeps_snaps(ioctx);
+}
+
+// The snap ids of the pool of the target mean nothing for the object
+TEST_P(LibRadosTwoPoolsECPP, PromoteThenSnapshot) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 't');
+  bufferlist bl = bl_of(data), old_bl = bl_of("old"), newer_bl = bl_of("newer");
+  // later than all snapshots of the other pool
+  std::vector<uint64_t> no_snaps;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(1 << 30, no_snaps));
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  ASSERT_EQ(0, src_ioctx.write_full("foo", old_bl));
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", ioctx, 0);
+  ASSERT_EQ(0, src_ioctx.operate("foo", &redirect));
+  ObjectWriteOperation promote;
+  promote.tier_promote();
+  ASSERT_EQ(0, src_ioctx.operate("foo", &promote));
+  check_object(src_ioctx, "foo", data);
+
+  uint64_t snap;
+  ASSERT_EQ(0, src_ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, src_ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, src_ioctx.write_full("foo", newer_bl));
+  check_object(src_ioctx, "foo", "newer");
+  src_ioctx.snap_set_read(snap);
+  check_object(src_ioctx, "foo", data);
+  src_ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+  ASSERT_EQ(0, src_ioctx.selfmanaged_snap_remove(snap));
+}
+
+// Does not wait for ever
+static int wait_with_limit(IoCtx& ioctx, AioCompletion* completion)
+{
+  for (int i = 0; i < 600 && !completion->is_complete(); ++i) {
+    usleep(100000);
+  }
+  if (!completion->is_complete()) {
+    ioctx.aio_cancel(completion);
+  }
+  completion->wait_for_complete();
+  return completion->get_return_value();
+}
+
+static int operate_with_limit(IoCtx& ioctx, const std::string& oid,
+			      ObjectWriteOperation& op)
+{
+  std::unique_ptr<AioCompletion> completion{Rados::aio_create_completion()};
+  EXPECT_EQ(0, ioctx.aio_operate(oid, completion.get(), &op));
+  return wait_with_limit(ioctx, completion.get());
+}
+
+// The object is blocked while it is copied to. Its source can lead back to it.
+static void check_copy_in_a_circle(IoCtx& ioctx)
+{
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.create("foo", true));
+  ASSERT_EQ(0, ioctx.create("bar", true));
+  ObjectWriteOperation to_bar, to_foo, promote, unset_foo, unset_bar;
+  to_bar.set_redirect("bar", ioctx, 0);
+  to_foo.set_redirect("foo", ioctx, 0);
+  promote.tier_promote();
+  unset_foo.unset_manifest();
+  unset_bar.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("foo", &to_bar));
+  ASSERT_EQ(0, ioctx.operate("bar", &to_foo));
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", promote));
+  ASSERT_EQ(0, ioctx.operate("foo", &unset_foo));
+
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  check_object(ioctx, "bar", data);
+  ObjectWriteOperation copy_from_redirect;
+  copy_from_redirect.copy_from("bar", ioctx, 0, 0);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", copy_from_redirect));
+  check_object(ioctx, "foo", data);
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
+
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  const std::string newer(8192, 'n');
+  bufferlist newer_bl = bl_of(newer);
+  ASSERT_EQ(0, ioctx.write_full("foo", newer_bl));
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  ObjectWriteOperation copy_from_snap;
+  copy_from_snap.copy_from("foo", at_snap, 0, 0);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", copy_from_snap));
+  check_object(ioctx, "foo", newer);
+  check_object(at_snap, "foo", data);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+TEST_P(LibRadosMiscPP, CopyInACircle) {
+  SKIP_IF_CRIMSON();
+  check_copy_in_a_circle(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, CopyInACircle) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_copy_in_a_circle(ioctx);
+}
+
+// An object is blocked while it gets a reference to its target. That can lead
+// back to it.
+static void check_reference_in_a_circle(IoCtx& ioctx, const std::string& ns,
+					bool chunks)
+{
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.create("bar", true));
+  ObjectWriteOperation to_foo;
+  to_foo.set_redirect("foo", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("bar", &to_foo));
+
+  ObjectWriteOperation to_bar;
+  to_bar.set_redirect("bar", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", to_bar));
+  if (chunks) {
+    for (const std::string target : {"foo", "bar"}) {
+      SCOPED_TRACE(target);
+      RawWriteOperation set_chunk;
+      set_chunk.raw().set_chunk(0, 4096, object_locator_t(ioctx.get_id(), ns),
+				object_t(target), 0,
+				CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+      ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", set_chunk));
+    }
+  }
+  check_object(ioctx, "foo", data);
+  bufferlist refs;
+  ASSERT_EQ(-ENODATA, ioctx.getxattr("foo", "chunk_refs", refs));
+
+  ObjectWriteOperation unset_bar;
+  unset_bar.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
+  if (!chunks) {
+    return;
+  }
+
+  // Only the older of two snapshots has a chunk, so a rollback to it needs a
+  // reference. By then the chunk is a redirect to the object.
+  ASSERT_EQ(0, ioctx.write_full("bar", bl));
+  RawWriteOperation set_chunk;
+  set_chunk.raw().set_chunk(0, 8192, object_locator_t(ioctx.get_id(), ns),
+			    object_t("bar"), 0,
+			    CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk));
+  const std::string newer(8192, 'n');
+  bufferlist newer_bl = bl_of(newer);
+  std::vector<uint64_t> snaps;
+  for (int i = 0; i < 2; ++i) {
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+    snaps.insert(snaps.begin(), snap);
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    ASSERT_EQ(0, ioctx.write("foo", newer_bl, newer_bl.length(), 0));
+  }
+  ObjectWriteOperation bar_to_foo, rollback, unset_bar_again;
+  bar_to_foo.set_redirect("foo", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("bar", &bar_to_foo));
+  rollback.selfmanaged_snap_rollback(snaps.back());
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", rollback));
+  check_object(ioctx, "foo", newer);
+  unset_bar_again.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar_again));
+  for (const uint64_t snap : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReferenceInACircle) {
+  SKIP_IF_CRIMSON();
+  check_reference_in_a_circle(ioctx, nspace, true);
+}
+
+TEST_P(LibRadosMiscECPP, ReferenceInACircle) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  // an EC pool has no chunks
+  check_reference_in_a_circle(ioctx, nspace, false);
+}
+
+// As CopyInACircle, with a source that is a chunk. An EC pool does not have
+// these.
+TEST_P(LibRadosMiscPP, PromoteChunksInACircle) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f'), newer(4096, 'n');
+  bufferlist bl = bl_of(data), newer_bl = bl_of(newer);
+  for (const std::string oid : {"foo", "bar", "chunk"}) {
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  }
+  for (const auto& [offset, oid] : std::map<uint64_t, std::string>{
+	 {0, "bar"}, {4096, "chunk"}}) {
+    ObjectReadOperation set_chunk;
+    set_chunk.set_chunk(offset, 4096, ioctx, oid, offset,
+			CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+  }
+  ObjectWriteOperation to_foo, promote;
+  to_foo.set_redirect("foo", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("bar", &to_foo));
+  promote.tier_promote();
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", promote));
+  check_object(ioctx, "foo", data);
+
+  // A rollback promotes the clone, and blocks the head until that is done
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write("foo", newer_bl, newer_bl.length(), 0));
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  ObjectReadOperation evict;
+  evict.tier_evict();
+  ASSERT_EQ(0, at_snap.operate("foo", &evict, nullptr));
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", rollback));
+  check_object(ioctx, "foo", newer + data.substr(newer.size()));
+
+  ObjectWriteOperation unset_bar;
+  unset_bar.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+// The head has chunks, and the snapshot is from when it was a redirect
+TEST_P(LibRadosMiscPP, RollbackToRedirect) {
+  SKIP_IF_CRIMSON();
+  bufferlist bl = bl_of(std::string(8192, 't'));
+  const std::string data(8192, 'f');
+  bufferlist data_bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ASSERT_EQ(0, ioctx.create("foo", true));
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", ioctx, 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ObjectWriteOperation unset;
+  unset.unset_manifest();
+  ASSERT_EQ(0, ioctx.operate("foo", &unset));
+  ASSERT_EQ(0, ioctx.write_full("foo", data_bl));
+  ObjectReadOperation set_chunk;
+  set_chunk.set_chunk(0, 8192, ioctx, "chunk", 0,
+		      CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+
+  ObjectWriteOperation rollback;
+  rollback.selfmanaged_snap_rollback(snap);
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &rollback));
+  check_object(ioctx, "foo", data);
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+// A rollback waits until the chunks of its clone are promoted, while a read has
+// those of another clone promoted
+TEST_P(LibRadosMiscPP, RollbackDuringPromoteOfOtherSnap) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f'), newer(4096, 'n');
+  bufferlist bl = bl_of(data), newer_bl = bl_of(newer);
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  std::vector<std::string> oids;
+  for (int i = 0; i < 10; ++i) {
+    oids.push_back("foo" + std::to_string(i));
+    ASSERT_EQ(0, ioctx.write_full(oids.back(), bl));
+    for (const uint64_t offset : {0, 4096}) {
+      ObjectReadOperation set_chunk;
+      set_chunk.set_chunk(offset, 4096, ioctx, "chunk", offset,
+			  CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+      ASSERT_EQ(0, ioctx.operate(oids.back(), &set_chunk, nullptr));
+    }
+  }
+  // The second half stays a chunk
+  std::vector<uint64_t> snaps;
+  for (int i = 0; i < 2; ++i) {
+    uint64_t snap;
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+    snaps.insert(snaps.begin(), snap);
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+    for (const auto& oid : oids) {
+      ASSERT_EQ(0, ioctx.write(oid, newer_bl, newer_bl.length(), 0));
+    }
+  }
+
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  for (const auto& oid : oids) {
+    SCOPED_TRACE(oid);
+    for (const auto snap : snaps) {
+      at_snap.snap_set_read(snap);
+      ObjectReadOperation evict;
+      evict.tier_evict();
+      ASSERT_EQ(0, at_snap.operate(oid, &evict, nullptr));
+    }
+    at_snap.snap_set_read(snaps[0]);
+    std::unique_ptr<AioCompletion> completion{Rados::aio_create_completion()};
+    bufferlist read_bl;
+    ASSERT_EQ(0, at_snap.aio_read(oid, completion.get(), &read_bl, 65536, 0));
+    ObjectWriteOperation rollback;
+    rollback.selfmanaged_snap_rollback(snaps[1]);
+    EXPECT_EQ(0, operate_with_limit(ioctx, oid, rollback));
+    ASSERT_EQ(static_cast<int>(data.size()),
+	      wait_with_limit(ioctx, completion.get()));
+    ASSERT_EQ(newer + data.substr(newer.size()), read_bl.to_str());
+    check_object(ioctx, oid, data);
+  }
+  for (const auto snap : snaps) {
+    ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  }
+}
+
+// The range of a chunk has to be in the object
+TEST_P(LibRadosMiscPP, SetChunkRange) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  struct range_t {
+    uint64_t src_offset, src_length, tgt_offset;
+    int expected;
+  };
+  const std::vector<range_t> ranges{
+    {0, 8193, 0, -ERANGE},
+    {8192, 1, 0, -ERANGE},
+    // The end does not fit in 64 bits
+    {4096, ~0ull, 0, -ERANGE},
+    {4096, ~0ull - 4000, 0, -ERANGE},
+    {~0ull - 4095, 8192, 0, -ERANGE},
+    // The object info has 32 bits for the offset in the target
+    {4096, 4096, 1ull << 32, -ERANGE},
+    {4096, 4096, (1ull << 32) + 4096, -ERANGE},
+    {4096, 4096, ~0ull, -ERANGE},
+    {4096, 4096, 4096, 0}};
+  for (const auto& range : ranges) {
+    SCOPED_TRACE(std::to_string(range.src_offset) + "~" +
+		 std::to_string(range.src_length) + " to " +
+		 std::to_string(range.tgt_offset));
+    ObjectReadOperation op;
+    op.set_chunk(range.src_offset, range.src_length, ioctx, "chunk",
+		 range.tgt_offset, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    ASSERT_EQ(range.expected, ioctx.operate("foo", &op, nullptr));
+    check_object(ioctx, "foo", data);
+  }
+}
+
+// Sends a number of equal reads at once, and does not wait for ever
+static void check_reads(IoCtx& ioctx, const std::string& oid, int num,
+			size_t len, uint64_t off, const std::string& expected)
+{
+  struct read_t {
+    std::unique_ptr<AioCompletion> completion{Rados::aio_create_completion()};
+    bufferlist bl;
+  };
+  std::vector<read_t> reads(num);
+  for (auto& read : reads) {
+    ASSERT_EQ(0, ioctx.aio_read(oid, read.completion.get(), &read.bl, len, off));
+  }
+  for (int i = 0; i < 60; ++i) {
+    if (std::all_of(reads.begin(), reads.end(), [] (auto& read) {
+	  return read.completion->is_complete(); })) {
+      break;
+    }
+    sleep(1);
+  }
+  for (auto& read : reads) {
+    if (!read.completion->is_complete()) {
+      ioctx.aio_cancel(read.completion.get());
+    }
+    read.completion->wait_for_complete();
+    EXPECT_EQ(static_cast<int>(expected.size()),
+	      read.completion->get_return_value());
+    EXPECT_EQ(expected, read.bl.to_str());
+  }
+}
+
+// A length of 0 is all of the object from the offset on
+TEST_P(LibRadosMiscPP, ReadAllOfEvictedChunk) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data);
+  for (const uint64_t offset : {0, 4096}) {
+    SCOPED_TRACE(offset);
+    const std::string oid = "foo" + std::to_string(offset);
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+    ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+    ObjectReadOperation set_chunk;
+    set_chunk.set_chunk(0, 8192, ioctx, "chunk", 0,
+			CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    ASSERT_EQ(0, ioctx.operate(oid, &set_chunk, nullptr));
+    ObjectReadOperation evict;
+    evict.tier_evict();
+    ASSERT_EQ(0, ioctx.operate(oid, &evict, nullptr));
+    check_reads(ioctx, oid, 1, 0, offset, data.substr(offset));
+  }
+
+  // The same outside of the chunks, which are not evicted here
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ObjectReadOperation set_chunk;
+  set_chunk.set_chunk(0, 4096, ioctx, "chunk", 0,
+		      CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+  check_reads(ioctx, "foo", 1, 0, 4096, data.substr(4096));
+}
+
+// Reads that need the evicted chunks of a snapshot wait for the same promote
+TEST_P(LibRadosMiscPP, ReadsOfEvictedSnap) {
+  SKIP_IF_CRIMSON();
+  const std::string data(8192, 'f');
+  bufferlist bl = bl_of(data), part = bl_of("new");
+  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, ioctx.write_full("chunk", bl));
+  ObjectReadOperation set_chunk;
+  set_chunk.set_chunk(0, 8192, ioctx, "chunk", 0,
+		      CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+  ASSERT_EQ(0, ioctx.operate("foo", &set_chunk, nullptr));
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.write("foo", part, part.length(), 0));
+
+  IoCtx at_snap;
+  at_snap.dup(ioctx);
+  at_snap.snap_set_read(snap);
+  for (const size_t len : {0, 65536}) {
+    SCOPED_TRACE(len);
+    ObjectReadOperation evict;
+    evict.tier_evict();
+    ASSERT_EQ(0, at_snap.operate("foo", &evict, nullptr));
+    check_reads(at_snap, "foo", 4, len, 0, data);
+  }
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+}
+
+// A client can write to a redirect itself. A promote replaces what it wrote.
+static void check_promote_over_data(IoCtx& ioctx)
+{
+  const std::string data(8192, 't');
+  bufferlist bl = bl_of(data), end = bl_of("e");
+  ASSERT_EQ(0, ioctx.write_full("target", bl));
+  ASSERT_EQ(0, ioctx.create("foo", true));
+  ObjectWriteOperation redirect;
+  redirect.set_redirect("target", ioctx, 0);
+  ASSERT_EQ(0, ioctx.operate("foo", &redirect));
+  ObjectWriteOperation write;
+  write.write(0, bl_of(std::string(16384, 'w')));
+  ASSERT_EQ(0, ioctx.operate("foo", &write, OPERATION_IGNORE_REDIRECT));
+
+  ObjectWriteOperation promote;
+  promote.tier_promote();
+  ASSERT_EQ(0, ioctx.operate("foo", &promote));
+  check_object(ioctx, "foo", data);
+  // Nothing of the old data is there when the object grows
+  ASSERT_EQ(0, ioctx.write("foo", end, end.length(), 12288));
+  check_object(ioctx, "foo", data + std::string(4096, '\0') + "e");
+}
+
+TEST_P(LibRadosMiscPP, PromoteOverData) {
+  SKIP_IF_CRIMSON();
+  check_promote_over_data(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, PromoteOverData) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  check_promote_over_data(ioctx);
 }
 
 TEST_P(LibRadosMiscPP, MinCompatOSD) {

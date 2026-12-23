@@ -25,10 +25,13 @@
 #include "include/coredumpctl.h"
 #include "common/Thread.h"
 #include "include/stringify.h"
+#include "osd/osd_op_util.h"
 #include "osd/ReplicatedBackend.h"
+#include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 
 #include <iostream> // for std::cout
+#include <limits>
 #include <sstream>
 
 using namespace std;
@@ -3465,6 +3468,54 @@ TEST(MOSDOpReply, v9_read_as_v8)
   EXPECT_FALSE(out->get_core_hint().has_value());
 }
 
+static ceph::ref_t<MOSDOp> op_roundtrip(int client_inc,
+					const osd_reqid_t& reqid,
+					uint64_t features)
+{
+  hobject_t oid(object_t("foo"), "", CEPH_NOSNAP, 5, 1, "ns");
+  spg_t pgid(pg_t(5, 1));
+  auto in = ceph::make_message<MOSDOp>(client_inc, 42, oid, pgid, 7, 0,
+				       features);
+  in->set_reqid(reqid);
+  in->encode_payload(features);
+
+  auto out = ceph::make_message<MOSDOp>();
+  auto header = in->get_header();
+  out->set_header(header);
+  ceph::buffer::list payload = in->get_payload();
+  out->set_payload(payload);
+  out->decode_payload();
+  return out;
+}
+
+// A message has the incarnation of the client twice: in the reqid, which is
+// decoded first, and by itself
+TEST(MOSDOp, reqid_of_client_inc)
+{
+  const uint64_t v8 = CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_SQUID;
+  for (const uint64_t features : {uint64_t(CEPH_FEATURES_ALL), v8}) {
+    for (const int32_t inc : {0, 3}) {
+      // what a client sends
+      auto same = op_roundtrip(3, osd_reqid_t(entity_name_t(), 3, 0), features);
+      EXPECT_EQ(osd_reqid_t(entity_name_t(), 3, 42), same->get_reqid());
+      ASSERT_TRUE(same->finish_decode());
+      EXPECT_EQ(osd_reqid_t(entity_name_t(), 3, 42), same->get_reqid());
+
+      auto other = op_roundtrip(3, osd_reqid_t(entity_name_t(), inc, 0),
+				features);
+      ASSERT_TRUE(other->finish_decode());
+      EXPECT_EQ(3, other->get_client_inc());
+      EXPECT_EQ(osd_reqid_t(entity_name_t(), 3, 42), other->get_reqid());
+
+      // a reqid that is set stays as it is
+      const osd_reqid_t set(entity_name_t::CLIENT(4), inc, 6);
+      auto with_reqid = op_roundtrip(3, set, features);
+      ASSERT_TRUE(with_reqid->finish_decode());
+      EXPECT_EQ(set, with_reqid->get_reqid());
+    }
+  }
+}
+
 /*
  * Local Variables:
  * compile-command: "cd ../.. ;
@@ -3473,3 +3524,144 @@ TEST(MOSDOpReply, v9_read_as_v8)
  * "
  * End:
  */
+
+// A locator has a key or a hash, but not both
+TEST(object_locator_t, decode_with_key_and_hash)
+{
+  bufferlist bl;
+  encode(object_locator_t(1, "nspace", "key"), bl);
+  object_locator_t oloc;
+  auto p = bl.cbegin();
+  decode(oloc, p);
+  EXPECT_EQ("key", oloc.key);
+  EXPECT_EQ(-1, oloc.hash);
+
+  // The hash is at the end
+  bufferlist hash;
+  encode((int64_t)5, hash);
+  bl.begin(bl.length() - hash.length()).copy_in(hash.length(), hash);
+  p = bl.cbegin();
+  EXPECT_THROW(decode(oloc, p), ceph::buffer::malformed_input);
+}
+
+// The lengths in an op come from the client, and may be more than its data
+TEST(OSDOp, print_with_too_little_data)
+{
+  OSDOp getxattr(CEPH_OSD_OP_GETXATTR);
+  getxattr.op.xattr.name_len = 4;
+  getxattr.indata.append("name");
+  EXPECT_EQ("getxattr name in=4b", stringify(getxattr));
+  getxattr.op.xattr.name_len = 5;
+  EXPECT_EQ("getxattr in=4b", stringify(getxattr));
+
+  OSDOp call(CEPH_OSD_OP_CALL);
+  call.op.cls.class_len = 5;
+  call.op.cls.method_len = 6;
+  call.indata.append("classmethod");
+  EXPECT_EQ("call class.method in=11b", stringify(call));
+  call.op.cls.method_len = 7;
+  EXPECT_EQ("call in=11b", stringify(call));
+  call.op.cls.class_len = 12;
+  call.op.cls.method_len = 0;
+  EXPECT_EQ("call in=11b", stringify(call));
+}
+
+// What is left of an op for the history can still be printed
+TEST(OSDOp, clear_data_keeps_names)
+{
+  std::vector<OSDOp> ops(3);
+  ops[0].op.op = CEPH_OSD_OP_SETXATTR;
+  ops[0].op.xattr.name_len = 4;
+  ops[0].op.xattr.value_len = 5;
+  ops[0].indata.append("namevalue");
+  const std::string name(200, 'n');
+  for (int i = 1; i < 3; ++i) {
+    ops[i].op.op = CEPH_OSD_OP_CALL;
+    ops[i].op.cls.class_len = name.size();
+    ops[i].op.cls.method_len = name.size();
+    ops[i].indata.append(name + name + "input");
+  }
+  ops[2].op.cls.method_len = 255;
+  OSDOp::clear_data(ops);
+  EXPECT_EQ("setxattr name (5) in=4b", stringify(ops[0]));
+  EXPECT_EQ("call " + name + "." + name + " in=400b", stringify(ops[1]));
+  EXPECT_EQ("call", stringify(ops[2]));
+}
+
+TEST(extends_beyond, basic)
+{
+  constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+  EXPECT_FALSE(extends_beyond(0, 0, 0));
+  EXPECT_FALSE(extends_beyond(0, 8192, 8192));
+  EXPECT_FALSE(extends_beyond(4096, 4096, 8192));
+  EXPECT_FALSE(extends_beyond(8192, 0, 8192));
+  EXPECT_FALSE(extends_beyond(0, max, max));
+  EXPECT_FALSE(extends_beyond(max, 0, max));
+  EXPECT_TRUE(extends_beyond(0, 1, 0));
+  EXPECT_TRUE(extends_beyond(1, 0, 0));
+  EXPECT_TRUE(extends_beyond(0, 8193, 8192));
+  EXPECT_TRUE(extends_beyond(4096, 4097, 8192));
+  EXPECT_TRUE(extends_beyond(8193, 0, 8192));
+
+  // the end does not fit in 64 bits
+  for (const uint64_t end : {uint64_t(0), uint64_t(8192), max}) {
+    EXPECT_TRUE(extends_beyond(4096, max, end));
+    EXPECT_TRUE(extends_beyond(4096, max - 4095, end));
+    EXPECT_TRUE(extends_beyond(max - 4095, 8192, end));
+    EXPECT_TRUE(extends_beyond(max, max, end));
+  }
+}
+
+TEST(object_copy_cursor_t, is_beyond)
+{
+  object_copy_cursor_t cursor;
+  EXPECT_FALSE(cursor.is_beyond(0));
+  for (const uint64_t offset : {0, 4096, 8192}) {
+    cursor.data_offset = offset;
+    EXPECT_FALSE(cursor.is_beyond(8192));
+  }
+  for (const uint64_t offset : {uint64_t(8193),
+				std::numeric_limits<uint64_t>::max()}) {
+    cursor.data_offset = offset;
+    cursor.data_complete = false;
+    EXPECT_TRUE(cursor.is_beyond(8192));
+    // It does not matter if there is no more data to get
+    cursor.data_complete = true;
+    EXPECT_FALSE(cursor.is_beyond(8192));
+  }
+}
+
+TEST(OpInfo, xattr_name_with_nul)
+{
+  using namespace std::string_literals;
+  auto xattr_op = [] (int code, const std::string& name) {
+    OSDOp osd_op;
+    osd_op.op.op = code;
+    osd_op.op.xattr.name_len = name.size();
+    osd_op.indata.append(name);
+    if (code != CEPH_OSD_OP_RMXATTR) {
+      osd_op.op.xattr.value_len = 5;
+      osd_op.indata.append("a\0lue"s);
+    }
+    return osd_op;
+  };
+  OSDOp first_op;
+  first_op.op.op = CEPH_OSD_OP_DELETE;
+  const OSDMap osdmap;
+  auto set_from_ops = [&] (const std::vector<OSDOp>& ops) {
+    return OpInfo().set_from_op(ops, pg_t(0, 1), osdmap);
+  };
+
+  for (const int code : {CEPH_OSD_OP_SETXATTR, CEPH_OSD_OP_RMXATTR}) {
+    SCOPED_TRACE(ceph_osd_op_name(code));
+    for (const auto& name : {"\0"s, "\0x"s, "name\0"s, "name\0x"s}) {
+      EXPECT_EQ(-EINVAL, set_from_ops({xattr_op(code, name)}));
+      // also if it is not the first op
+      EXPECT_EQ(-EINVAL, set_from_ops({first_op, xattr_op(code, name)}));
+    }
+    // Other bytes that cannot be printed are fine, and a NUL in the value
+    for (const auto& name : {"name"s, "\x01\n\xff"s, ""s}) {
+      EXPECT_EQ(0, set_from_ops({xattr_op(code, name)}));
+    }
+  }
+}
