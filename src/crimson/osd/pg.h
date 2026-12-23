@@ -907,6 +907,11 @@ public:
   bool is_deleted() const {
     return peering_state.is_deleted();
   }
+  /// For a PG that is_deleted(): resolves when nobody finds it here any more
+  seastar::future<> wait_for_removal() const {
+    // not set: do_delete_work() did not delete it, so nobody finds it
+    return removal ? removal->get_future() : seastar::now();
+  }
   /// The OSD is shutting down, or the PG was merged into another one
   bool is_stopping() const {
     return stopping;
@@ -1613,6 +1618,8 @@ private:
   /// on activation, that set is limited to the snaps that are still in
   /// the pool's removed_snaps_queue.
   std::set<snapid_t> snap_trimq_repeat;
+
+  std::optional<seastar::shared_future<>> removal;
 
   std::optional<hobject_t> consider_updating_migration_watermark(
     std::set<hobject_t> &deleted, const eversion_t &version) override;
