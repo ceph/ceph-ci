@@ -1510,13 +1510,16 @@ void decode_map(MapT& m, bufferlist::const_iterator& p)
 
 } // namespace encoding_detail
 
-// full bl decoder
+// full bl decoder: o must take all of bl
 template<class T>
 inline void decode(T &o, const bufferlist& bl)
 {
   auto p = bl.begin();
   decode(o, p);
-  ceph_assert(p.end());
+  if (!p.end()) {
+    throw ceph::buffer::malformed_input(
+      "bytes left over behind the decoded value");
+  }
 }
 }
 

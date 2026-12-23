@@ -6,6 +6,7 @@ overrides:
         osd_class_default_list: "*"
     log-ignorelist:
       - \(POOL_APP_NOT_ENABLED\)
+      - class method hello.bad_decoder on .* threw an exception
 tasks:
 - workunit:
     clients:

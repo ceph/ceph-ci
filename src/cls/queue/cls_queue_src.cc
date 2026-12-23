@@ -101,6 +101,13 @@ int queue_read_head(cls_method_context_t hctx, cls_queue_head& head)
     return -EINVAL;
   }
 
+  if (!head.has_valid_offsets()) {
+    // not EINVAL: queue_init() takes that for a queue without a head
+    CLS_LOG(0, "ERROR: queue_read_head: front %s or tail %s is not between the head size %lu and the queue size %lu, or the head size is too small",
+            head.front.to_str().c_str(), head.tail.to_str().c_str(), head.max_head_size, head.queue_size);
+    return -EIO;
+  }
+
   return 0;
 }
 
@@ -125,6 +132,11 @@ int queue_init(cls_method_context_t hctx, const cls_queue_init_op& op)
 
   head.max_head_size = QUEUE_HEAD_SIZE_1K + op.max_urgent_data_size;
   head.queue_size = op.queue_size + head.max_head_size;
+  if (head.max_head_size < op.max_urgent_data_size || head.queue_size < op.queue_size) {
+    CLS_LOG(0, "ERROR: queue_init: queue size %lu and urgent data size %lu are too large",
+            op.queue_size, op.max_urgent_data_size);
+    return -EINVAL;
+  }
   head.max_urgent_data_size = op.max_urgent_data_size;
   head.tail.gen = head.front.gen = 0;
   head.tail.offset = head.front.offset = head.max_head_size;
@@ -181,12 +193,14 @@ one of two states:
 
 int queue_enqueue(cls_method_context_t hctx, cls_queue_enqueue_op& op, cls_queue_head& head)
 {
-  if ((head.front.offset == head.tail.offset) && (head.tail.gen == head.front.gen + 1)) {
-    CLS_LOG(0, "ERROR: No space left in queue");
-    return -ENOSPC;
-  }
-
   for (auto& bl_data : op.bl_data_vec) {
+    // for each entry: the one before may have filled the queue, and the offsets
+    // below are the same for a full queue and an empty one
+    if (head.is_full()) {
+      CLS_LOG(0, "ERROR: No space left in queue");
+      return -ENOSPC;
+    }
+
     bufferlist bl;
     uint16_t entry_start = QUEUE_ENTRY_START;
     encode(entry_start, bl);
@@ -343,6 +357,11 @@ int queue_list_entries(cls_method_context_t hctx, const cls_queue_list_op& op, c
     if (ret < 0) {
       return ret;
     }
+    if (ret == 0) {
+      CLS_LOG(0, "ERROR: queue_list_entries: the object ends before offset %lu, but there should be %lu bytes",
+              start_offset, contiguous_data_size);
+      return -EIO;
+    }
 
     //If there is leftover data from previous iteration, append new data to leftover data
     uint64_t entry_start_offset = start_offset - bl.length(); //NOLINT(bugprone-use-after-move)
@@ -469,12 +488,24 @@ int queue_list_entries(cls_method_context_t hctx, const cls_queue_list_op& op, c
     
   } while(num_ops < op.max);
 
+  //Entries are read around the ring and never past the tail, so behind an entry
+  //the offset of the tail is the end. Do not ask for the generation there: it
+  //is counted up from the one of the front or of the start marker. If that is
+  //not what the tail expects, it never becomes equal, and a caller that goes on
+  //from the next marker does not come to an end.
+  auto is_tail = [&] {
+    return next_marker.offset == head.tail.offset &&
+      (num_ops > 0 || next_marker.gen == head.tail.gen);
+  };
+  bool at_tail = is_tail();
   //Wrap around next offset if it has reached end of queue
   if (next_marker.offset == head.queue_size) {
     next_marker.offset = head.max_head_size;
     next_marker.gen += 1;
+    at_tail = at_tail || is_tail();
   }
-  if ((next_marker.offset == head.tail.offset) && (next_marker.gen == head.tail.gen)) {
+  if (at_tail) {
+    next_marker = head.tail;
     op_ret.is_truncated = false;
   }
 
@@ -495,6 +526,12 @@ int queue_remove_entries(cls_method_context_t hctx, const cls_queue_remove_op& o
   end_marker.from_str(op.end_marker.c_str());
 
   CLS_LOG(5, "INFO: queue_remove_entries: op.end_marker = %s", end_marker.to_str().c_str());
+
+  // it becomes the front
+  if (!head.is_data_offset(end_marker.offset)) {
+    CLS_LOG(0, "ERROR: queue_remove_entries: end marker %s is outside of the queue", end_marker.to_str().c_str());
+    return -EINVAL;
+  }
 
   //Zero out the entries that have been removed, to reclaim storage space
   if (end_marker.offset > head.front.offset && end_marker.gen == head.front.gen) {

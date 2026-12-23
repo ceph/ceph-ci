@@ -101,30 +101,30 @@ void chunk_refs_t::decode(ceph::buffer::list::const_iterator& p)
   switch (t) {
   case TYPE_BY_OBJECT:
     {
-      auto n = new chunk_refs_by_object_t();
+      auto n = std::make_unique<chunk_refs_by_object_t>();
       decode(*n, p);
-      r.reset(n);
+      r = std::move(n);
     }
     break;
   case TYPE_BY_HASH:
     {
-      auto n = new chunk_refs_by_hash_t();
+      auto n = std::make_unique<chunk_refs_by_hash_t>();
       decode(*n, p);
-      r.reset(n);
+      r = std::move(n);
     }
     break;
   case TYPE_BY_POOL:
     {
-      auto n = new chunk_refs_by_pool_t();
+      auto n = std::make_unique<chunk_refs_by_pool_t>();
       decode(*n, p);
-      r.reset(n);
+      r = std::move(n);
     }
     break;
   case TYPE_COUNT:
     {
-      auto n = new chunk_refs_count_t();
+      auto n = std::make_unique<chunk_refs_count_t>();
       decode(*n, p);
-      r.reset(n);
+      r = std::move(n);
     }
     break;
   default:

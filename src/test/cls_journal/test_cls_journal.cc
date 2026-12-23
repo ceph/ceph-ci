@@ -428,6 +428,21 @@ TEST_P(TestClsJournal, ClientList) {
   ASSERT_EQ(expected_clients, read_clients);
 }
 
+TEST_P(TestClsJournal, ClientListMismatch) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+
+  std::string oid = get_temp_image_name();
+
+  ASSERT_EQ(0, client::create(ioctx, oid, 12, 5, ioctx.get_id()));
+
+  bufferlist bl;
+  encode(Client("id2", bufferlist()), bl);
+  ASSERT_EQ(0, ioctx.omap_set(oid, {{"client_id1", bl}}));
+
+  std::set<Client> clients;
+  ASSERT_EQ(-EIO, client::client_list(ioctx, oid, &clients));
+}
+
 TEST_P(TestClsJournal, GetNextTagTid) {
   SKIP_IF_OMAP_NOT_SUPPORTED();
 

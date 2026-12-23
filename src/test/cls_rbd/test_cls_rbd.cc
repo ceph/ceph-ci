@@ -1182,6 +1182,61 @@ TEST_P(TestClsRbd, snapid_race)
 
 }
 
+TEST_P(TestClsRbd, old_snapshots)
+{
+  string oid = get_temp_image_name();
+  bufferlist header;
+  header.append_zero(sizeof(rbd_obj_header_ondisk));
+  ASSERT_EQ(0, ioctx.write_full(oid, header));
+
+  auto remove = [&](const string& name) {
+    librados::ObjectWriteOperation op;
+    librbd::cls_client::old_snapshot_remove(&op, name);
+    return ioctx.operate(oid, &op);
+  };
+  auto rename = [&](snapid_t id, const string& name) {
+    librados::ObjectWriteOperation op;
+    librbd::cls_client::old_snapshot_rename(&op, id, name);
+    return ioctx.operate(oid, &op);
+  };
+  std::vector<string> names;
+  std::vector<uint64_t> sizes;
+  SnapContext snapc;
+  auto list = [&]() {
+    return old_snapshot_list(&ioctx, oid, &names, &sizes, &snapc);
+  };
+
+  ASSERT_EQ(0, list());
+  ASSERT_TRUE(names.empty());
+  ASSERT_EQ(0, old_snapshot_add(&ioctx, oid, 1, "one"));
+  ASSERT_EQ(0, old_snapshot_add(&ioctx, oid, 2, "two"));
+  ASSERT_EQ(0, old_snapshot_add(&ioctx, oid, 3, "three"));
+  ASSERT_EQ(0, rename(2, "second"));
+  ASSERT_EQ(0, remove("three"));
+  ASSERT_EQ(0, list());
+  ASSERT_EQ((std::vector<string>{"second", "one"}), names);
+  ASSERT_EQ((std::vector<snapid_t>{2, 1}), snapc.snaps);
+
+  // a name ends at the first NUL
+  const string with_nul("on\0e", 4);
+  ASSERT_EQ(-EINVAL, old_snapshot_add(&ioctx, oid, 4, with_nul));
+  ASSERT_EQ(-EINVAL, rename(1, with_nul));
+  ASSERT_EQ(-EINVAL, remove(with_nul));
+  ASSERT_EQ(0, list());
+  ASSERT_EQ((std::vector<string>{"second", "one"}), names);
+
+  // without the end of the last name, and without the names
+  uint64_t size;
+  ASSERT_EQ(0, ioctx.stat(oid, &size, nullptr));
+  for (uint64_t s : {size - 1, uint64_t(sizeof(rbd_obj_header_ondisk) + 1)}) {
+    ASSERT_EQ(0, ioctx.trunc(oid, s));
+    ASSERT_EQ(-EIO, list());
+    ASSERT_EQ(-EIO, old_snapshot_add(&ioctx, oid, 4, "four"));
+    ASSERT_EQ(-EIO, rename(1, "first"));
+    ASSERT_EQ(-EIO, remove("one"));
+  }
+}
+
 TEST_P(TestClsRbd, stripingv2)
 {
   SKIP_IF_OMAP_NOT_SUPPORTED();
@@ -2501,6 +2556,39 @@ TEST_P(TestClsRbd, group_image_list) {
   ASSERT_EQ(0U, images.size());
 }
 
+TEST_P(TestClsRbd, group_image_list_max_read) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string group_id = "group_id_image_list_max_read";
+  ASSERT_EQ(0, ioctx.create(group_id, true));
+
+  // 2 * RBD_MAX_KEYS_READ + a few. The next page must start behind the last
+  // key, also if the image ids have a space in them
+  std::set<std::string> expected_ids;
+  for (int i = 0; i < 150; ++i) {
+    cls::rbd::GroupImageStatus st("image " + stringify(i), ioctx.get_id(),
+                                  cls::rbd::GROUP_IMAGE_LINK_STATE_INCOMPLETE);
+    ASSERT_EQ(0, group_image_set(&ioctx, group_id, st));
+    expected_ids.insert(st.spec.image_id);
+  }
+
+  // all at once, and in two calls
+  for (uint64_t max_return : {500, 100}) {
+    std::set<std::string> ids;
+    cls::rbd::GroupImageSpec start_after;
+    vector<cls::rbd::GroupImageStatus> images;
+    do {
+      ASSERT_EQ(0, group_image_list(&ioctx, group_id, start_after, max_return,
+                                    &images));
+      for (auto& image : images) {
+        ASSERT_EQ(ioctx.get_id(), image.spec.pool_id);
+        ASSERT_TRUE(ids.insert(image.spec.image_id).second);
+        start_after = image.spec;
+      }
+    } while (images.size() == max_return);
+    ASSERT_EQ(expected_ids, ids);
+  }
+}
+
 TEST_P(TestClsRbd, group_image_clean) {
   SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id3";
@@ -2781,6 +2869,22 @@ TEST_P(TestClsRbd, group_snap_list_max_read) {
   }
 }
 
+TEST_P(TestClsRbd, group_snap_list_mismatch) {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string group_id = "group_id_snap_list_mismatch";
+  ASSERT_EQ(0, ioctx.create(group_id, true));
+
+  cls::rbd::GroupSnapshot snap = {"snap_id2", "test_snapshot",
+                                  cls::rbd::GROUP_SNAPSHOT_STATE_INCOMPLETE};
+  bufferlist bl;
+  encode(snap, bl);
+  ASSERT_EQ(0, ioctx.omap_set(group_id, {{"snapshot_snap_id1", bl}}));
+
+  std::vector<cls::rbd::GroupSnapshot> snapshots;
+  ASSERT_EQ(-EIO, group_snap_list(&ioctx, group_id, cls::rbd::GroupSnapshot(),
+                                  10, &snapshots));
+}
+
 TEST_P(TestClsRbd, group_snap_remove) {
   SKIP_IF_OMAP_NOT_SUPPORTED();
   string group_id = "group_id_snap_remove";
@@ -2926,6 +3030,21 @@ TEST_P(TestClsRbd, trash_methods)
   ASSERT_EQ(spec_res2.deletion_time, now1);
   ASSERT_EQ(spec_res2.deferment_end_time, now1_delay);
 
+}
+
+TEST_P(TestClsRbd, trash_list_undecodable)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string id = "123456789";
+  ASSERT_EQ(0, trash_add(&ioctx, id, cls::rbd::TrashImageSpec()));
+
+  bufferlist bl;
+  bl.append("x");
+  ASSERT_EQ(0, ioctx.omap_set(RBD_TRASH, {{"id_" + id, bl}}));
+
+  std::map<string, cls::rbd::TrashImageSpec> entries;
+  ASSERT_EQ(-EIO, trash_list(&ioctx, "", 1024, &entries));
+  ASSERT_EQ(0, trash_remove(&ioctx, id));
 }
 
 TEST_P(TestClsRbd, op_features)
@@ -3389,6 +3508,8 @@ TEST_P(TestClsRbd, sparsify)
   inbl.append(std::string(4096, '\0'));
   ASSERT_EQ(0, ioctx.write(oid, inbl, inbl.length(), 0));
 
+  ASSERT_EQ(-EINVAL, sparsify(&ioctx, oid, 0, true));
+
   // try to sparsify with sparse_size too large
 
   ASSERT_EQ(0, sparsify(&ioctx, oid, inbl.length(), true));
@@ -3436,6 +3557,19 @@ TEST_P(TestClsRbd, sparsify)
             ioctx.sparse_read(oid, m, outbl, inbl.length(), 0));
   ASSERT_EQ(m, expected_m);
   ASSERT_TRUE(outbl.contents_equal(expected_outbl));
+
+  // no more than 65536 steps
+
+  inbl.clear();
+  inbl.append(std::string(65537, '1'));
+  ASSERT_EQ(0, ioctx.write_full(oid, inbl));
+  ASSERT_EQ(-EINVAL, sparsify(&ioctx, oid, 1, true));
+  ASSERT_EQ(0, sparsify(&ioctx, oid, 2, true));
+  ASSERT_EQ(0, ioctx.trunc(oid, 65536));
+  ASSERT_EQ(0, sparsify(&ioctx, oid, 1, true));
+  outbl.clear();
+  ASSERT_EQ(65536, ioctx.read(oid, outbl, 65537, 0));
+  ASSERT_EQ(std::string(65536, '1'), outbl.to_str());
 
   ASSERT_EQ(0, ioctx.remove(oid));
 }

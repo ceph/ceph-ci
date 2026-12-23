@@ -17,7 +17,9 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <exception>
 #include <optional>
+#include <stdexcept>
 
 #include <boost/context/fixedsize_stack.hpp>
 
@@ -171,4 +173,46 @@ TEST(ECCoroutines, NoHandlesOutliveTheCoroutine)
   EXPECT_EQ(-EOPNOTSUPP, pg.sync_read());
   pg.read_completes();
   EXPECT_EQ(2, pg.finished);
+}
+
+// PrimaryLogPG::do_osd_ops() catches what a class method throws. A method
+// that waits for a read is stopped with an exception, too: boost unwinds the
+// stack with one of its own, and that one must not be caught.
+TEST(ECCoroutines, CatchOfAMethodLetsTheUnwindPass)
+{
+  live_stacks = 0;
+  int destroyed = 0;
+  int caught = 0;
+  bool went_on = false;
+  auto method = [&](yield_token_t& yield, bool throws) {
+    witness w{&destroyed};
+    try {
+      yield();
+      if (throws) {
+        throw std::out_of_range("method");
+      }
+    } catch (const std::exception&) {
+      ++caught;
+    }
+    went_on = true;
+  };
+
+  auto stopped = std::make_shared<resume_token_t>(counting_stack{},
+    [&](yield_token_t& yield) { method(yield, false); });
+  resume_coroutine(stopped);
+  stopped = nullptr;
+  EXPECT_EQ(1, destroyed);
+  EXPECT_EQ(0, caught);
+  EXPECT_FALSE(went_on);
+  EXPECT_EQ(0, live_stacks);
+
+  auto throws = std::make_shared<resume_token_t>(counting_stack{},
+    [&](yield_token_t& yield) { method(yield, true); });
+  resume_coroutine(throws);
+  resume_coroutine(throws);
+  EXPECT_EQ(2, destroyed);
+  EXPECT_EQ(1, caught);
+  EXPECT_TRUE(went_on);
+  throws = nullptr;
+  EXPECT_EQ(0, live_stacks);
 }

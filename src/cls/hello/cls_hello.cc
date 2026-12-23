@@ -275,6 +275,32 @@ static int bad_writer(cls_method_context_t hctx, bufferlist *in, bufferlist *out
   return cls_cxx_write_full(hctx, in);
 }
 
+/**
+ * example method that does not behave
+ *
+ * This method does not catch what the decoder throws if the object does not
+ * hold an encoded string. Do not do that: return an error. If there is input,
+ * the method has already changed an xattr by then.
+ */
+static int bad_decoder(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  if (in->length() > 0) {
+    int r = cls_cxx_setxattr(hctx, "bad_decoder", in);
+    if (r < 0)
+      return r;
+  }
+
+  bufferlist content;
+  int r = cls_cxx_read(hctx, 0, 1100, &content);
+  if (r < 0)
+    return r;
+
+  string str;
+  auto iter = content.cbegin();
+  decode(str, iter);
+  return 0;
+}
+
 
 class PGLSHelloFilter : public PGLSFilter {
   string val;
@@ -326,6 +352,7 @@ CLS_INIT(hello)
   cls_method_handle_t h_turn_it_to_11;
   cls_method_handle_t h_bad_reader;
   cls_method_handle_t h_bad_writer;
+  cls_method_handle_t h_bad_decoder;
 
   using namespace cls::hello;
   cls_register(ClassId::name, &h_class);
@@ -354,6 +381,7 @@ CLS_INIT(hello)
   // counter-examples
   cls.register_cxx_method(method::bad_reader,                 bad_reader,                 &h_bad_reader);
   cls.register_cxx_method(method::bad_writer,                 bad_writer,                 &h_bad_writer);
+  cls.register_cxx_method(method::bad_decoder,                bad_decoder,                &h_bad_decoder);
 
   // A PGLS filter
   cls_register_cxx_filter(h_class, "hello", hello_filter);

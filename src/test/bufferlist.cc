@@ -2388,6 +2388,18 @@ TEST(BufferList, substr_of) {
   EXPECT_EQ((unsigned)2, other.get_num_buffers());
   EXPECT_EQ((unsigned)4, other.length());
   EXPECT_EQ(0, ::memcmp("EFGH", other.c_str(), 4));
+
+  other.substr_of(bl, 0, 12);
+  EXPECT_TRUE(other.contents_equal(bl));
+  other.substr_of(bl, 12, 0);
+  EXPECT_EQ(0u, other.length());
+  // the end of the range is behind the last byte, also if 32 bits cannot
+  // hold it
+  for (auto [off, len] : {std::pair{0u, 13u}, {11u, 2u}, {12u, 1u}, {13u, 0u},
+			  {4u, UINT_MAX - 3}, {UINT_MAX, 1u},
+			  {UINT_MAX, UINT_MAX}}) {
+    EXPECT_THROW(other.substr_of(bl, off, len), buffer::end_of_buffer);
+  }
 }
 
 TEST(BufferList, splice) {
@@ -2405,6 +2417,13 @@ TEST(BufferList, splice) {
   }
   EXPECT_EQ((unsigned)4, bl.get_num_buffers());
   bl.splice(0, 0);
+
+  for (auto [off, len] : {std::pair{0u, 13u}, {11u, 2u}, {12u, 1u},
+			  {4u, UINT_MAX - 3}, {UINT_MAX, UINT_MAX}}) {
+    EXPECT_THROW(bl.splice(off, len), buffer::end_of_buffer);
+  }
+  EXPECT_EQ((unsigned)12, bl.length());
+  EXPECT_EQ((unsigned)4, bl.get_num_buffers());
 
   bufferlist other;
   other.append('X');

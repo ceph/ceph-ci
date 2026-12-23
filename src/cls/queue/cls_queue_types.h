@@ -120,6 +120,25 @@ struct cls_queue_head
   uint64_t max_urgent_data_size{0};
   ceph::buffer::list bl_urgent_data;  // special data known to application using queue
 
+  /// The data is between the head and the end of the queue
+  bool is_data_offset(uint64_t offset) const {
+    return offset >= max_head_size && offset <= queue_size;
+  }
+
+  /// The sizes and offsets are calculated from these without further checks.
+  /// The head is never smaller than 1K: an offset of 0 in the start marker of a
+  /// listing stands for the front, so it must not be an offset of the data
+  bool has_valid_offsets() const {
+    return max_head_size >= QUEUE_HEAD_SIZE_1K &&
+      is_data_offset(front.offset) && is_data_offset(tail.offset);
+  }
+
+  /// The tail went around the ring and is at the front again. With the same
+  /// generation the queue is empty
+  bool is_full() const {
+    return front.offset == tail.offset && tail.gen == front.gen + 1;
+  }
+
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(max_head_size, bl);

@@ -15,6 +15,7 @@
 #include "common/Formatter.h"
 #include "include/ceph_assert.h"
 #include "include/encoding.h"
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -188,7 +189,11 @@ public:
   ConstReference operator[](uint64_t offset) const;
 
   void encode_header(bufferlist& bl) const;
-  void decode_header(bufferlist::const_iterator& it);
+  /// max_data_length: throws, if the header asks for more bytes of data. The
+  /// memory for them is allocated here.
+  void decode_header(bufferlist::const_iterator& it,
+		     uint64_t max_data_length =
+		       std::numeric_limits<uint32_t>::max());
   uint64_t get_header_length() const;
 
   void encode_data(bufferlist& bl, uint64_t data_byte_offset,
@@ -310,7 +315,8 @@ void BitVector<_b>::encode_header(bufferlist& bl) const {
 }
 
 template <uint8_t _b>
-void BitVector<_b>::decode_header(bufferlist::const_iterator& it) {
+void BitVector<_b>::decode_header(bufferlist::const_iterator& it,
+                                  uint64_t max_data_length) {
   using ceph::decode;
   bufferlist header_bl;
   decode(header_bl, it);
@@ -320,6 +326,13 @@ void BitVector<_b>::decode_header(bufferlist::const_iterator& it) {
   DECODE_START(1, header_it);
   decode(size, header_it);
   DECODE_FINISH(header_it);
+
+  // resize() rounds up, which must not wrap
+  uint64_t data_length = size / ELEMENTS_PER_BLOCK +
+                         (size % ELEMENTS_PER_BLOCK ? 1 : 0);
+  if (data_length > max_data_length) {
+    throw buffer::malformed_input("size exceeds the length of the data");
+  }
 
   resize(size, false);
   m_header_crc = header_bl.crc32c(0);
@@ -512,6 +525,9 @@ void BitVector<_b>::decode_data_crcs(bufferlist::const_iterator& it,
   uint64_t crc_index = index / BLOCK_SIZE;
   uint64_t remaining = it.get_remaining() / sizeof(__u32);
   while (remaining > 0) {
+    if (crc_index >= m_data_crcs.size()) {
+      throw buffer::malformed_input("too many data block CRCs");
+    }
     __u32 crc;
     ceph::decode(crc, it);
     m_data_crcs[crc_index++].val = crc;
@@ -538,7 +554,7 @@ void BitVector<_b>::get_data_crcs_extents(uint64_t offset, uint64_t length,
   uint64_t start_byte_offset =
     *byte_offset + ((index / BLOCK_SIZE) * sizeof(__u32));
 
-  compute_index(offset + length, &index, &shift);
+  compute_index(offset + length - 1, &index, &shift);
   uint64_t end_byte_offset =
     *byte_offset + (((index / BLOCK_SIZE) + 1) * sizeof(__u32));
   ceph_assert(start_byte_offset < end_byte_offset);
@@ -556,7 +572,7 @@ void BitVector<_b>::encode(bufferlist& bl) const {
 
 template <uint8_t _b>
 void BitVector<_b>::decode(bufferlist::const_iterator& it) {
-  decode_header(it);
+  decode_header(it, it.get_remaining());
 
   bufferlist data_bl;
   if (m_data.length() > 0) {

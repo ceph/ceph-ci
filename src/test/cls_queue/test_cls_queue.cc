@@ -95,6 +95,64 @@ TEST_P(TestClsQueue, QueueFull)
   test_enqueue(queue_name, 2, 5, -28);
 }
 
+// An entry that fills the queue to the last byte, and more entries in the same
+// op behind it. They must not overwrite what is in the queue.
+TEST_P(TestClsQueue, QueueFullInOneOp)
+{
+  const std::string queue_name = "my-queue";
+  auto make_data = [](const std::string& s) {
+    bufferlist bl;
+    bl.append(s);
+    return bl;
+  };
+  const auto a = make_data("aaaaaaaaaa"), b = make_data("bbbbbbbbbb"), c = make_data("cccccccccc");
+  // room for two entries
+  const uint64_t queue_size = 2 * (QUEUE_ENTRY_OVERHEAD + a.length());
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_queue_init(op, queue_name, queue_size);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  std::string next_marker;
+  auto expect_entries = [&](const std::vector<bufferlist>& expected) {
+    std::vector<cls_queue_entry> entries;
+    bool truncated = true;
+    ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 10, entries, &truncated, next_marker));
+    ASSERT_FALSE(truncated);
+    ASSERT_EQ(expected.size(), entries.size());
+    for (size_t i = 0; i < expected.size(); i++) {
+      ASSERT_TRUE(expected[i].contents_equal(entries[i].data));
+    }
+  };
+
+  cls_queue_enqueue(op, 0, {a, b, c});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+  expect_entries({});
+
+  cls_queue_enqueue(op, 0, {a, b});
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  cls_queue_enqueue(op, 0, {c});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+  expect_entries({a, b});
+
+  // remove the first one: the free space is in front of the second one
+  std::vector<cls_queue_entry> entries;
+  bool truncated = false;
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 1, entries, &truncated, next_marker));
+  cls_queue_remove_entries(op, next_marker);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  cls_queue_enqueue(op, 0, {c, a});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+  expect_entries({b});
+  cls_queue_enqueue(op, 0, {c});
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  expect_entries({b, c});
+
+  cls_queue_remove_entries(op, next_marker);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  expect_entries({});
+}
+
 TEST_P(TestClsQueue, List)
 {
   const std::string queue_name = "my-queue";
@@ -202,6 +260,60 @@ TEST_P(TestClsQueue, ListInvalidMarker)
   ASSERT_EQ(-EINVAL, cls_queue_list_entries(ioctx, queue_name, "0/" + to_string(queue_size), max_elements, entries, &truncated, next_marker));
 }
 
+// A listing ends at the tail, also if the generation that is counted up on the
+// way is not the one of the tail. A caller that goes on while the result is
+// truncated would list the same entries again and again.
+TEST_P(TestClsQueue, ListOtherGeneration)
+{
+  const std::string queue_name = "my-queue";
+  // full with two entries
+  bufferlist data;
+  data.append("0123456789");
+  const uint64_t queue_size = 2 * (QUEUE_ENTRY_OVERHEAD + data.length());
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_queue_init(op, queue_name, queue_size);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  cls_queue_enqueue(op, 0, {data, data});
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  bool truncated = true;
+  std::string tail_marker, next_marker;
+  std::vector<cls_queue_entry> entries;
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 2, entries, &truncated, tail_marker));
+  ASSERT_EQ(2, entries.size());
+  ASSERT_FALSE(truncated);
+
+  // the start marker has a generation that is behind the one of the tail
+  cls_queue_marker start_marker;
+  ASSERT_EQ(0, start_marker.from_str(entries.front().marker.c_str()));
+  start_marker.gen += 5;
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, start_marker.to_str(), 1, entries, &truncated, next_marker));
+  ASSERT_EQ(1, entries.size());
+  ASSERT_TRUE(truncated);
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, next_marker, 1, entries, &truncated, next_marker));
+  ASSERT_EQ(1, entries.size());
+  ASSERT_FALSE(truncated);
+  ASSERT_EQ(tail_marker, next_marker);
+
+  // The tail is at the end of the queue, and not wrapped around. The class does
+  // not store it like that.
+  cls_queue_head head;
+  head.max_head_size = QUEUE_HEAD_SIZE_1K;
+  head.queue_size = head.max_head_size + queue_size;
+  head.front.offset = head.max_head_size;
+  head.tail.offset = head.queue_size;
+  bufferlist bl_head, bl;
+  encode(head, bl_head);
+  encode(static_cast<uint16_t>(QUEUE_HEAD_START), bl);
+  encode(static_cast<uint64_t>(bl_head.length()), bl);
+  bl.claim_append(bl_head);
+  ASSERT_EQ(0, ioctx.write(queue_name, bl, bl.length(), 0));
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 2, entries, &truncated, next_marker));
+  ASSERT_EQ(2, entries.size());
+  ASSERT_FALSE(truncated);
+}
+
 TEST_P(TestClsQueue, Dequeue)
 {
   const std::string queue_name = "my-queue";
@@ -270,6 +382,67 @@ TEST_P(TestClsQueue, DequeueMarker)
     ASSERT_GE(marker.gen, after_deleted_marker.gen);    
     ASSERT_GE(marker.offset, after_deleted_marker.offset);    
   }
+}
+
+TEST_P(TestClsQueue, DequeueInvalidMarker)
+{
+  const std::string queue_name = "my-queue";
+  const uint64_t queue_size = 1024*1024;
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_queue_init(op, queue_name, queue_size);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  test_enqueue(queue_name, 1, 10, 0);
+
+  // in the head, and behind the end of the queue
+  for (const cls_queue_marker marker : {cls_queue_marker{QUEUE_HEAD_SIZE_1K - 1, 1},
+                                        cls_queue_marker{queue_size + QUEUE_HEAD_SIZE_1K + 1, 0}}) {
+    librados::ObjectWriteOperation op;
+    cls_queue_remove_entries(op, cls_queue_marker(marker).to_str());
+    ASSERT_EQ(-EINVAL, ioctx.operate(queue_name, &op));
+  }
+
+  std::vector<cls_queue_entry> entries;
+  bool truncated = true;
+  std::string next_marker;
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 100, entries, &truncated, next_marker));
+  ASSERT_EQ(10u, entries.size());
+  ASSERT_FALSE(truncated);
+}
+
+TEST(cls_queue_head, valid_offsets)
+{
+  // an empty queue, at its start
+  cls_queue_head head;
+  head.max_head_size = 2048;
+  head.queue_size = 4096;
+  head.front.offset = head.tail.offset = 2048;
+  ASSERT_TRUE(head.has_valid_offsets());
+
+  for (auto offset : {&head.front.offset, &head.tail.offset}) {
+    for (uint64_t valid : {2049, 4095, 4096}) {
+      *offset = valid;
+      ASSERT_TRUE(head.has_valid_offsets());
+    }
+    for (uint64_t invalid : {0, 2047, 4097}) {
+      *offset = invalid;
+      ASSERT_FALSE(head.has_valid_offsets());
+    }
+    *offset = 2048;
+  }
+
+  // a head that is larger than the queue
+  head.max_head_size = head.front.offset = head.tail.offset = 8192;
+  ASSERT_FALSE(head.has_valid_offsets());
+
+  // a head that is too small
+  head.front.offset = head.tail.offset = 2048;
+  for (uint64_t size : {0, 1023}) {
+    head.max_head_size = size;
+    ASSERT_FALSE(head.has_valid_offsets());
+  }
+  head.max_head_size = 1024;
+  ASSERT_TRUE(head.has_valid_offsets());
 }
 
 TEST_P(TestClsQueue, ListEmpty)
@@ -372,7 +545,7 @@ TEST_P(TestClsQueue, EnqueueDequeue)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -388,7 +561,10 @@ TEST_P(TestClsQueue, EnqueueDequeue)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             consume_count += entries.size();
@@ -412,7 +588,7 @@ TEST_P(TestClsQueue, QueueFullDequeue)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const auto number_of_ops = 100;
   const auto number_of_elements = 50;
 
@@ -447,7 +623,10 @@ TEST_P(TestClsQueue, QueueFullDequeue)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             consume_count += entries.size();
@@ -472,7 +651,7 @@ TEST_P(TestClsQueue, MultiProducer)
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
   const int max_producer_count = 10;
-  int producer_count = max_producer_count;
+  std::atomic<int> producer_count{max_producer_count};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -491,7 +670,10 @@ TEST_P(TestClsQueue, MultiProducer)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (producer_count > 0 || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = producer_count == 0;
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             consume_count += entries.size();
@@ -517,7 +699,7 @@ TEST_P(TestClsQueue, MultiConsumer)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -537,7 +719,10 @@ TEST_P(TestClsQueue, MultiConsumer)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             std::lock_guard lock(list_and_remove_lock);
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
@@ -565,7 +750,7 @@ TEST_P(TestClsQueue, NoLockMultiConsumer)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -582,12 +767,17 @@ TEST_P(TestClsQueue, NoLockMultiConsumer)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             librados::ObjectWriteOperation op;
             cls_queue_remove_entries(op, end_marker);
-            ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+            // EINVAL: other consumers have already removed more than that
+            const auto r = ioctx.operate(queue_name, &op);
+            ASSERT_TRUE(r == 0 || r == -EINVAL) << r;
           }
     });
   }

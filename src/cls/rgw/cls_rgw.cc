@@ -714,16 +714,22 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 		    name_entry_map.size());
 	  }
 
-	  // make sure that if this is the last item added to the
-	  // result from this call to get_obj_vals, the next call will
-	  // skip past rest of "subdirectory"
-	  start_after_omap_key = cls_rgw_after_delim(prefix_key);
-	  start_after_entry_key.set(start_after_omap_key);
+	  // An entry that radosgw did not write can have a name that is not
+	  // UTF-8, and sort behind this key. Do not go back then: the entry
+	  // can be the first one in keys, and the marker has to move on.
+	  if (auto after_delim = cls_rgw_after_delim(prefix_key);
+	      after_delim > kiter->first) {
+	    // make sure that if this is the last item added to the
+	    // result from this call to get_obj_vals, the next call will
+	    // skip past rest of "subdirectory"
+	    start_after_omap_key = after_delim;
+	    start_after_entry_key.set(start_after_omap_key);
 
-	  // advance past this subdirectory, but then back up one,
-	  // so the loop increment will put us in the right place
-	  kiter = keys.lower_bound(start_after_omap_key);
-	  --kiter;
+	    // advance past this subdirectory, but then back up one,
+	    // so the loop increment will put us in the right place
+	    kiter = keys.lower_bound(start_after_omap_key);
+	    --kiter;
+	  }
 
           continue;
         }
@@ -2358,7 +2364,8 @@ static int rgw_bucket_read_olh_log(cls_method_context_t hctx, bufferlist *in, bu
 #define MAX_OLH_LOG_ENTRIES 1000
   map<uint64_t, vector<rgw_bucket_olh_log_entry> >& log = olh_data_entry.pending_log;
 
-  if (log.begin()->first > op.ver_marker && log.size() <= MAX_OLH_LOG_ENTRIES) {
+  if (!log.empty() && log.begin()->first > op.ver_marker &&
+      log.size() <= MAX_OLH_LOG_ENTRIES) {
     op_ret.log = log;
     op_ret.is_truncated = false;
   } else {
@@ -2639,7 +2646,7 @@ int rgw_dir_suggest_changes(cls_method_context_t hctx,
 		       __func__,
 		       cur_iter->first.c_str(),
 		       cur_iter->second.state,
-		       modify_op_str(iter->second.op).c_str());
+		       modify_op_str(cur_iter->second.op).c_str());
           cur_disk.pending_map.erase(cur_iter);
         }
       } // while
@@ -3091,7 +3098,14 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
       cls_rgw_obj_key key;
       RGWObjCategory category;
       rgw_bucket_category_stats stats;
-      const bool account = entry.get_info(&key, &category, &stats);
+      bool account = false;
+      try {
+        account = entry.get_info(&key, &category, &stats);
+      } catch (const ceph::buffer::error& err) {
+        CLS_LOG(0, "ERROR: %s: failed to decode the stored entry \"%s\"",
+                __func__, escape_str(entry.idx).c_str());
+        return -EIO;
+      }
       if (account) {
         auto& dest = header.stats[category];
         dest.total_size -= stats.total_size;
@@ -3117,7 +3131,14 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
     cls_rgw_obj_key key;
     RGWObjCategory category;
     rgw_bucket_category_stats stats;
-    const bool account = entry.get_info(&key, &category, &stats);
+    bool account = false;
+    try {
+      account = entry.get_info(&key, &category, &stats);
+    } catch (const ceph::buffer::error& err) {
+      CLS_LOG(0, "ERROR: %s: failed to decode the entry \"%s\"",
+              __func__, escape_str(entry.idx).c_str());
+      return -EINVAL;
+    }
     if (account) {
       auto& dest = header.stats[category];
       dest.total_size += stats.total_size;
@@ -3537,7 +3558,10 @@ static int reshard_log_list_entries(cls_method_context_t hctx, const string& mar
 
   map<string, bufferlist>::iterator iter;
   for (iter = keys.begin(); iter != keys.end(); ++iter) {
-    if (iter->first.compare(end_key) >= 0) {
+    // the marker is appended to the prefix, so only what follows the entries
+    // of the log can be without it
+    if (iter->first.compare(end_key) >= 0 ||
+        !iter->first.starts_with(bi_type_marker)) {
       if (truncated) {
         *truncated = false;
       }

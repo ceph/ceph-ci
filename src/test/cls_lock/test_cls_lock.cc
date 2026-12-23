@@ -523,6 +523,34 @@ TEST_P(TestClsLock, TestExclusiveEphemeralExpiredReadOnly) {
   ASSERT_EQ(-ENOENT, ioctx.stat(oid1, &size, &mod_time));
 }
 
+TEST_P(TestClsLock, TestExclusiveEphemeralSecondLocker) {
+  string oid1 = "foo1";
+  string lock_name1 = "mylock1";
+  string attr = "lock." + lock_name1;
+
+  Lock l1(lock_name1);
+  ASSERT_EQ(0, l1.lock_exclusive_ephemeral(&ioctx, oid1));
+
+  // the class does not store a second locker
+  bufferlist bl;
+  ASSERT_LT(0, ioctx.getxattr(oid1, attr.c_str(), bl));
+  lock_info_t info;
+  auto p = bl.cbegin();
+  decode(info, p);
+  ASSERT_EQ(1u, info.lockers.size());
+  locker_id_t id = info.lockers.begin()->first;
+  id.cookie = "other cookie";
+  info.lockers.emplace(id, info.lockers.begin()->second);
+  ASSERT_EQ(2u, info.lockers.size());
+  bl.clear();
+  encode(info, bl, CEPH_FEATURES_ALL);
+  ASSERT_EQ(0, ioctx.setxattr(oid1, attr.c_str(), bl));
+
+  // the object is not removed while there is one
+  ASSERT_EQ(-EIO, l1.unlock(&ioctx, oid1));
+  ASSERT_EQ(0, ioctx.stat(oid1, nullptr, nullptr));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     ,
     TestClsLock,

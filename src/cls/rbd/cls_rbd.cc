@@ -82,6 +82,11 @@ CLS_NAME(rbd)
 #define RBD_DIR_NAME_KEY_PREFIX "name_"
 #define RBD_METADATA_KEY_PREFIX "metadata_"
 
+// sparsify() may write an extent for every second step through the object.
+// This is about the number of ops that fit into one message of a client.
+// librbd needs 8192 steps at most, for an object of 32 MiB and 4 KiB
+static constexpr uint64_t MAX_SPARSIFY_STEPS = 65536;
+
 namespace {
 
 uint64_t get_encode_features(cls_method_context_t hctx) {
@@ -155,10 +160,32 @@ static int snap_read_header(cls_method_context_t hctx, bufferlist& bl)
     break;
   }
 
+  // The callers take the snapshots and their names from bl without looking at
+  // its length: they must be there, with a NUL behind each name.
+  const uint64_t snaps_len = uint64_t(snap_count) * sizeof(rbd_obj_snap_ondisk);
+  const uint64_t avail = bl.length() - sizeof(*header);
+  if (snaps_len > avail || snap_names_len > avail - snaps_len) {
+    CLS_ERR("header is shorter than its %u snapshots and %" PRIu64
+            " bytes of names", snap_count, snap_names_len);
+    return -EIO;
+  }
+  const char *names = bl.c_str() + sizeof(*header) + snaps_len;
+  if (std::count(names, names + snap_names_len, '\0') != snap_count ||
+      (snap_names_len > 0 && names[snap_names_len - 1] != '\0')) {
+    CLS_ERR("header does not have the names of its %u snapshots", snap_count);
+    return -EIO;
+  }
+
   // The callers change the header in place. Until here the buffer may be the
   // one in the cache of the object store, which other reads get too.
   bl.rebuild();
   return 0;
+}
+
+/// The names in the old header end with a NUL, so none can be in a name
+static bool is_valid_old_snap_name(const std::string& name)
+{
+  return name.find('\0') == std::string::npos;
 }
 
 static void key_from_snap_id(snapid_t snap_id, string *out)
@@ -3510,8 +3537,10 @@ int object_map_update(cls_method_context_t hctx, bufferlist *in, bufferlist *out
   }
 
   try {
+    // the data follows the header
     auto it = header_bl.cbegin();
-    object_map.decode_header(it);
+    object_map.decode_header(
+      it, size - std::min(size, object_map.get_header_length()));
   } catch (const ceph::buffer::error &err) {
     CLS_ERR("failed to decode object map header: %s", err.what());
     return -EINVAL;
@@ -4380,6 +4409,9 @@ int old_snapshot_add(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   } catch (const ceph::buffer::error &err) {
     return -EINVAL;
   }
+  if (!is_valid_old_snap_name(s)) {
+    return -EINVAL;
+  }
   snap_name = s.c_str();
 
   if (header->snap_seq > snap_id)
@@ -4466,6 +4498,9 @@ int old_snapshot_remove(cls_method_context_t hctx, bufferlist *in, bufferlist *o
   try {
     decode(s, iter);
   } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+  if (!is_valid_old_snap_name(s)) {
     return -EINVAL;
   }
   snap_name = s.c_str();
@@ -4560,6 +4595,9 @@ int old_snapshot_rename(cls_method_context_t hctx, bufferlist *in, bufferlist *o
     decode(src_snap_id, iter);
     decode(dst, iter);
   } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+  if (!is_valid_old_snap_name(dst)) {
     return -EINVAL;
   }
   dst_snap_name = dst.c_str();
@@ -7001,6 +7039,11 @@ int snap_list(cls_method_context_t hctx, cls::rbd::GroupSnapshot start_after,
 	CLS_ERR("error decoding snapshot: %s", it->first.c_str());
 	return -EIO;
       }
+      // the callers use the id to ask for the next page
+      if (it->first != snap_key(snap.id)) {
+	CLS_ERR("snapshot id mismatched: %s", it->first.c_str());
+	return -EIO;
+      }
       CLS_LOG(20, "Discovered snapshot %s %s",
 	      snap.name.c_str(),
 	      snap.id.c_str());
@@ -7322,8 +7365,10 @@ int group_image_list(cls_method_context_t hctx,
 					         (int)state);
       res.push_back(cls::rbd::GroupImageStatus(spec, state));
     }
-    if (res.size() > 0) {
-      last_read = res.rbegin()->spec.image_key();
+    // the key that was read, not one that is made from what was parsed: a
+    // smaller key would give the same page again
+    if (!vals.empty()) {
+      last_read = vals.rbegin()->first;
     }
 
   } while (more && (res.size() < max_return));
@@ -7922,7 +7967,12 @@ int trash_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     }
 
     for (auto it = raw_data.begin(); it != raw_data.end(); ++it) {
-      decode(data[trash::image_id_from_key(it->first)], it->second);
+      try {
+        decode(data[trash::image_id_from_key(it->first)], it->second);
+      } catch (const ceph::buffer::error &err) {
+        CLS_ERR("error decoding trash image spec: %s", it->first.c_str());
+        return -EIO;
+      }
     }
 
     if (!more) {
@@ -8180,6 +8230,7 @@ int namespace_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  *
  * Output:
  * @returns -ENOENT if the object does not exist or has been removed
+ * @returns -EINVAL if sparse_size is 0, or too small for the size of the object
  * @returns 0 on success, negative error code on failure
  */
 int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
@@ -8191,6 +8242,10 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     decode(sparse_size, iter);
     decode(remove_empty, iter);
   } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+  if (sparse_size == 0) {
+    CLS_ERR("sparse size must not be 0");
     return -EINVAL;
   }
 
@@ -8226,6 +8281,12 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
       CLS_LOG(20, "skip empty");
     }
     return 0;
+  }
+
+  if (bl.length() / sparse_size > MAX_SPARSIFY_STEPS) {
+    CLS_ERR("sparse size %" PRIu64 " is too small for an object of %u bytes",
+            sparse_size, bl.length());
+    return -EINVAL;
   }
 
   bl.rebuild(ceph::buffer::ptr_node::create(bl.length()));

@@ -314,7 +314,11 @@ static int remove_lock(cls_method_context_t hctx,
   lockers.erase(iter);
 
   if (cls_lock_is_ephemeral(linfo.lock_type)) {
-    ceph_assert(lockers.empty());
+    if (!lockers.empty()) {
+      CLS_ERR("ephemeral lock %s has %zu more lockers", name.c_str(),
+              lockers.size());
+      return -EIO;
+    }
     r = clean_lock(hctx);
   } else {
     r = write_lock(hctx, name, linfo);
