@@ -1365,6 +1365,7 @@ seastar::future<> ShardServices::start_new_pg(
     history,
     past_intervals,
     rctx.transaction);
+  pg->init_collection_pool_opts();
   co_await start_operation<PGAdvanceMap>(
     pg, *this, to, std::move(rctx), true).second;
 }
