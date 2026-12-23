@@ -151,7 +151,7 @@ run_chaos.sh options
    given (e.g. ``-C -p erasure`` for Crimson EC), enables
    ``crimson_allow_pg_merge`` on the test pool, passes ``--no-restart
    --redirect-output`` to ``vstart.sh``, omits unimplemented ops
-   (``rollback`` and ``copy_from`` in ``ceph_test_rados``, ``SEQ15`` in
+   (``copy_from`` in ``ceph_test_rados``, ``SEQ15`` in
    ``ceph_test_rados_io_sequence``, and BlueStore-only ``ioseqrec``), passes
    ``--max-attr-len 4096`` for SeaStore, and watches both ``*.log`` and
    ``*.stdout`` for Crimson/Seastar abort and OOM signatures.
