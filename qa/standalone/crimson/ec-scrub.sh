@@ -1054,4 +1054,71 @@ function TEST_refused_request() {
     no_osd_crashed $dir || return 1
 }
 
+# If only an OSD is missing, the scrub has to wait for it. The operator is
+# told, and does not have to ask again.
+function TEST_waiting_request() {
+    local dir=$1
+    setup_cluster $dir bluestore || return 1
+    make_file $dir/data.64 64
+    timeout 120 rados -p $POOL put obj $dir/data.64 || return 1
+    stop_osd $dir ${ACTING[2]} || return 1
+    wait_for_state "active*undersized*" || return 1
+    sleep 5
+
+    if ! timeout 60 ceph tell $PG scrub > $dir/out 2>&1; then
+        echo "WRONG: the scrub was refused: $(tail -1 $dir/out)"
+        return 1
+    fi
+    if ! grep 'waiting_because.*is not clean' $dir/out; then
+        echo "WRONG: the answer does not say that the scrub has to wait"
+        cat $dir/out
+        return 1
+    fi
+    local last_scrub=$(get_last_scrub_stamp $PG last_deep_scrub_stamp)
+    ceph pg deep-scrub $PG || return 1
+    in_cluster_log "pg $PG.*: deep-scrub request has to wait: .*is not clean" \
+        info || return 1
+
+    start_osd ${ACTING[2]} || return 1
+    wait_for_clean || return 1
+    if ! wait_for_scrub $PG "$last_scrub" last_deep_scrub_stamp; then
+        echo "WRONG: the deep scrub did not run"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
+# An OSD that starts compares the log of each PG with the PG's info, and
+# reports a difference in the cluster log. There is none here.
+function restart_test() {
+    local dir=$1
+    setup_cluster $dir $2 || return 1
+    make_file $dir/data.64 64
+    timeout 120 rados -p $POOL put obj $dir/data.64 || return 1
+
+    local id
+    for id in $OSDS; do
+        stop_osd $dir $id || return 1
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+    # the OSD sends its messages with each tick of the monitor client, every
+    # mon_client_ping_interval (10 seconds)
+    sleep 15
+    timeout 60 ceph log last 1000 error cluster > $dir/errors || return 1
+    if grep mismatch $dir/errors; then
+        echo "WRONG: the PG log and info are fine"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_restart_bluestore() {
+    restart_test $1 bluestore
+}
+
+function TEST_restart_seastore() {
+    restart_test $1 seastore
+}
+
 main ec-scrub "$@"
