@@ -998,7 +998,14 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     // if there's no snapshot, we delete the object;
     // otherwise, do nothing.
     crimson::ct_error::enoent::handle(
-    [this, &os, snapid, &txn, &delta_stats, &snapc, &ss, &osd_op_params] {
+    [this, &os, snapid, &txn, &delta_stats, &snapc, &ss, &osd_op_params]()
+      -> rollback_iertr::future<> {
+      if (!os.oi.watchers.empty()) {
+	// see PrimaryLogPG::_rollback_to(): cannot delete an object with
+	// watchers
+	logger().debug("PGBackend::rollback: {} has watchers", os.oi.soid);
+	return crimson::ct_error::ebusy::make();
+      }
       logger().debug("PGBackend::rollback: deleting head on {}"
                      " with snap_id of {}"
                      " because got ENOENT|whiteout on obc lookup",
@@ -1208,8 +1215,8 @@ PGBackend::remove(ObjectState& os, ceph::os::Transaction& txn,
   delta_stats.num_bytes -= num_bytes;
   os.oi.size = 0;
   os.oi.new_object();
-
-  // todo: update watchers
+  // the caller removes them from the obc
+  os.oi.watchers.clear();
 
   if (whiteout) {
     logger().debug("{} setting whiteout on {} ",__func__, os.oi.soid);
@@ -2187,8 +2194,13 @@ PGBackend::omap_rm_iertr::future<> PGBackend::omap_remove_range(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
+  osd_op_params_t &osd_op_params,
   object_stat_sum_t& delta_stats)
 {
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
   std::string key_begin, key_end;
   try {
     auto p = osd_op.indata.cbegin();
@@ -2198,6 +2210,7 @@ PGBackend::omap_rm_iertr::future<> PGBackend::omap_remove_range(
     return crimson::ct_error::invarg::make();
   }
   txn.omap_rmkeyrange(coll->get_cid(), ghobject_t{os.oi.soid}, key_begin, key_end);
+  osd_op_params.clean_regions.mark_omap_dirty();
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
   return omap_rm_iertr::now();
@@ -2210,6 +2223,10 @@ PGBackend::omap_rm_iertr::future<> PGBackend::omap_remove_key(
   osd_op_params_t &osd_op_params,
   object_stat_sum_t &delta_stats)
 {
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
   ceph::bufferlist to_rm_bl;
   try {
     auto p = osd_op.indata.cbegin();
