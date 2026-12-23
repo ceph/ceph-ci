@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <algorithm>
+#include <utility>
 #include <boost/type_index.hpp>
 #include <fmt/ranges.h>
 #include "common/hobject.h"
@@ -102,6 +103,105 @@ BackfillState::Initial::react(const BackfillState::Triggered& evt)
   }
 }
 
+void BackfillState::on_log_trim(const eversion_t& trim_to)
+{
+  LOG_PREFIX(BackfillState::on_log_trim);
+  if (backfill_info.version >= trim_to) {
+    return;
+  }
+  // While suspended, let the list get too old instead of growing without a
+  // limit: Enqueuing then scans the primary again. Do not touch a list that is
+  // too old, entries that it needs are gone.
+  if (!changes_during_scan &&
+      (is_suspended() ||
+       backfill_info.version <
+	 backfill_machine.peering_state->get_log_tail())) {
+    return;
+  }
+  const auto& pg = *backfill_machine.pg;
+  DEBUGDPP("the log is trimmed to {}, our list is from {}",
+	   pg, trim_to, backfill_info.version);
+  take_log_entries();
+}
+
+void BackfillState::take_log_entries()
+{
+  // Also raise the version for entries that change no object, such as errors:
+  // the log can be trimmed up to one of them.
+  auto func = [this](const pg_log_entry_t& e) {
+    if (changes_during_scan) {
+      changes_during_scan->push_back(e);
+    } else {
+      apply_log_entry(e);
+    }
+    backfill_info.version = e.version;
+  };
+  backfill_machine.peering_state->scan_log_after(backfill_info.version, func);
+  const eversion_t in_log = backfill_info.version;
+  backfill_machine.pg->get_projected_log().scan_log_after(in_log, func);
+}
+
+void BackfillState::apply_log_entry(const pg_log_entry_t& e)
+{
+  LOG_PREFIX(BackfillState::apply_log_entry);
+  const auto& pg = *backfill_machine.pg;
+  const auto& peering_state = *backfill_machine.peering_state;
+  DEBUGDPP("updating from version {}", pg, e.version);
+  // Not backfill_info.begin: a client can have created an object before it.
+  if (e.soid < last_backfill_started || e.soid >= backfill_info.end) {
+    return;
+  }
+  auto& objects = backfill_info.objects;
+  if (e.is_update()) {
+    DEBUGDPP("{} updated to ver {}", pg, e.soid, e.version);
+    if (e.written_shards.empty()) {
+      // Log entry updates all shards, replace all entries for e.soid
+      objects.erase(e.soid);
+      objects.insert(
+	std::make_pair(e.soid,
+		       std::make_pair(shard_id_t::NO_SHARD, e.version)));
+    } else {
+      // Update backfill interval for shards modified by log entry
+      std::map<shard_id_t,eversion_t> versions;
+      // Create map from existing entries in backfill entry
+      const auto & [begin, end] = objects.equal_range(e.soid);
+      for (const auto & entry : std::ranges::subrange(begin, end)) {
+	const auto & [shard, version] = entry.second;
+	versions[shard] = version;
+      }
+      // Update entries in map that are modified by log entry
+      // written_shards holds relative shard ids
+      bool uses_default = false;
+      const pg_pool_t &pool = peering_state.get_pool();
+      for (const auto & shard : peering_state.get_backfill_targets()) {
+	if (e.is_written_shard(pool.get_relative_shard(shard.shard))) {
+	  versions.erase(shard.shard);
+	  uses_default = true;
+	} else {
+	  if (!versions.contains(shard.shard)) {
+	    versions[shard.shard] = e.prior_version;
+	  }
+	  //Else: keep existing version
+	}
+      }
+      if (uses_default) {
+	versions[shard_id_t::NO_SHARD] = e.version;
+      } else {
+	versions.erase(shard_id_t::NO_SHARD);
+      }
+      // Erase and recreate backfill interval for e.soid using map
+      objects.erase(e.soid);
+      for (auto & [shard, version] : versions) {
+	objects.insert(
+	  std::make_pair(e.soid, std::make_pair(shard, version)));
+      }
+    }
+  } else if (e.is_delete()) {
+    DEBUGDPP("{} removed", pg, e.soid);
+    objects.erase(e.soid); // Erase all entries for e.soid
+  }
+}
+
 // -- Enqueuing
 void BackfillState::Enqueuing::maybe_update_range()
 {
@@ -111,85 +211,13 @@ void BackfillState::Enqueuing::maybe_update_range()
     INFODPP("bi is current", pg());
     ceph_assert(primary_bi.version == pg().get_projected_last_update());
   } else if (primary_bi.version >= peering_state().get_log_tail()) {
-    if (peering_state().get_pg_log().get_log().empty() &&
-        pg().get_projected_log().empty()) {
-      /* Because we don't move log_tail on split, the log might be
-       * empty even if log_tail != last_update.  However, the only
-       * way to get here with an empty log is if log_tail is actually
-       * eversion_t(), because otherwise the entry which changed
-       * last_update since the last scan would have to be present.
-       */
-      ceph_assert(primary_bi.version == eversion_t());
-      return;
-    }
     DEBUGDPP("bi is old, ({}) can be updated with log to {}",
 	     pg(),
 	     primary_bi.version,
 	     pg().get_projected_last_update());
-    auto func =
-      [&](const pg_log_entry_t& e) {
-        DEBUGDPP("maybe_update_range(lambda): updating from version {}",
-	  pg(), e.version);
-        if (e.soid >= primary_bi.begin && e.soid <  primary_bi.end) {
-	  if (e.is_update()) {
-	    DEBUGDPP("maybe_update_range(lambda): {} updated to ver {}",
-	      pg(), e.soid, e.version);
-	    if (e.written_shards.empty()) {
-	      // Log entry updates all shards, replace all entries for e.soid
-	      primary_bi.objects.erase(e.soid);
-	      primary_bi.objects.insert(
-			   std::make_pair(e.soid,
-					  std::make_pair(shard_id_t::NO_SHARD,
-							 e.version)));
-	    } else {
-	      // Update backfill interval for shards modified by log entry
-	      std::map<shard_id_t,eversion_t> versions;
-	      // Create map from existing entries in backfill entry
-	      const auto & [begin, end] = primary_bi.objects.equal_range(e.soid);
-	      for (const auto & entry : std::ranges::subrange(begin, end)) {
-		const auto & [shard, version] = entry.second;
-		versions[shard] = version;
-	      }
-	      // Update entries in map that are modified by log entry
-	      // written_shards holds relative shard ids
-	      bool uses_default = false;
-	      const pg_pool_t &pool = peering_state().get_pool();
-	      for (const auto & shard : peering_state().get_backfill_targets()) {
-		if (e.is_written_shard(pool.get_relative_shard(shard.shard))) {
-		  versions.erase(shard.shard);
-		  uses_default = true;
-		} else {
-		  if (!versions.contains(shard.shard)) {
-		    versions[shard.shard] = e.prior_version;
-		  }
-		  //Else: keep existing version
-		}
-	      }
-	      if (uses_default) {
-		versions[shard_id_t::NO_SHARD] = e.version;
-	      } else {
-		versions.erase(shard_id_t::NO_SHARD);
-	      }
-	      // Erase and recreate backfill interval for e.soid using map
-	      primary_bi.objects.erase(e.soid);
-	      for (auto & [shard, version] : versions) {
-		primary_bi.objects.insert(
-			     std::make_pair(e.soid,
-					    std::make_pair(shard, version)));
-	      }
-	    }
-	  } else if (e.is_delete()) {
-            DEBUGDPP("maybe_update_range(lambda): {} removed",
-	      pg(), e.soid);
-            primary_bi.objects.erase(e.soid); // Erase all entries for e.soid
-          }
-        }
-      };
-    DEBUGDPP("scanning pg log first", pg());
-    peering_state().scan_log_after(primary_bi.version, func);
-    DEBUGDPP("scanning projected log", pg());
-    pg().get_projected_log().scan_log_after(primary_bi.version, func);
-    primary_bi.version = pg().get_projected_last_update();
+    // This may not reach projected_last_update: the newest entry can be in
+    // neither log yet, see PG::submit_log_entries(). The next call takes it.
+    backfill_state().take_log_entries();
   } else {
     ceph_abort_msg(
       "scan_range should have raised primary_bi.version past log_tail");
@@ -379,10 +407,9 @@ BackfillState::Enqueuing::Enqueuing(my_context ctx)
   // update our local interval to cope with recent changes
   primary_bi.begin = backfill_state().last_backfill_started;
   if (primary_bi.version < peering_state().get_log_tail()) {
-    // it might be that the OSD is so flooded with modifying operations
-    // that backfill will be spinning here over and over. For the sake
-    // of performance and complexity we don't synchronize with entire PG.
-    // similar can happen in classical OSD.
+    // There is no list yet, or it got too old while suspended. Otherwise
+    // on_log_trim() keeps it up to date: unlike in the classic OSD, the PG goes
+    // on during a scan, so under load this could scan again and again.
     WARNDPP("bi is old, rescanning of local backfill_info", pg());
     post_event(RequestPrimaryScanning{});
     return;
@@ -481,6 +508,7 @@ BackfillState::PrimaryScanning::PrimaryScanning(my_context ctx)
   : my_base(ctx)
 {
   backfill_state().backfill_info.version = peering_state().get_pg_committed_to();
+  backfill_state().changes_during_scan.emplace();
   backfill_listener().request_primary_scan(
     backfill_state().backfill_info.begin);
 }
@@ -490,8 +518,15 @@ BackfillState::PrimaryScanning::react(PrimaryScanned evt)
 {
   LOG_PREFIX(BackfillState::PrimaryScanning::react::PrimaryScanned);
   DEBUGDPP("", pg());
+  // on_log_trim() can have raised the version since the start of the scan
   evt.result.version = backfill_state().backfill_info.version;
   backfill_state().backfill_info = std::move(evt.result);
+  const auto changes =
+    std::exchange(backfill_state().changes_during_scan, std::nullopt);
+  ceph_assert(changes);
+  for (const auto& e : *changes) {
+    backfill_state().apply_log_entry(e);
+  }
   if (!backfill_state().is_suspended()) {
     return transit<Enqueuing>();
   } else {
@@ -528,7 +563,8 @@ BackfillState::PrimaryScanning::react(ObjectPushed evt)
   LOG_PREFIX(BackfillState::PrimaryScanning::react::ObjectPushed);
   DEBUGDPP("PrimaryScanning::react() on ObjectPushed; evt.object={}",
     pg(), evt.object);
-  backfill_state().progress_tracker->complete_to(evt.object, evt.stat, true);
+  // Do not end the backfill here: the new list can have more objects.
+  backfill_state().progress_tracker->complete_to(evt.object, evt.stat, false);
   return discard_event();
 }
 
