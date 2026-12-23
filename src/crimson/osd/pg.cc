@@ -1505,12 +1505,6 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   // as with submit_executer, need to ensure that log numbering and submission
   // are atomic
   co_await interruptor::make_interruptible(submit_lock.lock());
-  // EC: keep this entry after an earlier local sub-write. Hold the units
-  // until t is submitted, or a crash could leave a hole in the log.
-  std::optional<seastar::semaphore_units<>> ec_log_order;
-  if (auto *ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&get_backend())) {
-    ec_log_order = co_await ec_backend->order_local_log();
-  }
   LOG_PREFIX(PG::submit_error_log);
   DEBUGDPP("{} rep_tid: {} error: {}",
 	   *this, *m, rep_tid, e);
@@ -1528,17 +1522,36 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   ceph_assert(is_primary());
   ceph_assert(!log_entries.empty());
   ceph_assert(log_entries.rbegin()->version >= projected_last_update);
-  projected_last_update = log_entries.rbegin()->version;
-  ceph::os::Transaction t;
-  peering_state.merge_new_log_entries(
-    log_entries, t, peering_state.get_pg_trim_to(),
-    peering_state.get_pg_committed_to());
+  const eversion_t version = log_entries.rbegin()->version;
+  projected_last_update = version;
 
-  set<pg_shard_t> waiting_on;
+  // On an EC pool, earlier writes can still wait for their reads. Every shard
+  // must log this entry in order, so let the backend call this at its turn. It
+  // must not wait. If the interval changes first, the backend drops the
+  // function, which breaks the promise.
+  auto logged = seastar::make_lw_shared<seastar::promise<>>();
+  auto logged_fut = logged->get_future();
+  get_backend().call_write_ordered(
+    [this, rep_tid, log_entries=std::move(log_entries),
+     logged=std::move(logged)] {
+      send_log_missing(log_entries, rep_tid);
+      std::ignore = log_error_locally(log_entries).then([logged] {
+	logged->set_value();
+      });
+    });
+  co_await interruptor::make_interruptible(std::move(logged_fut));
 
-  waiting_on.insert(pg_whoami);
+  peering_state.update_trim_to();
+  co_return version;
+}
 
-  // preapre log_entry_update_waiting_on prior to sending requests
+void PG::send_log_missing(
+  const mempool::osd_pglog::list<pg_log_entry_t> &log_entries,
+  ceph_tid_t rep_tid)
+{
+  LOG_PREFIX(PG::send_log_missing);
+  std::set<pg_shard_t> waiting_on{pg_whoami};
+  std::vector<std::pair<int, Message*>> messages;
   for (const auto &peer: get_acting_recovery_backfill()) {
     if (peer == pg_whoami) {
       continue;
@@ -1546,20 +1559,6 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
     ceph_assert(peering_state.get_peer_missing().count(peer));
     ceph_assert(peering_state.has_peer_info(peer));
     waiting_on.insert(peer);
-  }
-
-  DEBUGDPP("inserting rep_tid {} waiting on {}", *this, rep_tid, waiting_on);
-  log_entry_update_waiting_on.insert(
-    std::make_pair(rep_tid,
-                   log_update_t{std::move(waiting_on)}));
-
-  // Send missing_requests to peers
-  for (const auto &peer: get_acting_recovery_backfill()) {
-    if (peer == pg_whoami) {
-      continue;
-    }
-    ceph_assert(peering_state.get_peer_missing().count(peer));
-    ceph_assert(peering_state.has_peer_info(peer));
     auto log_m = crimson::make_message<MOSDPGUpdateLogMissing>(
       log_entries,
       spg_t(peering_state.get_info().pgid.pgid, peer.shard),
@@ -1569,27 +1568,48 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
       rep_tid,
       peering_state.get_pg_trim_to(),
       peering_state.get_pg_committed_to());
-
     DEBUGDPP("sending log missing_request (rep_tid: {} entries: {}) to osd {}",
 	     *this, rep_tid, log_entries, peer.osd);
-    co_await interruptor::make_interruptible(
-      shard_services.send_to_osd(
-	peer.osd,
-	std::move(log_m),
-	get_osdmap_epoch()));
+    messages.emplace_back(peer.osd, log_m.release());
   }
 
-  auto committed = interruptor::make_interruptible(
-    crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      get_collection_ref(), std::move(t)
-    ));
-  // t is submitted: let the next local sub-write go
+  // before sending: the replies look for it
+  DEBUGDPP("inserting rep_tid {} waiting on {}", *this, rep_tid, waiting_on);
+  log_entry_update_waiting_on.insert(
+    std::make_pair(rep_tid,
+                   log_update_t{std::move(waiting_on)}));
+  send_message_osd_cluster(messages, get_osdmap_epoch());
+}
+
+seastar::future<> PG::log_error_locally(
+  mempool::osd_pglog::list<pg_log_entry_t> log_entries)
+{
+  // This can be called inside another op's interruption context, so it can
+  // neither use that nor open its own. Look for an interval change instead.
+  Ref<PG> ref{this};
+  const epoch_t epoch = get_osdmap_epoch();
+  // An earlier sub-write of an EC pool's primary can still wait for
+  // update_snap_map(): log this entry after it. Hold the units until t is
+  // submitted, or a crash could leave a hole in the log.
+  std::optional<seastar::semaphore_units<>> ec_log_order;
+  if (auto *ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&get_backend())) {
+    ec_log_order = co_await ec_backend->order_local_log();
+  }
+  if (stopping || has_reset_since(epoch)) {
+    // peering has settled the log without this entry
+    co_return;
+  }
+  // No wait from here to the submit: after an interval change in between, the
+  // log on disk would miss an entry that the log in memory has.
+  ceph::os::Transaction t;
+  peering_state.merge_new_log_entries(
+    log_entries, t, peering_state.get_pg_trim_to(),
+    peering_state.get_pg_committed_to());
+  auto committed = crimson::os::with_store_do_transaction(
+    shard_services.get_store(store_index),
+    get_collection_ref(), std::move(t));
   ec_log_order.reset();
   co_await std::move(committed);
-
-  peering_state.update_trim_to();
-  co_return projected_last_update;
 }
 
 PG::run_executer_fut PG::run_executer(
