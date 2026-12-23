@@ -397,7 +397,7 @@ function damage_copies() {
 function damage_is_seen() {
     local dir=$1
     local result=0
-    local name
+    local name i
     for name in $DAMAGED; do
         if timeout 60 rados -p $POOL get $name $dir/out 2> $dir/err ||
                 ! grep -q '(5) Input/output error' $dir/err; then
@@ -410,6 +410,15 @@ function damage_is_seen() {
                 ! grep -q '(5) Input/output error' $dir/err; then
             echo "WRONG $name: a create did not get EIO"
             cat $dir/err
+            result=1
+        fi
+        for ((i = 0; i < 30; i++)); do
+            timeout 60 ceph log last 1000 error cluster |
+                grep -q ":$name:head found damaged .* on the primary" && break
+            sleep 1
+        done
+        if [ $i = 30 ]; then
+            echo "WRONG $name: the cluster log does not tell of the damage"
             result=1
         fi
     done

@@ -291,6 +291,20 @@ function while_down() {
     wait_for_clean || return 1
 }
 
+# in_cluster_log <dir> <pattern>: the OSD sends what it logs once a second
+function in_cluster_log() {
+    local dir=$1
+    local i
+    for ((i = 0; i < 30; i++)); do
+        timeout 60 ceph log last 1000 error cluster > $dir/cluster_log
+        grep -q "$2" $dir/cluster_log && return 0
+        sleep 1
+    done
+    echo "WRONG cluster log: it does not have '$2'"
+    cat $dir/cluster_log
+    return 1
+}
+
 # The data of an object does not match its digest: whatever reads all of it has
 # to fail. A read behind a write of the same request gets the old data, so it
 # has to find that as well.
@@ -315,7 +329,7 @@ EOF
         return 1
     fi
 
-    run_client $dir <<'EOF'
+    run_client $dir <<'EOF' || return 1
 import ctypes
 
 NEW = b'n' * 1024
@@ -378,6 +392,8 @@ must_be('the object with new data', ioctx.read('bad'), NEW)
 librados.rados_ioctx_destroy(io)
 librados.rados_shutdown(handle)
 EOF
+    in_cluster_log $dir \
+        "osd\.$id .*:bad:head found damaged data .* on the primary" || return 1
 }
 
 # damage_copies <dir> <osd>: each of the objects in another way
@@ -456,19 +472,9 @@ for name in 'digest', 'noinfo', 'info', 'checksum':
             sys.exit(f'WRONG {name}: the client got {e!r}')
 EOF
 
-    local i
     for name in digest noinfo info checksum; do
-        for ((i = 0; i < 30; i++)); do
-            timeout 60 ceph log last 1000 error cluster > $dir/cluster_log
-            grep -q "osd\.$replica .*:$name:head from this replica" \
-                $dir/cluster_log && break
-            sleep 1
-        done
-        if [ $i = 30 ]; then
-            echo "WRONG $name: the cluster log does not tell of the damage"
-            cat $dir/cluster_log
-            return 1
-        fi
+        in_cluster_log $dir \
+            "osd\.$replica .*:$name:head from this replica" || return 1
     done
 }
 

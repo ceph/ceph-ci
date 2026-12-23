@@ -159,6 +159,14 @@ static void report_damaged_replica(PG& pg, const hobject_t& oid)
 		      << " from this replica, leaving it to the primary";
 }
 
+// The primary has nobody to leave the request to: the client gets EIO. What is
+// damaged can also be a clone that the request copies to the object.
+static void report_damaged_primary(PG& pg, const hobject_t& oid)
+{
+  pg.get_clog_error() << pg.get_pgid() << " a request for " << oid
+		      << " found damaged data or metadata on the primary";
+}
+
 ClientRequest::interruptible_future<>
 ClientRequest::reply_op_error(const Ref<PG>& pg, int err)
 {
@@ -687,6 +695,8 @@ ClientRequest::process_op(
 	if (load_err == -EILSEQ && !pg->is_primary()) {
 	  report_damaged_replica(*pg, obc_manager.get_target());
 	  load_err = -EAGAIN;
+	} else if (load_err == -EILSEQ) {
+	  report_damaged_primary(*pg, obc_manager.get_target());
 	}
 	co_await reply_op_error(pg, load_err);
 	co_return;
@@ -848,6 +858,8 @@ ClientRequest::do_process(
     report_damaged_replica(*pg, obc->obs.oi.soid);
     co_await reply_op_error(pg, -EAGAIN);
     co_return;
+  } else if (damaged) {
+    report_damaged_primary(*pg, obc->obs.oi.soid);
   }
 
   auto should_log_error = [](std::error_code e) -> bool {
