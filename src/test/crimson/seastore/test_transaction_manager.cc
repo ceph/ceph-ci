@@ -2222,6 +2222,61 @@ struct transaction_manager_test_t :
     });
   }
 
+  // The cleaner moves an extent while a client remaps it. Let the cleaner
+  // commit at each step of update_mappings(), which the submit of the client
+  // calls with the remaining piece.
+  void test_update_mappings_during_commit() {
+    run_async([this] {
+      disable_max_extent_size();
+      constexpr extent_len_t LEN = 12 << 10;
+      constexpr extent_len_t PIECE = 4 << 10;
+      auto run_both = [&](laddr_t addr, unsigned steps) {
+	{
+	  auto t = create_transaction();
+	  alloc_extent(t, addr, LEN);
+	  submit_transaction(std::move(t));
+	}
+	CachedExtentRef extent;
+	{
+	  auto t = create_read_test_transaction();
+	  extent = get_extent(t, addr, LEN);
+	}
+	auto rewrite = start_rewrite(
+	  extent, Transaction::src_t::CLEANER_MAIN);
+
+	const laddr_t piece_addr = (addr + PIECE).checked_to_laddr();
+	auto t = create_transaction();
+	std::ignore = remap_pin(t, get_pin(t, addr), PIECE, PIECE);
+	auto piece = get_extent(t, piece_addr, PIECE);
+	std::list<LogicalChildNodeRef> pieces{piece};
+	const bool overlap = run_overlapped(
+	  steps,
+	  [&] { return start_submit(*rewrite); },
+	  [&] {
+	    return with_trans_intr(*t.t, [&](auto &trans) {
+	      return lba_manager->update_mappings(trans, pieces);
+	    }).handle_error(
+	      crimson::ct_error::assert_all(
+		"update_mappings hit invalid error"));
+	  });
+
+	SCOPED_TRACE(fmt::format("steps={}", steps));
+	EXPECT_EQ(piece->get_paddr(), extent->get_paddr().add_offset(PIECE));
+	EXPECT_EQ(
+	  lookup_pin(*t.t, piece_addr).get_val(), piece->get_paddr());
+	rewrite.reset();
+	submit_transaction(std::move(t));
+	return overlap;
+      };
+      laddr_t addr = get_laddr_hint(0);
+      for (unsigned steps = 0; run_both(addr, steps); ++steps) {
+	addr = (addr + LEN).checked_to_laddr();
+      }
+      enable_max_extent_size();
+      check();
+    });
+  }
+
   void test_overwrite_pin_concurrent() {
     run_async([this] {
       disable_max_extent_size();
@@ -3521,6 +3576,11 @@ TEST_P(tm_single_device_test_t, test_move_pin_during_rewrite)
 TEST_P(tm_single_device_test_t, test_move_pin_to_end_during_rewrite)
 {
   test_move_pin_during_rewrite(/* to_end: */ true);
+}
+
+TEST_P(tm_single_device_test_t, test_update_mappings_during_commit)
+{
+  test_update_mappings_during_commit();
 }
 
 TEST_P(tm_single_device_test_t, test_overwrite_pin_concurrent)
