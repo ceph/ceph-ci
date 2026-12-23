@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Recovery from the PG log in EC pools of crimson OSDs: a clone whose newest
-# snapshot is gone, deleted objects, and OSDs that die while they recover.
+# snapshot is gone, deleted objects, damaged attributes, and OSDs that die while
+# they recover.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-recovery.sh
@@ -635,6 +636,140 @@ function TEST_late_push_of_an_earlier_interval() {
     ceph osd unset noout || return 1
     wait_for_clean || return 1
     check_on_every_shard $dir check_missed || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# Recovery takes the object info and the snapset from one of the shards that it
+# reads. If they are damaged there, it has to use another shard. If there is no
+# other one, the object is unfound. It must not bring the OSD down.
+function TEST_damaged_attributes_on_a_source() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local M=2
+    setup_cluster $dir || return 1
+    local pgid=$(ceph osd map $POOL good -f json | jq -r .pgid)
+    local -a acting=($(get_osds $POOL good))
+    local p=${acting[0]}
+    echo "acting ${acting[*]}: osd.$p misses the objects"
+    ceph osd set noout || return 1
+    kill_osd $dir $p || return 1
+    wait_for_peered || return 1
+    make_file $dir/data 100
+    local oid
+    for oid in good badinfo badsnaps allbad; do
+        timeout 120 rados -p $POOL put $oid $dir/data || return 1
+    done
+
+    # Shard 0 is made from shards 1 and 2 if they are good. Shard 1 has no
+    # snapset, so the attributes come from shard 2.
+    kill_daemons $dir TERM osd || return 1
+    ceph osd down $OSDS || return 1
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    store_op $dir ${acting[2]} --force badinfo set-attr _ $dir/garbage || return 1
+    store_op $dir ${acting[2]} --force badsnaps set-attr snapset $dir/garbage || return 1
+    local shard
+    for shard in 2 3; do
+        store_op $dir ${acting[$shard]} --force allbad set-attr _ $dir/garbage || return 1
+    done
+    start_osds $OSDS || return 1
+
+    local i
+    for ((i = 0; i < 90; i++)); do
+        no_osd_crashed $dir || return 1
+        timeout 60 ceph pg $pgid query 2>/dev/null |
+            jq -e '.state | test("recovery_unfound")' > /dev/null && break
+        sleep 1
+    done
+    timeout 60 ceph pg $pgid list_unfound > $dir/unfound || return 1
+    cat $dir/unfound
+    local result=0
+    if ! jq -e '[.objects[].oid.oid] == ["allbad"]' $dir/unfound > /dev/null; then
+        echo "WRONG: allbad is not the only unfound object"
+        result=1
+    fi
+    for oid in good badinfo badsnaps; do
+        same_data $dir/data $POOL $oid || result=1
+    done
+    for oid in badinfo badsnaps allbad; do
+        # a shard that looks for omap finds a damaged object info itself
+        if ! grep -q "bad object info or snapset of .*:$oid:head" $dir/osd.$p.log &&
+                ! grep -q ":$oid:head cannot decode the object info" $dir/osd.*.log; then
+            echo "SETUP FAILED: nothing has read the damaged copy of $oid"
+            result=1
+        fi
+    done
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+# A backfill pushes a clone and its head, and the primary cannot load the head:
+# its snapset is damaged. It adds the head to what it misses itself, with the
+# version that the backfill target misses. That of the clone is older. A
+# recovery that ends with it brings the OSD down, as the target needs a later
+# one. The PG log does not go back to these writes.
+#
+# The first recovery of the head can have begun with the right version. So let
+# it fail, and there is a second one: it reads from a shard with the same
+# damage, and OSD_ARGS has the option with which one bad shard is an error even
+# if there are enough others.
+function TEST_backfill_clone_of_damaged_head() {
+    local dir=$1
+
+    local OSDS="0 1 2 3 4"
+    local M=2
+    local OSD_ARGS="$SHORT_PG_LOG --osd-read-ec-check-for-errors=true"
+    setup_cluster $dir || return 1
+    make_file $dir/clone.old 100
+    make_file $dir/clone.new 80
+    timeout 120 rados -p $POOL put obj $dir/clone.old || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL put obj $dir/clone.new || return 1
+    # these move the log on
+    local i
+    for ((i = 0; i < 10; i++)); do
+        timeout 120 rados -p $POOL put other$i $dir/clone.old || return 1
+    done
+    # let the roll-forward of the writes finish
+    sleep 5
+
+    # Shards 0 and 3 are made from shards 1 and 2. Shard 1 has no snapset, so
+    # the attributes come from shard 2.
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} source=${acting[2]} away=${acting[3]}
+    echo "acting ${acting[*]}: osd.$p and osd.$source have the damage, osd.$away is left"
+    ceph osd set noout || return 1
+    kill_daemons $dir TERM osd || return 1
+    ceph osd down $OSDS || return 1
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    local id head
+    for id in $p $source; do
+        head=$(store_op $dir $id --head --op list obj) || return 1
+        store_op $dir $id --force "$head" set-attr snapset $dir/garbage || return 1
+    done
+    start_osds $OSDS || return 1
+    wait_for_clean || return 1
+
+    ceph osd out $away || return 1
+    if ! wait_until_moved $POOL $away; then
+        no_osd_crashed $dir
+        echo "WRONG: the backfill does not end"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.$p.log; then
+        echo "SETUP FAILED: osd.$p did no backfill"
+        return 1
+    fi
+    if ! grep -q "for the primary's own copy of .*:obj:[0-9a-f]*\$" $dir/osd.$p.log; then
+        echo "SETUP FAILED: the push of the clone did not find the damage"
+        return 1
+    fi
+    if ! grep -q 'hoid=.*:obj:head not ignoring errors' $dir/osd.$p.log; then
+        echo "SETUP FAILED: no recovery of the head failed"
+        return 1
+    fi
+    check_on_every_shard $dir check_clone || return 1
     no_osd_crashed $dir || return 1
 }
 
