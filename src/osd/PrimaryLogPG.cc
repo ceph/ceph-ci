@@ -11261,7 +11261,14 @@ void PrimaryLogPG::process_copy_chunk_manifest(hobject_t oid, ceph_tid_t tid, in
     return;
   }
   CopyOpRef obj_cop = p->second;
-  CopyOpRef chunk_cop = obj_cop->chunk_cops[offset];
+  auto chunk = obj_cop->chunk_cops.find(offset);
+  if (chunk == obj_cop->chunk_cops.end()) {
+    // From an earlier copy, which has ended when it could not read another chunk
+    dout(10) << __func__ << " tid " << tid << ": no chunk at " << offset
+	     << " in cop " << obj_cop << dendl;
+    return;
+  }
+  CopyOpRef chunk_cop = chunk->second;
 
   if (tid != chunk_cop->objecter_tid) {
     dout(10) << __func__ << " tid " << tid << " != cop " << chunk_cop

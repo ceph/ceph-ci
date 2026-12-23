@@ -113,6 +113,63 @@ function TEST_copy_from_over_omap_recovers_omap() {
     test "$(rados list-inconsistent-obj $pg | jq '.inconsistents | length')" = 0 || return 1
 }
 
+# A promote ends when it cannot read a chunk.  The answer for another chunk can
+# come later, when the next copy to the object has begun.
+function TEST_copy_after_failed_promote() {
+    local dir=$1
+
+    run_mon $dir a --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 || return 1
+    run_osd $dir 1 || return 1
+    create_pool test 8 8 || return 1
+    ceph osd pool set test size 1 --yes-i-really-mean-it || return 1
+    wait_for_clean || return 1
+
+    # osd.1 will be stopped, and has one of the two chunks
+    local obj= gone= far=
+    for i in $(seq 1 100) ; do
+        if test "$(get_primary test obj-$i)" = 1 ; then
+            far=obj-$i
+        elif test -z "$obj" ; then
+            obj=obj-$i
+        else
+            gone=obj-$i
+        fi
+        test -n "$gone" -a -n "$far" && break
+    done
+    test -n "$gone" -a -n "$far" || return 1
+
+    dd if=/dev/urandom of=$dir/obj bs=4096 count=4 || return 1
+    dd if=/dev/urandom of=$dir/far bs=4096 count=4 || return 1
+    rados -p test put $obj $dir/obj || return 1
+    rados -p test put $gone $dir/obj || return 1
+    rados -p test put $far $dir/far || return 1
+    rados -p test set-chunk $obj 0 4096 $gone 0 || return 1
+    rados -p test set-chunk $obj 4096 4096 $far 4096 || return 1
+    rados -p test rm $gone || return 1
+
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.1.pid) || return 1
+    timeout 60 rados -p test tier-promote $obj 2> $dir/promote.err
+    test $? = 1 || return 1
+    grep -q "No such file or directory" $dir/promote.err || return 1
+
+    timeout 120 rados -p test cp $far $obj &
+    local copy_pid=$!
+    for i in $(seq 1 60) ; do
+        grep -q "COPY_FROM operation starting .*:$obj:head" $dir/osd.0.log && break
+        sleep 1
+    done
+    # osd.1 answers the read of the chunk first, and then that of the copy
+    kill -CONT $(cat $dir/osd.1.pid) || return 1
+    wait $copy_pid || return 1
+    ceph osd unset nodown || return 1
+
+    rados -p test get $obj $dir/copy || return 1
+    cmp $dir/far $dir/copy || return 1
+}
+
 main osd-copy-from "$@"
 
 # Local Variables:
