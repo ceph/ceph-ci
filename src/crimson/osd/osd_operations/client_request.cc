@@ -9,6 +9,7 @@
 #include "crimson/common/coroutine.h"
 #include "crimson/common/exception.h"
 #include "crimson/common/log.h"
+#include "crimson/osd/exceptions.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/osd.h"
 #include "common/Formatter.h"
@@ -784,15 +785,44 @@ ClientRequest::do_process(
 
   m->begin_execution();
   OpsExecuter ox(pg, obc, op_info, *m, get_remote_connection(), snapc);
-  auto ret = co_await pg->run_executer(
-    ox, obc, op_info, m->ops
-  ).si_then([]() -> std::optional<std::error_code> {
-    return std::nullopt;
-  }).handle_error_interruptible(crimson::ct_error::all_same_way(
-    [](auto e) -> std::optional<std::error_code> {
-      return e;
-    })
-  );
+  std::optional<std::error_code> ret;
+  bool out_of_memory = false;
+  try {
+    ret = co_await pg->run_executer(
+      ox, obc, op_info, m->ops
+    ).si_then([]() -> std::optional<std::error_code> {
+      return std::nullopt;
+    }).handle_error_interruptible(crimson::ct_error::all_same_way(
+      [](auto e) -> std::optional<std::error_code> {
+	return e;
+      })
+    );
+  } catch (const crimson::common::interruption&) {
+    throw;
+  } catch (const crimson::osd::error& e) {
+    ret = e.code();
+  } catch (const ceph::buffer::bad_alloc& e) {
+    out_of_memory = true;
+  } catch (const std::bad_alloc& e) {
+    out_of_memory = true;
+  } catch (const ceph::buffer::error& e) {
+    ERRORDPP("{}.{}: cannot decode an op: {}",
+	     *pg, *this, this_instance_id, e.what());
+    ret = std::make_error_code(std::errc::invalid_argument);
+  } catch (const std::exception& e) {
+    // No op should throw. If one does, answer: the client has no timeout.
+    ERRORDPP("{}.{}: failed to execute: {}",
+	     *pg, *this, this_instance_id, e.what());
+    ret = std::make_error_code(std::errc::io_error);
+  }
+  if (out_of_memory) {
+    // Not the client's fault, and it may not last: let the client send the
+    // request again. A read from a replica or a shard then goes to the primary.
+    WARNDPP("{}.{}: out of memory, the client must try again",
+	    *pg, *this, this_instance_id);
+    co_await reply_op_error(pg, -EAGAIN);
+    co_return;
+  }
 
   if (overtaken_by_write(*pg, read_version)) {
     DEBUGDPP("{}.{}: write during the read, bouncing to primary",

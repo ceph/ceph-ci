@@ -211,7 +211,7 @@ public:
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
-  interruptible_future<> write_same(
+  write_iertr::future<> write_same(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
@@ -224,6 +224,7 @@ public:
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
   using append_errorator = crimson::errorator<
+    crimson::ct_error::file_too_large,
     crimson::ct_error::invarg>;
   using append_ierrorator =
     ::crimson::interruptible::interruptible_errorator<
@@ -433,7 +434,13 @@ public:
     ceph::os::Transaction& txn);
 
   // OMAP
-  ll_read_ierrorator::future<> omap_get_keys(
+  using omap_read_errorator = ll_read_errorator::extend<
+    crimson::ct_error::invarg>;
+  using omap_read_ierrorator =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      omap_read_errorator>;
+  omap_read_ierrorator::future<> omap_get_keys(
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
@@ -449,15 +456,16 @@ public:
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
-  ll_read_ierrorator::future<> omap_get_vals(
+  omap_read_ierrorator::future<> omap_get_vals(
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
-  ll_read_ierrorator::future<> omap_get_vals_by_keys(
+  omap_read_ierrorator::future<> omap_get_vals_by_keys(
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
   using omap_set_errorator = crimson::errorator<
+    crimson::ct_error::invarg,
     crimson::ct_error::file_too_large,
     crimson::ct_error::enametoolong>;
   using omap_set_ierrorator =
@@ -489,7 +497,9 @@ public:
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
-  using omap_remove_ertr = crimson::errorator<crimson::ct_error::enoent>;
+  using omap_remove_ertr = crimson::errorator<
+    crimson::ct_error::enoent,
+    crimson::ct_error::invarg>;
   using omap_remove_iertr =
     ::crimson::interruptible::interruptible_errorator<
       ::crimson::osd::IOInterruptCondition,
