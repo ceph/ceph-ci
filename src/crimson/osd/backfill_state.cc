@@ -532,7 +532,9 @@ BackfillState::PrimaryScanning::react(ObjectPushed evt)
   LOG_PREFIX(BackfillState::PrimaryScanning::react::ObjectPushed);
   DEBUGDPP("PrimaryScanning::react() on ObjectPushed; evt.object={}",
     pg(), evt.object);
-  backfill_state().progress_tracker->complete_to(evt.object, evt.stat, true);
+  // Do not end the backfill here, even if this was the last object of our old
+  // list: the new one can have objects that clients have created since.
+  backfill_state().progress_tracker->complete_to(evt.object, evt.stat, false);
   return discard_event();
 }
 

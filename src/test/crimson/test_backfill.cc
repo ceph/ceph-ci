@@ -225,6 +225,15 @@ public:
     replica_scan_max = max;
   }
 
+  // A client creates an object that backfill has not come to yet, so the
+  // targets do not get it. The log is trimmed up to there.
+  void create_and_trim_log(const hobject_t& obj, eversion_t version) {
+    backfill_source.store.push(obj, version);
+    backfill_source.last_update = version;
+    backfill_source.projected_last_update = version;
+    backfill_source.log_tail = version;
+  }
+
   void next_till_done() {
     while (!events_to_dispatch.empty()) {
       next_round();
@@ -717,6 +726,43 @@ TEST(backfill, removals_in_more_than_one_scan)
   cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
   cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
   cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// While the last objects are pushed, a client creates one behind them, and the
+// log does not go back to the scan of the primary any more. It is scanned
+// again, and the last push completes before the result is there.
+TEST(backfill, created_and_log_trimmed_during_last_pushes)
+{
+  const auto reference_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+    { "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head", {10, 300} },
+  }};
+  const auto earlier_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+    //"1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"  not yet
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    earlier_store.objs
+  ).add_target(
+    { /* nothing */ }
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  cluster_fixture.create_and_trim_log(
+    improved_hobject_t{
+      "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"},
+    eversion_t{10, 300});
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::RequestDone>();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
 }
