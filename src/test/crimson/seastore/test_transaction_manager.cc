@@ -2045,6 +2045,42 @@ struct transaction_manager_test_t :
     });
   }
 
+  void test_move_pin_during_rewrite() {
+    run_async([this] {
+      constexpr extent_len_t LEN = 4 << 10;
+      const laddr_t src = get_laddr_hint(0);
+      const laddr_t dst = get_laddr_hint(LEN);
+      // moves the mapping like move_region() does
+      test_change_during_rewrite(
+	src, LEN, LEN,
+	[this, dst](Transaction &t, LBAMapping pin) {
+	  return seastar::do_with(
+	    std::move(pin),
+	    [this, dst, &t](auto &pin) {
+	    return pin.next(
+	    ).si_then([this, dst, &t, &pin](auto next) {
+	      return seastar::do_with(
+		std::move(next),
+		[this, dst, &t, &pin](auto &next) {
+		return tm->relocate_logical_extent(t, pin, dst
+		).si_then([this, dst, &t, &pin, &next](auto extent) {
+		  return lba_manager->move_direct_mapping(
+		    t,
+		    pin.get_effective_cursor_ref(),
+		    dst,
+		    next.get_effective_cursor_ref(),
+		    *extent);
+		});
+	      });
+	    }).discard_result();
+	  });
+	},
+	[this, dst](Transaction &t, paddr_t paddr) {
+	  EXPECT_EQ(lookup_pin(t, dst).get_val(), paddr);
+	});
+    });
+  }
+
   void test_overwrite_pin_concurrent() {
     run_async([this] {
       disable_max_extent_size();
@@ -3329,6 +3365,11 @@ TEST_P(tm_single_device_intergrity_check_test_t, test_remap_pin_concurrent)
 TEST_P(tm_single_device_test_t, test_remap_pin_during_rewrite)
 {
   test_remap_pin_during_rewrite();
+}
+
+TEST_P(tm_single_device_test_t, test_move_pin_during_rewrite)
+{
+  test_move_pin_during_rewrite();
 }
 
 TEST_P(tm_single_device_test_t, test_overwrite_pin_concurrent)

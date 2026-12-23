@@ -1368,6 +1368,8 @@ public:
    * transactions are not invalidating other ones, we can't allow
    * the val retrieved from one iterator be passed across the boundary
    * of continuations, we must pass the iterator to be copied instead.
+   * For the same reason the val is looked up again by its key at the end:
+   * the leaf that src_iter points to may be split on the way.
    */
   using copy_iertr = base_iertr;
   using copy_ret = copy_iertr::future<std::pair<iterator, bool>>;
@@ -1404,7 +1406,7 @@ public:
             ++(get_tree_stats<self_type>(c.trans).num_inserts);
             return handle_split(
               c, ret
-            ).si_then([c, laddr, &ret, child, &src_iter] {
+            ).si_then([this, c, laddr, &ret, child, &src_iter] {
               if (!ret.leaf.node->is_mutable()) {
                 CachedExtentRef mut = c.cache.duplicate_for_write(
                   c.trans, ret.leaf.node
@@ -1417,7 +1419,9 @@ public:
               assert(iter == ret.leaf.node->end() || iter->get_key() > laddr);
               assert(laddr >= ret.leaf.node->get_meta().begin &&
                      laddr < ret.leaf.node->get_meta().end);
-              ret.leaf.node->insert(iter, laddr, src_iter.get_val());
+              auto src = lower_bound_sync(c, src_iter.get_key());
+              assert(src.get_key() == src_iter.get_key());
+              ret.leaf.node->insert(iter, laddr, src.get_val());
               if constexpr (std::is_base_of_v<
                   ParentNode<leaf_node_t, node_key_t>, leaf_node_t>) {
                 ret.leaf.node->insert_child_ptr(
