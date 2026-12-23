@@ -74,6 +74,18 @@ function wait_until_moved() {
     return 1
 }
 
+# wait_for_log_lines <file> <pattern> <number>: until the file has so many lines
+# with the pattern
+function wait_for_log_lines() {
+    local i
+    for ((i = 0; i < 300; i++)); do
+        [ $(grep -c -- "$2" $1) -ge $3 ] && return 0
+        sleep 0.2
+    done
+    echo "SETUP FAILED: not $3 times '$2' in $1"
+    return 1
+}
+
 # without_each_osd <dir> <osds> <command>...
 #
 # Run the command with each of these OSDs down in turn: with all of them up,
