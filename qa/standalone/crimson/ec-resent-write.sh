@@ -724,6 +724,11 @@ function error_between_writes_test() {
         result=1
     fi
     wait_for_client $dir behind 0 || result=1
+    if [ $(log_updates_sent $dir $primary) = $updates ]; then
+        # then the check above cannot have seen it either
+        echo "SETUP FAILED: the OSD log does not tell when the error is sent"
+        result=1
+    fi
     no_osd_crashed $dir || result=1
     [ $result = 0 ] || return 1
 
