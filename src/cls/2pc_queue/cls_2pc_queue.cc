@@ -31,6 +31,17 @@ static uint64_t calc_reservations_size(
   return total;
 }
 
+// Space that is not used by committed entries, without regard to reservations
+static uint64_t calc_remaining_size(const cls_queue_head& head) {
+  if (head.is_full()) {
+    // the offsets are the same as those of an empty queue
+    return 0;
+  }
+  return (head.tail.offset >= head.front.offset) ?
+    (head.queue_size - head.tail.offset) + (head.front.offset - head.max_head_size) :
+    head.front.offset - head.tail.offset;
+}
+
 // For old queues (below v4), recalculate reserved_size from the reservations
 // to fix historical drift. Must be called by every method that writes the
 // urgent data back, before any reservation is removed.
@@ -117,9 +128,7 @@ static int cls_2pc_queue_get_topic_stats(cls_method_context_t hctx, bufferlist *
   if (ret < 0) {
     return ret;
   }
-  const auto remaining_size = (head.tail.offset >= head.front.offset) ?
-                              (head.queue_size - head.tail.offset) + (head.front.offset - head.max_head_size) :
-                              head.front.offset - head.tail.offset;
+  const auto remaining_size = calc_remaining_size(head);
   op_ret.queue_size = head.queue_size - head.max_head_size - remaining_size;
 
   cls_2pc_urgent_data urgent_data;
@@ -179,10 +188,7 @@ static int cls_2pc_queue_reserve(cls_method_context_t hctx, bufferlist *in, buff
   }
 
   const auto overhead = res_op.entries*QUEUE_ENTRY_OVERHEAD;
-  const auto remaining_size = (head.tail.offset >= head.front.offset) ?
-    (head.queue_size - head.tail.offset) + (head.front.offset - head.max_head_size) :
-    head.front.offset - head.tail.offset;  
-
+  const auto remaining_size = calc_remaining_size(head);
 
   if (res_op.size + urgent_data.reserved_size + overhead > remaining_size) {
     CLS_LOG(1, "ERROR: cls_2pc_queue_reserve: reservations exceeded maximum capacity");

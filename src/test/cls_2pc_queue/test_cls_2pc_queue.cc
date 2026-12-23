@@ -350,6 +350,68 @@ TEST_P(TestCls2PCQueue, ReserveError)
   }
 }
 
+// The tail of a full queue is at the offset of the front, like that of an empty
+// one. Nothing can be reserved there, and the entries are not overwritten.
+TEST_P(TestCls2PCQueue, ReserveFullQueue)
+{
+  const std::string queue_name = __PRETTY_FUNCTION__;
+  const auto entry_size = 10U;
+  // room for three entries
+  const auto max_size = 3 * (entry_size + QUEUE_ENTRY_OVERHEAD);
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_2pc_queue_init(op, queue_name, max_size);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  auto commit = [&](const std::string& names, cls_2pc_reservation::id_t res_id) {
+    std::vector<bufferlist> data;
+    for (char name : names) {
+      data.emplace_back().append(std::string(entry_size, name));
+    }
+    cls_2pc_queue_commit(op, data, res_id);
+    return ioctx.operate(queue_name, &op);
+  };
+  auto expect_stats = [&](uint32_t expected_entries, uint64_t expected_size) {
+    uint32_t entries;
+    uint64_t size;
+    ASSERT_EQ(0, cls_2pc_queue_get_topic_stats(ioctx, queue_name, entries, size));
+    ASSERT_EQ(expected_entries, entries);
+    ASSERT_EQ(expected_size, size);
+  };
+
+  cls_2pc_reservation::id_t res_id;
+  ASSERT_EQ(0, cls_2pc_queue_reserve(ioctx, queue_name, 3 * entry_size, 3, res_id));
+  expect_stats(0, 0);
+  ASSERT_EQ(0, commit("abc", res_id));
+  expect_stats(3, max_size);
+  ASSERT_EQ(-ENOSPC, cls_2pc_queue_reserve(ioctx, queue_name, entry_size, 1, res_id));
+  ASSERT_EQ(-ENOSPC, cls_2pc_queue_reserve(ioctx, queue_name, 2 * entry_size, 2, res_id));
+
+  // without the first entry there is room for one
+  std::vector<cls_queue_entry> entries;
+  bool truncated = false;
+  std::string marker;
+  ASSERT_EQ(0, cls_2pc_queue_list_entries(ioctx, queue_name, "", 1, entries, &truncated, marker));
+  ASSERT_EQ(1U, entries.size());
+  cls_2pc_queue_remove_entries(op, marker, 1);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  expect_stats(2, max_size / 3 * 2);
+  ASSERT_EQ(-ENOSPC, cls_2pc_queue_reserve(ioctx, queue_name, 2 * entry_size, 2, res_id));
+  ASSERT_EQ(0, cls_2pc_queue_reserve(ioctx, queue_name, entry_size, 1, res_id));
+  ASSERT_EQ(0, commit("d", res_id));
+  expect_stats(3, max_size);
+
+  ASSERT_EQ(0, cls_2pc_queue_list_entries(ioctx, queue_name, "", 10, entries, &truncated, marker));
+  ASSERT_FALSE(truncated);
+  ASSERT_EQ(3U, entries.size());
+  for (auto i = 0U; i < 3; ++i) {
+    ASSERT_EQ(std::string(entry_size, "bcd"[i]), entries[i].data.to_str());
+  }
+  cls_2pc_queue_remove_entries(op, marker, 3);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  expect_stats(0, 0);
+}
+
 TEST_P(TestCls2PCQueue, CommitError)
 {
   const std::string queue_name = __PRETTY_FUNCTION__;
