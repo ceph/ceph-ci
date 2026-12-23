@@ -479,7 +479,24 @@ function TEST_key_removed() {
         echo "SETUP FAILED: no monitor has refused the key"
         return 1
     fi
-    sleep 5
+
+    # It must connect once to each monitor in each hunt. The messenger must not
+    # try a connection again that was refused.
+    mark_logs $dir
+    if ! wait_for_log $dir 0 60 'connecting to mon\.'; then
+        echo "WRONG: osd.0 does not go on trying"
+        return 1
+    fi
+    sleep 10
+    local connects refusals
+    connects=$(new_log $dir 0 | grep -c 'connecting to mon\.')
+    refusals=$(new_log $dir 0 | grep -c 'server allowed_methods')
+    # up to three may be from the hunt before
+    if [ $refusals -gt $((connects + 3)) ]; then
+        echo "WRONG: osd.0 was refused $refusals times on $connects connections"
+        return 1
+    fi
+
     no_osd_crashed $dir || return 1
     if ! kill -0 $(cat $dir/osd.0.pid); then
         echo "WRONG: osd.0 has ended"
