@@ -1419,7 +1419,10 @@ OpResult run_model(const World& in, const vector<OSDOp>& ops,
   for (auto later : {other_clock, -other_clock}) {
     OpEnv other_env = env;
     other_env.now += later;
-    other_env.cls_version = other_version(env.cls_version);
+    // 0 is no guess if the real one cannot be higher
+    if (env.cls_version || env.slack.above) {
+      other_env.cls_version = other_version(env.cls_version);
+    }
     auto run = std::make_unique<Exec>(in.other(), ops, other_env);
     run->other_run();
     auto r = run->run(version, nullptr);
@@ -1493,9 +1496,13 @@ string show_difference(const bufferlist& model, const bufferlist& real, size_t a
     part.hexdump(h);
     return h.str();
   };
-  ss << "length " << real.length() << ", expected " << model.length()
-     << "; first difference at " << at << "\nread:\n" << show(real)
-     << "\nexpected:\n" << show(model);
+  ss << "length " << real.length() << ", expected " << model.length();
+  if (at < std::max(real.length(), model.length())) {
+    ss << "; first difference at " << at;
+  } else {
+    ss << "; no byte differs, but it does not fit what the model made up";
+  }
+  ss << "\nread:\n" << show(real) << "\nexpected:\n" << show(model);
   return ss.str();
 }
 

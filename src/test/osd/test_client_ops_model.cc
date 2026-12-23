@@ -6,6 +6,8 @@
  * what an OSD may answer, and nothing else.
  */
 
+#include <numeric>
+
 #include <fmt/format.h>
 
 #include "gtest/gtest.h"
@@ -1428,6 +1430,77 @@ TEST_F(ClientOpsUnknowns, KeysOfSeveralOpsWithOneTime)
   }
 }
 
+TEST_F(ClientOpsUnknowns, ListOfEntriesThatWereRaisedToOneTime)
+{
+  // The second op has an earlier time than the first, so its entries get that of
+  // the first. Then the order is that of the versions of the PG, as strings.
+  vector<string> names;
+  for (int i = 0; i < 23; ++i) {
+    names.push_back("name" + std::to_string(i));
+  }
+  cls::log::ops::list_op list;
+  list.from_time = begin - 1h;
+  list.to_time = begin + 1h;
+  ROp op;
+  op.call("log", "list", list);
+  ROp info;
+  info.call("log", "info", cls::log::ops::info_op());
+
+  auto check = [&] (uint64_t first, uint64_t second, bool many_first, uint64_t errors_before,
+                    bool with_info) {
+    SCOPED_TRACE(fmt::format("versions {} and {}, many first {}, {} errors, info {}", first,
+                             second, many_first, errors_before, with_info));
+    auto one = log_add(begin + 1s, many_first ? names : vector<string>{"single"});
+    auto two = log_add(begin, many_first ? vector<string>{"single"} : names);
+    start_with({});
+    pg_version = first;
+    run(one, {0ms, 10ms, 5ms});
+    pg_version = second;        // of a write to another object
+    errors = errors_before;     // the model does not know that it is lower for these
+    run(two, {20ms, 30ms, 25ms}, 1);
+    if (with_info) {
+      run(info, {40ms, 50ms, 45ms});    // tells the version of the second op only
+    }
+    auto& r = run(op, {60ms, 70ms, 65ms});
+    cls::log::ops::list_ret real;
+    auto p = r.outs[0].cbegin();
+    decode(real, p);
+    ASSERT_EQ(24u, real.entries.size());
+    const bool in_order = std::to_string(first) + "." < std::to_string(second) + ".";
+    ASSERT_EQ(many_first != in_order, real.entries.front().name == "single");
+    EXPECT_EQ("", wrong());
+
+    auto listed = [&] (auto change) {
+      auto bad = real;
+      change(bad.entries);
+      r.outs[0].clear();
+      encode(bad, r.outs[0]);
+      return wrong();
+    };
+    EXPECT_EQ("", listed([] (auto& e) {}));
+    EXPECT_NE("", listed([] (auto& e) { e.erase(e.begin() + 7); }));
+    EXPECT_NE("", listed([] (auto& e) { e.pop_back(); }));
+    EXPECT_NE("", listed([] (auto& e) { e.push_back(e.back()); }));
+    EXPECT_NE("", listed([] (auto& e) { e[7] = e[8]; }));
+    EXPECT_NE("", listed([] (auto& e) { std::swap(e[7], e[8]); }));
+    EXPECT_NE("", listed([] (auto& e) { std::swap(e.front(), e.back()); }));
+    EXPECT_NE("", listed([] (auto& e) { std::swap(e[7].data, e[8].data); }));
+    EXPECT_NE("", listed([] (auto& e) { e[7].name[0] ^= 1; }));
+    EXPECT_NE("", listed([] (auto& e) { e[7].timestamp += 1us; }));
+    EXPECT_NE("", listed([] (auto& e) { e[7].id.back() ^= 1; }));
+  };
+  for (uint64_t errors_before : {0, 2}) {
+    for (bool many_first : {false, true}) {
+      for (auto [first, second] : {std::pair(0, 1), std::pair(0, 4), std::pair(1, 2),
+                                   std::pair(1, 10), std::pair(8, 9), std::pair(9, 10),
+                                   std::pair(10, 100), std::pair(99, 100)}) {
+        check(first, second, many_first, errors_before, false);
+      }
+      check(0, 1, many_first, errors_before, true);
+    }
+  }
+}
+
 TEST_F(ClientOpsUnknowns, CounterNextToARandomTag)
 {
   auto inc = version_inc();
@@ -2757,10 +2830,48 @@ TEST(ClientOpsSame, OnlyWhatWasMadeUpMayDiffer)
   EXPECT_FALSE(fits(guess.substr(0, guess.size() - 1)));
 }
 
+TEST(ClientOpsSame, OtherVersionsHaveTheSameOrder)
+{
+  vector<uint64_t> versions(130);
+  std::iota(versions.begin(), versions.end(), 0);
+  versions.insert(versions.end(), {989, 990, 998, 999, 1000, 1001, 1010, 1100, 9999, 10000});
+  // The dot that follows in a key is before all digits
+  auto name = [] (uint64_t v) { return std::to_string(v) + ".1"; };
+  for (auto v : versions) {
+    for (auto w : versions) {
+      EXPECT_EQ(v < w, other_version(v) < other_version(w)) << v << " " << w;
+      EXPECT_EQ(name(v) < name(w), name(other_version(v)) < name(other_version(w)))
+        << v << " " << w;
+    }
+    EXPECT_NE(v, other_version(v));
+  }
+}
+
+TEST(ClientOpsSame, WhereItDiffers)
+{
+  auto where = [] (const string& guess, const string& other, const string& real) {
+    Learned learned;
+    size_t at = 0;
+    EXPECT_FALSE(same(guess, &other, real, {}, learned, &at));
+    return at;
+  };
+  // Not where the two runs of the model do
+  EXPECT_EQ(9u, where("one two six", "ten two six", "one two sex"));
+  EXPECT_EQ(11u, where("one two six", "ten two six", "one two six"));
+  EXPECT_EQ(4u, where("v_123.1", "v_12300.1", "v_129.1"));
+  EXPECT_EQ(7u, where("v_123.1", "v_12300.1", "v_123.1x"));
+
+  auto says = [] (size_t at, const string& what) {
+    return show_difference(bl("one two six"), bl("one two sex"), at).find(what) != string::npos;
+  };
+  EXPECT_TRUE(says(9, "first difference at 9"));
+  EXPECT_TRUE(says(11, "no byte differs"));
+}
+
 TEST(ClientOpsSame, VersionsAsNumbers)
 {
-  // The last byte of 227 and 2275 is the same, and 99 and 995 differ in both
-  for (uint64_t version : {99, 227, 228, 64000}) {
+  // The last byte of 256 and 25600 is the same, and 99 and 9900 differ in both
+  for (uint64_t version : {99, 256, 257, 64000}) {
     SCOPED_TRACE(version);
     auto value = [] (uint64_t v) { return encoded(uint8_t(9), v, uint64_t(41)); };
     const string guess = value(version), other = value(other_version(version));
@@ -2779,13 +2890,13 @@ TEST(ClientOpsSame, VersionsAsNumbers)
 
 TEST(ClientOpsSame, RandomBytesThatLookLikeDigits)
 {
-  // "6" and "65" could be a version, and so could "0" and "05"
-  const string random = "\x60\x90\x75\xe4\xa6\x46\xb1\x2d";
+  // "6" and "600" could be a version
+  const string random = "\x65\x65\x75\xe4\xa6\x46\xb1\x2d";
   string second = random;
   for (auto& c : second) {
     c ^= other_random;
   }
-  ASSERT_EQ('5', second[0]);
+  ASSERT_EQ("00", second.substr(0, 2));
   for (string before : {"\xfe" "6", "\xfe" "0", "\xfe"}) {
     auto value = [&] (const string& random) { return before + random + encoded(41); };
     const string guess = value(random), other = value(second);
@@ -2818,7 +2929,7 @@ TEST(ClientOpsSame, LearnedInsteadOfMadeUp)
 {
   const utime_t t(ceph::real_clock::now()), other_t(t.to_real_time() + other_clock);
   auto v = make_value(bl(encoded(t, string("_17.1"), string("AAAA"))),
-                      bl(encoded(other_t, string("_175.1"), string("VVVV"))));
+                      bl(encoded(other_t, string("_1700.1"), string("VVVV"))));
   const auto real = bl(encoded(utime_t(t.to_real_time() + 1s), string("_14.1"), string("/tag")));
   Learned learned;
   ASSERT_TRUE(same(v->bl, v->other, real, {0s, 2s, 5, 0}, learned));

@@ -253,7 +253,7 @@ std::optional<Hole> explain(const string& a, size_t i, size_t a_from,
     }
   }
 
-  // "99" and "995" differ after the end of the first
+  // "99" and "9900" differ after the end of the first
   const auto a_end = digits_from(a, i), b_end = digits_from(b, j);
   size_t back = 0;
   while (i > a_from + back && j > b_from + back && is_digit(a[i - back - 1])) {
@@ -367,6 +367,11 @@ bool same(const string& guess, const string *other, const string& real,
   const int64_t longer = int64_t(real.size()) - int64_t(guess.size());
   auto wrong = [&] {
     if (where) {
+      // this piece may begin as it should
+      while (i < guess.size() && k < real.size() && guess[i] == real[k]) {
+        ++i;
+        ++k;
+      }
       *where = k;
     }
     return false;

@@ -76,10 +76,11 @@ inline ValueRef of_other_run(const Value& v)
 
 /// The other run of the model has a clock that is this much later, random bytes
 /// with these bits changed, and another version: one that comes before or after
-/// others where the real one does, also when they are compared as strings.
+/// others where the real one does, also when they are compared as strings. In
+/// those a dot follows, and "1." is before "10.", so only zeros can be added.
 constexpr std::chrono::nanoseconds other_clock{1237};
 constexpr unsigned char other_random = 0x55;
-constexpr uint64_t other_version(uint64_t v) { return v * 10 + 5; }
+constexpr uint64_t other_version(uint64_t v) { return v ? v * 100 : 10; }
 
 /// How far a time or a version that the model made up may be from the real one
 struct Slack {
@@ -135,7 +136,8 @@ struct ClockOffset {
 
 /// Whether real is what the model has. If there is an other: up to what the
 /// model had to make up, which must be as in learned, or is added to it. If
-/// not, *where is the offset in real of the first byte that is wrong.
+/// not, *where is the offset in real of the first byte that is wrong; its end if
+/// no byte is, but it does not fit what the model made up.
 bool same(const bufferlist& guess, const std::optional<bufferlist>& other,
           const bufferlist& real, const Slack& slack, Learned& learned,
           size_t *where = nullptr, const std::vector<JoinedTime>& joined = {});
