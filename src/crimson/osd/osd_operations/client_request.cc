@@ -320,6 +320,15 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     }
   }
 
+  if (const uint64_t max_size =
+	crimson::common::local_conf()->osd_max_write_size << 20;
+      op_info.may_write() && max_size && m->get_data_len() > max_size) {
+    ERRORDPP("{}.{}: {} bytes are more than osd_max_write_size {}",
+	     pg, *this, this_instance_id, m->get_data_len(), max_size);
+    co_await reply_op_error(pgref, -OSD_WRITETOOBIG);
+    co_return;
+  }
+
   DEBUGDPP("{}.{}: pg active, entering process[_pg]_op",
 	   *pgref, *this, this_instance_id);
 

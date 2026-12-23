@@ -131,4 +131,21 @@ EOF
     return $result
 }
 
+function TEST_too_big_write() {
+    local dir=$1
+    if ! setup_cluster $dir --osd_max_write_size=4; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF'
+MiB = 1024 * 1024
+
+ioctx.write_full('obj', bytes(4 * MiB))
+must_fail('a write of more than 4 MiB', errno.EMSGSIZE,
+          ioctx.write_full, 'obj', b'x' * (4 * MiB + 1))
+must_be('the size', ioctx.stat('obj')[0], 4 * MiB)
+must_be('the data', ioctx.read('obj', 16), bytes(16))
+EOF
+}
+
 main client-requests "$@"
