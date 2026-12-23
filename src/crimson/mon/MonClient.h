@@ -233,7 +233,8 @@ private:
   seastar::future<> load_keyring();
   seastar::future<> authenticate();
 
-  seastar::future<> _wipe_secrets_and_tickets();
+  /// the caller renews them, with _check_auth_tickets()
+  void _wipe_secrets_and_tickets();
 
   bool is_hunting() const;
   /// true if the monitor has not answered for mon_client_ping_timeout
