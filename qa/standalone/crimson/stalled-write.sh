@@ -178,4 +178,87 @@ function TEST_stalled_write_erasure() {
     stalled_write_test $1 erasure
 }
 
+# Two threads that write one object. The first must learn the version of its
+# own write, not that of the second, which was sent before the first is done.
+function version_client() {
+    cat > $1 <<'EOF_CLIENT'
+import sys
+import threading
+import time
+import rados
+
+pool, obj = sys.argv[1], sys.argv[2]
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+versions = {}
+
+
+def write(name):
+    ioctx = cluster.open_ioctx(pool)
+    ioctx.write_full(obj, name.encode())
+    versions[name] = ioctx.get_last_version()
+
+
+threads = []
+for name in ('first', 'second'):
+    threads.append(threading.Thread(target=write, args=(name,)))
+    threads[-1].start()
+    time.sleep(1)
+for thread in threads:
+    thread.join()
+ioctx = cluster.open_ioctx(pool)
+data = ioctx.read(obj)
+version = ioctx.get_last_version()
+print(f'versions {versions}, then {data} with {version}')
+
+failed = False
+if len(versions) != 2 or data != b'second':
+    print('WRONG a write failed')
+    failed = True
+elif versions['second'] != version:
+    print('WRONG version of the second write')
+    failed = True
+elif versions['first'] >= version:
+    print('WRONG version of the first write')
+    failed = True
+sys.exit(failed)
+EOF_CLIENT
+}
+
+function TEST_version_of_stalled_write() {
+    local dir=$1
+
+    if ! setup_cluster $dir replicated; then
+        echo "SETUP FAILED: this says nothing about versions"
+        return 1
+    fi
+    version_client $dir/client.py
+    echo old > $dir/data
+    timeout 60 rados -p $POOL put twice $dir/data || return 1
+    local -a acting=($(get_osds $POOL twice))
+    local primary=${acting[0]}
+    local frozen=${acting[2]}
+    local before=$(arrived $dir $primary twice)
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    timeout 120 python3 $dir/client.py $POOL twice > $dir/client.out 2>&1 &
+    local client=$!
+    local i
+    for ((i = 0; i < 150; i++)); do
+        [ $(arrived $dir $primary twice) -ge $((before + 2)) ] && break
+        sleep 0.2
+    done
+    if [ $i = 150 ]; then
+        echo "SETUP FAILED: the client did not send two writes in 30 seconds"
+        return 1
+    fi
+    # let the second one get as far as it can
+    sleep 2
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    local result=0
+    wait $client || result=1
+    cat $dir/client.out
+    return $result
+}
+
 main stalled-write "$@"
