@@ -249,7 +249,8 @@ po::options_description get_options_description() {
       "parallel,p", po::value<int>()->default_value(1),
       "number of objects (or object pairs) to exercise in parallel")(
       "testrecovery",
-      "Inject errors during sequences to test recovery processes of OSDs")(
+      "Inject errors during sequences to test recovery processes of OSDs. "
+      "A pool given with --pool needs a min_size of all shards")(
       "checkconsistency",
       "Test objects for consistency during IO sequences. Disabled by default.")(
       "interactive", "interactive mode, execute IO commands from stdin")(
@@ -956,6 +957,9 @@ const std::string ceph::io_sequence::tester::SelectErasurePool::select() {
       if (!force_value)
       {
         setApplication(created_pool_name);
+        if (test_recovery) {
+          requireAllShards(created_pool_name);
+        }
       }
     }
   }
@@ -994,6 +998,36 @@ void ceph::io_sequence::tester::SelectErasurePool::setApplication(
                             "OSDEnableApplicationRequest", {}, &outbl,
                             formatter.get());
 
+  ceph_assert(rc == 0);
+}
+
+// An injected write error marks the primary down, and only that OSD knows that
+// it has to fail the write when the client sends it again. Do not let another
+// OSD take writes while it is down.
+void ceph::io_sequence::tester::SelectErasurePool::requireAllShards(
+    const std::string& pool_name) {
+  bufferlist outbl;
+  auto formatter = std::make_shared<JSONFormatter>(false);
+
+  ceph::messaging::osd::OSDPoolGetRequest pool_get_request{pool_name, "all"};
+  int rc = send_mon_command(pool_get_request, rados, "OSDPoolGetRequest", {},
+                            &outbl, formatter.get());
+  ceph_assert(rc == 0);
+
+  JSONParser p;
+  bool success = p.parse(outbl.c_str(), outbl.length());
+  ceph_assert(success);
+
+  ceph::messaging::osd::OSDPoolGetReply pool_get_reply;
+  pool_get_reply.decode_json(&p);
+  ceph_assert(pool_get_reply.size.has_value());
+
+  outbl.clear();
+  ceph::messaging::osd::OSDPoolSetRequest min_size_request{
+      pool_name, "min_size", std::to_string(*pool_get_reply.size),
+      std::nullopt};
+  rc = send_mon_command(min_size_request, rados, "OSDPoolSetRequest", {},
+                        &outbl, formatter.get());
   ceph_assert(rc == 0);
 }
 
