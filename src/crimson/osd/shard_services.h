@@ -12,6 +12,7 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/metrics.hh>
+#include <seastar/core/shared_future.hh>
 
 #include "include/common_fwd.h"
 #include "osd_operation.h"
@@ -164,6 +165,8 @@ class PerShardState {
   void track_pg_change(seastar::future<> &&change);
   /// the PGs of this shard, once none is being created or removed
   seastar::future<pg_locations_t> get_pg_locations();
+
+  seastar::gate pg_removal_gate;
 
   seastar::future<> stop_pgs();
   std::map<pg_t, pg_stat_t> get_pg_stats();
@@ -435,6 +438,12 @@ private:
   void clear_sent_ready_to_merge();
   void prune_pools_merge_stopped_reported();
   void prune_sent_ready_to_merge();
+
+  std::map<spg_t, seastar::shared_promise<>> pg_removals;
+  void pg_removal_started(spg_t pgid);
+  /// removed is false if the OSD is shutting down before the PG is gone
+  void pg_removal_done(spg_t pgid, bool removed);
+  seastar::future<> wait_for_pg_removal(spg_t pgid);
 };
 
 /**
@@ -868,6 +877,14 @@ public:
   seastar::future<> register_merge_source(
     epoch_t epoch, spg_t target, spg_t source);
 
+  /// Removes a PG that is gone after a merge from the store in the background.
+  /// A merge takes it for missing from now on. A PG with the same id is not
+  /// created until its objects are gone.
+  seastar::future<> start_pg_removal(Ref<PG> pg);
+  /// The same for a PG that the OSD has loaded
+  seastar::future<> remove_leftover_pg(spg_t pgid);
+  FORWARD_TO_OSD_SINGLETON(wait_for_pg_removal)
+
   static bool is_seastore_objectstore();
 
   /// Can any two PGs merge? SeaStore merges only within one of its shards.
@@ -880,12 +897,6 @@ public:
       !pg_to_shard_mapping.in_different_stores(a, b);
   }
   seastar::future<> send_stop_pool_merge(pg_t source_pgid);
-
-  // True if every merge source is co-located on the target PG's shard
-  // (Seastore only). Uses the full sibling set so one source cannot commit
-  // while another would abort.
-  seastar::future<bool> seastore_merge_shards_ok(
-    epoch_t epoch, spg_t target, const std::set<spg_t>& merge_sources);
 
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_source)
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_target)
@@ -1133,15 +1144,6 @@ private:
     const pg_history_t &history,
     const PastIntervals &past_intervals,
     epoch_t to);
-
-  seastar::future<> reset_target_merge_rendezvous(
-    epoch_t epoch, spg_t target);
-  seastar::future<> abort_seastore_cross_shard_merge(
-    epoch_t epoch,
-    spg_t target,
-    pg_t source_pgid,
-    const std::set<spg_t>* all_sources,
-    bool reset_target_rendezvous);
 
 #undef FORWARD_CONST
 #undef FORWARD
