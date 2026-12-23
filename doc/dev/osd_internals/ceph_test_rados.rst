@@ -282,8 +282,10 @@ weight 50.
      - Random-offset partial write.
    * - ``write_excl``
      - No
-     - Random-offset partial write that asserts the object already exists
-       (``assert_exists()``) as part of the transaction.
+     - Random-offset partial write that also reads in the same request, so
+       that the OSD takes the exclusive lock of the object: it compares an
+       xattr of the last write (``cmpxattr()``) before it writes, and calls
+       ``assert_exists()`` behind that. Both always hold.
    * - ``writesame``
      - No
      - Write same data pattern across an extent.
@@ -334,7 +336,7 @@ weight 50.
      - Append data to an object.
    * - ``append_excl``
      - Yes
-     - Append data that asserts the object already exists.
+     - Append data, with the exclusive lock as for ``write_excl``.
    * - ``set_redirect``
      - Yes
      - Set redirect manifest to low-tier pool.

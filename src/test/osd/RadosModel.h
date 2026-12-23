@@ -1206,10 +1206,15 @@ public:
 
     cont = ContDesc(context->seq_num, context->current_snap, context->seq_num, prefix);
 
+    ObjectDesc old_value;
+    bool found = context->find_object(oid, &old_value);
+    bufferlist old_contbl;
+    if (old_value.exists && old_value.has_contents()) {
+      encode(old_value.most_recent(), old_contbl);
+    }
+
     ContentsGenerator *cont_gen;
     if (do_append) {
-      ObjectDesc old_value;
-      bool found = context->find_object(oid, &old_value);
       uint64_t prev_length = found && old_value.has_contents() ?
 	old_value.most_recent_gen()->get_length(old_value.most_recent()) :
 	0;
@@ -1262,12 +1267,18 @@ public:
 	context->rados.aio_create_completion((void*) cb_arg, &write_callback);
       waiting.insert(completion);
       librados::ObjectWriteOperation op;
+      const bool excl = do_excl && cb_arg->second->id == last_acked_tid + 1;
+      if (excl && old_contbl.length()) {
+	// a write that also reads takes the exclusive lock of the object.  A
+	// stat, as assert_exists() sends, is not enough for that.
+	op.cmpxattr("_header", LIBRADOS_CMPXATTR_OP_EQ, old_contbl);
+      }
       if (do_append) {
 	op.append(to_write);
       } else {
 	op.write(offset, to_write);
       }
-      if (do_excl && cb_arg->second->id == last_acked_tid + 1)
+      if (excl)
 	op.assert_exists();
       context->io_ctx.aio_operate(
 	context->prefix+oid, completion,
