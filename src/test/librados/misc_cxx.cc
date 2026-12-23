@@ -1409,7 +1409,7 @@ TEST_P(LibRadosMiscPP, WriteSameAfterTrimTrunc) {
 
 TEST_P(LibRadosMiscECPP, TrimTruncWithoutOverwrites) {
   bufferlist bl = bl_of(std::string(alignment, 'x'));
-  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, write_full_copy(ioctx, "foo", bl));
   {
     CephFSWriteOperation op;
     op.trimtrunc(2, 0);
@@ -1486,7 +1486,7 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
 TEST_P(LibRadosMiscECPP, MapExtNotSupported) {
   bufferlist bl;
   bl.append("ceph");
-  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, write_full_copy(ioctx, "foo", bl));
   std::map<uint64_t, uint64_t> extents;
   ASSERT_EQ(-EOPNOTSUPP, ioctx.mapext("foo", 0, bl.length(), extents));
 }
