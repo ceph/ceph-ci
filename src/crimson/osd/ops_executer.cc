@@ -1215,6 +1215,14 @@ constexpr bool is_pure_data_or_read_op(uint16_t op) {
 }
 } // anonymous namespace
 
+bool OpsExecuter::may_write_at(uint64_t offset) const
+{
+  const auto& pool = pg->get_pgpool().info;
+  // the size is 0 if there is no object
+  return !pool.requires_aligned_append() ||
+    (offset == obc->obs.oi.size && offset % pool.required_alignment() == 0);
+}
+
 OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
 OpsExecuter::do_execute_op_body(OSDOp& osd_op)
 {
@@ -1271,10 +1279,17 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
       return backend.create(os, osd_op, txn, delta_stats);
     });
   case CEPH_OSD_OP_WRITE:
+    if (!may_write_at(op.extent.offset)) {
+      return crimson::ct_error::operation_not_supported::make();
+    }
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       return backend.write(os, osd_op, txn, *osd_op_params, delta_stats);
     });
   case CEPH_OSD_OP_WRITESAME:
+    // without a length it does nothing
+    if (op.writesame.length && !may_write_at(op.writesame.offset)) {
+      return crimson::ct_error::operation_not_supported::make();
+    }
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       return backend.write_same(os, osd_op, txn, *osd_op_params, delta_stats);
     });
@@ -1299,6 +1314,9 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
       });
     });
   case CEPH_OSD_OP_APPEND:
+    if (!may_write_at(obc->obs.oi.size)) {
+      return crimson::ct_error::operation_not_supported::make();
+    }
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       return backend.append(os, osd_op, txn, *osd_op_params, delta_stats);
     });
@@ -1309,12 +1327,20 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     osd_op.op.extent.offset = osd_op.op.extent.truncate_size;
     [[fallthrough]];
   case CEPH_OSD_OP_TRUNCATE:
+    if (pg->get_pgpool().info.requires_aligned_append()) {
+      return crimson::ct_error::operation_not_supported::make();
+    }
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       // FIXME: rework needed. Move this out to do_write_op(), introduce
       // do_write_op_no_user_modify()...
       return backend.truncate(os, osd_op, txn, *osd_op_params, delta_stats);
     });
   case CEPH_OSD_OP_ZERO:
+    // behind the end of an object it does nothing
+    if (pg->get_pgpool().info.requires_aligned_append() &&
+	(!obc->obs.exists || op.extent.offset < obc->obs.oi.size)) {
+      return crimson::ct_error::operation_not_supported::make();
+    }
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       return backend.zero(os, osd_op, txn, *osd_op_params, delta_stats);
     });
