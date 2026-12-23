@@ -200,11 +200,13 @@ class Heartbeat::Connection {
   void validate();
   // retry connection if still pending
   void retry();
+  void cancel_reconnect() { reconnect_timer.cancel(); }
 
  private:
   void set_connected();
   void set_unconnected();
   void connect();
+  void connect_later();
 
   const osd_id_t peer;
   const type_t type;
@@ -243,6 +245,10 @@ class Heartbeat::Connection {
 
   crimson::net::ConnectionRef conn;
   bool is_connected = false;
+
+  // the pause after an attempt to connect that failed, in seconds
+  double backoff = 0;
+  seastar::timer<seastar::lowres_clock> reconnect_timer{[this] { connect(); }};
 
   friend std::ostream& operator<<(std::ostream& os, const Connection& c) {
     if (c.type == type_t::front) {
@@ -432,6 +438,11 @@ class Heartbeat::Peer final : private Heartbeat::ConnectionListener {
   void handle_connect(crimson::net::ConnectionRef conn);
 
   void handle_accept(crimson::net::ConnectionRef conn, bool is_replace);
+
+  // before the messengers stop
+  void cancel_reconnect() {
+    for_each_conn([] (auto& conn) { conn.cancel_reconnect(); });
+  }
 
  private:
   entity_addr_t get_peer_addr(type_t type) override;
