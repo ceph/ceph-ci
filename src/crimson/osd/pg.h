@@ -559,10 +559,8 @@ public:
   void queue_check_readable(epoch_t last_peering_reset,
 			    ceph::timespan delay) final;
   void recheck_readable() final;
-  /// True if the PG may serve client requests now. If not, an OSD of an
-  /// earlier interval may still do so (PG_STATE_WAIT), or the read lease has
-  /// run out (PG_STATE_LAGGY).
-  /// See doc/dev/osd_internals/stale_read.rst
+  /// Whether the PG may serve client requests now. See also
+  /// wait_for_readable_blocker, and doc/dev/osd_internals/stale_read.rst
   bool check_readable();
 
   unsigned get_target_pg_log_entries() const final;
