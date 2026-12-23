@@ -501,11 +501,9 @@ ClientRequest::process_op(
     *(ihref.obc_orderer),
     m->get_hobj());
 
-  // The process stage may be taken for long, by a request that waits for a
-  // recovery or a lock. All requests of the PG go through get_obc, so do not
-  // keep it meanwhile. The requests for one object stay in order, as they come
-  // here one at a time.
-  co_await interruptor::make_interruptible(ihref.handle.complete());
+  // This can wait for long. enter_stage() leaves get_obc first, which all
+  // requests of the PG go through. The admission turn keeps those for one
+  // object in order.
   co_await ihref.enter_stage<interruptor>(
     ihref.obc_orderer->obc_pp().process, *this);
 
