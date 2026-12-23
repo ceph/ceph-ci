@@ -330,6 +330,45 @@ function TEST_recovery_with_damaged_primary() {
     no_osd_crashed $dir || return 1
 }
 
+# The primary misses the objects, and the OSD that it asks first has damaged
+# copies of them. That one has to answer nevertheless, and the primary has to ask
+# the third one. Clients wait for that.
+function TEST_recovery_from_damaged_source() {
+    local dir=$1
+
+    local SIZE=3
+    setup_cluster $dir || return 1
+    put_objects $dir kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    # the primary asks the OSD with the lowest number
+    local p=${acting[0]} source=${acting[1]}
+    [ ${acting[2]} -lt $source ] && source=${acting[2]}
+    echo "acting ${acting[*]}: osd.$p has no copy, osd.$source the damage"
+    stop_osd $dir $p || return 1
+    wait_for_peered || return 1
+    put_objects $dir $DAMAGED || return 1
+    sleep 5
+    stop_osd $dir $source || return 1
+    damage_copies $dir $source || return 1
+    start_osd $source || return 1
+    wait_for_peered || return 1
+
+    start_osd $p || return 1
+    check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+    local name
+    for name in $DAMAGED; do
+        if ! grep -q "does not have .*:$name:head, failing the pull" \
+                $dir/osd.$p.log; then
+            echo "SETUP FAILED: osd.$p did not pull $name from osd.$source"
+            return 1
+        fi
+    done
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # As before, but the other OSD is a backfill target.
 function TEST_backfill_with_damaged_primary() {
     local dir=$1
