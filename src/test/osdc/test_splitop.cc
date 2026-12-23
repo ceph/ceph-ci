@@ -28,6 +28,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <numeric>
 
 #include <boost/asio/io_context.hpp>
@@ -103,9 +104,9 @@ pg_pool_t make_replicated_pool(int size = 3, uint64_t extra_flags = 0)
   return pi;
 }
 
-OSDOp make_read(uint64_t offset, uint64_t length) {
+OSDOp make_read(uint64_t offset, uint64_t length, int opcode = CEPH_OSD_OP_READ) {
   OSDOp o;
-  o.op.op = CEPH_OSD_OP_READ;
+  o.op.op = opcode;
   o.op.extent.offset = offset;
   o.op.extent.length = length;
   return o;
@@ -817,6 +818,55 @@ TEST(SplitOpValidate, TwoReadsOnDifferentShardsAcrossGeometries) {
   }
 }
 
+// The largest offset at which an object can end
+constexpr uint64_t MAX_END = std::numeric_limits<uint32_t>::max();
+
+// A read that ends where no object can end is not split. It asks for all there
+// is, for example with a length of UINT64_MAX.
+TEST(SplitOpValidate, ReadsBeyondAnyObjectAreNotSplit) {
+  const std::pair<uint64_t, uint64_t> beyond[] = {
+    {0, UINT64_MAX},
+    {CHUNK, UINT64_MAX},                  // the end wraps
+    {UINT64_MAX - CHUNK + 1, 2 * CHUNK},  // this one, too
+    {UINT64_MAX, 1},
+    {0, MAX_END + 1},
+    {MAX_END - CHUNK + 1, CHUNK},
+  };
+  const std::pair<uint64_t, uint64_t> within[] = {
+    {0, MAX_END},
+    {MAX_END - CHUNK, CHUNK},
+  };
+  auto splits = [](const pg_pool_t &pool, osdc_opvec &&ops) {
+    auto op = make_op(std::move(ops));
+    bool has_primary_ops = false;
+    bool single_direct_op = pool.is_erasure();
+    return test_validate_operations(
+      op.get(), &pool, pool.is_erasure(), /*replica_min_read_size=*/CHUNK,
+      g_ceph_context, has_primary_ops, single_direct_op);
+  };
+  for (const pg_pool_t &pool : {make_ec_pool(), make_replicated_pool()}) {
+    for (int opcode : {CEPH_OSD_OP_READ, CEPH_OSD_OP_SPARSE_READ}) {
+      SCOPED_TRACE(testing::Message() << pool.get_type_name() << " "
+                   << ceph_osd_op_name(opcode));
+      for (auto [offset, length] : beyond) {
+        SCOPED_TRACE(testing::Message() << offset << "~" << length);
+        osdc_opvec alone, second;
+        alone.push_back(make_read(offset, length, opcode));
+        second.push_back(make_read(0, 4 * STRIPE_WIDTH));
+        second.push_back(make_read(offset, length, opcode));
+        EXPECT_FALSE(splits(pool, std::move(alone)));
+        EXPECT_FALSE(splits(pool, std::move(second)));
+      }
+      for (auto [offset, length] : within) {
+        SCOPED_TRACE(testing::Message() << offset << "~" << length);
+        osdc_opvec ops;
+        ops.push_back(make_read(offset, length, opcode));
+        EXPECT_TRUE(splits(pool, std::move(ops)));
+      }
+    }
+  }
+}
+
 // ===========================================================================
 // Section 5: init_reference_sub_read() / init_read() against a real Objecter
 //
@@ -947,6 +997,7 @@ protected:
     rep.set_pg_num(1);
     rep.set_pgp_num(1);
     OSDMapTestHelpers::add_pool(map, rep_pool_id, rep);
+    OSDMapTestHelpers::set_pg_acting(map, pg_t(0, rep_pool_id), {0, 1, 4, 5});
     OSDMapTestHelpers::set_pg_acting(map, pg_t(0, ec_pool_id), {0, 1, 2, 4, 5, 6});
     OSDMapTestHelpers::add_pool(map, degraded_ec_pool_id, ec);
     OSDMapTestHelpers::set_pg_acting(map, pg_t(0, degraded_ec_pool_id),
@@ -1285,6 +1336,19 @@ TEST_F(TestSplitOpInit, ReplicaStatBeforeReadTargetsReference)
     ASSERT_GE((int)ref.abs_shard, 0);
     EXPECT_EQ(split.reference_sub_read.osd, acting[(int)ref.abs_shard]);
   }
+  op->put();
+}
+
+// A balanced read of a whole object, with a length of UINT64_MAX, goes to a
+// single replica.
+TEST_F(TestSplitOpInit, ReplicaReadOfUnlimitedLengthIsNotSplit)
+{
+  auto op = make_read_op(rep_pool_id, {}, 0, UINT64_MAX, CEPH_OSD_FLAG_BALANCE_READS);
+  ceph::shared_mutex lock = ceph::make_shared_mutex("TestSplitOpInit");
+  ceph::shunique_lock<ceph::shared_mutex> sul(lock, ceph::acquire_shared);
+  EXPECT_FALSE(SplitOp::create(op, *objecter, sul, g_ceph_context));
+  EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_BALANCE_READS);
+  EXPECT_FALSE(op->split_op_tids);
   op->put();
 }
 
