@@ -149,8 +149,9 @@ EOF
 }
 
 # The output of a method that fails is for the client as well. It has to be in
-# the log for the case that the reply gets lost, unless it is too long.
-function TEST_output_of_failed_method() {
+# the log for the case that the reply gets lost, unless it is too long. If the
+# method is allowed to fail, the result of the request is 0, also in the log.
+function TEST_logged_results() {
     local dir=$1
     # the class lua is not in the default lists
     if ! setup_cluster $dir --osd_class_load_list='*' \
@@ -173,18 +174,32 @@ end
 objclass.register(short)
 objclass.register(long)
 """
+RETURNVEC = 1024  # LIBRADOS_OPERATION_RETURNVEC
+
+
+def call(handler):
+    return json.dumps(
+        {'script': script, 'handler': handler, 'input': ''}).encode()
+
+
 ioctx.write_full('obj', b'data')
 for handler in ('short', 'long'):
-    call = {'script': script, 'handler': handler, 'input': ''}
     must_fail(f'the method {handler}', errno.ENOTEMPTY, ioctx.execute,
-              'obj', 'lua', 'eval_json', json.dumps(call).encode())
+              'obj', 'lua', 'eval_json', call(handler))
+with rados.WriteOpCtx() as op:
+    op.write_full(b'new data')
+    op.execute('lua', 'eval_json', call('short'))
+    op.set_flags(rados.LIBRADOS_OP_FLAG_FAILOK)
+    ioctx.operate_write_op(op, 'obj', flags=RETURNVEC)
+must_be('the object', ioctx.read('obj'), b'new data')
 EOF
     local pgid=$(get_pg $POOL obj)
     local logged=$(timeout 60 ceph pg $pgid log |
-        jq -c '[.. | objects | .op_returns? // empty | .[] |
-                [.rval, .bl_length]]')
-    if [ "$logged" != '[[-39,4],[-39,0]]' ]; then
-        echo "WRONG results in the log: $logged"
+        jq -c '[.. | objects | select(has("op_returns")) |
+                [.return_code, (.op_returns | map([.rval, .bl_length]))]]')
+    local expected='[[-39,[[-39,4]]],[-39,[[-39,0]]],[0,[[0,0],[-39,4]]]]'
+    if [ "$logged" != "$expected" ]; then
+        echo "WRONG results in the log: $logged, not $expected"
         return 1
     fi
 }
