@@ -1378,7 +1378,8 @@ function TEST_backfill_too_full_for_another() {
 }
 
 # The target of a backfill goes down when it has a part of the PG. When it is
-# back it knows how much it has, so that only the rest needs space.
+# back it knows how much it has, so that only the rest needs space. It begins
+# with old copies of half of the objects, and what replaces these does not count.
 function TEST_interrupted_backfill_needs_space_for_the_rest() {
     local dir=$1
 
@@ -1393,14 +1394,19 @@ function TEST_interrupted_backfill_needs_space_for_the_rest() {
     OSD_ARGS+=" --osd-mclock-max-capacity-iops-hdd=100"
     OSD_ARGS+=" --osd-mclock-max-capacity-iops-ssd=100"
     setup_cluster $dir || return 1
-    ceph osd out 2 || return 1
-    wait_for_clean || return 1
-    timeout 300 rados -p $POOL bench 60 write -b 65536 -t 16 \
-        --max-objects 2000 --no-cleanup --run-name cold > /dev/null || return 1
+    ceph osd out 1 || return 1
+    wait_until_moved $POOL 1 || return 1
+    local bench="timeout 300 rados -p $POOL bench 60 write -b 65536 -t 16"
+    bench+=" --max-objects 1000 --no-cleanup"
+    $bench --run-name old > /dev/null || return 1
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
+    stop_osd $dir 2 || return 1
+    wait_for_peered || return 1
+    $bench --run-name old --reuse-bench > /dev/null || return 1
+    $bench --run-name cold > /dev/null || return 1
     put_objects $dir $(seq -f obj%g 1 20) || return 1
 
-    ceph osd out 1 || return 1
-    ceph osd in 2 || return 1
+    start_osd 2 || return 1
     # Clients write as well. The primary sends its stats with each write, and
     # osd.2 must not take them for its own.
     local i pushed=0
@@ -1411,6 +1417,7 @@ function TEST_interrupted_backfill_needs_space_for_the_rest() {
     done
     put_objects $dir obj$((RANDOM % 20 + 1)) || return 1
     stop_osd $dir 2 || return 1
+    pushed=$(grep -c 'handle_push: submitting transaction' $dir/osd.2.log)
     echo "osd.2 went down after $pushed pushes"
     start_osd 2 || return 1
     wait_for_clean || return 1
@@ -1424,8 +1431,12 @@ function TEST_interrupted_backfill_needs_space_for_the_rest() {
         echo "SETUP FAILED: the backfill was not interrupted"
         return 1
     fi
-    if [ $had -lt $((total / 10)) ] || [ $had -gt $((total * 95 / 100)) ]; then
-        echo "WRONG: osd.2 had about $pushed of 2020 objects, not $had bytes"
+    # All objects have the same size. About half of the pushes were for objects
+    # that osd.2 did not have. If all of them count, it has 1020 + $pushed.
+    local objects=$((had * 2020 / total))
+    if [ $objects -lt $((1020 + pushed / 4)) ] ||
+            [ $objects -gt $((1020 + pushed * 3 / 4)) ]; then
+        echo "WRONG: osd.2 had about $((1020 + pushed / 2)) objects, not $objects"
         return 1
     fi
     check_every_copy $dir || return 1

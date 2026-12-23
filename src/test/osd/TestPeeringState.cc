@@ -2834,6 +2834,49 @@ TEST_F(PeeringStateTest, BackfillReservationCountsWhatArrived) {
     return false;
   });
   EXPECT_EQ(request(0), 700);
+  cancel();
+  // A write brings the stats that the primary has of this shard. They also
+  // have the old copies that were replaced by those 700 bytes.
+  pg_stat_t from_primary;
+  from_primary.stats.sum.num_bytes = 900;
+  from_primary.stats.sum.num_objects = 9;
+  get_ps(9)->update_replica_stats(from_primary);
+  EXPECT_EQ(get_ps(9)->get_info().stats.stats.sum.num_objects, 9);
+  EXPECT_EQ(request(0), 700);
+  cancel();
+  // clients delete objects that have arrived, which only the primary counts
+  from_primary.stats.sum.num_bytes = 400;
+  get_ps(9)->update_replica_stats(from_primary);
+  EXPECT_EQ(request(0), 400);
+  cancel();
+  // they write larger ones: rather too much space than too little
+  from_primary.stats.sum.num_bytes = 600;
+  get_ps(9)->update_replica_stats(from_primary);
+  EXPECT_EQ(request(0), 400);
+  cancel();
+  // more is deleted than the primary knew of
+  from_primary.stats.sum.num_bytes = -100;
+  get_ps(9)->update_replica_stats(from_primary);
+  EXPECT_EQ(request(0), 0);
+}
+
+// Once a shard has all objects, it has the same as the primary.
+TEST_F(PeeringStateTest, ReplicaTakesOverStats) {
+  dout(0) << "== ReplicaTakesOverStats ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t expected = test_append_log_entry();
+  test_peering();
+  verify_all_active_clean(expected, eversion_t());
+
+  pg_stat_t from_primary;
+  from_primary.stats.sum.num_bytes = 900;
+  from_primary.stats.sum.num_objects = 9;
+  get_ps(acting[1])->update_replica_stats(from_primary);
+  const auto &sum = get_ps(acting[1])->get_info().stats.stats.sum;
+  EXPECT_EQ(sum.num_bytes, 900);
+  EXPECT_EQ(sum.num_objects, 9);
 }
 
 
