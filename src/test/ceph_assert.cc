@@ -34,6 +34,12 @@ TEST(CephAssertDeathTest, ceph_assert_supresssions) {
   ASSERT_DEATH(non_supressed_assertf_line27(), "FAILED ceph_assertf");
 }
 
+// The lock of the config is held here
+TEST(CephAssertDeathTest, assert_with_config_locked) {
+  ASSERT_DEATH(g_ceph_context->_conf.set_val_or_die("no_such_option", "1"),
+               "FAILED ceph_assert");
+}
+
 int main(int argc, char **argv) {
   // Disable core files
   const struct rlimit rlim = { 0, 0 };
