@@ -433,9 +433,13 @@ int Connection::handle_auth_bad_method(uint32_t old_auth_method,
   if (p == auth_supported.end()) {
     logger().error("server allowed_methods {} but i only support {}",
                    allowed_methods, auth_supported);
-    assert(auth_done);
-    auth_done->set_exception(std::system_error(make_error_code(
-      crimson::net::error::negotiation_failure)));
+    // nobody waits any more if the messenger tried this connection again
+    if (auth_done) {
+      auth_done->set_exception(std::system_error(make_error_code(
+        crimson::net::error::negotiation_failure)));
+      // or close() would set it once more
+      auth_done.reset();
+    }
     return -EACCES;
   }
   auth_method = *p;
