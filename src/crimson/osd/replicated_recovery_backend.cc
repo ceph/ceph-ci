@@ -347,9 +347,18 @@ RecoveryBackend::local_recover_delete(
   ObjectRecoveryInfo recovery_info;
   recovery_info.soid = soid;
   recovery_info.version = need;
+  const bool was_missing = pg.is_primary() && pg.is_missing_object(soid);
   co_await on_local_recover_persist(
     soid, recovery_info, true, std::move(txn), epoch_to_freeze,
     pg.get_peering_state().is_repair());
+  if (was_missing) {
+    // The obc can be from before the loss, and client requests that wait for
+    // this recovery must find the object gone. If the primary did not miss it,
+    // they do not wait, and can have created it again by now.
+    if (auto obc = pg.obc_registry.maybe_get_cached_obc(soid)) {
+      obc->set_does_not_exist();
+    }
+  }
 }
 
 RecoveryBackend::interruptible_future<>
