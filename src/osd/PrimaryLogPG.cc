@@ -4678,6 +4678,36 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
     });
 }
 
+/// The writes of a client to an object are applied in the order of their tids,
+/// but only those that are treated alike while a pool or an OSD is full, or
+/// writes are paused: some are held back then, by the client or by
+/// do_op_impl(), and newer ones with other flags go through.
+bool PrimaryLogPG::debug_check_op_order(const hobject_t& soid, const MOSDOp& m)
+{
+  int flags = m.get_flags() & (CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_TRY |
+			       CEPH_OSD_FLAG_FULL_FORCE);
+  if (!(flags & CEPH_OSD_FLAG_WRITE)) {
+    // A class method that writes, but was sent as a read. The client holds it
+    // back only if it has to be in order with writes.
+    flags |= m.get_flags() & CEPH_OSD_FLAG_RWORDERED;
+  }
+  ceph_tid_t t = m.get_tid();
+  client_t n = m.get_source().num();
+  auto p = debug_op_order[soid].try_emplace(make_pair(n, flags), t);
+  ceph_tid_t& last = p.first->second;
+  if (p.second) {
+    dout(20) << " op order client." << n << " tid " << t << " (first)" << dendl;
+    return true;
+  }
+  dout(20) << " op order client." << n << " tid " << t << " last was " << last << dendl;
+  if (last > t) {
+    derr << "bad op order, already applied " << last << " > this " << t << dendl;
+    return false;
+  }
+  last = t;
+  return true;
+}
+
 void PrimaryLogPG::execute_ctx(OpContext *ctx)
 {
   FUNCTRACE(cct);
@@ -4820,22 +4850,9 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
 
   // verify that we are doing this in order?
   if (cct->_conf->osd_debug_op_order && m->get_source().is_client() &&
-      !pool.info.is_tier() && !pool.info.has_tiers()) {
-    map<client_t,ceph_tid_t>& cm = debug_op_order[obc->obs.oi.soid];
-    ceph_tid_t t = m->get_tid();
-    client_t n = m->get_source().num();
-    map<client_t,ceph_tid_t>::iterator p = cm.find(n);
-    if (p == cm.end()) {
-      dout(20) << " op order client." << n << " tid " << t << " (first)" << dendl;
-      cm[n] = t;
-    } else {
-      dout(20) << " op order client." << n << " tid " << t << " last was " << p->second << dendl;
-      if (p->second > t) {
-	derr << "bad op order, already applied " << p->second << " > this " << t << dendl;
-	ceph_abort_msg("out of order op");
-      }
-      p->second = t;
-    }
+      !pool.info.is_tier() && !pool.info.has_tiers() &&
+      !debug_check_op_order(soid, *m)) {
+    ceph_abort_msg("out of order op");
   }
 
   if (ctx->update_log_only) {

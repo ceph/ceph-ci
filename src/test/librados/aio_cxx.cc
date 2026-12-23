@@ -146,6 +146,69 @@ TEST(LibRadosAio, PoolQuotaPP) {
   ASSERT_EQ(0, test_data.m_cluster.pool_delete(p.c_str()));
 }
 
+static int set_max_bytes(AioTestDataPP& test_data, uint64_t max_bytes)
+{
+  auto cmd = fmt::format(
+      R"({{"prefix": "osd pool set-quota", "pool": "{}", "field": "max_bytes", "val": "{}"}})",
+      test_data.m_pool_name, max_bytes);
+  return test_data.m_cluster.mon_command(std::move(cmd), {}, nullptr, nullptr);
+}
+
+// writes an object, which makes the pool full
+static void write_and_fill_pool(AioTestDataPP& test_data, bufferlist bl)
+{
+  ASSERT_EQ(0, test_data.m_ioctx.write_full(test_data.m_oid, bl));
+  ASSERT_EQ(0, set_max_bytes(test_data, bl.length()));
+  int r = 0;
+  for (int n = 0; r == 0; ++n) {
+    ASSERT_LT(n, 1024);
+    sleep(1);
+    ObjectWriteOperation op;
+    op.create(true);
+    r = test_data.m_ioctx.operate("filler" + stringify(n), &op,
+                                  librados::OPERATION_FULL_TRY);
+  }
+  ASSERT_EQ(-EDQUOT, r);
+  // make sure we have latest map that marked the pool full
+  test_data.m_cluster.wait_for_latest_osdmap();
+}
+
+// A write that waits for space in a full pool is applied after newer ones that
+// did not have to wait. This is no reason for osd_debug_op_order to complain.
+TEST(LibRadosAio, PoolQuotaOrderPP) {
+  AioTestDataPP test_data;
+  ASSERT_EQ("", test_data.init());
+  auto& ioctx = test_data.m_ioctx;
+  bufferlist first, waiting, newer;
+  first.append(std::string(4096, 'f'));
+  waiting.append(std::string(4096, 'w'));
+  newer.append(std::string(4096, 'n'));
+  ASSERT_NO_FATAL_FAILURE(write_and_fill_pool(test_data, first));
+
+  auto completion = std::unique_ptr<AioCompletion>{Rados::aio_create_completion()};
+  ObjectWriteOperation op;
+  op.write_full(waiting);
+  ASSERT_EQ(0, ioctx.aio_operate(test_data.m_oid, completion.get(), &op, 0));
+  // these do not make the object larger
+  for (int flag : {librados::OPERATION_FULL_TRY,
+                   librados::OPERATION_FULL_FORCE}) {
+    ObjectWriteOperation op2;
+    op2.write_full(newer);
+    ASSERT_EQ(0, ioctx.operate(test_data.m_oid, &op2, flag));
+  }
+  ASSERT_FALSE(completion->is_complete());
+
+  ASSERT_EQ(0, set_max_bytes(test_data, 0));
+  {
+    TestAlarm alarm;
+    ASSERT_EQ(0, completion->wait_for_complete());
+  }
+  ASSERT_EQ(0, completion->get_return_value());
+  bufferlist bl;
+  ASSERT_EQ(4096, ioctx.read(test_data.m_oid, bl, 4096, 0));
+  ASSERT_TRUE(bl.contents_equal(waiting));
+}
+
 TEST(LibRadosAio, SimpleWritePP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
