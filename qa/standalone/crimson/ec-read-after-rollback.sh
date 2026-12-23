@@ -141,6 +141,11 @@ function writes_started() {
     grep -c 'start_rmw op=' $1/osd.$2.log
 }
 
+# how many sub-writes have waited for a read on osd.$2
+function writes_held() {
+    grep -c 'waiting for earlier sub-reads' $1/osd.$2.log
+}
+
 # wait_for_count <what> <number> <command>...: until it prints that number
 function wait_for_count() {
     local what=$1
@@ -288,9 +293,13 @@ function TEST_read_after_rollback_seastore() {
 # If it does not, the data of shard 0 is lost. Without the order only SeaStore
 # is likely to fail: it starts a read again if a write gets in its way. In
 # BlueStore the write waits for a read that has started.
+#
+# With $3 "apart", step 3 only writes the second half of shard 2. Then its reads
+# have nothing to do with the writes of step 2, and these must not wait.
 function write_after_read_test() {
     local dir=$1
     local store=$2
+    local apart=$3
     local OSDS="0 1 2 3"
     local K=3
     # the larger the reads of step 3, the longer they take
@@ -303,11 +312,14 @@ function write_after_read_test() {
     fi
     head -c $((3 * chunk)) /dev/urandom > $dir/old
     head -c 4096 /dev/urandom > $dir/4k
-    head -c $chunk /dev/urandom > $dir/chunk
+    head -c 4096 /dev/urandom > $dir/4k.before
+    local step3_offset=$((2 * chunk))
+    [ -z "$apart" ] || step3_offset=$((2 * chunk + chunk / 2))
+    head -c $((3 * chunk - step3_offset)) /dev/urandom > $dir/step3
     cp $dir/old $dir/expected
     dd if=$dir/4k of=$dir/expected bs=4096 seek=$((chunk / 4096)) \
         conv=notrunc 2>/dev/null || return 1
-    dd if=$dir/chunk of=$dir/expected bs=$chunk seek=2 \
+    dd if=$dir/step3 of=$dir/expected bs=4096 seek=$((step3_offset / 4096)) \
         conv=notrunc 2>/dev/null || return 1
     local i
     for ((i = 1; i <= OBJECTS; i++)); do
@@ -359,7 +371,7 @@ function write_after_read_test() {
     kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
     before=$(reads_sent $dir $primary)
     for ((i = 1; i <= OBJECTS; i++)); do
-        timeout 240 rados -p $POOL put obj$i $dir/chunk --offset $((2 * chunk)) &
+        timeout 240 rados -p $POOL put obj$i $dir/step3 --offset $step3_offset &
         clients+=($!)
     done
     wait_for_count "reads sent to rebuild shard 0" $((before + 2 * OBJECTS)) \
@@ -379,6 +391,7 @@ function write_after_read_test() {
             result=1
         fi
     done
+    before=$(writes_held $dir $frozen)
     kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
     for id in ${clients[@]}; do
         if ! wait $id; then
@@ -387,6 +400,18 @@ function write_after_read_test() {
         fi
     done
     [ $result = 0 ] || return 1
+
+    local held=$(($(writes_held $dir $frozen) - before))
+    if [ -n "$apart" ]; then
+        if [ $held != 0 ]; then
+            echo "WRONG $held writes waited for reads of something else"
+            result=1
+        fi
+    elif [ $store = seastore ] && [ $held = 0 ]; then
+        # Good data proves nothing if each read was done before the write came.
+        echo "WRONG no write of step 2 waited for a read of step 3"
+        result=1
+    fi
 
     # shard 0 is still down, so this uses the parity
     check_objects $dir || result=1
@@ -400,6 +425,14 @@ function TEST_write_after_read_bluestore() {
 
 function TEST_write_after_read_seastore() {
     write_after_read_test $1 seastore
+}
+
+function TEST_write_and_read_apart_bluestore() {
+    write_after_read_test $1 bluestore apart
+}
+
+function TEST_write_and_read_apart_seastore() {
+    write_after_read_test $1 seastore apart
 }
 
 main ec-read-after-rollback "$@"
