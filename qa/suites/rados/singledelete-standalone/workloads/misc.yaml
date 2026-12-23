@@ -1,0 +1,22 @@
+roles:
+- - mon.a
+  - mgr.x
+  - osd.0
+  - osd.1
+  - osd.2
+  - client.0
+openstack:
+- volumes:
+    count: 3
+    size: 10
+tasks:
+- install: null
+- workunit:
+    basedir: qa/standalone
+    clients:
+      all:
+      - misc
+    env:
+      CEPH_ARGS: '--osd_pg_log_single_delete=true --bluestore_onode_single_delete=all
+        --bluestore_onode_single_delete_rewrite=sd_put --bluestore_onode_single_delete_probe=true
+        --rocksdb_single_delete_check=true --rocksdb_single_delete_check_abort=true '
