@@ -2934,6 +2934,14 @@ int BlueStore::_reload_logger()
 
 void BlueStore::_shutdown_logger()
 {
+  dout(1) << __func__ << " onode single deletes "
+	  << logger->get(l_bluestore_onode_single_delete)
+	  << " sd rewrites " << logger->get(l_bluestore_onode_sd_rewrite)
+	  << " cleared " << logger->get(l_bluestore_onode_sd_cleared)
+	  << " probes " << logger->get(l_bluestore_onode_sd_probe)
+	  << " ineligible " << logger->get(l_bluestore_onode_sd_ineligible)
+	  << " omap single deletes " << logger->get(l_bluestore_omap_single_delete_count)
+	  << dendl;
   cct->get_perfcounters_collection()->remove(logger);
   delete logger;
 }

@@ -1791,6 +1791,11 @@ void RocksDBStore::close()
     compaction_listener->set_logger(nullptr);
   }
   if (logger) {
+    dout(1) << __func__ << " single deletes " << logger->get(l_rocksdb_single_delete)
+	    << " checked " << logger->get(l_rocksdb_sd_checked)
+	    << " violations " << logger->get(l_rocksdb_sd_violations)
+	    << " compaction mismatches " << logger->get(l_rocksdb_compaction_sd_mismatch)
+	    << dendl;
     cct->get_perfcounters_collection()->remove(logger);
     delete logger;
     logger = nullptr;
