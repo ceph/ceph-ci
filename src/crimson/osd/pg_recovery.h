@@ -101,6 +101,17 @@ private:
     const std::set<pg_shard_t>& from,
     const hobject_t& soid,
     const eversion_t& v);
+  /// End the current attempt to recover soid without success. Waiters wake up
+  /// in a later task and must look at the object again. Does nothing if the
+  /// given attempt is not the current one.
+  void abandon_recovery(
+    const hobject_t& soid,
+    const RecoveryBackend::WaitForObjectRecovery* attempt = nullptr);
+  /// The shards `from` cannot provide soid: the recovery that read it failed
+  void on_failed_pull(
+    const std::set<pg_shard_t>& from,
+    const hobject_t& soid,
+    const eversion_t& v);
   void on_peer_recover(
     pg_shard_t peer,
     const hobject_t &oid,
