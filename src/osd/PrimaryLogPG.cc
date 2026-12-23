@@ -12629,6 +12629,14 @@ void PrimaryLogPG::submit_log_entries(
 	ceph_assert(recovery_state.has_peer_info(peer));
 	if (get_osdmap()->require_osd_release >= ceph_release_t::jewel) {
 	  ceph_assert(repop);
+	  if (cct->_conf->bluestore_debug_inject_read_err &&
+	      ECInject::test_cut_off(info.pgid.pgid, peer,
+				     get_interval_start_epoch())) {
+	    dout(0) << __func__ << " Error inject - Dropping log update to shard "
+		    << i->shard << dendl;
+	    waiting_on.insert(peer);
+	    continue;
+	  }
 	  MOSDPGUpdateLogMissing *m = new MOSDPGUpdateLogMissing(
 	    entries,
 	    spg_t(info.pgid.pgid, i->shard),

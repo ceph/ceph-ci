@@ -2742,19 +2742,33 @@ TEST(ECInject, wildcard_write_error)
     ghobject_t::NO_GEN, shard_id_t(2));
   const hobject_t o(object_t("a"), "key", CEPH_NOSNAP, 0x1234, 1, "ns");
   const osd_reqid_t reqid(entity_name_t::CLIENT(1), 0, 1);
+  auto drops_write = [] (const hobject_t& o, int shard, int osd = 0,
+                         epoch_t interval = 10, int seed = 4) {
+    return ECInject::test_write_error1(
+      o, pg_t(seed, 1), pg_shard_t(osd, shard_id_t(shard)), interval);
+  };
 
   ECInject::write_error(all, 0, 1, 1);
   EXPECT_FALSE(ECInject::test_write_error0(o, reqid)); // skipped
-  EXPECT_FALSE(ECInject::test_write_error1(
-    ghobject_t(o, ghobject_t::NO_GEN, shard_id_t(2))));
+  EXPECT_FALSE(drops_write(o, 2));
   EXPECT_FALSE(ECInject::test_write_error0(o, reqid)); // set up
-  EXPECT_FALSE(ECInject::test_write_error1(
-    ghobject_t(o, ghobject_t::NO_GEN, shard_id_t(1))));
-  EXPECT_TRUE(ECInject::test_write_error1(
-    ghobject_t(o, ghobject_t::NO_GEN, shard_id_t(2))));
+  EXPECT_FALSE(drops_write(o, 1));
+  EXPECT_TRUE(drops_write(o, 2));
   EXPECT_TRUE(ECInject::test_write_error2(o));
   EXPECT_TRUE(ECInject::test_write_error0(o, reqid));  // sent again
   EXPECT_FALSE(ECInject::test_write_error0(o, reqid));
   EXPECT_EQ("no outstanding error injects",
             ECInject::clear_write_error(all, 0));
+
+  // The peer gets nothing more until the next interval: with a later write its
+  // log would have a hole
+  const hobject_t other(object_t("b"), "", CEPH_NOSNAP, 0x1234, 1, "");
+  EXPECT_TRUE(drops_write(other, 2));
+  EXPECT_TRUE(ECInject::test_cut_off(pg_t(4, 1),
+                                     pg_shard_t(0, shard_id_t(2)), 10));
+  EXPECT_FALSE(ECInject::test_write_error2(other));
+  EXPECT_FALSE(drops_write(other, 1));                 // another shard
+  EXPECT_FALSE(drops_write(other, 2, 1));              // backfill target
+  EXPECT_FALSE(drops_write(other, 2, 0, 11));          // the next interval
+  EXPECT_FALSE(drops_write(other, 2, 0, 10, 5));       // another PG
 }

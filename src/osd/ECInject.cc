@@ -30,6 +30,8 @@ namespace ECInject {
   static std::map<ghobject_t,std::pair<int64_t,int64_t>> write_failures3;
   static std::map<ghobject_t,shard_id_t> write_failures0_shard;
   static std::set<osd_reqid_t> write_failures0_reqid;
+  // peers that miss a write, and the start of the interval of that write
+  static std::map<std::pair<pg_t,pg_shard_t>,epoch_t> cut_off;
   static std::set<hobject_t> parity_reads;
   /**
    * Configure a read error inject that typically forces additional reads of
@@ -78,11 +80,12 @@ namespace ECInject {
    * down to force rollback to occur, lastly fail the retried write from the
    * client so the results of the rollback can be inspected.
    *
-   * Type 1 - Drop a write I/O to a shard. Used on its own this will hang a
-   * write I/O.
+   * Type 1 - Drop a write I/O to a shard, and all later ones of the PG to this
+   * shard until the next interval. When the write only lacks this shard, a
+   * type 2 inject follows, as the write I/O would hang otherwise.
    *
-   * Type 2 - Simulate an OSD down (ceph osd down) to force a new epoch. Usually
-   * used together with type 1 to force a rollback
+   * Type 2 - Simulate an OSD down (ceph osd down) to force a new epoch when a
+   * write I/O only lacks the commit of one shard.
    *
    * Type 3 - Abort when an OSD processes a write I/O to a shard. Typically the
    * client write will be commited while the OSD is absent which will result in
@@ -344,11 +347,37 @@ namespace ECInject {
     return false;
   }
 
-  bool test_write_error1(const ghobject_t& o) {
-    bool rc = test_error(o, &write_failures1);
+  /**
+   * @brief Test whether a peer has missed a write in this interval.
+   *
+   * It must not get any later log entry of the PG then: OSDs rely on their
+   * connections to lose nothing while an interval lasts, so peering would not
+   * notice the hole in the log of the shard, and its copy of the object would
+   * stay old.
+   *
+   * @param pgid The PG.
+   * @param peer OSD and shard that the write is for.
+   * @param interval First epoch of the current interval.
+   */
+  bool test_cut_off(const pg_t& pgid, const pg_shard_t& peer,
+				   epoch_t interval) {
+    std::lock_guard<ceph::recursive_mutex> l(lock);
+    auto it = cut_off.find({pgid, peer});
+    return it != cut_off.end() && it->second == interval;
+  }
+
+  bool test_write_error1(const hobject_t& o, const pg_t& pgid,
+				   const pg_shard_t& peer, epoch_t interval) {
+    std::lock_guard<ceph::recursive_mutex> l(lock);
+    if (test_cut_off(pgid, peer, interval)) {
+      return true;
+    }
+    const ghobject_t os(o, ghobject_t::NO_GEN, peer.shard);
+    bool rc = test_error(os, &write_failures1);
     if (rc) {
       // Set up error inject to generate OSD down
-      write_error(o, 2, 0, 1);
+      write_error(os, 2, 0, 1);
+      cut_off[{pgid, peer}] = interval;
     }
     return rc;
   }

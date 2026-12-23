@@ -1006,8 +1006,9 @@ bool ECCommonL::RMWPipeline::try_reads_to_commit()
       should_write_local = true;
       local_write_op.claim(sop);
     } else if (cct->_conf->bluestore_debug_inject_read_err &&
-	       ECInject::test_write_error1(ghobject_t(op->hoid,
-		 ghobject_t::NO_GEN, i->shard))) {
+	       ECInject::test_write_error1(op->hoid,
+		 get_parent()->primary_spg_t().pgid, *i,
+		 get_parent()->get_interval_start_epoch())) {
       dout(0) << " Error inject - Dropping write message to shard " <<
 	i->shard << dendl;
     } else {

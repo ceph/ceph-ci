@@ -1178,9 +1178,9 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
       local_write_op.claim(sop);
 #ifndef WITH_CRIMSON
     } else if (cct->_conf->bluestore_debug_inject_read_err &&
-      ECInject::test_write_error1(ghobject_t(op.hoid,
-                                             ghobject_t::NO_GEN,
-                                             pg_shard.shard))) {
+      ECInject::test_write_error1(op.hoid,
+                                  get_parent()->primary_spg_t().pgid, pg_shard,
+                                  get_parent()->get_interval_start_epoch())) {
       dout(0) << " Error inject - Dropping write message to shard " <<
           pg_shard.shard << dendl;
 #endif
