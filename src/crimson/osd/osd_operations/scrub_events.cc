@@ -12,6 +12,7 @@
 #include "crimson/os/futurized_store.h"
 #include "osd/osd_types.h"
 #include "osd/SnapMapper.h"
+#include <seastar/core/shared_mutex.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/util/defer.hh>
 
@@ -166,12 +167,7 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   DEBUGDPP("waiting for pg background_process_lock", pg);
   // Snaptrim can hold this lock while waiting for a throttled suboperation.
   // Wait for the lock before taking a slot.
-  co_await pg.background_process_lock.lock();
-  auto unlock = seastar::defer([this, &pg] {
-    if (!blocked_set) {
-      pg.background_process_lock.unlock();
-    }
-  });
+  auto lock = co_await pg.background_process_lock.lock();
   auto &scrubber = pg.scrubber;
   uint64_t serial = 0;
   while (true) {
@@ -191,7 +187,8 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
     ceph_assert(!scrubber.blocked);
     scrubber.blocked = scrub::blocked_range_t{begin, end};
     serial = scrubber.blocked->serial = ++scrubber.m_last_range_serial;
-    blocked_set = true;
+    // from now on PGScrubber::release_range() unlocks it
+    std::ignore = lock.release();
     // the throttle slot is not held across the wait below
     break;
   }
@@ -655,10 +652,7 @@ ScrubDigestUpdate::ifut<> ScrubDigestUpdate::run(PG &pg)
   }
 
   // Hold submit_lock around version assignment + transaction submission
-  co_await interruptor::make_interruptible(pg.submit_lock.lock());
-  auto unlock_submit = seastar::defer([&pg] {
-    pg.submit_lock.unlock();
-  });
+  auto submit_lock = co_await lock_interruptible<interruptor>(pg.submit_lock);
 
   // Apply the digest updates to oi
   auto &oi = obc->obs.oi;
@@ -721,8 +715,7 @@ ScrubDigestUpdate::ifut<> ScrubDigestUpdate::run(PG &pg)
   DEBUGDPP("digest update submitted for {}", pg, oid);
 
   // Release submit_lock before waiting for all_completed
-  unlock_submit.cancel();
-  pg.submit_lock.unlock();
+  submit_lock.unlock();
 
   co_await std::move(all_completed);
   DEBUGDPP("digest update complete for {}", pg, oid);
