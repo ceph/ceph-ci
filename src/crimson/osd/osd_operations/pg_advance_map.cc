@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <seastar/core/future.hh>
+#include <seastar/core/when_all.hh>
 
 #include "include/types.h"
 #include "common/Formatter.h"
@@ -59,7 +60,22 @@ PGPeeringPipeline &PGAdvanceMap::peering_pp(PG &pg)
 
 seastar::future<> PGAdvanceMap::start()
 {
-  LOG_PREFIX(PGAdvanceMap::start);
+  std::exception_ptr failure;
+  try {
+    co_await advance();
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  if (failure) {
+    child_advances.push_back(seastar::make_exception_future<>(failure));
+  }
+  co_await seastar::when_all_succeed(
+    child_advances.begin(), child_advances.end());
+}
+
+seastar::future<> PGAdvanceMap::advance()
+{
+  LOG_PREFIX(PGAdvanceMap::advance);
 
   DEBUG("{}: start", *this);
   auto exit_handle = seastar::defer([FNAME, thiz = IRef{this}] {
@@ -134,7 +150,7 @@ seastar::future<bool> PGAdvanceMap::advance_to_last_map()
     pg->handle_initialize(rctx);
     pg->handle_activate_map(rctx);
   }
-  ceph_assert(std::cmp_less_equal(from, to));
+  // A child of a split may already have a newer map: the loop does nothing.
 
   // The store may lack some of the maps between 'from' and 'to': when the
   // monitor has already trimmed the maps that follow our newest one, the
@@ -157,7 +173,7 @@ seastar::future<bool> PGAdvanceMap::advance_to_last_map()
       // Merge source: hand the PG off to the target and finish.  The PG
       // stops existing locally, so there is nothing left to advance here.
       DEBUG("{}: merge source, handing off after e{}", *this, current_epoch);
-      co_await finish_merge_source(merge_result.parent, rctx);
+      co_await finish_merge_source(next_epoch, merge_result.parent, rctx);
       co_return true;
     }
     // A successful merge target (merge already applied by check_for_merges)
@@ -284,6 +300,16 @@ seastar::future<> PGAdvanceMap::split_pg(
   if (shard_services.is_stopping()) {
     throw crimson::common::system_shutdown_exception();
   }
+
+  // Do not wait for the children here: if a later map merges them back into us,
+  // we wait there. All are in the PG map by now, for a merge of two of them.
+  if (pg_epoch < to) {
+    for (const auto &child_pg : children) {
+      child_advances.push_back(
+        shard_services.start_operation<PGAdvanceMap>(
+          child_pg, shard_services, to, PeeringCtx{}, false).second);
+    }
+  }
 }
 
 seastar::future<Ref<PG>> PGAdvanceMap::make_split_pg(
@@ -368,6 +394,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
 {
   LOG_PREFIX(PGAdvanceMap::merge_pg);
   DEBUG("{}: start", *this);
+  const epoch_t epoch = next_map->get_epoch();
   spg_t parent;
   std::set<spg_t> merge_sources;
   if (pg->pgid.is_merge_source(old_pg_num,
@@ -375,7 +402,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
                                &parent)) {
     parent.is_split(new_pg_num, old_pg_num, &merge_sources);
     if (!co_await shard_services.seastore_merge_shards_ok(
-          parent, merge_sources)) {
+          epoch, parent, merge_sources)) {
       co_return merge_result_t{};
     }
     co_return merge_result_t{merge_role_t::Source, parent};
@@ -385,12 +412,12 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
     pg->pgid.is_split(new_pg_num, old_pg_num, &merge_sources);
 
     if (!co_await shard_services.seastore_merge_shards_ok(
-          pg->get_pgid(), merge_sources)) {
+          epoch, pg->get_pgid(), merge_sources)) {
       co_return merge_result_t{};
     }
     // Block until all source PGs (potentially from other shards) arrive
-    // on this PG's rendezvous
-    auto sources = co_await pg->collect_merge_sources(merge_sources.size());
+    // on this PG's rendezvous for this epoch.
+    auto sources = co_await pg->collect_merge_sources(epoch, merge_sources);
     if (sources.empty()) {
       co_return merge_result_t{};
     }
@@ -409,6 +436,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
 }
 
 seastar::future<> PGAdvanceMap::finish_merge_source(
+    epoch_t epoch,
     spg_t parent,
     PeeringCtx &rctx)
 {
@@ -422,7 +450,8 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   co_await crimson::os::with_store<&crimson::os::FuturizedStore::Shard::flush>(
     shard_services.get_store(pg->get_store_index()),
     pg->get_collection_ref());
-  co_await shard_services.register_merge_source(parent, pg->get_pgid());
+  co_await shard_services.register_merge_source(
+    epoch, parent, pg->get_pgid());
 }
 
 }
