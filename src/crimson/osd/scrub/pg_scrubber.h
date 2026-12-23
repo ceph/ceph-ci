@@ -345,6 +345,19 @@ public:
   /// Track the number of object copies marked missing for recovery
   int m_objects_repaired{0};
 
+  /// what a repair needs of a chunk
+  struct deferred_repair_t {
+    eversion_t scrubbed_at;  ///< last_update of the PG at that time
+    std::vector<inconsistent_obj_wrapper> object_errors;
+    std::map<hobject_t, hobject_t> object_hoids;
+    std::map<hobject_t, chunk_result_t::shard_mismatches_t> shard_mismatches;
+  };
+  /// The chunks with errors, if the repair is only done when there are few
+  /// of them: that is known at the end of the scrub.
+  std::vector<deferred_repair_t> m_deferred_repairs;
+  /// a deferred repair has left out an object that was written meanwhile
+  bool m_skipped_changed_object{false};
+
   /// Accumulated missing/inconsistent/error counts across all chunks.
   /// Emitted once in emit_scrub_result to match classic OSD's scrub_finish() summary.
   int m_total_missing_count{0};
@@ -483,13 +496,22 @@ private:
    * @param object_errors Vector of inconsistent objects with error details
    * @param object_hoids Map from full hobject_t to hobject_t with correct hash
    * @param shard_mismatches The shards that differ from the authoritative copy
+   * @param scrubbed_at Set if there may have been writes since the scrub of
+   *                    these objects: skip the ones that have changed
    * @return Number of errors being repaired, counted as validate_chunk() does
    */
   int scrub_process_inconsistent(
     const std::vector<inconsistent_obj_wrapper>& object_errors,
     const std::map<hobject_t, hobject_t>& object_hoids,
     const std::map<hobject_t, chunk_result_t::shard_mismatches_t>&
-      shard_mismatches);
+      shard_mismatches,
+    std::optional<eversion_t> scrubbed_at = std::nullopt);
+
+  /// whether there is, or may have been, a write to the object after version
+  bool may_have_changed_since(const hobject_t& oid, eversion_t version) const;
+
+  /// the repair of m_deferred_repairs, or none if there are too many errors
+  void process_deferred_repairs();
 
   /**
    * repair_object
