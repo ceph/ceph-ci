@@ -2197,7 +2197,14 @@ void PGScrubber::emit_chunk_result(
 
     // If this is a repair scrub, initiate repairs for inconsistent objects
     // Use the object_hoids map which has the correct hobject_t with hash
-    if (m_is_repair) {
+    if (m_is_repair &&
+        ScrubJob::is_repairs_count_limited(m_active_target->urgency())) {
+      m_deferred_repairs.push_back(deferred_repair_t{
+        pg.peering_state.get_info().last_update,
+        std::move(result.object_errors),
+        std::move(result.object_hoids),
+        std::move(result.shard_mismatches)});
+    } else if (m_is_repair) {
       int fixed = scrub_process_inconsistent(
         result.object_errors, result.object_hoids, result.shard_mismatches);
       m_fixed_count += fixed;
@@ -2292,11 +2299,60 @@ bool PGScrubber::start_digest_updates()
   return --m_digest_updates_pending > 0;
 }
 
+bool PGScrubber::may_have_changed_since(
+  const hobject_t& oid, eversion_t version) const
+{
+  // a write that has the lock may not have its log entry yet
+  if (auto obc = pg.obc_registry.maybe_get_cached_obc(oid);
+      obc && obc->is_write_pending()) {
+    return true;
+  }
+  const auto& log = pg.peering_state.get_pg_log().get_log();
+  if (log.tail > version ||
+      (log.logged_object(oid) && log.objects.at(oid)->version > version)) {
+    return true;
+  }
+  const auto& projected = pg.projected_log;
+  return std::any_of(
+    projected.begin(), projected.end(), [&](const pg_log_entry_t& e) {
+      return e.object_is_indexed() && e.soid == oid && e.version > version;
+    });
+}
+
+void PGScrubber::process_deferred_repairs()
+{
+  LOG_PREFIX(PGScrubber::process_deferred_repairs);
+  const auto deferred = std::exchange(m_deferred_repairs, {});
+  if (!m_is_repair || deferred.empty()) {
+    return;
+  }
+  const uint64_t num_damaged = get_num_damaged_objects();
+  const auto max_damaged = crimson::common::local_conf().get_val<uint64_t>(
+    "osd_scrub_auto_repair_num_errors");
+  if (num_damaged > max_damaged) {
+    INFODPP("no automatic repair: {} damaged objects are more than "
+            "osd_scrub_auto_repair_num_errors ({})",
+            pg, num_damaged, max_damaged);
+    m_is_repair = false;
+    pg.state_clear(PG_STATE_REPAIR);
+    update_op_mode_text();
+    return;
+  }
+  for (const auto& chunk : deferred) {
+    const int fixed = scrub_process_inconsistent(
+      chunk.object_errors, chunk.object_hoids, chunk.shard_mismatches,
+      chunk.scrubbed_at);
+    m_fixed_count += fixed;
+    m_objects_repaired += fixed;
+  }
+}
+
 int PGScrubber::scrub_process_inconsistent(
   const std::vector<inconsistent_obj_wrapper>& object_errors,
   const std::map<hobject_t, hobject_t>& object_hoids,
   const std::map<hobject_t, chunk_result_t::shard_mismatches_t>&
-    shard_mismatches)
+    shard_mismatches,
+  std::optional<eversion_t> scrubbed_at)
 {
   LOG_PREFIX(PGScrubber::scrub_process_inconsistent);
   DEBUGDPP("Processing {} inconsistent objects for repair",
@@ -2323,6 +2379,13 @@ int PGScrubber::scrub_process_inconsistent(
 
     const hobject_t& oid = it->second;
     DEBUGDPP("Found object {} with hash {:x}", pg, oid, oid.get_hash());
+
+    if (scrubbed_at && may_have_changed_since(oid, *scrubbed_at)) {
+      // don't mark a shard as missing the object while a write is on its way
+      INFODPP("not repairing {}: it has changed since its scrub", pg, oid);
+      m_skipped_changed_object = true;
+      continue;
+    }
 
     if (pool.is_erasure() && obj_error.has_data_digest_mismatch()) {
       // One of the shards that look good has the wrong data. Rebuilding
@@ -2511,6 +2574,11 @@ void PGScrubber::emit_scrub_result(
   LOG_PREFIX(PGScrubber::emit_scrub_result);
   DEBUGDPP("objects_scrubbed: {}", pg, m_objects_scrubbed_in_chunk);
 
+  process_deferred_repairs();
+  // Only once: more would not help if the object is written all the time.
+  const bool do_repeat = m_skipped_changed_object && m_objects_repaired == 0 &&
+    m_active_target->urgency() != urgency_t::repairing;
+
   // Sort snapset errors to match classic OSD's omap-key order across all
   // chunks: classic stores them under to_snap_key(), i.e. the string form of
   // the full hobject (pool, hash, snap in hex, name, locator, nspace).
@@ -2532,7 +2600,7 @@ void PGScrubber::emit_scrub_result(
   }
 
   pg.peering_state.update_stats(
-    [this, FNAME, deep, &in_stats](auto &history, auto &pg_stats) {
+    [this, FNAME, deep, do_repeat, &in_stats](auto &history, auto &pg_stats) {
       // Adopt the stats recomputed by scrub, but only the scrub-checked group
       // (see foreach_scrub_checked_stat).  Assigning the whole
       // pg_stats.stats.sum = in_stats would also clobber the scrub-maintained
@@ -2717,7 +2785,8 @@ void PGScrubber::emit_scrub_result(
           update_op_mode_text();
           DEBUGDPP("{} errors, {} fixed — scheduling after_repair scrub",
                    pg, total_errors, m_fixed_count);
-        } else if (pg_stats.stats.sum.num_shallow_scrub_errors +
+        } else if (!do_repeat &&
+                   pg_stats.stats.sum.num_shallow_scrub_errors +
                      pg_stats.stats.sum.num_deep_scrub_errors > 0) {
           // We have errors but nothing can be repaired, so flag it.
           // (checking the current counts, which were zeroed above if
@@ -2804,18 +2873,18 @@ void PGScrubber::emit_scrub_result(
     // Check if we need to initiate a deep scrub after finding errors in shallow scrub
     // This matches classic OSD behavior in scrub_finish()
     bool do_auto_scrub = false;
-    int error_count = in_stats.num_shallow_scrub_errors +
-                      in_stats.num_deep_scrub_errors;
-    DEBUGDPP("auto-repair check: deep_scrub_on_error={}, error_count={}, is_deep={}, max_errors={}",
-             pg, m_flags.deep_scrub_on_error, error_count, m_is_deep,
+    const int num_damaged = get_num_damaged_objects();
+    DEBUGDPP("auto-repair check: deep_scrub_on_error={}, damaged objects={}, is_deep={}, max_errors={}",
+             pg, m_flags.deep_scrub_on_error, num_damaged, m_is_deep,
              crimson::common::local_conf().get_val<uint64_t>("osd_scrub_auto_repair_num_errors"));
 
-    if (m_flags.deep_scrub_on_error && error_count > 0 &&
-        error_count <= static_cast<int>(
+    if (m_flags.deep_scrub_on_error && num_damaged > 0 &&
+        num_damaged <= static_cast<int>(
             crimson::common::local_conf().get_val<uint64_t>("osd_scrub_auto_repair_num_errors"))) {
       ceph_assert(!m_is_deep);
       do_auto_scrub = true;
-      DEBUGDPP("will initiate a deep scrub to fix {} errors", pg, error_count);
+      DEBUGDPP("will initiate a deep scrub to fix {} damaged objects",
+               pg, num_damaged);
     }
 
     m_flags.deep_scrub_on_error = false;
@@ -2830,7 +2899,7 @@ void PGScrubber::emit_scrub_result(
     cleanup_on_finish();
 
     // Request a deep scrub if needed (before update_scrub_job which resets targets)
-    if (do_auto_scrub) {
+    if (do_auto_scrub || do_repeat) {
       request_rescrubbing();
     }
 
@@ -3025,6 +3094,8 @@ void PGScrubber::reset_internal_state()
   m_objects_scrubbed_in_chunk = 0;
   m_fixed_count = 0;
   m_objects_repaired = 0;
+  m_deferred_repairs.clear();
+  m_skipped_changed_object = false;
   m_total_missing_count = 0;
   m_total_inconsistent_count = 0;
   m_total_error_count = 0;
