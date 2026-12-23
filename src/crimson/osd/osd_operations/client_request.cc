@@ -771,9 +771,11 @@ ClientRequest::do_process(
   }
 
   // If the request is executed again, e.g. after an interval change, drop the
-  // output of the first time: a class method appends to it.
+  // output of the first time: a class method appends to it. Drop the results as
+  // well: an op that succeeds does not always set its own.
   for (auto &osd_op : m->ops) {
     osd_op.outdata.clear();
+    osd_op.rval = 0;
   }
   OpsExecuter ox(pg, obc, op_info, *m, get_remote_connection(), snapc);
   std::optional<std::error_code> ret;
