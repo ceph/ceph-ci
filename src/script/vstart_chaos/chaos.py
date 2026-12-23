@@ -135,6 +135,7 @@ class Daemons:
         self.starting = {}        # key -> (Popen, time)
         self.crimson_procs = {}   # key -> Popen (crimson-osd stays foreground)
         self.killed_pid = {}      # key -> pid we signalled
+        self.killed_procs = {}    # key -> Popen that had not ended after kill()
 
     def pid(self, key):
         typ, i = key
@@ -150,6 +151,9 @@ class Daemons:
         self.stopped.add(key)
         self.starting.pop(key, None)
         proc = self.crimson_procs.pop(key, None)
+        if pid is None and proc is not None and proc.poll() is None:
+            # it was started a moment ago and has not written its pid file yet
+            pid = proc.pid
         if pid:
             os.kill(pid, sig)
             self.killed_pid[key] = pid
@@ -158,21 +162,31 @@ class Daemons:
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                pass
+                self.killed_procs[key] = proc
 
     def start(self, key):
         typ, i = key
         if key not in self.stopped:
             return
         old = self.killed_pid.pop(key, None) or self.pid(key)
+        proc = self.killed_procs.pop(key, None)
         if old:
             # SIGTERM may still be shutting down (pid file can go before sockets)
             for _ in range(120):
+                if proc is not None:
+                    proc.poll()  # a child that has ended has its pid until then
                 try:
                     os.kill(old, 0)
                 except OSError:
                     break
                 time.sleep(1)
+            else:
+                # two daemons must not use the same store: try again later
+                log(f"!!! {typ}.{i} (pid {old}) does not stop, not started again")
+                self.killed_pid[key] = old
+                if proc is not None:
+                    self.killed_procs[key] = proc
+                return
         if typ == "mon":
             # A client reconnecting to a dead mon can self-connect on its port
             # (vstart ports are in the ephemeral range), leaving a TIME_WAIT
@@ -363,16 +377,9 @@ class Workloads:
         pool = self.cluster.pool
         pols = self.args.read_policies.split(",")
         here = os.path.dirname(os.path.abspath(__file__))
-        if self.args.crimson:
-            # Crimson does not yet implement rollback or copy_from (matching
-            # qa/suites/crimson-rados/thrash/workloads/small-objects.yaml).
-            rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
-                         "--op snap_create 20 --op snap_remove 20 "
-                         "--op setattr 25 --op rmattr 25")
-        else:
-            rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
-                         "--op snap_create 20 --op snap_remove 20 --op rollback 20 "
-                         "--op copy_from 20 --op setattr 25 --op rmattr 25")
+        rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
+                     "--op snap_create 20 --op snap_remove 20 --op rollback 20 "
+                     "--op copy_from 20 --op setattr 25 --op rmattr 25")
         no_omap = "" if self.cluster.omap else " --no-omap"
         # SeaStore enforces a smaller per-object xattr size limit than BlueStore
         # (default 20 x 8 KiB attrs hits -EFBIG on SetAttrsOp).
@@ -399,19 +406,10 @@ class Workloads:
                 specs["rados-balanced"] = f"{common} --balance-reads {rados_ops}"
         if "ioseq" in self.workloads:
             pct = 100 if "balance" in pols else 0
-            ioseq_base = (
+            specs["ioseq"] = (
                 f"{BIN}/ceph_test_rados_io_sequence --pool {pool} --parallel 4 "
                 f"--allow_pool_scrubbing --allow_pool_deep_scrubbing "
                 f"--balanced_read_percentage {pct} --seed {{seed}}{ioseq_opts}")
-            if self.args.crimson:
-                # Skip SEQ15, which issues copy_from (unimplemented in Crimson
-                # and stalls indefinitely).
-                end_seq = 19 if self.cluster.erasure else 18
-                specs["ioseq"] = (
-                    f"{ioseq_base} --sequence 0,14 && "
-                    f"{ioseq_base} --sequence 16,{end_seq}")
-            else:
-                specs["ioseq"] = ioseq_base
         if "ioseqrec" in self.workloads and not self.args.crimson:
             specs["ioseqrec"] = (
                 f"{BIN}/ceph_test_rados_io_sequence --pool {pool} --parallel 1 "
@@ -1054,7 +1052,8 @@ class Chaos:
         for key, when in list(self.pending_restart.items()):
             if when <= self.cycle:
                 self.daemons.start(key)
-                del self.pending_restart[key]
+                if key not in self.daemons.stopped:
+                    del self.pending_restart[key]
 
     def wait_quorum(self, timeout):
         deadline = time.time() + timeout
@@ -1123,12 +1122,8 @@ class Chaos:
             return False
         ceph("osd unset noscrub", quiet=True)
         ceph("osd unset nodeep-scrub", quiet=True)
-        skip_ec_scrub = self.args.crimson and self.cluster.erasure
-        if skip_ec_scrub:
-            log("  skipping deep-scrub on Crimson EC pool (scrub not yet implemented for Crimson EC)")
-        scrub_pgs = [p for p in self.cluster.all_pgs()
-                     if not (skip_ec_scrub and p["pgid"].startswith(f"{self.cluster.pool_id}."))]
-        stamps = {p["pgid"]: p.get("last_deep_scrub_stamp") for p in scrub_pgs}
+        stamps = {p["pgid"]: p.get("last_deep_scrub_stamp")
+                  for p in self.cluster.all_pgs()}
         for pgid in stamps:
             ceph(f"pg deep-scrub {pgid}", quiet=True)
         deadline = time.time() + self.args.clean_timeout
@@ -1254,11 +1249,6 @@ def stretch_mode(cluster):
         bool((cluster.stretch() or {}).get("stretch_mode_enabled"))
 
 
-def scrub_supported(cluster):
-    # Crimson does not yet register erasure-coded PGs with PGScrubber.
-    return not (cluster.crimson and cluster.erasure)
-
-
 # Chaos.a_<name>: (default weight, whether it applies to the pool)
 ACTIONS = {
     "mark_down": (3, any_pool),
@@ -1271,7 +1261,7 @@ ACTIONS = {
     "upmap_items": (2, any_pool),
     "rm_upmap": (2, any_pool),
     "repeer": (1, any_pool),
-    "deep_scrub": (1, scrub_supported),
+    "deep_scrub": (1, any_pool),
     "reweight": (2, spare_osd),
     "primary_affinity": (1, any_pool),
     "pg_num": (1, any_pool),
