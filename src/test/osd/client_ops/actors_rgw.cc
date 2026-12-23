@@ -2101,6 +2101,9 @@ Awaitable<> Logging::roll(Client& c)
     co_return;                  // another gateway was faster
   }
   const string old = reply.outs[1].to_str();
+  if (old.empty()) {
+    co_return;                  // a wrong answer: RGW, too, stops at an empty name
+  }
   if (!lists) {
     co_await commit(c, old);
     co_return;
