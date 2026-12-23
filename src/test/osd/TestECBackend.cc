@@ -361,12 +361,10 @@ struct FakeECBackendForRMW : public ECCommon {
     ADD_FAILURE() << "not used by this test";
   }
 
-#ifdef WITH_CRIMSON
   void handle_sub_read_n_reply(pg_shard_t from, ECSubRead &op,
                                 const ZTracer::Trace &trace) override {
     ADD_FAILURE() << "not used by this test";
   }
-#endif
 };
 
 // An Op whose generate_transactions() populates relative shard 0's
@@ -2858,6 +2856,8 @@ TEST(ECCommon, read_pipeline_on_change_clears_inflight_reads_and_cancels_rmw) {
       : ECCommon(dpp) {}
     void handle_sub_write(pg_shard_t, OpRequestRef, ECSubWrite &,
                           const ZTracer::Trace &, ECListener &) override {}
+    void handle_sub_read_n_reply(pg_shard_t, ECSubRead &,
+                                 const ZTracer::Trace &) override {}
     void objects_read_and_reconstruct(
         const std::map<hobject_t, std::list<ec_align_t>> &reads,
         bool fast_read, uint64_t object_size,
