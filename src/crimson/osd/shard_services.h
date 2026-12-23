@@ -8,6 +8,7 @@
 #include <optional>
 
 #include <boost/intrusive_ptr.hpp>
+#include <seastar/core/condition-variable.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/metrics.hh>
@@ -156,6 +157,13 @@ class PerShardState {
 
   // PGMap state
   PGMap pg_map;
+
+  /// number of PGs that are being removed, or created and still catching up
+  unsigned pg_changes = 0;
+  seastar::condition_variable pg_changes_done;
+  void track_pg_change(seastar::future<> &&change);
+  /// the PGs of this shard, once none is being created or removed
+  seastar::future<pg_locations_t> get_pg_locations();
 
   seastar::future<> stop_pgs();
   std::map<pg_t, pg_stat_t> get_pg_stats();
@@ -758,9 +766,19 @@ public:
     spg_t pgid,
     store_index_t store_index,
     bool do_create);
+  /// Creates a PG at the epoch of info, and takes it to the map of epoch to
   seastar::future<Ref<PG>> handle_pg_create_info(
     store_index_t store_index,
-    std::unique_ptr<PGCreateInfo> info);
+    std::unique_ptr<PGCreateInfo> info,
+    epoch_t to);
+
+  /// creates an empty PG for a merge; pgid must be mapped to this core
+  seastar::future<> create_empty_pg(
+    spg_t pgid, epoch_t epoch, store_index_t store_index);
+
+  /// whether a map in (from, to] merges or, with or_splits, splits pgid
+  seastar::future<bool> takes_part_in_merge(
+    spg_t pgid, epoch_t from, epoch_t to, bool or_splits = false);
 
   using get_or_create_pg_ertr = PGMap::wait_for_pg_ertr;
   using get_or_create_pg_ret = get_or_create_pg_ertr::future<Ref<PG>>;
@@ -894,6 +912,7 @@ public:
   FORWARD_TO_LOCAL(update_shard_superblock)
   FORWARD_TO_LOCAL(get_osdmap_tlb)
   FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
+  FORWARD_TO_LOCAL(track_pg_change)
 
   FORWARD(pg_created, pg_created, local_state.pg_map)
   FORWARD(
@@ -1096,6 +1115,14 @@ public:
   }
 
 private:
+  /// writes the new pg to the store and takes it from startmap to epoch to
+  seastar::future<> start_new_pg(
+    Ref<PG> pg,
+    cached_map_t startmap,
+    const pg_history_t &history,
+    const PastIntervals &past_intervals,
+    epoch_t to);
+
   seastar::future<> reset_target_merge_rendezvous(
     epoch_t epoch, spg_t target);
   seastar::future<> send_stop_pool_merge(pg_t source_pgid);
