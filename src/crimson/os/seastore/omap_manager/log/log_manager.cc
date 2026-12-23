@@ -231,13 +231,13 @@ LogManager::omap_set_keys(
       }
       if (e->get_max_val_length(key.size()) < val.length()) {
 	co_await _log_set_multi_block_key(log_root, t, cur, key, val);
-	if (!is_dup_log_key(key)) {
-	  e = co_await log_load_extent<LogNode>(
-	    t, log_root.addr, BEGIN_KEY, END_KEY);
-	} else {
+	// A dup key changes the log head too: that is where the address of
+	// the dup head is.
+	e = co_await log_load_extent<LogNode>(
+	  t, log_root.addr, BEGIN_KEY, END_KEY);
+	if (is_dup_log_key(key)) {
 	  dup_e = co_await log_load_extent<LogNode>(
-	    t, co_await get_dup_addr_from_root(t, log_root.addr),
-	    BEGIN_KEY, END_KEY);
+	    t, e->get_dup_head_addr(), BEGIN_KEY, END_KEY);
 	}
 	continue;
       }
