@@ -711,6 +711,19 @@ struct transaction_manager_test_t :
     return ext;
   }
 
+  // mutate_addr() may write what is there already, this always changes the
+  // checksum
+  void change_addr(
+    test_transaction_t &t,
+    laddr_t offset,
+    size_t length) {
+    auto ext = get_extent(t, offset, length);
+    auto old_desc = ext->get_desc();
+    do {
+      ext = mutate_extent(t, ext);
+    } while (ext->get_desc() == old_desc);
+  }
+
   LBAMapping get_pin(
     test_transaction_t &t,
     laddr_t offset) {
@@ -832,9 +845,11 @@ struct transaction_manager_test_t :
   }
 
   // Rewrites stable extents like the cleaner does
-  void rewrite_extents(std::vector<CachedExtentRef> extents) {
+  void rewrite_extents(
+    std::vector<CachedExtentRef> extents,
+    Transaction::src_t src = Transaction::src_t::CLEANER_MAIN) {
     auto t = tm->create_transaction(
-      Transaction::src_t::CLEANER_MAIN,
+      src,
       "test_rewrite_extents",
       CACHE_HINT_NOCACHE);
     with_trans_intr(*t, [&](auto& trans) {
@@ -850,13 +865,50 @@ struct transaction_manager_test_t :
     }).unsafe_get();
   }
 
-  void rewrite_extent(laddr_t addr, extent_len_t len) {
+  void rewrite_extent(
+    laddr_t addr,
+    extent_len_t len,
+    Transaction::src_t src = Transaction::src_t::CLEANER_MAIN) {
     std::vector<CachedExtentRef> extents;
     {
       auto t = create_read_test_transaction();
       extents.emplace_back(get_extent(t, addr, len));
     }
-    rewrite_extents(std::move(extents));
+    rewrite_extents(std::move(extents), src);
+  }
+
+  // Rewrites an extent like the cleaner does, but leaves the transaction open
+  TransactionRef start_rewrite(
+    laddr_t addr,
+    extent_len_t len,
+    Transaction::src_t src = Transaction::src_t::CLEANER_MAIN) {
+    std::vector<CachedExtentRef> extents;
+    {
+      auto t = create_read_test_transaction();
+      extents.emplace_back(get_extent(t, addr, len));
+    }
+    auto t = tm->create_transaction(
+      src,
+      "test_start_rewrite",
+      CACHE_HINT_NOCACHE);
+    with_trans_intr(*t, [&](auto& trans) {
+      return tm->rewrite_extents(
+	trans,
+	extents,
+	MIN_REWRITE_GENERATION,
+	PLACEMENT_HINT_NULL,
+	seastar::lowres_system_clock::now());
+    }).unsafe_get();
+    return t;
+  }
+
+  // Changes the LBA tree like submit_transaction() does, before it waits for
+  // its turn to commit
+  void update_lba_mappings(Transaction &t) {
+    auto extents = t.get_valid_pre_alloc_list();
+    with_trans_intr(t, [&](auto& trans) {
+      return tm->update_lba_mappings(trans, extents);
+    }).unsafe_get();
   }
 
   paddr_t get_mapping_paddr(test_transaction_t &t, laddr_t addr) {
@@ -2614,6 +2666,93 @@ TEST_P(tm_single_device_test_t, rewrite_split_and_changed_extent)
     replay();
     check();
     enable_max_extent_size();
+  });
+}
+
+// The trimmer writes back a changed extent, of which an open transaction
+// changes only the mapping. With an RBM, the extent stays where it is.
+TEST_P(tm_single_device_test_t, trim_cloned_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t SIZE = 4096;
+    auto src = get_laddr_hint(0).with_local_clone_id(10);
+    auto dst = get_laddr_hint(0).with_local_clone_id(20);
+    {
+      auto t = create_transaction();
+      alloc_extent(t, src, SIZE);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_transaction();
+      change_addr(t, src, SIZE);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_transaction();
+      auto src_pin = get_pin(t, src);
+      auto pos = get_end(t);
+      clone_pin(t, std::move(pos), std::move(src_pin), dst);
+      auto old_checksum = get_pin(t, src).get_checksum();
+      rewrite_extent(src, SIZE, Transaction::src_t::TRIM_DIRTY);
+      EXPECT_FALSE(t.t->is_conflicted());
+      {
+	auto t2 = create_read_test_transaction();
+	auto pin = get_pin(t, src);
+	auto new_pin = get_pin(t2, src);
+	EXPECT_NE(new_pin.get_checksum(), old_checksum);
+	EXPECT_EQ(pin.get_checksum(), new_pin.get_checksum());
+	EXPECT_EQ(get_mapping_paddr(t, src), get_mapping_paddr(t2, src));
+      }
+      submit_transaction(std::move(t));
+    }
+    check();
+    replay();
+    check();
+  });
+}
+
+// The trimmer is about to write back a changed extent inplace, and has put the
+// new checksum into the LBA leaf, when another rewrite changes that leaf
+TEST_P(tm_random_block_device_test_t, rewrite_during_inplace_trim)
+{
+  run_async([this] {
+    constexpr extent_len_t SIZE = 4096;
+    auto changed = get_laddr_hint(0);
+    auto other = get_laddr_hint(SIZE);
+    {
+      auto t = create_transaction();
+      alloc_extent(t, changed, SIZE);
+      alloc_extent(t, other, SIZE);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_transaction();
+      change_addr(t, changed, SIZE);
+      submit_transaction(std::move(t));
+    }
+    {
+      test_transaction_t t{
+	start_rewrite(changed, SIZE, Transaction::src_t::TRIM_DIRTY), {}};
+      auto paddr = get_mapping_paddr(t, changed);
+      auto old_checksum = get_pin(t, changed).get_checksum();
+      update_lba_mappings(*t.t);
+      auto checksum = get_pin(t, changed).get_checksum();
+      EXPECT_NE(checksum, old_checksum);
+
+      rewrite_extent(other, SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      EXPECT_EQ(get_pin(t, changed).get_checksum(), checksum);
+      with_trans_intr(*t.t, [this](auto& trans) {
+	return tm->submit_transaction_direct(trans);
+      }).unsafe_get();
+
+      auto t2 = create_read_test_transaction();
+      EXPECT_EQ(get_mapping_paddr(t2, changed), paddr);
+      EXPECT_EQ(get_pin(t2, changed).get_checksum(), checksum);
+    }
+    check();
+    replay();
+    check();
   });
 }
 

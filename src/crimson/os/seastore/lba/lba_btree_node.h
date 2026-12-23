@@ -378,9 +378,9 @@ struct LBALeafNode
         auto off = pending_key.get_byte_distance<extent_len_t>(stable_key);
         auto old_iter = old.iter_idx(iter->get_offset());
         assert(old_iter->get_key() == stable_key);
+        const auto v0 = old_iter->get_val();
         if (is_valid_child_ptr(child) &&
-            v2.pladdr.get_paddr() !=
-              old_iter->get_val().pladdr.get_paddr() + off) {
+            v2.pladdr.get_paddr() != v0.pladdr.get_paddr() + off) {
           // An extent that was moved here. If it is the rewritten one, see
           // BtreeLBAManager::update_paddr_sync()
           it++;
@@ -389,32 +389,31 @@ struct LBALeafNode
         auto pending_end = pending_key + v2.len;
         assert(pending_end <= stable_end);
         if (pending_key != stable_key) {
-          assert(v2.pladdr != v1.pladdr);
           assert(is_valid_child_ptr(child));
           assert(child->_is_exist_clean() ||
                  child->_is_exist_mutation_pending() ||
                  !child->_is_valid());
         }
-        if (v2.pladdr != v1.pladdr) {
-          auto m_v2 = v2;
-          auto paddr = v1.pladdr.get_paddr();
-          paddr = paddr + off;
-          SUBTRACET(seastore_lba, "merging to {}, paddr: {} -> {}",
-            t, pending_version, m_v2.pladdr, paddr);
-          m_v2.pladdr = paddr;
-          if (v1.shadow_paddr == P_ADDR_NULL) {
-            m_v2.shadow_paddr = P_ADDR_NULL;
-          } else {
-            m_v2.shadow_paddr = (v1.shadow_paddr + off);
-          }
-          SUBTRACET(seastore_lba, "merging to {}, paddr: {} -> {}",
-            t, pending_version, m_v2.pladdr, paddr);
-          if (!is_valid_child_ptr(child)) {
+        // Only take what t has changed. If the pending version belongs to a
+        // rewrite too, it may have changed the rest itself, e.g. the checksum
+        // of an extent that it rewrites inplace.
+        auto m_v2 = v2;
+        if (v1.pladdr != v0.pladdr) {
+          m_v2.pladdr = v1.pladdr.get_paddr() + off;
+        }
+        if (v1.shadow_paddr != v0.shadow_paddr) {
+          m_v2.shadow_paddr = v1.shadow_paddr == P_ADDR_NULL
+            ? P_ADDR_NULL
+            : v1.shadow_paddr + off;
+        }
+        if (v1.checksum != v0.checksum &&
             // exclude the mappings whose children are EXIST_* ones
-            SUBTRACET(seastore_lba, "merging to {}, checksum: {} -> {}",
-              t, pending_version, m_v2.checksum, v1.checksum);
-            m_v2.checksum = v1.checksum;
-          }
+            !is_valid_child_ptr(child)) {
+          m_v2.checksum = v1.checksum;
+        }
+        if (m_v2 != v2) {
+          SUBTRACET(seastore_lba, "merging to {}, {} -> {}",
+            t, pending_version, v2, m_v2);
           it->set_val(m_v2);
           auto [_it, inserted] = modified.emplace(it->get_key(), m_v2);
           ceph_assert(inserted);
