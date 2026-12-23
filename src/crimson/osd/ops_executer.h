@@ -445,6 +445,9 @@ private:
   template <class Func>
   auto do_write_op(Func&& f, modified_by m = modified_by::user);
 
+  /// EC without allow_ec_overwrites: only at the end of the object and a stripe
+  bool may_write_at(uint64_t offset) const;
+
   decltype(auto) dont_do_legacy_op() {
     return crimson::ct_error::operation_not_supported::make();
   }
