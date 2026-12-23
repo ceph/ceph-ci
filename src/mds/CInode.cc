@@ -1627,12 +1627,18 @@ void CInode::verify_diri_backtrace(bufferlist &bl, int err)
   if (err == 0) {
     inode_backtrace_t backtrace;
     using ceph::decode;
-    decode(backtrace, bl);
-    CDentry *pdn = get_parent_dn();
-    if (backtrace.ancestors.empty() ||
-	backtrace.ancestors[0].dname != pdn->get_name() ||
-	backtrace.ancestors[0].dirino != pdn->get_dir()->ino())
-      err = -EINVAL;
+    try {
+      decode(backtrace, bl);
+      CDentry *pdn = get_parent_dn();
+      if (backtrace.ancestors.empty() ||
+	  backtrace.ancestors[0].dname != pdn->get_name() ||
+	  backtrace.ancestors[0].dirino != pdn->get_dir()->ino())
+	err = -EINVAL;
+    } catch (const buffer::error &decode_exc) {
+      derr << "corrupt backtrace on ino " << ino()
+	   << ": " << decode_exc.what() << dendl;
+      err = -EIO;
+    }
   }
 
   if (err) {
