@@ -3,6 +3,11 @@
 
 #include "ops_executer.h"
 
+#include <algorithm>
+#include <functional>
+#include <iterator>
+#include <set>
+
 #include <boost/range/adaptor/filtered.hpp>
 #include <boost/range/adaptor/map.hpp>
 #include <boost/range/adaptor/transformed.hpp>
@@ -1431,8 +1436,8 @@ static PG::interruptible_future<hobject_t> pgls_filter(
 
         const bool filtered = filter.filter(sobj, val);
         return seastar::make_ready_future<hobject_t>(filtered ? sobj : hobject_t{});
-      }, PGBackend::get_attr_errorator::all_same_way([&filter, sobj] {
-        logger().debug("pgls_filter: got error for obj={}", sobj);
+      }, crimson::ct_error::enodata::handle([&filter, sobj] {
+        logger().debug("pgls_filter: no such xattr for obj={}", sobj);
 
         if (filter.reject_empty_xattr()) {
           return seastar::make_ready_future<hobject_t>();
@@ -1440,6 +1445,10 @@ static PG::interruptible_future<hobject_t> pgls_filter(
         ceph::bufferlist val;
         const bool filtered = filter.filter(sobj, val);
         return seastar::make_ready_future<hobject_t>(filtered ? sobj : hobject_t{});
+      }), crimson::ct_error::enoent::handle([sobj] {
+        // the primary does not have the object (yet)
+        logger().debug("pgls_filter: obj={} does not exist", sobj);
+        return seastar::make_ready_future<hobject_t>();
       }));
   } else {
     ceph::bufferlist empty_lvalue_bl;
@@ -1448,10 +1457,59 @@ static PG::interruptible_future<hobject_t> pgls_filter(
   }
 }
 
+/// List up to list_size head objects of the PG from lower_bound on, in order,
+/// with those that the primary is missing and without deleted ones. Returns
+/// them and the position to continue from, pg_end if there are no more.
+static PG::interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>>
+pgls_list_objects(
+  const PG& pg,
+  const hobject_t lower_bound,
+  const hobject_t pg_end,
+  const uint64_t list_size,
+  const std::function<bool(const hobject_t&)> in_my_namespace)
+{
+  // Read this before the store, or an object recovered meanwhile is in neither.
+  std::vector<hobject_t> missing;
+  std::set<hobject_t> deleted;
+  const auto& missing_items = pg.get_local_missing().get_items();
+  const auto& missing_loc = pg.get_peering_state().get_missing_loc();
+  // one more than can be returned, to know where to continue
+  for (auto it = missing_items.lower_bound(lower_bound);
+       it != missing_items.end() && missing.size() <= list_size;
+       ++it) {
+    const hobject_t& obj = it->first;
+    if (missing_loc.is_deleted(obj)) {
+      deleted.insert(obj);
+    } else if (obj.is_head() && in_my_namespace(obj)) {
+      missing.push_back(obj);
+    }
+  }
+
+  auto [stored, next] = co_await pg.get_backend().list_objects(
+    lower_bound, pg_end, list_size, list_size);
+  std::erase_if(stored, [&deleted, &in_my_namespace](const hobject_t& obj) {
+    return !obj.is_head() || !in_my_namespace(obj) || deleted.contains(obj);
+  });
+
+  std::vector<hobject_t> objects;
+  std::set_union(stored.begin(), stored.end(),
+                 missing.begin(), missing.end(),
+                 std::back_inserter(objects));
+  // the store was not listed from next on
+  objects.erase(std::lower_bound(objects.begin(), objects.end(), next),
+                objects.end());
+  if (objects.size() > list_size) {
+    next = objects[list_size];
+    objects.resize(list_size);
+  }
+  co_return std::make_tuple(
+    std::move(objects), next.is_max() ? pg_end : next);
+}
+
 static PG::interruptible_future<ceph::bufferlist> do_pgnls_common(
   const hobject_t& pg_start,
   const hobject_t& pg_end,
-  const PGBackend& backend,
+  const PG& pg,
   const hobject_t& lower_bound,
   const std::string& nspace,
   const uint64_t limit,
@@ -1468,20 +1526,22 @@ static PG::interruptible_future<ceph::bufferlist> do_pgnls_common(
   // entries are listed (and held in memory) by a single request.
   const auto list_size = std::min<uint64_t>(
     crimson::common::local_conf()->osd_max_pgls, limit);
-  return backend.list_objects(lower_bound, pg_end, list_size).then_interruptible(
-    [&backend, filter, nspace](auto&& ret)
+  auto in_my_namespace = [nspace](const hobject_t& obj) {
+    using crimson::common::local_conf;
+    if (obj.get_namespace() == local_conf()->osd_hit_set_namespace) {
+      return false;
+    } else if (nspace == librados::all_nspaces) {
+      return true;
+    } else {
+      return obj.get_namespace() == nspace;
+    }
+  };
+  return pgls_list_objects(
+    pg, lower_bound, pg_end, list_size, std::move(in_my_namespace)
+  ).then_interruptible(
+    [&backend = pg.get_backend(), filter](auto&& ret)
     -> PG::interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>> {
       auto& [objects, next] = ret;
-      auto in_my_namespace = [&nspace](const hobject_t& obj) {
-        using crimson::common::local_conf;
-        if (obj.get_namespace() == local_conf()->osd_hit_set_namespace) {
-          return false;
-        } else if (nspace == librados::all_nspaces) {
-          return true;
-        } else {
-          return obj.get_namespace() == nspace;
-        }
-      };
       auto to_pglsed = [&backend, filter] (const hobject_t& obj)
 		       -> PG::interruptible_future<hobject_t> {
         // this transformation looks costly. However, I don't have any
@@ -1499,8 +1559,7 @@ static PG::interruptible_future<ceph::bufferlist> do_pgnls_common(
         }
       };
 
-      auto range = objects | boost::adaptors::filtered(in_my_namespace)
-                           | boost::adaptors::transformed(to_pglsed);
+      auto range = objects | boost::adaptors::transformed(to_pglsed);
       logger().debug("do_pgnls_common: finishing the 1st stage of pgls");
       return seastar::when_all_succeed(std::begin(range),
                                        std::end(range)).then(
@@ -1513,7 +1572,7 @@ static PG::interruptible_future<ceph::bufferlist> do_pgnls_common(
               std::move(items), std::move(next));
       });
   }).then_interruptible(
-    [pg_end] (auto&& ret) {
+    [] (auto&& ret) {
       auto& [items, next] = ret;
       auto is_matched = [] (const auto& obj) {
         return !obj.is_min();
@@ -1527,7 +1586,7 @@ static PG::interruptible_future<ceph::bufferlist> do_pgnls_common(
       pg_nls_response_t response;
       boost::push_back(response.entries, items | boost::adaptors::filtered(is_matched)
                                                | boost::adaptors::transformed(to_entry));
-      response.handle = next.is_max() ? pg_end : next;
+      response.handle = next;
       ceph::bufferlist out;
       encode(response, out);
       logger().debug("do_pgnls_common: response.entries.size()= {}",
@@ -1552,7 +1611,7 @@ static PG::interruptible_future<> do_pgnls(
     pg.get_pgid().pgid.get_hobj_end(pg.get_pgpool().info.get_pg_num());
   return do_pgnls_common(pg_start,
                          pg_end,
-                         pg.get_backend(),
+                         pg,
                          lower_bound,
                          nspace,
                          osd_op.op.pgls.count,
@@ -1596,7 +1655,7 @@ static PG::interruptible_future<> do_pgnls_filtered(
       const auto pg_end = pg.get_pgid().pgid.get_hobj_end(pg.get_pgpool().info.get_pg_num());
       return do_pgnls_common(pg_start,
                              pg_end,
-                             pg.get_backend(),
+                             pg,
                              lower_bound,
                              nspace,
                              osd_op.op.pgls.count,
@@ -1611,7 +1670,7 @@ static PG::interruptible_future<> do_pgnls_filtered(
 static PG::interruptible_future<ceph::bufferlist> do_pgls_common(
   const hobject_t& pg_start,
   const hobject_t& pg_end,
-  const PGBackend& backend,
+  const PG& pg,
   const hobject_t& lower_bound,
   const std::string& nspace,
   const uint64_t limit,
@@ -1629,21 +1688,20 @@ static PG::interruptible_future<ceph::bufferlist> do_pgls_common(
   // entries are listed (and held in memory) by a single request.
   const auto list_size = std::min<uint64_t>(
     crimson::common::local_conf()->osd_max_pgls, limit);
-  return backend.list_objects(lower_bound, pg_end, list_size).then_interruptible(
-    [&backend, filter, nspace](auto&& ret) {
+  return pgls_list_objects(
+    pg, lower_bound, pg_end, list_size,
+    [nspace](const hobject_t& obj) { return obj.get_namespace() == nspace; }
+  ).then_interruptible(
+    [&backend = pg.get_backend(), filter](auto&& ret) {
       auto& [objects, next] = ret;
       return PG::interruptor::when_all(
         PG::interruptor::map_reduce(std::move(objects),
-          [&backend, filter, nspace](const hobject_t& obj)
+          [&backend, filter](const hobject_t& obj)
 	  -> PG::interruptible_future<hobject_t>{
-            if (obj.get_namespace() == nspace) {
-              if (filter) {
-                return pgls_filter(*filter, backend, obj);
-              } else {
-                return seastar::make_ready_future<hobject_t>(obj);
-              }
+            if (filter) {
+              return pgls_filter(*filter, backend, obj);
             } else {
-              return seastar::make_ready_future<hobject_t>();
+              return seastar::make_ready_future<hobject_t>(obj);
             }
           },
           entries_t{},
@@ -1654,11 +1712,11 @@ static PG::interruptible_future<ceph::bufferlist> do_pgls_common(
             return entries;
           }),
         seastar::make_ready_future<hobject_t>(next));
-    }).then_interruptible([pg_end](auto&& ret) {
+    }).then_interruptible([](auto&& ret) {
       auto entries = std::get<0>(ret).get();
       auto next = std::get<1>(std::move(ret)).get();
       pg_ls_response_t response;
-      response.handle = next.is_max() ? pg_end : next;
+      response.handle = next;
       response.entries = std::move(entries);
       ceph::bufferlist out;
       encode(response, out);
@@ -1685,7 +1743,7 @@ static PG::interruptible_future<> do_pgls(
     pg.get_pgid().pgid.get_hobj_end(pg.get_pgpool().info.get_pg_num());
   return do_pgls_common(pg_start,
 			pg_end,
-			pg.get_backend(),
+			pg,
 			lower_bound,
 			nspace,
 			osd_op.op.pgls.count,
@@ -1729,7 +1787,7 @@ static PG::interruptible_future<> do_pgls_filtered(
       const auto pg_end = pg.get_pgid().pgid.get_hobj_end(pg.get_pgpool().info.get_pg_num());
       return do_pgls_common(pg_start,
                             pg_end,
-                            pg.get_backend(),
+                            pg,
                             lower_bound,
                             nspace,
                             osd_op.op.pgls.count,
