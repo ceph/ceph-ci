@@ -557,7 +557,11 @@ ClientRequest::process_op(
   // the op's log entry is in the projected log, where a scrub chunk that is
   // about to start would find it. Must not outlive this frame: a completed
   // (or interrupted) request must not hold back the scrub.
-  scrub::write_admission_t scrub_admission;
+  scrub::write_admission_t scrub_admission{
+    std::ranges::any_of(m->ops, [](const auto &op) {
+      return op.op.op == CEPH_OSD_OP_COPY_FROM ||
+        op.op.op == CEPH_OSD_OP_COPY_FROM2;
+    })};
 
   // An OSD can lose its copy of the object after the check for missing
   // objects: a scrub finds it damaged, or the recovery of another shard cannot

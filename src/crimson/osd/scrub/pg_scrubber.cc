@@ -1147,6 +1147,16 @@ bool PGScrubber::has_inflight_writes(
   return it != m_inflight_writes.end() && it->hoid < end;
 }
 
+bool PGScrubber::has_inflight_copies(
+  const hobject_t &begin,
+  const hobject_t &end) const
+{
+  return std::any_of(
+    m_inflight_writes.lower_bound(begin),
+    m_inflight_writes.lower_bound(end),
+    [](const write_admission_t &w) { return w.is_copy_from; });
+}
+
 bool PGScrubber::write_blocked_by_scrub(const hobject_t &soid)
 {
   LOG_PREFIX(PGScrubber::write_blocked_by_scrub);

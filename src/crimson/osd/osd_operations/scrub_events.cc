@@ -174,14 +174,26 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   });
   auto &scrubber = pg.scrubber;
   uint64_t serial = 0;
-  {
+  while (true) {
+    // Before the range is reserved, as the classic OSD does for a blocked
+    // object (PrimaryLogPG::_range_available_for_scrub()).
+    while (scrubber.has_inflight_copies(begin, end)) {
+      DEBUGDPP("waiting for copies to [{}, {})", pg, begin, end);
+      co_await interruptor::make_interruptible(
+        scrubber.m_inflight_writes_cv.wait());
+    }
     auto throttle = co_await get_scrub_throttle(
       pg, scheduler::throttle_level_t::leaf);
+    if (scrubber.has_inflight_copies(begin, end)) {
+      // one has started while we waited for the slot
+      continue;
+    }
     ceph_assert(!scrubber.blocked);
     scrubber.blocked = scrub::blocked_range_t{begin, end};
     serial = scrubber.blocked->serial = ++scrubber.m_last_range_serial;
     blocked_set = true;
     // the throttle slot is not held across the wait below
+    break;
   }
 
   // No new write to the range is let through the scrub gate from here on.
