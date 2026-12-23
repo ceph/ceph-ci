@@ -538,6 +538,10 @@ seastar::future<> Client::load_keyring()
 
 seastar::future<> Client::_check_auth_tickets()
 {
+  if (!active_con) {
+    // the next session gets its own
+    return seastar::now();
+  }
   return seastar::when_all_succeed(
     active_con->renew_tickets(),
     active_con->renew_rotating_keyring()).then_unpack([] {
@@ -1275,6 +1279,10 @@ seastar::future<> Client::on_session_opened()
   // on_session_opened(). Go on only while the session is the one we were
   // called for.
   const auto con = active_con;
+  if (!con) {
+    // it was reset before we got here
+    co_return;
+  }
   co_await con->renew_rotating_keyring();
   if (active_con != con) {
     logger().info("on_session_opened {}: connection closed", __LINE__);
