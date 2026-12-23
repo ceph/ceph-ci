@@ -592,46 +592,6 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    void handle_recovery_delete(OpRequestRef op);
    void handle_recovery_delete_reply(OpRequestRef op);
 
-   /// Reapply old attributes
-   void rollback_setattrs(
-     const hobject_t &hoid,
-     std::map<std::string, std::optional<ceph::buffer::list> > &old_attrs,
-     ObjectStore::Transaction *t,
-     bool only_oi);
-
-   /// Truncate object to rollback append
-   void rollback_append(
-     const hobject_t &hoid,
-     uint64_t old_shard_size,
-     ObjectStore::Transaction *t);
-
-   /// Unstash object to rollback stash
-   void rollback_stash(
-     const hobject_t &hoid,
-     version_t old_version,
-     ObjectStore::Transaction *t);
-
-   /// Unstash object to rollback stash
-   void rollback_try_stash(
-     const hobject_t &hoid,
-     version_t old_version,
-     ObjectStore::Transaction *t);
-
-   /// Delete object to rollback create
-   void rollback_create(
-     const hobject_t &hoid,
-     ObjectStore::Transaction *t) {
-     remove(hoid, t);
-   }
-
-   /// Clone the extents back into place
-   void rollback_extents(
-     version_t gen,
-     const uint64_t offset,
-     uint64_t length,
-     const hobject_t &hoid,
-     const uint64_t shard_size,
-     ObjectStore::Transaction *t);
  public:
 
    /// Trim object stashed at version
