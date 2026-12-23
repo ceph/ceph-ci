@@ -2047,6 +2047,26 @@ PG::run_executer_fut PG::run_executer(
 	crimson::ct_error::input_output_error::make());
     }
   }
+
+  // The output of a write goes into the log, for the reply to a resent
+  // request. So it must not be large. This holds for each op of a request that
+  // has changed something. See also PrimaryLogPG::execute_ctx().
+  if (op_info.may_write() && op_info.allows_returnvec() && ox.has_changes()) {
+    bool overflow = false;
+    for (auto &op : ops) {
+      if (op.outdata.length() > local_conf()->osd_max_write_op_reply_len) {
+	DEBUGDPP("object {} op {} outdata overflow",
+		 *this, ox.get_target(), op);
+	op.rval = -EOVERFLOW;
+	op.outdata.clear();
+	overflow = true;
+      }
+    }
+    if (overflow) {
+      co_await run_executer_fut(
+	crimson::ct_error::value_too_large::make());
+    }
+  }
   rollback_on_error.cancel();
 }
 
