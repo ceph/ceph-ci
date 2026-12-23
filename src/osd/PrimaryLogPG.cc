@@ -900,6 +900,18 @@ bool PrimaryLogPG::is_sent_by_own_op(const hobject_t& head,
      sent_by_copy_to(promoted_clone->second->obs.oi.soid));
 }
 
+/// The op with the COPY_FROM that blocks the object, if there is one
+const PrimaryLogPG::OpContext*
+PrimaryLogPG::get_blocking_copy_from(const hobject_t& head) const
+{
+  auto p = copy_ops.find(head);
+  if (p == copy_ops.end()) {
+    return nullptr;
+  }
+  auto cb = dynamic_cast<const CopyFromCallback*>(p->second->cb);
+  return cb ? cb->ctx : nullptr;
+}
+
 void PrimaryLogPG::wait_for_blocked_object(const hobject_t& soid, OpRequestRef op)
 {
   dout(10) << __func__ << " " << soid << " " << *op->get_req() << dendl;
@@ -2596,7 +2608,11 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     // that they need. The two would wait for each other.
     dout(10) << __func__ << " the source or the target of " << head
 	     << " leads back to it: " << *m << dendl;
-    osd->reply_op_error(op, -EINVAL);
+    // A CephFS client that restores a file from its snapshot copies each object
+    // from a snapshot of itself. After EXDEV it reads and writes instead.
+    const bool own_snap =
+      m->get_hobj().is_snap() && get_blocking_copy_from(head);
+    osd->reply_op_error(op, own_snap ? -EXDEV : -EINVAL);
     return;
   }
 

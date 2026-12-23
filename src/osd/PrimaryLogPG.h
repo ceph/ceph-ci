@@ -2124,6 +2124,7 @@ public:
   void block_write_on_unreadable_snap(const hobject_t& snap, OpRequestRef op);
 
   bool is_sent_by_own_op(const hobject_t& head, const MOSDOp& m) const;
+  const OpContext* get_blocking_copy_from(const hobject_t& head) const;
   bool maybe_await_blocked_head(const hobject_t &soid, OpRequestRef op);
   void wait_for_blocked_object(const hobject_t& soid, OpRequestRef op);
   void kick_object_context_blocked(ObjectContextRef obc);

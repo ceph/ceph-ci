@@ -3333,19 +3333,24 @@ static void check_copy_in_a_circle(IoCtx& ioctx)
   check_object(ioctx, "foo", data);
   ASSERT_EQ(0, ioctx.operate("bar", &unset_bar));
 
+  // The CephFS client makes an ordinary copy only if it gets EXDEV
   uint64_t snap;
   ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
   std::vector<uint64_t> snaps{snap};
   ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
-  const std::string newer(8192, 'n');
-  bufferlist newer_bl = bl_of(newer);
-  ASSERT_EQ(0, ioctx.write_full("foo", newer_bl));
   IoCtx at_snap;
   at_snap.dup(ioctx);
   at_snap.snap_set_read(snap);
-  ObjectWriteOperation copy_from_snap;
-  copy_from_snap.copy_from("foo", at_snap, 0, 0);
-  ASSERT_EQ(-EINVAL, operate_with_limit(ioctx, "foo", copy_from_snap));
+  ObjectWriteOperation copy_from_head;
+  copy_from_head.copy_from("foo", at_snap, 0, 0);
+  ASSERT_EQ(-EXDEV, operate_with_limit(ioctx, "foo", copy_from_head));
+  check_object(ioctx, "foo", data);
+  const std::string newer(8192, 'n');
+  bufferlist newer_bl = bl_of(newer);
+  ASSERT_EQ(0, ioctx.write_full("foo", newer_bl));
+  ObjectWriteOperation copy_from_clone;
+  copy_from_clone.copy_from("foo", at_snap, 0, 0);
+  ASSERT_EQ(-EXDEV, operate_with_limit(ioctx, "foo", copy_from_clone));
   check_object(ioctx, "foo", newer);
   check_object(at_snap, "foo", data);
   ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
