@@ -2425,6 +2425,55 @@ TEST_P(seastore_test_t, omap_iterate_conflict)
   });
 }
 
+// A listing that hits a conflict starts again. What it has found before that
+// must not stay in the result, nor count towards the limit.
+TEST_P(seastore_test_t, list_objects_conflict)
+{
+  run_async([this] {
+    // The temporary objects are listed first. The others fill many leaves, so
+    // that a write can run after that and before the end.
+    std::set<ghobject_t> objs;
+    for (int i = 0; i < 8; ++i) {
+      objs.insert(make_temp_oid(i));
+    }
+    for (int i = 0; i < 400; ++i) {
+      objs.insert(make_oid(i));
+    }
+    touch_all(coll_name, objs);
+    const std::vector<ghobject_t> expected(objs.begin(), objs.end());
+
+    uint64_t num_conflicts = 0;
+    for (int round = 0; round < 30; ++round) {
+      // the nodes are then read from the device, one after the other
+      clean_and_restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+      ASSERT_TRUE(coll);
+      // the statistics from here on
+      (void)seastore_shard().get_io_stats(false, 0);
+
+      auto listing = sharded_seastore->list_objects(
+        coll, ghobject_t(), ghobject_t::get_max(), expected.size());
+      // change the first leaf, a little later in each round
+      for (int i = 0; i < round; ++i) {
+        seastar::yield().get();
+      }
+      bufferlist value = to_bl(std::string(8, 'a' + round % 26));
+      CTransaction t;
+      t.setattr(coll_name, make_temp_oid(0), SS_ATTR, value);
+      do_transaction(std::move(t));
+      const auto [listed, next] = std::move(listing).get();
+
+      const auto stats = seastore_shard().get_io_stats(false, 0);
+      num_conflicts += stats.repeat_read_num - stats.read_num;
+      EXPECT_EQ(listed.size(), expected.size()) << "round " << round;
+      EXPECT_TRUE(listed == expected) << "round " << round;
+      EXPECT_EQ(next, ghobject_t::get_max()) << "round " << round;
+    }
+    // or this test has shown nothing
+    EXPECT_GT(num_conflicts, 0u);
+  });
+}
+
 TEST_P(seastore_test_t, object_data_omap_remove)
 {
   run_async([this] {
