@@ -120,6 +120,12 @@ struct cls_queue_head
   uint64_t max_urgent_data_size{0};
   ceph::buffer::list bl_urgent_data;  // special data known to application using queue
 
+  /// The tail went around the ring and is at the front again. With the same
+  /// generation the queue is empty
+  bool is_full() const {
+    return front.offset == tail.offset && tail.gen == front.gen + 1;
+  }
+
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(max_head_size, bl);

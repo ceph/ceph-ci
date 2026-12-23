@@ -95,6 +95,64 @@ TEST_P(TestClsQueue, QueueFull)
   test_enqueue(queue_name, 2, 5, -28);
 }
 
+// An entry that fills the queue to the last byte, and more entries in the same
+// op behind it. They must not overwrite what is in the queue.
+TEST_P(TestClsQueue, QueueFullInOneOp)
+{
+  const std::string queue_name = "my-queue";
+  auto make_data = [](const std::string& s) {
+    bufferlist bl;
+    bl.append(s);
+    return bl;
+  };
+  const auto a = make_data("aaaaaaaaaa"), b = make_data("bbbbbbbbbb"), c = make_data("cccccccccc");
+  // room for two entries
+  const uint64_t queue_size = 2 * (QUEUE_ENTRY_OVERHEAD + a.length());
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_queue_init(op, queue_name, queue_size);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  std::string next_marker;
+  auto expect_entries = [&](const std::vector<bufferlist>& expected) {
+    std::vector<cls_queue_entry> entries;
+    bool truncated = true;
+    ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 10, entries, &truncated, next_marker));
+    ASSERT_FALSE(truncated);
+    ASSERT_EQ(expected.size(), entries.size());
+    for (size_t i = 0; i < expected.size(); i++) {
+      ASSERT_TRUE(expected[i].contents_equal(entries[i].data));
+    }
+  };
+
+  cls_queue_enqueue(op, 0, {a, b, c});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+  expect_entries({});
+
+  cls_queue_enqueue(op, 0, {a, b});
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  cls_queue_enqueue(op, 0, {c});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+  expect_entries({a, b});
+
+  // remove the first one: the free space is in front of the second one
+  std::vector<cls_queue_entry> entries;
+  bool truncated = false;
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 1, entries, &truncated, next_marker));
+  cls_queue_remove_entries(op, next_marker);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  cls_queue_enqueue(op, 0, {c, a});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+  expect_entries({b});
+  cls_queue_enqueue(op, 0, {c});
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  expect_entries({b, c});
+
+  cls_queue_remove_entries(op, next_marker);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  expect_entries({});
+}
+
 TEST_P(TestClsQueue, List)
 {
   const std::string queue_name = "my-queue";
