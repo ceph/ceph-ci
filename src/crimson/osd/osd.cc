@@ -594,6 +594,7 @@ seastar::future<> OSD::start()
         std::ref(osd_singleton_state),
         std::ref(pg_to_shard_mappings),
         store_shards_num,
+        std::ref(store_spaces),
         whoami,
         osd_singleton_state.local().perf,
         osd_singleton_state.local().recoverystate_perf,
@@ -609,6 +610,7 @@ seastar::future<> OSD::start()
         "{} error mounting object store in {}",
         FNAME, local_conf().get_val<std::string>("osd_data"))
     );
+  store_spaces.update(co_await store.stat_by_shard());
   auto stats_seconds = local_conf().get_val<int64_t>("crimson_osd_stat_interval");
   if (stats_seconds > 0) {
     shard_stats.resize(seastar::this_smp_shard_count());
@@ -1395,6 +1397,11 @@ void OSD::check_debug_levels()
 
 void OSD::update_stats()
 {
+  gate.dispatch_in_background("store_spaces", *this, [this] {
+    return store.stat_by_shard().then([this](auto stats) {
+      store_spaces.update(stats);
+    });
+  });
   gate.dispatch_in_background("statfs", *this, [this] {
     return store.stat().then([this](store_statfs_t&& st) {
       return get_shard_services().update_osd_stat(
