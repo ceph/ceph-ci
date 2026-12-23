@@ -433,6 +433,71 @@ function has_logged_errors() {
     [ $(logged_errors $1 $2) -ge $3 ]
 }
 
+# writes and removes of objects that do not exist, by turns, all at once
+function burst() {
+    timeout 120 python3 - $POOL $1 $2 <<'EOF'
+import sys
+import rados
+pool, prefix, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+client = rados.Rados()
+client.conf_parse_env()
+with client as cluster, cluster.open_ioctx(pool) as ioctx:
+    writes, removes = [], []
+    for i in range(count):
+        writes.append(ioctx.aio_write_full(f'{prefix}-{i}', bytes(4096)))
+        removes.append(ioctx.aio_remove(f'missing-{prefix}-{i}'))
+    for c in writes + removes:
+        c.wait_for_complete()
+    bad = [c.get_return_value() for c in writes if c.get_return_value() != 0]
+    bad += [c.get_return_value() for c in removes if c.get_return_value() != -2]
+    if bad:
+        sys.exit(f'WRONG results: {bad}')
+EOF
+}
+
+# Every shard logs the entries of failed operations and the writes in the order
+# in which the primary sends them, also when it gets many of them at once.
+function log_updates_between_writes_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about the order in the log"
+        return 1
+    fi
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]} frozen=${acting[1]} other=${acting[2]}
+    local round
+    for round in 1 2 3 4 5 6 7 8; do
+        kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+        local before=$(commits $dir $other)
+        local errors=$(logged_errors $dir $primary)
+        burst round$round 100 &
+        local client=$!
+        if ! wait_until 60 has_committed $dir $other $((before + 100)) ||
+           ! wait_until 60 has_logged_errors $dir $primary $((errors + 100)); then
+            echo "SETUP FAILED: not all operations are in the log"
+            return 1
+        fi
+        kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+        local result=0
+        if ! wait $client; then
+            echo "WRONG the client failed"
+            result=1
+        fi
+        no_osd_crashed $dir || result=1
+        [ $result = 0 ] || return 1
+    done
+}
+
+function TEST_log_updates_between_writes_bluestore() {
+    log_updates_between_writes_test $1 bluestore
+}
+
+function TEST_log_updates_between_writes_seastore() {
+    log_updates_between_writes_test $1 seastore
+}
+
 LATE=$(seq -f late%g 1 32)
 
 # start_late_writes <dir> <primary> <osd to stop> <the other osd>
