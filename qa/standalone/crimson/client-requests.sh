@@ -187,4 +187,65 @@ EOF
     return $result
 }
 
+# A client older than Tentacle, and the kernel, give their requests the position
+# of the primary in the pg_temp as the shard. In an EC pool that is another one
+# than that of the primary, if the OSD of the first shard is down. The OSD has
+# to correct it: else it looks for a PG that it does not have, and does not
+# answer.
+function TEST_wrong_shard_from_old_client() {
+    local dir=$1
+    local pool=ecpool
+
+    setup_cluster $dir --debug-osd=20 || return 1
+    run_store_osd $dir 2 --debug-osd=20 || return 1
+    ceph osd erasure-code-profile set ecprofile k=2 m=1 stripe_unit=16K \
+        crush-failure-domain=osd || return 1
+    create_pool $pool 1 1 erasure ecprofile || return 1
+    ceph osd pool set $pool min_size 2 || return 1
+    wait_for_clean || return 1
+    dd if=/dev/urandom of=$dir/data bs=1024 count=40 2>/dev/null || return 1
+    timeout 120 rados -p $pool put obj $dir/data || return 1
+
+    local -a acting=($(get_osds $pool obj))
+    echo "acting ${acting[*]}: osd.${acting[0]} goes down"
+    ceph osd set noout || return 1
+    kill_daemons $dir KILL osd.${acting[0]} || return 1
+    ceph osd down ${acting[0]} || return 1
+    wait_for_osd down ${acting[0]} || return 1
+    local id=$(ceph osd dump -f json |
+        jq --arg pool $pool '.pools[] | select(.pool_name == $pool) | .pool')
+    local i
+    for ((i = 0; i < 60; i++)); do
+        ceph osd dump -f json |
+            jq -e --arg pg $id.0 'any(.pg_temp[]; .pgid == $pg)' > /dev/null && break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "SETUP FAILED: $id.0 has no pg_temp"
+        return 1
+    fi
+    # it gets the pg_temp from the PG, which peers again then
+    wait_for_peered || return 1
+    if ! timeout 120 rados -p $pool get obj $dir/out || ! cmp $dir/data $dir/out; then
+        echo "SETUP FAILED: a new client cannot read the object"
+        return 1
+    fi
+
+    ceph osd getmap -o $dir/osdmap || return 1
+    timeout 120 ceph_test_crimson_old_client $dir/osdmap $pool obj > $dir/out
+    case $? in
+        0) ;;
+        2) echo "SETUP FAILED: there is no wrong shard to send"; return 1;;
+        *) echo "WRONG obj: an old client got no data from the primary"; return 1;;
+    esac
+    if ! cmp $dir/data $dir/out; then
+        echo "WRONG obj: an old client got the wrong data"
+        return 1
+    fi
+    if grep 'Stopping all shards' $dir/osd.*.log; then
+        echo "WRONG an OSD crashed"
+        return 1
+    fi
+}
+
 main client-requests "$@"
