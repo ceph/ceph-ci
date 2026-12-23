@@ -2273,12 +2273,7 @@ void PG::populate_obc_watchers(
 }
 
 void PG::update_stats(const pg_stat_t &stat) {
-  peering_state.update_stats(
-    [&stat] (auto& history, auto& stats) {
-      stats = stat;
-      return false;
-    }
-  );
+  peering_state.update_replica_stats(stat);
 }
 
 PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
