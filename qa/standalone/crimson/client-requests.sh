@@ -380,6 +380,97 @@ librados.rados_shutdown(handle)
 EOF
 }
 
+# damage_copies <dir> <osd>: each of the objects in another way
+function damage_copies() {
+    local dir=$1
+    local id=$2
+    # the store takes this as good, but it does not match the digest
+    head -c 65536 /dev/urandom > $dir/wrong
+    store_op $dir $id --force digest set-bytes $dir/wrong || return 1
+    # says that much more follows than there is
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    store_op $dir $id --force info set-attr _ $dir/garbage || return 1
+    # does not match the checksum of the store
+    damage_device $dir $id $dir/checksum.data || return 1
+}
+
+# wait_for_replica_reads <dir> <osd> <object>: a replica leaves all reads to the
+# primary until it knows the clock of the primary and has a lease
+function wait_for_replica_reads() {
+    local dir=$1
+    local replica=$2
+    local obj=$3
+    local i
+    for ((i = 0; i < 100; i++)); do
+        # the client picks an OSD at random
+        timeout 60 rados -p $POOL --rados-replica-read-policy=balance \
+            get $obj $dir/out || return 1
+        grep 'serving replica read on oid' $dir/osd.$replica.log |
+            grep -q ":::$obj:head" && return 0
+        sleep 0.5
+    done
+    echo "SETUP FAILED: osd.$replica serves no reads"
+    return 1
+}
+
+# A client can read from a replica. If the copy there is damaged, the client
+# has to get the data of the primary, and the cluster log has to tell.
+function TEST_damaged_replica() {
+    local dir=$1
+    if ! setup_cluster $dir --debug-osd=20; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    local name
+    for name in digest info checksum; do
+        head -c 65536 /dev/urandom > $dir/$name.data
+        timeout 120 rados -p $POOL put $name $dir/$name.data || return 1
+    done
+    local -a acting=($(get_osds $POOL digest))
+    local replica=${acting[1]}
+    echo "acting ${acting[*]}: osd.$replica has the damage"
+    # until the data is in its place on the device
+    sleep 5
+    while_down $dir $replica damage_copies $dir $replica || return 1
+    wait_for_replica_reads $dir $replica good || return 1
+
+    CEPH_ARGS="$CEPH_ARGS --rados-replica-read-policy=balance" \
+        run_client $dir <<'EOF' || return 1
+import os
+
+for name in 'digest', 'info', 'checksum':
+    with open(f'{os.path.dirname(__file__)}/{name}.data', 'rb') as f:
+        data = f.read()
+    # the client picks an OSD at random: get at both
+    for i in range(20):
+        try:
+            if ioctx.read(name, len(data)) != data:
+                sys.exit(f'WRONG {name}: not the right data')
+            # fails if it does not match
+            with rados.ReadOpCtx() as op:
+                op.cmpext(data)
+                ioctx.operate_read_op(op, name,
+                                      rados.LIBRADOS_OPERATION_BALANCE_READS)
+        except rados.Error as e:
+            sys.exit(f'WRONG {name}: the client got {e!r}')
+EOF
+
+    local i
+    for name in digest info checksum; do
+        for ((i = 0; i < 30; i++)); do
+            timeout 60 ceph log last 1000 error cluster > $dir/cluster_log
+            grep -q "osd\.$replica .*:$name:head from this replica" \
+                $dir/cluster_log && break
+            sleep 1
+        done
+        if [ $i = 30 ]; then
+            echo "WRONG $name: the cluster log does not tell of the damage"
+            cat $dir/cluster_log
+            return 1
+        fi
+    done
+}
+
 # A client older than Tentacle, and the kernel, give their requests the position
 # of the primary in the pg_temp as the shard. In an EC pool that is another one
 # than that of the primary, if the OSD of the first shard is down. The OSD has
