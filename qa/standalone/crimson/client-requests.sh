@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Requests that an OSD must refuse, and what it must answer to them.
+#
+# Run from build/:
+#   ../qa/run-standalone.sh crimson/client-requests.sh
+
+source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
+
+function run() {
+    local dir=$1
+    shift
+
+    export CEPH_MON="127.0.0.1:7255" # git grep '\<7255\>' : there must be only one
+    export CEPH_ARGS
+    CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
+    CEPH_ARGS+="--mon-host=$CEPH_MON "
+
+    run_on_stores $dir "$@"
+}
+
+POOL=requestpool
+
+# setup_cluster <dir> [<option of the OSDs>...]: a replicated pool on two OSDs
+function setup_cluster() {
+    local dir=$1
+    shift
+
+    run_mon $dir a --osd_pool_default_crimson=true \
+        --osd_pool_default_size=2 --osd_pool_default_min_size=1 || return 1
+    run_mgr $dir x || return 1
+    local id
+    for id in 0 1; do
+        run_store_osd $dir $id "$@" || return 1
+    done
+    create_pool $POOL 1 1 replicated || return 1
+    wait_for_clean || return 1
+
+    # what all clients below begin with
+    cat > $dir/common.py <<'EOF'
+import errno
+import sys
+import rados
+
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+ioctx = cluster.open_ioctx(sys.argv[1])
+
+
+def must_fail(what, expected, func, *args):
+    try:
+        func(*args)
+    except rados.Error as e:
+        if e.errno == expected:
+            return
+        sys.exit(f'WRONG {what} failed with {e!r}, not {expected}')
+    sys.exit(f'WRONG {what} did not fail')
+
+
+def must_be(what, got, expected):
+    if got != expected:
+        sys.exit(f'WRONG {what}: {got!r}, not {expected!r}')
+
+
+EOF
+}
+
+# run_client <dir>: common.py, and what comes in on stdin
+function run_client() {
+    local dir=$1
+    cat $dir/common.py - > $dir/client.py
+    local result=0
+    timeout 120 python3 $dir/client.py $POOL
+    case $? in
+        0) ;;
+        124) echo "WRONG a request got no reply"; result=1;;
+        *) result=1;;
+    esac
+    if grep 'Stopping all shards' $dir/osd.*.log; then
+        echo "WRONG an OSD crashed"
+        result=1
+    fi
+    return $result
+}
+
+# A read that must keep its order with the writes, but may go to any replica.
+# A new librados sends that to the primary as an ordinary ordered read, so this
+# needs an older client.
+function TEST_ordered_balanced_read() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF'
+def read(flags):
+    with rados.ReadOpCtx() as op:
+        # the result goes to the iterator, so it has to stay
+        keys, _ = ioctx.get_omap_keys(op, '', 10)
+        ioctx.operate_read_op(op, 'obj', flags)
+        must_be('the omap keys', list(keys), [])
+
+
+ioctx.write_full('obj', b'data')
+read(rados.LIBRADOS_OPERATION_BALANCE_READS)
+read(rados.LIBRADOS_OPERATION_ORDER_READS_WRITES)
+read(rados.LIBRADOS_OPERATION_BALANCE_READS |
+     rados.LIBRADOS_OPERATION_ORDER_READS_WRITES)
+EOF
+    [ $? = 0 ] || return 1
+
+    ceph osd getmap -o $dir/osdmap || return 1
+    local result=0
+    local id
+    for id in 0 1; do
+        timeout 120 ceph_test_crimson_old_client $dir/osdmap $POOL obj $id
+        case $? in
+            0) ;;
+            2) echo "SETUP FAILED: no request was sent"; return 1;;
+            *)
+                echo "WRONG osd.$id: an ordered balanced read did not fail with EINVAL"
+                result=1
+                ;;
+        esac
+    done
+    if grep 'Stopping all shards' $dir/osd.*.log; then
+        echo "WRONG an OSD crashed"
+        result=1
+    fi
+    return $result
+}
+
+# A client can send a write for a snapshot: librados does not know that the
+# method of an object class writes.
+function TEST_write_to_snapshot() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF'
+SNAPDIR = 2 ** 64 - 1
+
+ioctx.write_full('obj', b'old')
+ioctx.create_snap('snap1')
+ioctx.write_full('obj', b'new')
+snap = ioctx.lookup_snap('snap1').snap_id
+for where in (snap, SNAPDIR):
+    ioctx.set_read(where)
+    must_fail(f'a write to snap {where}', errno.EINVAL,
+              ioctx.execute, 'obj', 'hello', 'write_return_data', b'')
+must_fail('a read of the snapdir', errno.EINVAL, ioctx.read, 'obj')
+ioctx.set_read(snap)
+must_be('the snapshot', ioctx.read('obj'), b'old')
+must_fail('the attribute of the snapshot', errno.ENODATA,
+          ioctx.get_xattr, 'obj', 'foo')
+ioctx.set_read(rados.LIBRADOS_SNAP_HEAD)
+must_be('the object', ioctx.read('obj'), b'new')
+# where the same is allowed
+ioctx.execute('obj', 'hello', 'write_return_data', b'')
+must_be('the attribute', ioctx.get_xattr('obj', 'foo'), b'bar')
+EOF
+}
+
+function TEST_too_big_write() {
+    local dir=$1
+    if ! setup_cluster $dir --osd_max_write_size=4; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF'
+MiB = 1024 * 1024
+
+ioctx.write_full('obj', bytes(4 * MiB))
+must_fail('a write of more than 4 MiB', errno.EMSGSIZE,
+          ioctx.write_full, 'obj', b'x' * (4 * MiB + 1))
+must_be('the size', ioctx.stat('obj')[0], 4 * MiB)
+must_be('the data', ioctx.read('obj', 16), bytes(16))
+EOF
+}
+
+# An object that was removed after a snapshot was taken: every read must say
+# that it does not exist.
+function TEST_removed_object_with_clone() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF'
+def say_hello():
+    ioctx.execute('obj', 'hello', 'say_hello', b'')
+
+
+ioctx.write_full('obj', b'data')
+say_hello()
+ioctx.create_snap('snap1')
+ioctx.remove_object('obj')
+must_fail('a read', errno.ENOENT, ioctx.read, 'obj')
+must_fail('a class method', errno.ENOENT, say_hello)
+ioctx.set_read(ioctx.lookup_snap('snap1').snap_id)
+must_be('the snapshot', ioctx.read('obj'), b'data')
+EOF
+    local result=$?
+    local command
+    for command in getomapheader listwatchers listomapkeys listxattr stat; do
+        if timeout 60 rados -p $POOL $command obj 2> $dir/err; then
+            echo "WRONG $command: the object is gone"
+            result=1
+        elif ! grep -q '(2) No such file or directory' $dir/err; then
+            echo "WRONG $command: another error"
+            cat $dir/err
+            result=1
+        fi
+    done
+    # this is about the clones
+    timeout 60 rados -p $POOL listsnaps obj || result=1
+    return $result
+}
+
+main client-requests "$@"
