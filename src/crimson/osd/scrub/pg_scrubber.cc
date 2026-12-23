@@ -2150,8 +2150,7 @@ void PGScrubber::process_deferred_repairs()
   if (!m_is_repair || deferred.empty()) {
     return;
   }
-  const uint64_t num_damaged =
-    m_total_missing_count + m_total_inconsistent_count;
+  const uint64_t num_damaged = get_num_damaged_objects();
   const auto max_damaged = crimson::common::local_conf().get_val<uint64_t>(
     "osd_scrub_auto_repair_num_errors");
   if (num_damaged > max_damaged) {
@@ -2707,18 +2706,18 @@ void PGScrubber::emit_scrub_result(
     // Check if we need to initiate a deep scrub after finding errors in shallow scrub
     // This matches classic OSD behavior in scrub_finish()
     bool do_auto_scrub = false;
-    int error_count = in_stats.num_shallow_scrub_errors +
-                      in_stats.num_deep_scrub_errors;
-    DEBUGDPP("auto-repair check: deep_scrub_on_error={}, error_count={}, is_deep={}, max_errors={}",
-             pg, m_flags.deep_scrub_on_error, error_count, m_is_deep,
+    const int num_damaged = get_num_damaged_objects();
+    DEBUGDPP("auto-repair check: deep_scrub_on_error={}, damaged objects={}, is_deep={}, max_errors={}",
+             pg, m_flags.deep_scrub_on_error, num_damaged, m_is_deep,
              crimson::common::local_conf().get_val<uint64_t>("osd_scrub_auto_repair_num_errors"));
 
-    if (m_flags.deep_scrub_on_error && error_count > 0 &&
-        error_count <= static_cast<int>(
+    if (m_flags.deep_scrub_on_error && num_damaged > 0 &&
+        num_damaged <= static_cast<int>(
             crimson::common::local_conf().get_val<uint64_t>("osd_scrub_auto_repair_num_errors"))) {
       ceph_assert(!m_is_deep);
       do_auto_scrub = true;
-      DEBUGDPP("will initiate a deep scrub to fix {} errors", pg, error_count);
+      DEBUGDPP("will initiate a deep scrub to fix {} damaged objects",
+               pg, num_damaged);
     }
 
     m_flags.deep_scrub_on_error = false;

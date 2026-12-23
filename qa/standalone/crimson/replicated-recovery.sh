@@ -722,6 +722,52 @@ function TEST_auto_repair_has_a_limit() {
     no_osd_crashed $dir || return 1
 }
 
+# A shallow scrub finds two damaged objects, with two errors each. That is not
+# too much for the limit of two objects, so a deep scrub follows and repairs.
+function TEST_auto_repair_after_a_shallow_scrub() {
+    local dir=$1
+
+    local SIZE=3
+    local OSD_ARGS="--osd-scrub-auto-repair=true"
+    OSD_ARGS+=" --osd-scrub-auto-repair-num-errors=2"
+    setup_cluster $dir || return 1
+    put_objects $dir damaged1 damaged2 kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    sleep 5
+    local name
+    stop_osd $dir ${acting[1]} || return 1
+    for name in damaged1 damaged2; do
+        store_tool $dir ${acting[1]} $name remove || return 1
+    done
+    start_osd ${acting[1]} || return 1
+    wait_for_clean || return 1
+    stop_osd $dir ${acting[2]} || return 1
+    for name in damaged1 damaged2; do
+        store_tool $dir ${acting[2]} $name rm-attr _ || return 1
+    done
+    start_osd ${acting[2]} || return 1
+    wait_for_clean || return 1
+
+    timeout 60 ceph pg $PG schedule-scrub || return 1
+    local i
+    for ((i = 0; i < 90; i++)); do
+        [ $(count_in_logs $dir 'Marked object .* as missing') = 4 ] && break
+        sleep 1
+    done
+    if [ $i = 90 ]; then
+        echo "WRONG $PG: the two objects were not repaired"
+        return 1
+    fi
+    wait_for_clean || return 1
+    pg_deep_scrub $PG || return 1
+    if [[ "$(pg_state)" == *inconsistent* ]]; then
+        echo "WRONG $PG: it is still inconsistent"
+        return 1
+    fi
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # The object is written again and again after its own scrub, and so also at the
 # end of the scrub of the PG, when the repair starts. A copy that a write is on
 # its way to must not be marked as missing. So the repair waits for a scrub
