@@ -230,6 +230,12 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
    has more OSDs than the pool keeps in it, so that CRUSH can still place
    every PG.
 
+.. option:: --errors N
+
+   Run ``ec_read_error``, ``ec_write_interrupt`` and ``data_error``, if the
+   pool and ``--actions`` allow them, *N* times each at the start and after
+   every quiesce. Default: 3.
+
 .. option:: --workloads LIST
 
    Default: ``rados,ioseq,rbd,probe``. ``ioseqrec`` adds a
@@ -293,7 +299,8 @@ Workloads and probes
    ``ceph_test_rados``, ``ceph_test_rados_io_sequence``, an rbd workload and
    ``io_probe.py`` probes, per read policy (and zone) where that applies. Each
    starts again when it finishes and stops the run if it fails. The rbd
-   workload and the probes check reads against an in-memory copy.
+   workload and the probes check reads against an in-memory copy. At the time
+   limit none starts again, and the run waits for those that are left.
 Faults
    Each cycle runs 1 to ``--max-actions`` weighted random actions. Faults that
    take one OSD down or out keep each zone within its failure budget. While
@@ -303,7 +310,9 @@ Faults
    objects on their primary, which has to repair them from another copy. In a
    PG that is not clean it cannot, and a ``copy_from`` of such an object then
    fails, so ``data_error`` also waits until all OSDs are up and no PG moves,
-   and no other action runs until the objects are repaired.
+   and no other action runs until the objects are repaired. Between the other
+   actions the PGs are seldom clean, so all three also run in a row of their
+   own at the start and after every quiesce (``--errors``).
 Zone failures
    ``zone_failover`` fails a zone's OSDs, its monitor or both for
    ``--hold-cycles`` cycles while the workloads go on, then revives them.

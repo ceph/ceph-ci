@@ -24,7 +24,9 @@ an EC pool, otherwise size - min_size, or zone size - 1 with zones):
   pg_num            double or halve the pool's pg_num (split/merge), one at a time
 Quiesce resets reweight and primary-affinity to 1.
 
-Errors in the object store, only while every PG is clean:
+Errors in the object store, only while every PG is clean. As that is seldom
+the case between the other actions, each of them also runs --errors times at
+the start and after every quiesce:
   ec_read_error       (EC) fail the reads of one shard for a while
   ec_write_interrupt  (EC) have an OSD marked down when one of its writes only
                       lacks the commit of one shard
@@ -967,6 +969,25 @@ class Chaos:
         time.sleep(random.randint(5, 15))
         ceph(f"tell osd.{o} injectecclearwriteerr {args}", quiet=True)
 
+    def error_round(self, names):
+        """Run the actions that need clean PGs, while nothing else goes on.
+        Return whether all is well."""
+        for name in names * self.args.errors:
+            if self.stopped_by:
+                break
+            deadline = time.time() + 120
+            while not self._undisturbed():
+                if not self.check():
+                    return False
+                if time.time() > deadline:
+                    log(f"  {name}: the PGs do not get clean, skipped")
+                    return True
+                time.sleep(2)
+            getattr(self, f"a_{name}")()
+            if not self.check():
+                return False
+        return True
+
     def _undisturbed(self):
         """Whether every OSD is up, and every PG clean and not in a deep scrub."""
         down, _ = self.unavailable()
@@ -1266,10 +1287,13 @@ class Chaos:
         actions = {n: w for n, w in actions.items() if n not in skipped}
         log(f"actions: {sorted(actions)}"
             + (f" (not applicable to this pool: {sorted(skipped)})" if skipped else ""))
+        errors = [n for n in ERROR_ACTIONS if actions.get(n)]
         deadline = time.time() + self.args.duration if self.args.duration else None
         self.workloads.deadline = deadline
         self.workloads.start_all()
         try:
+            if not self.error_round(errors):
+                return 1
             while not self.stopped_by and \
                     (self.args.cycles == 0 or self.cycle < self.args.cycles):
                 if deadline and time.time() >= deadline:
@@ -1297,7 +1321,7 @@ class Chaos:
                     return 1
                 if self.args.quiesce_every and not self.failover and \
                    self.cycle % self.args.quiesce_every == 0:
-                    if not self.quiesce():
+                    if not self.quiesce() or not self.error_round(errors):
                         return 1
             if self.stopped_by:
                 log(f"stopping on the {self.stopped_by}; reviving the cluster")
@@ -1369,6 +1393,8 @@ ACTIONS = {
     "ec_write_interrupt": (1, erasure),
     "data_error": (1, replicated),
 }
+# those that only do something while the PGs are clean
+ERROR_ACTIONS = ("ec_read_error", "ec_write_interrupt", "data_error")
 DEFAULT_ACTIONS = ",".join(f"{n}={w}" for n, (w, _) in ACTIONS.items())
 
 # the exit status of a run that a time limit or SIGTERM ended without a failure
@@ -1390,6 +1416,9 @@ def main():
     ap.add_argument("--extra-per-zone", type=int, default=0,
                     help="allow this many failures beyond the budget per zone")
     ap.add_argument("--actions", default=DEFAULT_ACTIONS)
+    ap.add_argument("--errors", type=int, default=3,
+                    help="how often to run each action that needs clean PGs at the "
+                         "start and after every quiesce")
     ap.add_argument("--pg-min", type=int, default=8)
     ap.add_argument("--pg-max", type=int, default=64)
     ap.add_argument("--zf-variants", default=",".join(ZoneFailover.VARIANTS))
