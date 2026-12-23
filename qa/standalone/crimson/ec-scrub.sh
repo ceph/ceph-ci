@@ -1009,6 +1009,38 @@ function TEST_old_rollback_objects_seastore() {
     old_rollback_objects_test $1 seastore
 }
 
+# A monitor stops before it has answered to what an OSD sent for the cluster
+# log. The OSD must send it again.
+function TEST_cluster_log_and_monitor_stop() {
+    local dir=$1
+    local OSD_ARGS=--debug-monc=20
+    local DAMAGED=lost1
+    setup_cluster $dir bluestore || return 1
+    make_file $dir/data.64 64
+    timeout 120 rados -p $POOL put $DAMAGED $dir/data.64 || return 1
+    with_shard_stopped $dir 1 damage_named || return 1
+
+    local message="$PG scrub [0-9]* errors"
+    mark_log $dir
+    kill -STOP $(cat $dir/mon.a.pid) || return 1
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.${ACTING[0]}) \
+        scrub $PG || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        new_log_lines $dir | grep "will send .*$message" && break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "SETUP FAILED: the OSD has not sent the message"
+        return 1
+    fi
+    kill_daemons $dir KILL mon.a || return 1
+    activate_mon $dir a --osd_pool_default_crimson=true || return 1
+
+    in_cluster_log "$message" || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_state <pattern>: that the state of the PG matches this
 function wait_for_state() {
     local i state
