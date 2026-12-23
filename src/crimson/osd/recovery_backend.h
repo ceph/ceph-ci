@@ -6,6 +6,7 @@
 #include <utility>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/shared_ptr.hh>
 
 #include "crimson/common/type_helpers.h"
 #include "crimson/os/futurized_store.h"
@@ -145,6 +146,7 @@ public:
       promise.set_exception(
 	crimson::common::system_shutdown_exception());
     }
+    end_name_lookups();
     return on_stop();
   }
 
@@ -166,6 +168,12 @@ public:
   /// Called in the stage process. Resolves on submission, to the commit future.
   interruptible_future<std::tuple<seastar::future<>>> handle_backfill_remove(
     MOSDPGBackfillRemove& m);
+
+  /// Whether the primary has soid, but has lost its key and listed it without.
+  /// The backfill must not remove a target's copy then.
+  bool is_listed_without_key(const hobject_t& soid) const;
+  /// The object is deleted here, so the backfill can remove it from the targets
+  void on_delete_logged(const hobject_t& soid);
 protected:
   crimson::osd::PG& pg;
   crimson::osd::ShardServices& shard_services;
@@ -326,6 +334,19 @@ protected:
   /// Unfinished pushes to this replica, by the name without the locator key
   incoming_pushes_t incoming_pushes;
 
+  struct name_lookup_t {
+    std::set<pg_shard_t> waiting_for;
+    /// what the shards have: the name without the key, and with it
+    std::map<hobject_t, hobject_t> names;
+    seastar::shared_promise<> answered;
+  };
+  /// by the begin of the scan that asks for the names, see get_right_name()
+  std::map<hobject_t, seastar::lw_shared_ptr<name_lookup_t>> name_lookups;
+  void end_name_lookups();
+  /// Objects that have lost their key here: the name without it, and the last
+  /// listed one, which is the same if the right one was not found.
+  std::map<hobject_t, hobject_t> listed_names;
+
   friend PGRecovery;
   hobject_t get_temp_recovery_object(
     const hobject_t& target,
@@ -372,6 +393,10 @@ private:
     std::optional<object_info_t> oi;
   };
   interruptible_future<listed_object_t> read_listed_object(hobject_t soid);
+  /// SeaStore lists an object without its locator key if its info is damaged.
+  /// Asks the other shards for the right name, returns soid if none knows it.
+  interruptible_future<hobject_t> get_right_name(hobject_t soid);
+  void handle_name_lookup_reply(MOSDPGScan& m);
   /// Whether this OSD has soid, but lists it without its key: damaged info
   interruptible_future<bool> has_another_name(hobject_t soid);
 
