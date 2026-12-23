@@ -133,6 +133,26 @@ function check_recovered() {
     done
 }
 
+# A deep scrub compares the attrs of the shards and their data with the
+# parity, so it finds a shard that recovery has left wrong.
+function check_scrub() {
+    local dir=$1
+    local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
+    if ! pg_deep_scrub $pgid; then
+        echo "WRONG: the deep scrub of $pgid did not complete"
+        return 1
+    fi
+    local errors=$(ceph pg ls-by-pool $POOL -f json |
+        jq '.pg_stats[0].stat_sum.num_scrub_errors')
+    timeout 60 rados list-inconsistent-obj $pgid > $dir/inconsistent || return 1
+    if [ "$errors" != 0 ] ||
+            ! jq -e '.inconsistents == []' $dir/inconsistent > /dev/null; then
+        echo "WRONG: $errors scrub errors"
+        jq . $dir/inconsistent
+        return 1
+    fi
+}
+
 # small and medium: smaller than a stripe unit, so that a data shard holds
 # no data at all; large: several recovery chunks
 OBJECTS="small medium large"
@@ -148,6 +168,7 @@ function TEST_recover_objects_the_primary_never_had() {
     with_primary_down $dir put_objects $dir new $OBJECTS || return 1
     check_recovered $dir $OBJECTS || return 1
     check_objects $dir new $OBJECTS || return 1
+    check_scrub $dir || return 1
 }
 
 # the objects are rewritten while the primary is down
@@ -166,6 +187,7 @@ function TEST_recover_objects_the_primary_has_an_older_version_of() {
     with_primary_down $dir put_objects $dir v2 $OBJECTS || return 1
     check_recovered $dir $OBJECTS || return 1
     check_objects $dir v2 $OBJECTS || return 1
+    check_scrub $dir || return 1
 }
 
 main ec-recover-primary-missing "$@"
