@@ -673,6 +673,8 @@ bool PGBackend::maybe_create_new_object(
   } else if (os.oi.is_whiteout()) {
     os.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
     delta_stats.num_whiteouts--;
+    // the flag must be stored, even if there is no data
+    txn.nop();
   }
   return true;
 }
@@ -1078,6 +1080,8 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
                           os.oi, os.oi.size, op.extent.length);
     osd_op_params.clean_regions.mark_data_region_dirty(os.oi.size,
                                                        op.extent.length);
+  } else {
+    txn.nop();
   }
   return seastar::now();
 }
@@ -1166,6 +1170,8 @@ PGBackend::create_iertr::future<> PGBackend::create(
     }
   }
   maybe_create_new_object(os, txn, delta_stats);
+  // also if it exists: the object gets a new version, as with a write
+  txn.nop();
   return seastar::now();
 }
 
