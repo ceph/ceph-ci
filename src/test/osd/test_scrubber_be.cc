@@ -898,6 +898,13 @@ class TestTScrubberBeECCorruptShards : public TestTScrubberBe {
     test_pg->set_stripe_info(k, m, k * m_chunk_size, &test_pg->m_pool->info);
   }
 
+  pg_shard_t pg_shard_of(shard_id_t shard) const {
+    auto it = std::find_if(acting_shards.begin(), acting_shards.end(),
+                           [shard](pg_shard_t s) { return s.shard == shard; });
+    ceph_assert(it != acting_shards.end());
+    return *it;
+  }
+
   void use_k_m(int8_t new_k, int8_t new_m) {
     k = new_k;
     m = new_m;
@@ -912,6 +919,29 @@ class TestTScrubberBeECCorruptShards : public TestTScrubberBe {
 class TestTScrubberBeECNoCorruptShards : public TestTScrubberBeECCorruptShards {
  public:
   TestTScrubberBeECNoCorruptShards() : TestTScrubberBeECCorruptShards() {}
+
+  // what a deep scrub leaves in the scrub map when stat() of a shard fails
+  void fail_stat(pg_shard_t pg_shard) {
+    for (auto& [ho, obj] : sbe->faked_smap(pg_shard).objects) {
+      obj = ScrubMap::object{};
+      obj.stat_error = true;
+    }
+  }
+
+  // One inconsistent object, in which only the bad shard has errors. Without
+  // that shard the CRCs cannot be checked: no digest error may be reported.
+  void expect_only_shard_errors(pg_shard_t bad, uint64_t errors) {
+    auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+    ASSERT_EQ(1u, incons.size()) << "bad shard " << bad;
+    const auto& obj = std::get<inconsistent_obj_wrapper>(incons.front());
+    EXPECT_EQ(acting_shards.size(), obj.shards.size());
+    for (const auto& [osd_shard, shard] : obj.shards) {
+      EXPECT_EQ(osd_shard.osd == bad.osd ? errors : 0, shard.errors)
+          << "osd " << osd_shard.osd << ", bad shard " << bad;
+    }
+    EXPECT_FALSE(obj.has_data_digest_mismatch());
+    EXPECT_EQ(0, sbe->get_error_counts().deep_errors);
+  }
 };
 
 TEST_F(TestTScrubberBeECNoCorruptShards, ec_parity_inconsistency) {
@@ -922,6 +952,37 @@ TEST_F(TestTScrubberBeECNoCorruptShards, ec_parity_inconsistency) {
   auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
 
   EXPECT_EQ(incons.size(), 0);
+}
+
+// The size in the scrub map is still -1 when stat() of a shard failed. The
+// deep scrub must report that shard, and not compare its size.
+TEST_F(TestTScrubberBeECNoCorruptShards, stat_error_on_data_shard) {
+  ASSERT_TRUE(sbe);
+  const pg_shard_t bad = pg_shard_of(shard_id_t(1));  // k is at least 2
+  fail_stat(bad);
+  logger.set_expected_err_count(1);
+  expect_only_shard_errors(bad, shard_info_wrapper::SHARD_STAT_ERR);
+}
+
+TEST_F(TestTScrubberBeECNoCorruptShards, stat_error_on_first_parity_shard) {
+  ASSERT_TRUE(sbe);
+  const pg_shard_t bad = pg_shard_of(shard_id_t(k));
+  fail_stat(bad);
+  logger.set_expected_err_count(1);
+  expect_only_shard_errors(bad, shard_info_wrapper::SHARD_STAT_ERR);
+}
+
+// A shard that is longer than the auth shard. possible_auth_shard() and
+// compare_obj_details() log one error each.
+TEST_F(TestTScrubberBeECNoCorruptShards, data_shard_longer_than_auth_shard) {
+  ASSERT_TRUE(sbe);
+  const pg_shard_t bad = pg_shard_of(shard_id_t(1));
+  for (auto& [ho, obj] : sbe->faked_smap(bad).objects) {
+    obj.size += 4096;
+  }
+  logger.set_expected_err_count(2);
+  expect_only_shard_errors(bad, shard_info_wrapper::SIZE_MISMATCH_INFO |
+                                    shard_info_wrapper::OBJ_SIZE_INFO_MISMATCH);
 }
 
 // A deep scrub of a legacy erasure coded pool, without allow_ec_optimizations,
@@ -1016,13 +1077,6 @@ class TestTScrubberBeECStretch : public TestTScrubberBeECCorruptShards {
   void ec_set_stripe_info() override {
     test_pg->m_pool->info.num_zones = num_zones;
     TestTScrubberBeECCorruptShards::ec_set_stripe_info();
-  }
-
-  pg_shard_t pg_shard_of(shard_id_t shard) const {
-    auto it = std::find_if(acting_shards.begin(), acting_shards.end(),
-                           [shard](pg_shard_t s) { return s.shard == shard; });
-    ceph_assert(it != acting_shards.end());
-    return *it;
   }
 
   void corrupt_digest(pg_shard_t pg_shard) {
@@ -1234,8 +1288,8 @@ class TestPhantomScrubErrors : public TestTScrubberBe {
   void SetUp() override { logger.err_count = 0; }
 
   // Build the test scenario.  |bug_shard| is the non-primary shard that
-  // gets the wrong OI version.  |oi_size| controls whether shards have
-  // different expected sizes.
+  // gets the wrong OI version, 0 for none.  |oi_size| controls whether
+  // shards have different expected sizes.
   void build_scenario(int bug_shard, uint64_t oi_size);
 };
 
@@ -1424,6 +1478,33 @@ TEST_F(TestPhantomScrubErrors, stripe_aligned_no_phantom_size_but_phantom_snapse
   EXPECT_FALSE(found_size_phantom)
     << "No size phantom expected: all shards have the same on-disk size "
        "for a stripe-aligned object";
+}
+
+// ---------------------------------------------------------------------------
+// An object from before allow_ec_optimizations was set: its shards are padded
+// to a whole chunk and have the hinfo attribute.  Shard 0 was recovered since,
+// which left it shorter and without hinfo.  Both sizes are valid, so a deep
+// scrub with shard 0 as the auth shard must accept the longer shards.
+// ---------------------------------------------------------------------------
+TEST_F(TestPhantomScrubErrors, legacy_shards_longer_than_recovered_auth_shard)
+{
+  build_scenario(/*bug_shard=*/0, /*oi_size=*/4096);
+  ASSERT_TRUE(sbe);
+  ASSERT_EQ(4096u, sbe->faked_smap(i_am).objects.at(head_hobj).size);
+
+  for (const auto& ps : acting_shards) {
+    if (ps != i_am) {
+      auto& obj = sbe->faked_smap(ps).objects.at(head_hobj);
+      obj.size = ECOptimisedPg::CHUNK_SIZE;
+      obj.attrs[ECUtil::get_hinfo_key()].append("legacy");
+    }
+  }
+  logger.set_expected_err_count(0);
+
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  EXPECT_EQ(incons.size(), 0u);
+  EXPECT_EQ(fix_list.size(), 0u);
 }
 
 // Local Variables:

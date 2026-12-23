@@ -1339,15 +1339,22 @@ std::vector<shard_id_map<bufferlist>> ScrubBackend::collect_ec_zone_digests(
       this_chunk->received_maps[auth_sel.auth_shard].objects.at(ho).size;
 
   for (const auto& [srd, smap] : this_chunk->received_maps) {
-    if (!smap.objects.contains(ho)) {
+    auto it = smap.objects.find(ho);
+    if (it == smap.objects.end()) {
       continue;
     }
-    uint32_t digest = smap.objects.at(ho).digest;
+    const ScrubMap::object& obj = it->second;
 
-    uint64_t shard_length = smap.objects.at(ho).size;
-
-    ceph_assert(auth_length >= shard_length);
-    int padding = auth_length - shard_length;
+    // A shard whose stat() failed has no digest, and its size is still -1. A
+    // shard that is longer than the auth shard cannot be padded to that
+    // length. Leave both out, like a missing shard. possible_auth_shard() or
+    // compare_obj_details() reports them if they are bad; a longer shard may
+    // be good, see logical_to_ondisk_size().
+    if (obj.stat_error || obj.size > auth_length) {
+      continue;
+    }
+    uint32_t digest = obj.digest;
+    int padding = auth_length - obj.size;
     if (padding != 0) {
       digest = ceph_crc32c_zeros(digest, padding);
     }
