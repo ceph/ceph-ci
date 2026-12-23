@@ -3563,6 +3563,18 @@ options:
   see_also:
   - mon_max_pg_per_osd
   min: 1
+- name: osd_pg_log_single_delete
+  type: bool
+  level: advanced
+  desc: Remove trimmed PG log entry and dup keys with a RocksDB SingleDelete when the
+    OSD knows the key was written exactly once
+  long_desc: Only keys of entries appended to the log while this OSD was running and
+    written once are eligible; entries loaded at startup or rewritten by peering are
+    removed with a regular delete. The object store may ignore the request.
+  default: false
+  services:
+  - osd
+  with_legacy: true
 - name: osd_pg_log_trim_max
   type: uint
   level: advanced
