@@ -24,7 +24,9 @@
 #include <errno.h>
 #include <sys/uio.h>
 
+#include <atomic>
 #include <iostream> // for std::cout
+#include <thread>
 
 #include "include/buffer.h"
 #include "include/buffer_raw.h"
@@ -3136,6 +3138,287 @@ TEST(BufferList, ZeroSizedPtrRebuild) {
   ASSERT_EQ(1, bl.length());
   bl.rebuild_aligned_size_and_memory(4096, 4096, 1);
   EXPECT_TRUE(bl.is_contiguous());
+}
+
+TEST(BufferList, SliceCrcCacheAndChainAdjust) {
+  // Simulate Fast EC (k=4) 4 MiB read reassembly: 4 x 1 MiB shard buffers
+  // interleaved as 1024 x 4 KiB slices.
+  constexpr unsigned kShards = 4;
+  constexpr unsigned kChunk = 4096;
+  constexpr unsigned kChunksPerShard = 256;
+  constexpr unsigned kShardLen = kChunk * kChunksPerShard;
+  constexpr unsigned kTotalLen = kShards * kShardLen;
+
+  std::vector<bufferptr> shards;
+  shards.reserve(kShards);
+  for (unsigned s = 0; s < kShards; ++s) {
+    bufferptr bp(buffer::create(kShardLen));
+    char* p = bp.c_str();
+    for (unsigned i = 0; i < kShardLen; ++i) {
+      p[i] = static_cast<char>((s * 73u + i * 31u + (i >> 8)) & 0xff);
+    }
+    shards.push_back(std::move(bp));
+  }
+
+  bufferlist ec_bl;
+  std::string flat;
+  flat.reserve(kTotalLen + 123);
+  for (unsigned c = 0; c < kChunksPerShard; ++c) {
+    for (unsigned s = 0; s < kShards; ++s) {
+      ec_bl.push_back(bufferptr(shards[s], c * kChunk, kChunk));
+      flat.append(shards[s].c_str() + c * kChunk, kChunk);
+    }
+  }
+  ASSERT_EQ(kTotalLen, ec_bl.length());
+  ASSERT_EQ(kShards * kChunksPerShard, ec_bl.get_num_buffers());
+
+  const uint32_t ref_neg1 = ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(flat.data()), kTotalLen);
+  const uint32_t ref_zero = ceph_crc32c(0, reinterpret_cast<const unsigned char*>(flat.data()), kTotalLen);
+
+  buffer::track_cached_crc(true);
+  const int m0 = buffer::get_missed_crc();
+  const int h0 = buffer::get_cached_crc();
+  const int a0 = buffer::get_cached_crc_adjusted();
+
+  // Pass 1: populates slice CRC cache on all 4 shared raws.
+  EXPECT_EQ(ref_neg1, ec_bl.crc32c(-1));
+  EXPECT_EQ(m0 + static_cast<int>(kShards * kChunksPerShard), buffer::get_missed_crc());
+
+  // Pass 2: exact seed (-1) -> 100% cache hits, 0 misses.
+  const int m1 = buffer::get_missed_crc();
+  const int h1 = buffer::get_cached_crc();
+  EXPECT_EQ(ref_neg1, ec_bl.crc32c(-1));
+  EXPECT_EQ(m1, buffer::get_missed_crc());
+  EXPECT_EQ(h1 + static_cast<int>(kShards * kChunksPerShard), buffer::get_cached_crc());
+
+  // Pass 3: different seed (0) -> 100% chain-adjusted hits, 0 misses.
+  const int a2 = buffer::get_cached_crc_adjusted();
+  EXPECT_EQ(ref_zero, ec_bl.crc32c(0));
+  EXPECT_EQ(m1, buffer::get_missed_crc());
+  EXPECT_EQ(a2 + static_cast<int>(kShards * kChunksPerShard), buffer::get_cached_crc_adjusted());
+
+  // Pass 4: RGW-style compound message ([prefix] + [ec_bl] + [unaligned tail]).
+  std::string prefix(213, 'P');
+  std::string tail(123, 'T');
+  bufferlist compound;
+  compound.append(prefix);
+  compound.append(ec_bl);
+  compound.append(tail);
+  std::string compound_flat = prefix + flat + tail;
+  const uint32_t ref_compound = ceph_crc32c(
+    -1, reinterpret_cast<const unsigned char*>(compound_flat.data()), compound_flat.size());
+  const int m3 = buffer::get_missed_crc();
+  const int a3 = buffer::get_cached_crc_adjusted();
+  EXPECT_EQ(ref_compound, compound.crc32c(-1));
+  // Only prefix and tail should miss; all 1024 EC slices adjust as one chain.
+  EXPECT_EQ(m3 + 2, buffer::get_missed_crc());
+  EXPECT_EQ(a3 + static_cast<int>(kShards * kChunksPerShard), buffer::get_cached_crc_adjusted());
+
+  // Pass 5: broken chain (two cached halves separated by an uncached middle).
+  bufferlist broken;
+  for (unsigned c = 0; c < 8; ++c) {
+    broken.push_back(bufferptr(shards[0], c * kChunk, kChunk));
+  }
+  broken.append("uncached-middle-bytes", 21);
+  for (unsigned c = 16; c < 24; ++c) {
+    broken.push_back(bufferptr(shards[1], c * kChunk, kChunk));
+  }
+  bufferlist broken_flat;
+  broken_flat.append(broken);
+  broken_flat.rebuild();
+  broken_flat.invalidate_crc();
+  EXPECT_EQ(broken_flat.crc32c(0x12345678), broken.crc32c(0x12345678));
+
+  // Pass 6: invalidate_crc() clears the slice cache and picks up mutations.
+  shards[2].c_str()[kChunk * 7 + 5] ^= 0x55;
+  flat[(7 * kShards + 2) * kChunk + 5] ^= 0x55;
+  const uint32_t ref_mut = ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(flat.data()), kTotalLen);
+  ASSERT_NE(ref_neg1, ref_mut);
+  // Before invalidate, cache still returns old CRC.
+  EXPECT_EQ(ref_neg1, ec_bl.crc32c(-1));
+  // After invalidate, returns updated CRC and repopulates slice cache.
+  ec_bl.invalidate_crc();
+  EXPECT_EQ(ref_mut, ec_bl.crc32c(-1));
+  const int m4 = buffer::get_missed_crc();
+  EXPECT_EQ(ref_mut, ec_bl.crc32c(-1));
+  EXPECT_EQ(m4, buffer::get_missed_crc());
+
+  buffer::track_cached_crc(false);
+  (void)h0;
+  (void)a0;
+}
+
+TEST(BufferList, SliceCrcCacheEdgeCases) {
+  struct PtrAccessor : public bufferptr {
+    static buffer::raw* raw_of(const bufferptr& bp) {
+      return static_cast<const PtrAccessor&>(bp)._raw;
+    }
+  };
+
+  // 1) Mixed header + aligned payload on a shared raw must NOT spuriously
+  //    promote to slice_crc_cache (previous slice size/alignment differs).
+  {
+    bufferptr bp(buffer::create(64 * 1024));
+    for (unsigned i = 0; i < bp.length(); ++i) {
+      bp.c_str()[i] = static_cast<char>((i * 17u) & 0xff);
+    }
+    bufferlist mixed;
+    mixed.push_back(bufferptr(bp, 0, 128));
+    mixed.push_back(bufferptr(bp, 4096, 4096));
+    const uint32_t expected = ceph_crc32c(
+      ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(bp.c_str()), 128),
+      reinterpret_cast<const unsigned char*>(bp.c_str() + 4096), 4096);
+    EXPECT_EQ(expected, mixed.crc32c(-1));
+    EXPECT_EQ(nullptr, PtrAccessor::raw_of(bp)->slice_crc_cache);
+  }
+
+  // 2) Non-multiple raw length (10000B): 4096B aligned slices promote while
+  //    tail slice [8192, 10000) and unaligned/non-pow2 slices still compute
+  //    exact CRCs cleanly.
+  {
+    bufferptr bp(buffer::create(10000));
+    for (unsigned i = 0; i < bp.length(); ++i) {
+      bp.c_str()[i] = static_cast<char>((i * 29u + 7u) & 0xff);
+    }
+    bufferlist bl;
+    bl.push_back(bufferptr(bp, 0, 4096));
+    bl.push_back(bufferptr(bp, 4096, 4096));
+    bl.push_back(bufferptr(bp, 8192, 10000 - 8192));
+    const uint32_t ref = ceph_crc32c(
+      -1, reinterpret_cast<const unsigned char*>(bp.c_str()), 10000);
+    EXPECT_EQ(ref, bl.crc32c(-1));
+    EXPECT_NE(nullptr, PtrAccessor::raw_of(bp)->slice_crc_cache);
+    EXPECT_EQ(ref, bl.crc32c(-1));
+    EXPECT_EQ(ceph_crc32c(0x42, reinterpret_cast<const unsigned char*>(bp.c_str()), 10000),
+              bl.crc32c(0x42));
+
+    // Unaligned and non-power-of-two slices against the same promoted raw.
+    bufferlist unaligned;
+    unaligned.push_back(bufferptr(bp, 512, 3000));
+    unaligned.push_back(bufferptr(bp, 4000, 4096));
+    bufferlist flat;
+    flat.append(unaligned);
+    flat.rebuild();
+    flat.invalidate_crc();
+    EXPECT_EQ(flat.crc32c(0x99), unaligned.crc32c(0x99));
+
+    // Empty / out-of-bounds queries must safely return false.
+    std::pair<uint32_t, uint32_t> out{};
+    EXPECT_FALSE(PtrAccessor::raw_of(bp)->get_crc({0, 0}, &out));
+    EXPECT_FALSE(PtrAccessor::raw_of(bp)->get_crc({10000, 10000}, &out));
+    EXPECT_FALSE(PtrAccessor::raw_of(bp)->get_crc({10000, 10001}, &out));
+    EXPECT_FALSE(PtrAccessor::raw_of(bp)->get_crc({5000, 4000}, &out));
+
+    // _set_len() invalidates slice_crc_cache cleanly.
+    PtrAccessor::raw_of(bp)->_set_len(8192);
+    EXPECT_EQ(nullptr, PtrAccessor::raw_of(bp)->slice_crc_cache);
+    EXPECT_FALSE(PtrAccessor::raw_of(bp)->get_crc({0, 4096}, &out));
+    PtrAccessor::raw_of(bp)->_set_len(10000);
+  }
+
+  // 3) Zero-length ptr inside a cached chain + exact-hit-after-chain transition.
+  {
+    bufferptr bp(buffer::create(16 * 1024));
+    for (unsigned i = 0; i < bp.length(); ++i) {
+      bp.c_str()[i] = static_cast<char>((i * 13u + 3u) & 0xff);
+    }
+    bufferlist orig;
+    orig.push_back(bufferptr(bp, 0, 4096));
+    orig.push_back(bufferptr(bp, 4096, 4096));
+    const uint32_t orig_crc = orig.crc32c(-1);
+
+    // Insert zero-length bufferptr in the middle of the adjusted chain.
+    bufferlist with_empty;
+    with_empty.push_back(bufferptr(bp, 0, 4096));
+    with_empty.push_back(bufferptr(bp, 4096, 0));
+    with_empty.push_back(bufferptr(bp, 4096, 4096));
+    const uint32_t ref_zero = ceph_crc32c(
+      0, reinterpret_cast<const unsigned char*>(bp.c_str()), 8192);
+    EXPECT_EQ(ref_zero, with_empty.crc32c(0));
+
+    // Chain break followed by a slice whose cached base equals the flushed CRC.
+    bufferlist suffix_only;
+    suffix_only.push_back(bufferptr(bp, 8192, 4096));
+    const uint32_t suffix_crc = suffix_only.crc32c(ref_zero);
+    bufferlist chain_then_exact;
+    chain_then_exact.push_back(bufferptr(bp, 0, 4096));
+    chain_then_exact.push_back(bufferptr(bp, 4096, 4096));
+    chain_then_exact.push_back(bufferptr(bp, 8192, 4096));
+    EXPECT_EQ(suffix_crc, chain_then_exact.crc32c(0));
+    (void)orig_crc;
+  }
+}
+
+TEST(BufferList, SliceCrcCacheConcurrentStress) {
+  constexpr unsigned kShards = 4;
+  constexpr unsigned kChunk = 4096;
+  constexpr unsigned kChunksPerShard = 32;
+  constexpr unsigned kShardLen = kChunk * kChunksPerShard;
+  constexpr unsigned kTotalLen = kShards * kShardLen;
+
+  std::vector<bufferptr> shards;
+  shards.reserve(kShards);
+  for (unsigned s = 0; s < kShards; ++s) {
+    bufferptr bp(buffer::create(kShardLen));
+    char* p = bp.c_str();
+    for (unsigned i = 0; i < kShardLen; ++i) {
+      p[i] = static_cast<char>((s * 53u + i * 19u) & 0xff);
+    }
+    shards.push_back(std::move(bp));
+  }
+
+  bufferlist shared_bl;
+  std::string flat;
+  flat.reserve(kTotalLen);
+  for (unsigned c = 0; c < kChunksPerShard; ++c) {
+    for (unsigned s = 0; s < kShards; ++s) {
+      shared_bl.push_back(bufferptr(shards[s], c * kChunk, kChunk));
+      flat.append(shards[s].c_str() + c * kChunk, kChunk);
+    }
+  }
+
+  const uint32_t seeds[3] = {0xffffffffu, 0u, 0xdeadbeefu};
+  uint32_t refs[3];
+  for (int i = 0; i < 3; ++i) {
+    refs[i] = ceph_crc32c(
+      seeds[i], reinterpret_cast<const unsigned char*>(flat.data()), kTotalLen);
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+
+  // 4 concurrent crc32c() threads sharing the same underlying buffer::raws.
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t] {
+      for (int iter = 0; iter < 60; ++iter) {
+        const int idx = (t + iter) % 3;
+        if (shared_bl.crc32c(seeds[idx]) != refs[idx]) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+
+  // 2 concurrent invalidate_crc() threads racing with slice_crc_cache promotion.
+  for (int t = 0; t < 2; ++t) {
+    threads.emplace_back([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        bufferlist copy = shared_bl;
+        copy.invalidate_crc();
+        std::this_thread::yield();
+      }
+    });
+  }
+
+  for (int t = 0; t < 4; ++t) {
+    threads[t].join();
+  }
+  stop.store(true, std::memory_order_relaxed);
+  for (int t = 4; t < 6; ++t) {
+    threads[t].join();
+  }
+  EXPECT_EQ(0, failures.load());
 }
 
 /*
