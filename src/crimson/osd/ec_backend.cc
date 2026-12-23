@@ -1,3 +1,4 @@
+#include <limits>
 #include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
@@ -396,7 +397,9 @@ ECBackend::pending_sub_op_t::pending_sub_op_t(
   const ECSubWrite& op)
   : pending{backend.uncommitted}
 {
-  add(get_objects(op));
+  for (const auto& obj : get_objects(op)) {
+    add(obj);
+  }
 }
 
 ECBackend::pending_sub_op_t::pending_sub_op_t(
@@ -404,36 +407,129 @@ ECBackend::pending_sub_op_t::pending_sub_op_t(
   const ECSubRead& op)
   : pending{backend.unread}
 {
-  add(get_objects(op));
+  for (const auto& obj : get_objects(op)) {
+    if (op.attrs_to_read.contains(obj)) {
+      add(obj);
+    } else {
+      add(obj, op.to_read.at(obj));
+    }
+  }
 }
 
-void ECBackend::pending_sub_op_t::add(const std::set<hobject_t>& objects)
+void ECBackend::pending_sub_op_t::add(
+  const hobject_t& obj,
+  std::optional<extents_t> extents)
 {
-  for (const auto& obj : objects) {
-    entries.push_back(
-      pending.emplace(obj, seastar::shared_promise<>{}));
-  }
+  entries.push_back(
+    pending.emplace(
+      obj, sub_op_t{seastar::shared_promise<>{}, std::move(extents)}));
 }
 
 void ECBackend::pending_sub_op_t::release()
 {
   for (auto& entry : entries) {
-    entry->second.set_value();
+    entry->second.done.set_value();
     pending.erase(entry);
   }
   entries.clear();
 }
 
+// Does txn change what a read of these extents of obj returns?
+//
+// Not if it only makes the object longer. A read that goes past the old end
+// then gets zeros for what was missing before, and the primary takes missing
+// data for zeros.
+bool ECBackend::changes_data(
+  ceph::os::Transaction& txn,
+  const hobject_t& obj,
+  const extents_t& extents)
+{
+  using ceph::os::Transaction;
+  // Not the copies that are kept to undo a write: they have a generation.
+  const auto is_obj = [&obj](const ghobject_t& oid) {
+    return oid.hobj == obj && oid.is_no_gen();
+  };
+  const auto is_read = [&extents](uint64_t begin, uint64_t end) {
+    for (const auto& [off, len, flags] : extents) {
+      if (begin < off + len && off < end) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto i = txn.begin();
+  while (i.have_op()) {
+    const auto* op = i.decode_op();
+    const uint64_t off = op->off;
+    const uint64_t len = op->len;
+    const uint64_t dest_off = op->dest_off;
+    switch (op->op) {
+    case Transaction::OP_NOP:
+    case Transaction::OP_SETATTR:
+    case Transaction::OP_SETATTRS:
+    case Transaction::OP_RMATTR:
+    case Transaction::OP_RMATTRS:
+    case Transaction::OP_OMAP_CLEAR:
+    case Transaction::OP_OMAP_SETKEYS:
+    case Transaction::OP_OMAP_RMKEYS:
+    case Transaction::OP_OMAP_RMKEYRANGE:
+    case Transaction::OP_OMAP_SETHEADER:
+    case Transaction::OP_SETALLOCHINT:
+      break;
+    case Transaction::OP_WRITE:
+    case Transaction::OP_ZERO:
+      if (is_obj(i.get_oid(op->oid)) && is_read(off, off + len)) {
+        return true;
+      }
+      break;
+    case Transaction::OP_TRUNCATE:
+      if (is_obj(i.get_oid(op->oid)) &&
+          is_read(off, std::numeric_limits<uint64_t>::max())) {
+        return true;
+      }
+      break;
+    case Transaction::OP_CLONERANGE2:
+      if (is_obj(i.get_oid(op->dest_oid)) &&
+          is_read(dest_off, dest_off + len)) {
+        return true;
+      }
+      break;
+    case Transaction::OP_CLONE:
+      if (is_obj(i.get_oid(op->dest_oid))) {
+        return true;
+      }
+      break;
+    case Transaction::OP_COLL_MOVE_RENAME:
+    case Transaction::OP_TRY_RENAME:
+      if (is_obj(i.get_oid(op->oid)) || is_obj(i.get_oid(op->dest_oid))) {
+        return true;
+      }
+      break;
+    default:
+      // it is removed or new, or this does not know what happens to it
+      if (is_obj(i.get_oid(op->oid))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 seastar::future<>
 ECBackend::wait_for_sub_ops(
   const sub_ops_t& pending,
-  const std::set<hobject_t>& objects)
+  const std::set<hobject_t>& objects,
+  ceph::os::Transaction* txn)
 {
   std::vector<seastar::future<>> sub_ops;
   for (const auto& obj : objects) {
     auto [it, end] = pending.equal_range(obj);
     for (; it != end; ++it) {
-      sub_ops.push_back(it->second.get_shared_future());
+      const auto& extents = it->second.extents;
+      if (txn && extents && !changes_data(*txn, obj, *extents)) {
+        continue;
+      }
+      sub_ops.push_back(it->second.done.get_shared_future());
     }
   }
   if (sub_ops.empty()) {
@@ -454,10 +550,10 @@ ECBackend::wait_for_sub_writes(const ECSubRead& op) const
 }
 
 seastar::future<>
-ECBackend::wait_for_sub_reads(const ECSubWrite& op) const
+ECBackend::wait_for_sub_reads(ECSubWrite& op) const
 {
   LOG_PREFIX(ECBackend::wait_for_sub_reads);
-  auto reads = wait_for_sub_ops(unread, get_objects(op));
+  auto reads = wait_for_sub_ops(unread, get_objects(op), &op.t);
   if (!reads.available()) {
     DEBUGDPP("tid={} waiting for earlier sub-reads", dpp, op.tid);
   }
