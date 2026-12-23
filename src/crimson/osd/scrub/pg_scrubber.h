@@ -74,9 +74,11 @@ class write_admission_t : public boost::intrusive::set_base_hook<> {
   friend class PGScrubber;
   PGScrubber *scrubber{nullptr};
   hobject_t hoid;
+  /// see PGScrubber::has_inflight_copies()
+  const bool is_copy_from;
 
  public:
-  write_admission_t() = default;
+  explicit write_admission_t(bool is_copy_from) : is_copy_from(is_copy_from) {}
   write_admission_t(const write_admission_t &) = delete;
   write_admission_t &operator=(const write_admission_t &) = delete;
   ~write_admission_t() { release(); }
@@ -179,6 +181,11 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
   /// is any object in [begin, end) the target of a registered (i.e.
   /// admitted, but not yet logged) client write?
   bool has_inflight_writes(const hobject_t &begin, const hobject_t &end) const;
+
+  /// Is one of these writes a copy_from? Then do not reserve the chunk: its
+  /// source may wait for a write that the chunk holds back, or for one in
+  /// another PG whose chunk waits for a copy_from too.
+  bool has_inflight_copies(const hobject_t &begin, const hobject_t &end) const;
 
   /// is the range reserved by the reservation identified by 'serial' still
   /// held? (it is not, if the chunk was abandoned)
