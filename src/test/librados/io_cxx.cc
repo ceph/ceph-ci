@@ -218,6 +218,18 @@ TEST_P(LibRadosIoPP, SparseReadOpPP) {
     ASSERT_EQ(0, rval);
     assert_eq_sparse(bl, extents, read_bl);
   }
+  {
+    // all of it is behind the end of the truncate
+    bufferlist nothing;
+    std::map<uint64_t, uint64_t> extents;
+    bufferlist read_bl;
+    int rval = -1;
+    ObjectReadOperation op;
+    op.sparse_read(sizeof(buf) / 2, sizeof(buf) / 2, &extents, &read_bl, &rval, sizeof(buf) / 2, 1);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
+    ASSERT_EQ(0, rval);
+    assert_eq_sparse(nothing, extents, read_bl);
+  }
 }
 
 TEST_P(LibRadosIoPP, SparseReadExtentArrayOpPP) {
@@ -815,7 +827,7 @@ TEST_P(LibRadosIoECPP, TruncTestPP) {
 TEST_P(LibRadosIoECPP, NoOverwritesPP) {
   bufferlist bl;
   bl.append(std::string(alignment, 'x'));
-  ASSERT_EQ(0, ioctx.write_full("foo", bl));
+  ASSERT_EQ(0, write_full_copy(ioctx, "foo", bl));
 
   ASSERT_EQ(-EOPNOTSUPP, ioctx.writesame("foo", bl, alignment, 0));
   ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl, alignment, alignment * 2));
@@ -1312,7 +1324,7 @@ static void check_failok_hides_no_other_error(IoCtx& ioctx)
   bufferlist bl, new_bl;
   bl.append("ceph");
   new_bl.append("CEPH");
-  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ASSERT_EQ(0, write_full_copy(ioctx, oid, bl));
 
   auto expect_unchanged = [&] {
     bufferlist read_bl;
