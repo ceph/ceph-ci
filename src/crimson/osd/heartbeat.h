@@ -449,7 +449,7 @@ class Heartbeat::Peer final : private Heartbeat::ConnectionListener {
   void on_connected() override;
   void on_disconnected() override;
   void do_send_heartbeat(
-      clock::time_point, ceph::signedspan, std::vector<seastar::future<>>*);
+      clock::time_point, ceph::signedspan, std::vector<seastar::future<>>&);
 
   template <typename Func>
   void for_each_conn(Func&& f) {

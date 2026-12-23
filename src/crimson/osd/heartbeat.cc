@@ -654,7 +654,7 @@ void Heartbeat::Peer::send_heartbeat(
 {
   session.set_tx(now);
   if (session.is_started()) {
-    do_send_heartbeat(now, mnow, &futures);
+    do_send_heartbeat(now, mnow, futures);
     for_each_conn([] (auto& conn) {
       conn.validate();
     });
@@ -775,7 +775,12 @@ void Heartbeat::Peer::on_connected()
   session.on_connected();
   if (pending_send) {
     pending_send = false;
-    do_send_heartbeat(clock::now(), heartbeat.service.get_mnow(), nullptr);
+    heartbeat.gate.dispatch_in_background(
+      "Heartbeat::Peer::on_connected", heartbeat, [this] {
+      std::vector<seastar::future<>> futures;
+      do_send_heartbeat(clock::now(), heartbeat.service.get_mnow(), futures);
+      return seastar::when_all_succeed(futures.begin(), futures.end());
+    });
   }
 }
 
@@ -788,7 +793,7 @@ void Heartbeat::Peer::on_disconnected()
 void Heartbeat::Peer::do_send_heartbeat(
     Heartbeat::clock::time_point now,
     ceph::signedspan mnow,
-    std::vector<seastar::future<>>* futures)
+    std::vector<seastar::future<>>& futures)
 {
   const utime_t sent_stamp{now};
   const auto deadline =
@@ -812,9 +817,7 @@ void Heartbeat::Peer::do_send_heartbeat(
       heartbeat.service.get_up_epoch(),
       min_message,
       delta_ub);
-    if (futures) {
-      futures->push_back(conn.send(std::move(ping)));
-    }
+    futures.push_back(conn.send(std::move(ping)));
   });
 }
 
