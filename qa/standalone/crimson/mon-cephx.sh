@@ -385,11 +385,11 @@ function stop_osd() {
     wait_for_osd down 0 || return 1
 }
 
-# start_osd <seconds> <log>: osd.0 again. OSD_PID is the process to wait for.
-# The time limit also ends an OSD that hangs before it writes its pid file:
-# teardown does not find that one.
+# start_osd <seconds> <log> [<option>...]: osd.0 again. OSD_PID is the process
+# to wait for. The time limit also ends an OSD that hangs before it writes its
+# pid file: teardown does not find that one.
 function start_osd() {
-    timeout -s KILL $1 "${OSD_CMD[@]}" > $2 2>&1 &
+    timeout -s KILL $1 "${OSD_CMD[@]}" "${@:3}" > $2 2>&1 &
     OSD_PID=$!
 }
 
@@ -548,6 +548,53 @@ function TEST_exit_when_refused() {
         echo "WRONG: osd.0 ends with status $status, not 42"
         return 1
     fi
+    no_osd_crashed $dir || return 1
+}
+
+# An OSD that starts while there is no monitor must not wait for ever for its
+# configuration, and must end when it is told to.
+function TEST_start_without_monitors() {
+    local dir=$1
+    local log status
+    start_cluster $dir 1 || return 1
+    stop_osd $dir || return 1
+    kill_daemons $dir KILL mon || return 1
+
+    log=$dir/osd.0.no-config.log
+    start_osd 120 $log --client_mount_timeout=10
+    status=0
+    wait $OSD_PID || status=$?
+    no_osd_crashed $dir || return 1
+    if [ $status = 137 ]; then
+        echo "WRONG: osd.0 waits for its configuration for ever"
+        return 1
+    fi
+    if [ $status = 0 ] || ! grep 'unable to connect to cluster: no config' $log; then
+        echo "WRONG: osd.0 ends with status $status and does not say why"
+        return 1
+    fi
+
+    # With no configuration to wait for, it gets as far as its own session. The
+    # number of CPUs was in the configuration.
+    log=$dir/osd.0.no-session.log
+    mark_logs $dir
+    start_osd 240 $log --no-mon-config --crimson_cpu_num=1
+    if ! wait_for_log $dir 0 120 'continuing the hunt'; then
+        echo "SETUP FAILED: osd.0 does not wait for a monitor"
+        return 1
+    fi
+    kill -TERM $(cat $dir/osd.0.pid) || return 1
+    status=0
+    wait $OSD_PID || status=$?
+    no_osd_crashed $dir || return 1
+    if [ $status != 0 ]; then
+        echo "WRONG: osd.0 ends with status $status after SIGTERM"
+        return 1
+    fi
+
+    restart_mons $dir || return 1
+    start_osd 900 $dir/osd.0.with-monitors.log
+    wait_until_up || return 1
     no_osd_crashed $dir || return 1
 }
 
