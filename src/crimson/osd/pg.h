@@ -1402,6 +1402,9 @@ public:
   DoutPrefixProvider* get_dpp() final {
     return this;
   }
+  /// Fails the operations that wait for a map, for the activation or for the
+  /// read lease. The OSD does this when it shuts down, long before stop().
+  void fail_waits();
   seastar::future<> stop();
 private:
   class C_PG_FinishRecovery : public Context {

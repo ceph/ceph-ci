@@ -80,6 +80,13 @@ void PerShardState::break_merge_waits()
   });
 }
 
+void PerShardState::fail_pg_waits()
+{
+  for_each_pg([](const auto &, const auto &pg) {
+    pg->fail_waits();
+  });
+}
+
 void PerShardState::track_pg_change(seastar::future<> &&change)
 {
   assert_core();
