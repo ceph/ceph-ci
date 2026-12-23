@@ -418,4 +418,86 @@ function TEST_osd_returns_during_delete() {
     no_osd_crashed $dir || return 1
 }
 
+# A client removes an object that a repair is looking at, and has to wait. The
+# repair finds that a replica has lost its copy. The replica must get that back
+# before the object goes: else its recovery finds nothing to copy, and the PG
+# says that the object is unfound.
+function TEST_remove_during_repair() {
+    local dir=$1
+
+    # one object after the other, with some time between them
+    local OSD_ARGS="--osd_scrub_sleep=3 --osd_scrub_chunk_max=1"
+    OSD_ARGS+=" --osd_shallow_scrub_chunk_max=1"
+    setup_cluster $dir || return 1
+    make_file $dir/data 64
+    local names=$(seq -f lost%g 1 8)
+    local name
+    for name in $names; do
+        timeout 120 rados -p $POOL put $name $dir/data || return 1
+    done
+    sleep 5
+    local lost=${ACTING[1]} slow=${ACTING[2]}
+    stop_osd $dir $lost || return 1
+    for name in $names; do
+        store_op $dir $lost --force $name remove || return 1
+    done
+    start_osd $lost || return 1
+    wait_for_clean || return 1
+    [ "$(get_osds $POOL obj)" = "${ACTING[*]}" ] || return 1
+
+    # The third OSD stops between two objects. The repair then waits for what it
+    # says about the next one. It must go on before its lease ends.
+    ceph osd set nodown || return 1
+    local log=$dir/osd.${ACTING[0]}.log
+    local size=$(log_size $log)
+    timeout 60 ceph pg repair $PG || return 1
+    wait_for_log $log $size "releasing pg background_process_lock" || return 1
+    size=$(log_size $log)
+    local pid=$(cat $dir/osd.$slow.pid)
+    kill -STOP $pid || return 1
+    # The range ends behind the object: with its snapdir, which does not exist.
+    if ! wait_for_log $log $size 'reserve_range: start: .*, end: .*:::lost[0-9]*:' 10; then
+        kill -CONT $pid
+        echo "SETUP FAILED: the repair does not come to the next object"
+        return 1
+    fi
+    name=$(tail -c +$((size + 1)) $log |
+        sed -n 's/.*reserve_range: start: .*, end: .*:::\(lost[0-9]*\):.*/\1/p' | head -1)
+    timeout 120 rados -p $POOL rm $name &
+    local client=$!
+    wait_for_log $log $size "wait_scrub: blocked: .*hoid: .*:::$name:head" 10
+    local waits=$?
+    kill -CONT $pid || return 1
+    ceph osd unset nodown || return 1
+    if [ $waits != 0 ]; then
+        echo "SETUP FAILED: the client does not wait for the repair of $name"
+        return 1
+    fi
+
+    local result=0
+    if ! wait $client; then
+        echo "WRONG $name: cannot remove it"
+        result=1
+    fi
+    if ! wait_for_log $log $size "Marked object .*:::$name:head.* as missing on shard $lost" 10; then
+        echo "SETUP FAILED: the repair did not find that $name is lost"
+        return 1
+    fi
+    if ! wait_for_clean; then
+        echo "WRONG $name: the PG is $(pg_state)"
+        timeout 60 ceph pg $PG list_unfound
+        return 1
+    fi
+    is_gone $name || result=1
+    for name in ${names/$name/}; do
+        timeout 120 rados -p $POOL get $name $dir/out || result=1
+        if ! cmp $dir/data $dir/out; then
+            echo "WRONG $name: not the right data"
+            result=1
+        fi
+    done
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main background-races "$@"
