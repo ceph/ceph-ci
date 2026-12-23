@@ -2045,19 +2045,36 @@ struct transaction_manager_test_t :
     });
   }
 
-  void test_move_pin_during_rewrite() {
-    run_async([this] {
+  // The mapping behind pin, or the end of the tree
+  base_iertr::future<LBAMapping> get_next_pin(
+    Transaction &t, LBAMapping &pin, bool end) {
+    if (!end) {
+      return pin.next();
+    }
+    return lba_manager->get_end_mapping(t
+    ).si_then([](auto cursor) {
+      return base_iertr::make_ready_future<LBAMapping>(
+	LBAMapping::create_direct(std::move(cursor)));
+    });
+  }
+
+  // to_end: the moved mapping is the last one of its LBA leaf node
+  void test_move_pin_during_rewrite(bool to_end) {
+    run_async([this, to_end] {
       constexpr extent_len_t LEN = 4 << 10;
+      // behind all that test_change_during_rewrite() allocates
+      constexpr extent_len_t END =
+	(crimson::os::seastore::lba::LEAF_NODE_CAPACITY + 2) * LEN;
       const laddr_t src = get_laddr_hint(0);
-      const laddr_t dst = get_laddr_hint(LEN);
+      const laddr_t dst = get_laddr_hint(to_end ? END : LEN);
       // moves the mapping like move_region() does
       test_change_during_rewrite(
 	src, LEN, LEN,
-	[this, dst](Transaction &t, LBAMapping pin) {
+	[this, dst, to_end](Transaction &t, LBAMapping pin) {
 	  return seastar::do_with(
 	    std::move(pin),
-	    [this, dst, &t](auto &pin) {
-	    return pin.next(
+	    [this, dst, to_end, &t](auto &pin) {
+	    return get_next_pin(t, pin, to_end
 	    ).si_then([this, dst, &t, &pin](auto next) {
 	      return seastar::do_with(
 		std::move(next),
@@ -3369,7 +3386,12 @@ TEST_P(tm_single_device_test_t, test_remap_pin_during_rewrite)
 
 TEST_P(tm_single_device_test_t, test_move_pin_during_rewrite)
 {
-  test_move_pin_during_rewrite();
+  test_move_pin_during_rewrite(/* to_end: */ false);
+}
+
+TEST_P(tm_single_device_test_t, test_move_pin_to_end_during_rewrite)
+{
+  test_move_pin_during_rewrite(/* to_end: */ true);
 }
 
 TEST_P(tm_single_device_test_t, test_overwrite_pin_concurrent)
