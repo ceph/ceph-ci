@@ -2546,6 +2546,27 @@ TEST_P(log_manager_large_value_test_t, clear_frees_all_nodes)
   });
 }
 
+// More than BATCH_CREATE_SIZE keys in one call. The dup entry of several chunks
+// changes the log head, and the missing/ keys after it go into the log head.
+TEST_P(log_manager_large_value_test_t, large_dup_in_many_keys)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    replay_log();
+    kvs_t kvs;
+    const auto dup_key = "dup_" + log_key(head);
+    kvs[dup_key] = rand_buffer(max_val_length(root, dup_key) + 1);
+    for (int i = 0; i < 60; ++i) {
+      kvs[fmt::format("missing/{:02}", i)] = rand_buffer(100);
+    }
+    set(root, kvs);
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
