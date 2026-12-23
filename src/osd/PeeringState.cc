@@ -6477,10 +6477,16 @@ boost::statechart::result
 PeeringState::Backfilling::react(const UnfoundBackfill &c)
 {
   DECLARE_LOCALS;
-  psdout(10) << "backfill has unfound, can't continue" << dendl;
+  psdout(10) << "backfill has unfound, can't continue"
+	     << (try_again ? ", trying again" : "") << dendl;
   ps->state_set(PG_STATE_BACKFILL_UNFOUND);
   ps->state_clear(PG_STATE_BACKFILLING);
   suspend_backfill();
+  if (try_again) {
+    // handled in NotBackfilling. A new Backfilling starts without it, so
+    // this cannot go on forever.
+    post_event(DoRecovery());
+  }
   return transit<NotBackfilling>();
 }
 
@@ -7859,11 +7865,16 @@ boost::statechart::result
 PeeringState::Recovering::react(const UnfoundRecovery &evt)
 {
   DECLARE_LOCALS;
-  psdout(10) << "recovery has unfound, can't continue" << dendl;
+  psdout(10) << "recovery has unfound, can't continue"
+	     << (try_again ? ", trying again" : "") << dendl;
   ps->state_set(PG_STATE_RECOVERY_UNFOUND);
   pl->cancel_local_background_io_reservation();
   release_reservations(true);
   pl->on_recovery_cancelled();
+  if (try_again) {
+    // see Backfilling::react(const UnfoundBackfill &)
+    post_event(DoRecovery());
+  }
   return transit<NotRecovering>();
 }
 

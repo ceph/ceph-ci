@@ -1616,7 +1616,7 @@ public:
    * Give up recovery or backfill, because nothing but unfound objects is left
    *
    * It goes on when one of them turns up at another peer. Returns when the PG
-   * is in recovery_unfound or backfill_unfound.
+   * is in recovery_unfound or backfill_unfound, or goes on already.
    */
   interruptible_future<> find_unfound(epoch_t epoch_started);
   bool have_unfound() const {

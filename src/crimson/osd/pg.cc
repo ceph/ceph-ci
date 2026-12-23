@@ -304,7 +304,8 @@ PG::interruptible_future<> PG::find_unfound(epoch_t epoch_started)
   const auto unfound = peering_state.get_num_unfound();
   // Ask the peers that we have not asked yet, but do not wait for what they
   // say: an object that they have makes recovery or backfill start again, see
-  // PeeringState::Active::react(const MLogRec&).
+  // PeeringState::Active::react(const MLogRec&). It does not matter if that
+  // is before or after the event below.
   PeeringCtx rctx;
   peering_state.discover_all_missing(rctx);
   auto given_up = seastar::now();
@@ -331,20 +332,6 @@ PG::interruptible_future<> PG::find_unfound(epoch_t epoch_started)
     get_shard_services().dispatch_context(
       store_index, get_collection_ref(), std::move(rctx)));
   co_await interruptor::make_interruptible(std::move(given_up));
-
-  if (peering_state.get_num_unfound() < unfound) {
-    // An object was found or deleted since. If that was before the event was
-    // handled, it has not started anything again.
-    DEBUGDPP("{} unfound now, going on", *this,
-             peering_state.get_num_unfound());
-    std::ignore = get_shard_services().start_operation<LocalPeeringEvent>(
-      this,
-      get_pg_whoami(),
-      get_pgid(),
-      epoch_started,
-      epoch_started,
-      PeeringState::DoRecovery());
-  }
 }
 
 void PG::recheck_readable()
@@ -1934,8 +1921,8 @@ PG::delete_unfound_objects()
       co_await interruptor::make_interruptible(std::move(recovered));
     }
   }
-  // Recovery or backfill goes on if the unfound objects had stopped it. This
-  // is ignored if recovery is running: it goes on with the new entries.
+  // Recovery or backfill goes on if the unfound objects have stopped it, or
+  // are about to.
   std::ignore = shard_services.start_operation<LocalPeeringEvent>(
     this, pg_whoami, pgid, get_osdmap_epoch(), get_osdmap_epoch(),
     PeeringState::DoRecovery{});
