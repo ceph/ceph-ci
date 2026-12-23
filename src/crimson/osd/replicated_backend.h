@@ -43,7 +43,7 @@ public:
 private:
   ll_read_ierrorator::future<ceph::bufferlist>
   _read(const hobject_t& hoid,
-        uint64_t object_size,
+        std::optional<uint64_t> object_size,
         uint64_t off,
         uint64_t len,
         uint32_t flags) final;
