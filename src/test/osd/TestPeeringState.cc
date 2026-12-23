@@ -2776,6 +2776,40 @@ TEST_F(PeeringStateTest, Issue71493) {
   verify_all_active_clean(expected, expected_tail);
 }
 
+// Objects can also get missing when the PG has been active for a while, for
+// example because their copies are damaged. The PG must know then that an OSD
+// which is down can have them, also if nothing was missing when it was
+// activated. Otherwise it gives them up.
+TEST_F(PeeringStateTest, MissingAfterActivationMayBeOnDownOSD) {
+  dout(0) << "== MissingAfterActivationMayBeOnDownOSD ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t version = test_append_log_entry();
+  test_peering();
+  // OSD 3 down, run peering. The other OSDs have everything
+  osd_down(3, 3);
+  test_peering();
+  auto ps = get_ps(acting_primary);
+  ASSERT_TRUE(ps->is_active());
+  ASSERT_FALSE(ps->needs_recovery());
+
+  object_t oid("foo");
+  hobject_t soid(oid, oid.name, 0, 1234, pool_id, "");
+  for (int osd : {0, 1, 2}) {
+    ps->force_object_missing(
+      pg_shard_t(osd, shard_id_t(osd)), soid, version);
+  }
+  EXPECT_FALSE(ps->all_unfound_are_queried_or_lost(osdmap));
+
+  OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+  inc.fsid = osdmap->get_fsid();
+  inc.new_lost[3] = osdmap->get_epoch();
+  apply_incremental(inc);
+  EXPECT_TRUE(ps->all_unfound_are_queried_or_lost(osdmap));
+}
+
 // Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/73891
 TEST_F(PeeringStateTest, Issue73891) {
   // Scenario: 3+2 EC pool [0,1,2,3,4]
