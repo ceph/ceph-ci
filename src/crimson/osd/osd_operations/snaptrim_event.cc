@@ -44,7 +44,7 @@ PG::BackgroundProcessLock::lock_with_op(SnapTrimEvent &st_event) noexcept
 {
   return st_event.enter_stage<interruptor>(wait
   ).then_interruptible([this] {
-    return seastar::get_unique_lock(mutex);
+    return lock_interruptible<interruptor>(mutex);
   });
 }
 
