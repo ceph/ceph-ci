@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <limits>
 #include <tuple>
 
 #include "osdc/SplitOp.h"
@@ -195,10 +196,8 @@ void ECSplitOp::init_read(OSDOp &op, bool sparse, int ops_index, bool single_op)
   // function (see lines 551-556), which returns {false, false} for any
   // operation with length == 0, preventing it from being split and processed.
   ceph_assert(op.op.extent.length != 0);
-  // No overflow: length >= 1 (asserted above), so offset + length - 1 <= offset + length.
-  // Since offset and length are uint64_t, their sum cannot exceed UINT64_MAX in practice
-  // due to object size limits and memory constraints. Even if offset + length == UINT64_MAX + 1
-  // (impossible in uint64_t), subtracting 1 brings it back to UINT64_MAX (valid).
+  // No overflow: validate_operations() rejects a read that ends beyond
+  // MAX_OBJECT_SIZE.
   uint64_t end_chunk = (offset + op.op.extent.length - 1) / chunk_size;
 
   uint64_t count = std::min<uint64_t>(data_chunk_count, end_chunk - start_chunk + 1);
@@ -1015,12 +1014,17 @@ std::optional<raw_shard_id_t> containing_shard(const pg_pool_t *pi, uint64_t off
   return raw_shard_id_t(offset / chunk_size % data_chunk_count);
 }
 
+// No object can be larger: this is BlueStore::OBJECT_MAX_SIZE, which also limits
+// osd_max_object_size.
+constexpr uint64_t MAX_OBJECT_SIZE = std::numeric_limits<uint32_t>::max();
+
 /**
  * Validate operation types and check read size constraints.
  *
  * Processes all operations in the op list, checking for:
  * - Supported operation types (READ, SPARSE_READ, and various metadata ops)
- * - Valid read sizes (non-zero length, meets minimum size requirements)
+ * - Valid read sizes (non-zero length, meets minimum size requirements, ends
+ *   where an object can end)
  * - Single chunk constraints for erasure coded pools
  *
  * @param op The operation to validate
@@ -1044,6 +1048,14 @@ bool validate_operations(Objecter::Op *op, const pg_pool_t *pi, bool is_erasure,
       case CEPH_OSD_OP_READ:
       case CEPH_OSD_OP_SPARSE_READ: {
         uint64_t length = o.op.extent.length;
+        if (length > MAX_OBJECT_SIZE ||
+            o.op.extent.offset > MAX_OBJECT_SIZE - length) {
+          // Some clients read all of an object with a length of UINT64_MAX. Its
+          // size is as unknown as with a length of zero, and to round up such a
+          // length, or to add it to the offset, overflows.
+          ldout(cct, DBG_LVL) << __func__ << " REJECT: Read beyond any object" << dendl;
+          return false;
+        }
         if (length == 0) {
           // length of zero actually means "the whole object". This code cannot
           // know the size of the object efficiently, so reject the op.
