@@ -54,6 +54,11 @@ Crimson does not support `ceph tell <pgid>` for scrub scheduling or
 | `ceph tell $pgid deep-scrub` | `ceph pg deep-scrub $pgid` |
 | `ceph tell osd.* config set osd_X Y` | `ceph config set osd osd_X Y` |
 
+If a requested scrub can not run, for example because the PG is not clean,
+`ceph pg $pgid scrub` and `deep-scrub` fail with `EBUSY` and the reason.
+`ceph pg deep-scrub $pgid` goes through the mgr and reports success; the reason is
+then in the cluster log.
+
 ### 4. `_scrub_abort` — Scrub-Start Detection
 
 Classic polls the monitor's `pg dump` which can lag behind:
