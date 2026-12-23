@@ -5097,6 +5097,9 @@ public:
         obc->obs.oi.encode(
           oi_bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
         pg_t->setattr(hoid, OI_ATTR, oi_bl);
+        bufferlist ss_bl;
+        encode(SnapSet(), ss_bl);
+        pg_t->setattr(hoid, SS_ATTR, ss_bl);
       }
       if (header) {
         bufferlist bl;
@@ -5114,7 +5117,11 @@ public:
       }
       do_transaction(
         hoid, std::move(pg_t), {}, at_version, {entry},
-        make_write_completion(test_pg, hoid, result, nullptr, nullptr));
+        make_write_completion(
+          test_pg, hoid, result, nullptr,
+          [this, obj, at_version, exists = kind != Kind::Remove](int) {
+            record_empty_object(obj, exists, at_version);
+          }));
     }, false);
   }
 
@@ -5200,6 +5207,9 @@ public:
     event_loop->run_until_idle();
     ASSERT_TRUE(all_shards_active());
     check_shards("obj", "header", {{"key", "1"}});
+    // The update did not complete, as the primary did not get the replies, so
+    // the tracker does not know the object yet
+    record_empty_object("obj", true, eversion_t());
   }
 };
 
