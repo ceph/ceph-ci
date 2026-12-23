@@ -6,6 +6,7 @@
 
 #include "crimson/osd/osd_operations/recovery_subrequest.h"
 #include "crimson/osd/pg.h"
+#include "crimson/osd/recovery_backend.h"
 #include "crimson/osd/osd_connection_priv.h"
 
 namespace {
@@ -36,11 +37,39 @@ RecoverySubRequest::with_pg_interruptible(
 
   // Keep the order of arrival with the replicated writes, as classic does
   // with its op queue. See: https://tracker.ceph.com/issues/85711
-  // Exit at once: waiting for the throttle must not block later client writes.
-  if (!pgref->is_primary() &&
-      (m->get_type() == MSG_OSD_PG_PUSH ||
-       m->get_type() == MSG_OSD_PG_RECOVERY_DELETE)) {
+  // All that came before is submitted to the store when these leave the stage.
+  //  - A removal keeps the stage until it is submitted: it gets no answer, and
+  //    the next message can be a write that creates the object again.
+  //  - last_backfill must not get to the disk before the removals that it has
+  //    passed: nobody would remove these objects after an interval change.
+  //  - The others exit at once: waiting for the throttle must not block later
+  //    client writes. Those to the object of a push only come after its answer.
+  std::optional<RecoveryBackend::incoming_push_t> push;
+  if (const auto type = m->get_type();
+      !pgref->is_primary() &&
+      (type == MSG_OSD_PG_PUSH ||
+       type == MSG_OSD_PG_RECOVERY_DELETE ||
+       type == MSG_OSD_PG_BACKFILL ||
+       type == MSG_OSD_PG_BACKFILL_REMOVE)) {
     co_await enter_stage<interruptor>(pgref->repop_pipeline.process);
+    if (type == MSG_OSD_PG_BACKFILL_REMOVE) {
+      if (pgref->can_discard_replica_op(*m)) {
+        DEBUGI("{}: discarding", *this);
+        co_return;
+      }
+      auto [committed] =
+        co_await pgref->get_recovery_backend()->handle_backfill_remove(
+          *boost::static_pointer_cast<MOSDPGBackfillRemove>(m));
+      handle.exit();
+      co_await interruptor::make_interruptible(std::move(committed));
+      DEBUGI("{}: complete", *this);
+      co_return;
+    }
+    if (type == MSG_OSD_PG_PUSH) {
+      push.emplace(
+        *pgref->get_recovery_backend(),
+        *boost::static_pointer_cast<MOSDPGPush>(m));
+    }
     handle.exit();
   }
 
@@ -51,7 +80,6 @@ RecoverySubRequest::with_pg_interruptible(
   // Only throttle actual data ops (push, pull, delete).
   const bool needs_throttle =
     m->get_type() != MSG_OSD_PG_BACKFILL &&
-    m->get_type() != MSG_OSD_PG_BACKFILL_REMOVE &&
     m->get_type() != MSG_OSD_PG_SCAN &&
     m->get_type() != MSG_OSD_PG_PUSH_REPLY &&
     m->get_type() != MSG_OSD_PG_RECOVERY_DELETE_REPLY;
