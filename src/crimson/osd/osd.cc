@@ -1036,20 +1036,23 @@ seastar::future<> OSD::stop()
     // Stop the mon client before waiting for the work below
     // See: https://tracker.ceph.com/issues/84451
     co_await monc->stop();
-    co_await asok->stop();
+    // No new commands from here on. A running one, such as mark_unfound_lost,
+    // can wait for a PG, and only ends once the PGs are stopped.
+    auto asok_stopped = asok->stop();
     co_await heartbeat->stop();
+    // This stops the PGs as well, to end the operations on them.
     co_await pg_shard_manager.stop_registries();
+    co_await std::move(asok_stopped);
     // The purged snaps scrub scans the PGs and reads from the store: it
-    // must be done before the PGs are stopped and the store is unmounted.
-    // It is not a registered operation (those were stopped above). And
-    // 'gate', through which the scrub is dispatched, is only waited for
-    // after the PGs are stopped. Hence a gate of its own.
+    // must be done before the store is unmounted. It is not a registered
+    // operation, and 'gate' is only waited for after the PGs are stopped.
     co_await purged_snaps_scrub_gate.close();
     // The mgr stats report reads PG and store stats. Stop new reports and
     // wait for in-flight reads before stopping the PGs and unmounting.
     co_await mgrc->stop_stats();
     // No store write may still be in flight when the store is unmounted.
-    // Stop the PGs, then wait for the work dispatched through the OSD gate
+    // Stop the PGs that an operation has created since the others were
+    // stopped, then wait for the work dispatched through the OSD gate
     // (e.g. the commit of the osdmap transaction in _handle_osd_map(), still
     // running when the map marking us down acked the stop) before umount.
     // As the classic OSD::shutdown(), which waits for the PGs' commits.

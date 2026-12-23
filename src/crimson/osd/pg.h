@@ -1295,6 +1295,8 @@ public:
   DoutPrefixProvider* get_dpp() final {
     return this;
   }
+  /// Interrupts the operations on this PG, and waits for the work on the store
+  /// that they leave behind. They may still be there when this is done.
   seastar::future<> stop();
 private:
   class C_PG_FinishRecovery : public Context {

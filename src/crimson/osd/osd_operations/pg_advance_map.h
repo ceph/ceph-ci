@@ -84,6 +84,8 @@ public:
 
 private:
   seastar::future<> advance();
+  /// Fails once the OSD shuts down: nothing would end what a stopped PG starts.
+  void check_stopping() const;
   /// Takes the PG through the maps up to 'to', or fails if the OSD shuts down.
   /// Returns whether it was merged into another PG on the way.
   seastar::future<bool> advance_to_last_map();
