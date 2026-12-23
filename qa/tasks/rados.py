@@ -102,6 +102,11 @@ def task(ctx, config):
                             defaults to 5s if balance_reads is set
           use-pool-config: if true, read pool configuration from overrides/ceph/pool-config
                           instead of from tasks/rados (default: false)
+          program: run another test than ceph_test_rados on the pool. Its options are
+                   in program_args: those for ceph_test_rados are not used.
+          program_args: <dictionary of options; true for one that has no value>
+          meta_pool: if the pool has no omap, also create a replicated pool, and pass
+                     it as --meta-pool
 
     For example::
 
@@ -163,6 +168,19 @@ def task(ctx, config):
               append: 100
               delete: 50
         - interactive:
+
+    For example, with another program::
+
+        tasks:
+        - ceph:
+        - rados:
+            clients: [client.0]
+            ec_pool: true
+            erasure_code_use_overwrites: true
+            program: ceph_test_rados_client_ops
+            meta_pool: true
+            program_args:
+              runtime: 600
 
     Optionally, you can provide the pool name to run against:
 
@@ -275,13 +293,14 @@ def task(ctx, config):
     op_weights = config.get('op_weights', {})
     testdir = teuthology.get_testdir(ctx)
     pct_update_delay = None
-    args = [
+    program = config.get('program', 'ceph_test_rados')
+    wrapper = [
         'adjust-ulimits',
         'ceph-coverage',
         '{tdir}/archive/coverage'.format(tdir=testdir),
         'daemon-helper',
-        'kill', 
-        'ceph_test_rados']
+        'kill']
+    args = wrapper + [program]
     if config.get('ec_pool', False):
         if not config.get('erasure_code_use_overwrites', False):
             args.extend(['--ec-pool'])
@@ -379,7 +398,13 @@ def task(ctx, config):
         args.extend([
             '--op', op, str(weight)
         ])
-        
+
+    if program != 'ceph_test_rados':
+        args = wrapper + [program]
+        for option, value in config.get('program_args', {}).items():
+            args.append('--' + option)
+            if value is not True:
+                args.append(str(value))
 
     def thread():
         """Thread spawned by gevent"""
@@ -456,10 +481,24 @@ def task(ctx, config):
                         manager.raw_cluster_cmd(
                             'osd', 'pool', 'set', pool, 'min_size', str(min_size))
 
+                client_id = ["CEPH_CLIENT_ID={id_}".format(id_=id_)]
+                if program != 'ceph_test_rados':
+                    client_id = ["CEPH_ARGS=--id={id_}".format(id_=id_)]
+                pool_args = ["--pool", pool]
+                if config.get('meta_pool', False) and \
+                   not manager.pool_supports_omap(pool):
+                    meta_pool = manager.create_pool_with_unique_name()
+                    created_pools.append(meta_pool)
+                    # a thrasher may take away as many OSDs as the erasure
+                    # coded pool can lose
+                    manager.raw_cluster_cmd(
+                        'osd', 'pool', 'set', meta_pool, 'size',
+                        str(int(profile.get('m', 1)) + 1 if profile_name else 3))
+                    pool_args.extend(["--meta-pool", meta_pool])
+
                 (remote,) = ctx.cluster.only(role).remotes.keys()
                 proc = remote.run(
-                    args=["CEPH_CLIENT_ID={id_}".format(id_=id_)] + args +
-                    ["--pool", pool],
+                    args=client_id + args + pool_args,
                     logger=log.getChild("rados.{id}".format(id=id_)),
                     stdin=run.PIPE,
                     wait=False
