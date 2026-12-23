@@ -1658,6 +1658,14 @@ void PGScrubber::log_object_errors(
       pg.get_clog_error() << errorstr;
     }
 
+    if (shard_info.has_ec_hash_error()) {
+      auto errorstr = fmt::format(
+        "{} shard {} soid {} : data digest differs from other zones",
+        pgid, pg_shard, hoid);
+      ERRORDPP("{}", pg, errorstr);
+      pg.get_clog_error() << errorstr;
+    }
+
     // ---- Detail block: digest and size mismatches (per-shard combined message) ----
     // Matches classic OSD compare_obj_details() which builds a combined string per shard.
     // Skip shards with stat/read errors or missing (no valid digest data).
@@ -1822,6 +1830,14 @@ void PGScrubber::log_object_errors(
         break;  // Only emit once per object.
       }
     }
+  }
+
+  if (is_ec && obj_error.has_data_digest_mismatch()) {
+    // classic check_ec_stripe_digests()
+    auto errorstr = fmt::format("{} {}: data digests are inconsistent",
+                                pgid, hoid);
+    ERRORDPP("{}", pg, errorstr);
+    pg.get_clog_error() << errorstr;
   }
 
   // "failed to pick suitable auth object" — classic for_empty_auth_list() message
@@ -2309,6 +2325,18 @@ int PGScrubber::scrub_process_inconsistent(
 
     const hobject_t& oid = it->second;
     DEBUGDPP("Found object {} with hash {:x}", pg, oid, oid.get_hash());
+
+    if (pool.is_erasure() && obj_error.has_data_digest_mismatch()) {
+      // One of the shards that look good has the wrong data. Rebuilding
+      // another shard from it would make them agree, and the right data could
+      // not be recovered any more.
+      auto msg = fmt::format(
+        "{} {} : can not repair, the data does not match the parity and it is "
+        "not known which shard is wrong", pg.get_pgid(), oid);
+      ERRORDPP("{}", pg, msg);
+      pg.get_clog_error() << msg;
+      continue;
+    }
 
     // Find the authoritative shard and the shards with errors.
     pg_shard_t auth_shard;
