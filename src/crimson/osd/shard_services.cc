@@ -134,7 +134,8 @@ std::map<pg_t, pg_stat_t> PerShardState::get_pg_stats()
       continue;
     }
     // todo: update reported_epoch,reported_seq,last_fresh
-    stats->reported_epoch = osdmap->get_epoch();
+    // It may lag behind our map: the mgr drops reports from before a merge.
+    stats->reported_epoch = pg->get_osdmap_epoch();
     ret.emplace(pgid.pgid, std::move(*stats));
   }
   return ret;

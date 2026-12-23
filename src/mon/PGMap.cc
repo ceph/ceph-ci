@@ -3938,6 +3938,53 @@ int process_pg_map_command(
   return -EOPNOTSUPP;
 }
 
+// The last report of the merge target may have snaps that source has not
+// purged: the monitor must not drop them before they are trimmed.
+static void limit_purged_snaps_of_merge_target(
+  pg_t source,
+  unsigned old_pg_num,
+  const pg_pool_t& pool,
+  const PGMap& pgmap,
+  PGMap::Incremental *pending_inc)
+{
+  auto get_stat = [&](pg_t pgid) -> const pg_stat_t* {
+    if (auto p = pending_inc->pg_stat_updates.find(pgid);
+	p != pending_inc->pg_stat_updates.end()) {
+      return &p->second;
+    }
+    auto q = pgmap.pg_stat.find(pgid);
+    return q != pgmap.pg_stat.end() ? &q->second : nullptr;
+  };
+
+  const unsigned new_pg_num = pool.get_pg_num();
+  pg_t target;
+  if (!source.is_merge_source(old_pg_num, new_pg_num, &target)) {
+    return;
+  }
+  // The epoch in which pg_num got its value: this map can be newer. If the next
+  // merge was stopped, that is lost: take the last change of the pool. A report
+  // from in between is then ignored until the PG sends the next one.
+  const pg_merge_meta_t& meta = pool.last_pg_merge_meta;
+  const epoch_t merge_epoch =
+    meta.source_pgid == pg_t(new_pg_num, source.pool()) ?
+    meta.ready_epoch : pool.get_last_change();
+  // OSDs count from 1: only reports of the merged PG are newer than this.
+  const std::pair<epoch_t, version_t> merge_version(merge_epoch, 0);
+  const pg_stat_t *target_stat = get_stat(target);
+  if (!target_stat || target_stat->get_version_pair() > merge_version) {
+    return;
+  }
+  pg_stat_t stat = *target_stat;
+  if (const pg_stat_t *source_stat = get_stat(source); source_stat) {
+    stat.purged_snaps.intersection_of(source_stat->purged_snaps);
+  } else {
+    stat.purged_snaps.clear();
+  }
+  // Always, so that ClusterState::ingest_pgstats() ignores late old reports.
+  std::tie(stat.reported_epoch, stat.reported_seq) = merge_version;
+  pending_inc->pg_stat_updates.insert_or_assign(target, std::move(stat));
+}
+
 void PGMapUpdater::check_osd_map(
   CephContext *cct,
   const OSDMap& osdmap,
@@ -4020,6 +4067,8 @@ void PGMapUpdater::check_osd_map(
       for (unsigned i = pg_num; i < my_pg_num; ++i) {
 	pg_t pgid(i, poolid);
 	ldout(cct,20) << __func__ << " removing merged " << pgid << dendl;
+	limit_purged_snaps_of_merge_target(
+	  pgid, my_pg_num, pi, pgmap, pending_inc);
 	if (pgmap.pg_stat.count(pgid)) {
 	  pending_inc->pg_remove.insert(pgid);
 	}
