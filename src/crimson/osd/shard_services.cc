@@ -674,7 +674,10 @@ seastar::future<> OSDSingletonState::send_pg_temp()
     }
     m->pg_temp.emplace(pgid, pg_temp.acting);
   }
-  pg_temp_pending.merge(pg_temp_wanted);
+  // the new request replaces an older one for the PG
+  for (auto& [pgid, pg_temp] : pg_temp_wanted) {
+    pg_temp_pending.insert_or_assign(pgid, std::move(pg_temp));
+  }
   pg_temp_wanted.clear();
   return seastar::parallel_for_each(std::begin(ms), std::end(ms),
     [this](auto& m) {
