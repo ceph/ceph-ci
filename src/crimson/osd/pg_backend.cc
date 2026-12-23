@@ -649,6 +649,9 @@ PGBackend::write_iertr::future<> PGBackend::_truncate(
     }
     truncate_update_size_and_usage(delta_stats, os.oi, offset);
     os.oi.clear_data_digest();
+  } else {
+    // no data changes, but log the op and store the new truncate_seq
+    txn.nop();
   }
   delta_stats.num_wr++;
   return write_ertr::now();
