@@ -1128,47 +1128,38 @@ BtreeLBAManager::update_mappings(
 	  [this, c, &extent, FNAME](auto &cursor) {
 	  assert(!cursor->is_end() &&
 	    cursor->get_laddr() == extent->get_laddr());
-	  auto prev_addr = extent->get_prior_paddr_and_reset();
-	  auto len = extent->get_length();
-	  auto addr = extent->get_paddr();
-	  auto checksum = extent->get_last_committed_crc();
-	  TRACET("cursor={}, paddr {}~0x{:x} => {}, crc=0x{:x}",
-		 c.trans, *cursor, prev_addr, len, addr, checksum);
-	  assert(!addr.is_null());
+	  TRACET("cursor={}, {}", c.trans, *cursor, *extent);
 	  return this->_update_mapping(
 	    c.trans,
 	    *cursor,
-	    [prev_addr, addr, len, checksum, extent, c](
-	      const lba_map_val_t &in) {
+	    [extent, c, FNAME](const lba_map_val_t &in) {
+	      // A rewrite transaction may commit while _update_mapping() waits,
+	      // and move an EXIST_CLEAN extent and its mapping. So read the
+	      // paddr here, not before.
+	      auto prev_addr = extent->get_prior_paddr_and_reset();
+	      auto len = extent->get_length();
+	      auto addr = extent->get_paddr();
+	      auto checksum = extent->get_last_committed_crc();
+	      DEBUGT("paddr {}~0x{:x} => {}, crc=0x{:x}",
+		     c.trans, prev_addr, len, addr, checksum);
+	      assert(!addr.is_null());
 	      lba_map_val_t ret = in;
 	      ceph_assert(in.pladdr.is_paddr());
 	      ceph_assert(in.len == len);
-	      if (likely(in.pladdr.get_paddr() == prev_addr)) {
-                ret.pladdr = addr;
-                if (c.trans.get_src() == transaction_type_t::TRIM_DIRTY) {
-                  // This is a dirty onode/omap extent that are rewritten,
-                  // the shadow extent should be removed.
-                  ret.shadow_paddr = P_ADDR_NULL;
-                }
-              } else {
-                // this can only happen when the extent is EXIST_CLEAN
-                // and is demoted onto the cold tier by a DEMOTE trans.
-                assert(in.shadow_paddr == P_ADDR_NULL);
-                assert(extent->is_exist_clean());
-                assert(extent->get_paddr() == in.pladdr.get_paddr());
-                assert(c.cache.is_on_cold_tier(extent->get_paddr()));
-                assert(!c.cache.is_on_cold_tier(prev_addr));
-              }
+	      ceph_assert(in.pladdr.get_paddr() == prev_addr);
+	      ret.pladdr = addr;
+	      if (c.trans.get_src() == transaction_type_t::TRIM_DIRTY) {
+		// This is a dirty onode/omap extent that are rewritten,
+		// the shadow extent should be removed.
+		ret.shadow_paddr = P_ADDR_NULL;
+	      }
 	      ret.checksum = checksum;
 	      return ret;
 	    },
 	    nullptr   // all the extents should have already been
 		      // added to the fixed_kv_btree
-	  ).si_then([c, prev_addr, len, addr,
-		    checksum, FNAME](auto res) {
-	      DEBUGT("paddr {}~0x{:x} => {}, crc=0x{:x} done -- {}",
-		     c.trans, prev_addr, len,
-		     addr, checksum, *res);
+	  ).si_then([c, FNAME](auto res) {
+	      DEBUGT("done -- {}", c.trans, *res);
 	      return update_mapping_iertr::make_ready_future();
 	    },
 	    update_mapping_iertr::pass_further{},
