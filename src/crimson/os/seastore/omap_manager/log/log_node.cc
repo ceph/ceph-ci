@@ -218,9 +218,11 @@ bool LogNode::log_has_larger_than(std::string_view str) const
 bool LogNode::can_ow()
 {
   // The newest entry must be a live _fastinfo: overwriting a removed one
-  // would leave the new entry removed.
+  // would leave the new entry removed. It must be the whole value, too:
+  // nobody would remove the other chunks of a multi-block value.
   const uint32_t size = get_size();
-  if (size == 0 || get_d_bitmap().is_set(size - 1)) {
+  if (size == 0 || get_d_bitmap().is_set(size - 1) ||
+      iter_rbegin()->get_chunk_idx() > 0) {
     return false;
   }
   return is_ow_key(get_last_key());
