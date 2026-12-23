@@ -545,7 +545,7 @@ TEST_P(TestClsQueue, EnqueueDequeue)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -561,7 +561,10 @@ TEST_P(TestClsQueue, EnqueueDequeue)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             consume_count += entries.size();
@@ -585,7 +588,7 @@ TEST_P(TestClsQueue, QueueFullDequeue)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const auto number_of_ops = 100;
   const auto number_of_elements = 50;
 
@@ -620,7 +623,10 @@ TEST_P(TestClsQueue, QueueFullDequeue)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             consume_count += entries.size();
@@ -645,7 +651,7 @@ TEST_P(TestClsQueue, MultiProducer)
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
   const int max_producer_count = 10;
-  int producer_count = max_producer_count;
+  std::atomic<int> producer_count{max_producer_count};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -664,7 +670,10 @@ TEST_P(TestClsQueue, MultiProducer)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (producer_count > 0 || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = producer_count == 0;
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             consume_count += entries.size();
@@ -690,7 +699,7 @@ TEST_P(TestClsQueue, MultiConsumer)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -710,7 +719,10 @@ TEST_P(TestClsQueue, MultiConsumer)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             std::lock_guard lock(list_and_remove_lock);
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
@@ -738,7 +750,7 @@ TEST_P(TestClsQueue, NoLockMultiConsumer)
   cls_queue_init(op, queue_name, queue_size);
   ASSERT_EQ(0, ioctx.operate(queue_name, &op));
 
-  bool done = false;
+  std::atomic<bool> done{false};
   const int number_of_ops = 10;
   const int number_of_elements = 100;
 
@@ -755,12 +767,17 @@ TEST_P(TestClsQueue, NoLockMultiConsumer)
           bool truncated = false;
           std::string end_marker;
           std::vector<cls_queue_entry> entries;
-          while (!done || truncated) {
+          bool last = false;
+          while (!last || truncated) {
+            // before the listing: it has all that was enqueued until then
+            last = done;
             const auto ret = cls_queue_list_entries(ioctx, queue_name, marker, max_elements, entries, &truncated, end_marker);
             ASSERT_EQ(0, ret);
             librados::ObjectWriteOperation op;
             cls_queue_remove_entries(op, end_marker);
-            ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+            // EINVAL: other consumers have already removed more than that
+            const auto r = ioctx.operate(queue_name, &op);
+            ASSERT_TRUE(r == 0 || r == -EINVAL) << r;
           }
     });
   }
