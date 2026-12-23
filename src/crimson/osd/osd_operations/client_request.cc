@@ -143,10 +143,18 @@ bool ClientRequest::is_pg_op() const
     [](auto& op) { return ceph_osd_op_type_pg(op.op.op); });
 }
 
+// In the OSD, a damaged object is EILSEQ, to tell it from other errors. Clients
+// get EIO, as from the classic OSD.
+static int to_client_result(int result)
+{
+  return result == -EILSEQ ? -EIO : result;
+}
+
 ClientRequest::interruptible_future<>
 ClientRequest::reply_op_error(const Ref<PG>& pg, int err)
 {
   LOG_PREFIX(ClientRequest::reply_op_error);
+  err = to_client_result(err);
   DEBUGDPP("{}: replying with error {}", *pg, *this, err);
   auto reply = crimson::make_message<MOSDOpReply>(
     m.get(), err, pg->get_osdmap_epoch(),
@@ -621,8 +629,12 @@ ClientRequest::process_op(
 	ihref.obc_orderer->obc_pp().send_reply, *this);
       DEBUGDPP("{}.{}: already completed, sending reply",
 	       *pg, *this, this_instance_id);
+      // OSDs that are not upgraded yet also log EILSEQ
+      for (auto &item : completed->op_returns) {
+	item.rval = to_client_result(item.rval);
+      }
       auto reply = crimson::make_message<MOSDOpReply>(
-	m.get(), completed->err, pg->get_osdmap_epoch(),
+	m.get(), to_client_result(completed->err), pg->get_osdmap_epoch(),
 	CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK,
 	!m->has_flag(CEPH_OSD_FLAG_RETURNVEC));
       reply->set_reply_versions(completed->version, completed->user_version);
@@ -664,8 +676,7 @@ ClientRequest::process_op(
     }).handle_error_interruptible(
       PG::load_obc_ertr::all_same_way(
 	[](const auto &code) -> int {
-	  // clients expect EIO, not object_corrupted, which is EILSEQ
-	  return code.value() == EILSEQ ? -EIO : -code.value();
+	  return -code.value();
 	})
     );
     if (load_err) {
@@ -824,6 +835,10 @@ ClientRequest::do_process(
     co_return;
   }
 
+  for (auto &osd_op : m->ops) {
+    osd_op.rval = to_client_result(osd_op.rval);
+  }
+
   if (overtaken_by_write(*pg, read_version)) {
     DEBUGDPP("{}.{}: write during the read, bouncing to primary",
 	     *pg, *this, this_instance_id);
@@ -846,6 +861,11 @@ ClientRequest::do_process(
   if (ret && !should_log_error(*ret)) {
     co_await reply_op_error(pg, -ret->value());
     co_return;
+  }
+
+  // for the client, and for the log, where a resent request gets it from
+  if (ret) {
+    ret->assign(-to_client_result(-ret->value()), ret->category());
   }
 
   size_t inb = 0, outb = 0;
