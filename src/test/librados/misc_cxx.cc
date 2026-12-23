@@ -1018,6 +1018,37 @@ TYPED_TEST(LibRadosChecksum, Chunked) {
   }
 }
 
+// Of a range that passes the end of the object, the part in the object counts.
+TYPED_TEST(LibRadosChecksum, PastEnd) {
+  typename TestFixture::init_value_t init_value = -1;
+  bufferlist init_value_bl;
+  encode(init_value, init_value_bl);
+  const uint64_t size = this->content_bl.length();
+
+  auto checksum = [&](uint64_t off, uint64_t len, uint32_t chunk_size,
+		      bufferlist *out) {
+    ObjectReadOperation op;
+    op.checksum(TestFixture::type, init_value_bl, off, len, chunk_size, out,
+		nullptr);
+    return this->ioctx.operate("foo", &op, nullptr);
+  };
+
+  // one checksum, and one for each chunk
+  for (uint32_t chunk_size : {0, 1024}) {
+    bufferlist expected, got;
+    ASSERT_EQ(0, checksum(1024, size - 1024, chunk_size, &expected));
+    EXPECT_EQ(0, checksum(1024, 2 * size, chunk_size, &got));
+    EXPECT_TRUE(expected.contents_equal(got)) << "chunk size " << chunk_size;
+  }
+  // the part in the object is no multiple of the chunk size
+  bufferlist unaligned;
+  EXPECT_EQ(-EINVAL, checksum(0, 6000, 3000, &unaligned));
+  // nothing of the range is in the object
+  bufferlist none;
+  EXPECT_EQ(0, checksum(size, 1024, 1024, &none));
+  EXPECT_EQ(0u, none.length());
+}
+
 TEST_P(LibRadosMiscPP, CmpExtPP) {
   bufferlist cmp_bl, bad_cmp_bl, write_bl;
   char stored_str[] = "1234567891";
