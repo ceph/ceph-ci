@@ -7,6 +7,8 @@ OBJECTS=32
 # a test can set its own as local variables
 OSDS="0 1 2"
 STORE=bluestore
+# each reactor gets a part, and its journal alone takes 5 GiB
+SEASTORE_SIZE=${SEASTORE_SIZE:-16G}
 REACTORS=1
 OSD_ARGS=
 
@@ -35,7 +37,7 @@ function start_cluster() {
     ceph osd set nodeep-scrub || return 1
     local -a store_args=(--osd-objectstore=$STORE)
     if [ $STORE = seastore ]; then
-        store_args+=(--seastore-device-size=8G)
+        store_args+=(--seastore-device-size=$SEASTORE_SIZE)
     fi
     # lets the mgr change pgp_num in one step, see create_test_pool
     ceph config set mgr mgr_debug_aggressive_pg_num_changes true || return 1
