@@ -29,18 +29,21 @@ function run() {
 POOL=leasepool
 CLIENTS=10
 
-# setup_cluster <dir> <replicated or erasure>: one PG on three OSDs. Each OSD
-# is on a host of its own, so that a client can choose the OSD it reads from.
+# setup_cluster <dir> <replicated or erasure> [<option of the OSDs>...]
+#
+# One PG on three OSDs. Each OSD is on a host of its own, so that a client can
+# choose the OSD it reads from.
 function setup_cluster() {
     local dir=$1
     local type=$2
+    shift 2
 
     run_mon $dir a --osd_pool_default_crimson=true \
         --osd_pool_default_size=3 || return 1
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do
-        run_store_osd $dir $id --debug-osd=20 || return 1
+        run_store_osd $dir $id --debug-osd=20 "$@" || return 1
         ceph osd crush add-bucket h$id host || return 1
         ceph osd crush move h$id root=default || return 1
         ceph osd crush set osd.$id 1.0 root=default host=h$id || return 1
@@ -313,6 +316,29 @@ function TEST_lapsed_lease_replicated() {
 
 function TEST_lapsed_lease_erasure() {
     lapsed_lease_test $1 erasure
+}
+
+# An OSD that is stopped in an orderly way tells the monitor that it is dead.
+# Then nobody has to wait until its lease is over, here for minutes.
+function TEST_stopped_primary() {
+    local dir=$1
+
+    if ! setup_cluster $dir replicated \
+            --osd_pool_default_read_lease_ratio=10; then
+        echo "SETUP FAILED: this says nothing about read leases"
+        return 1
+    fi
+    make_file $dir/data
+    timeout 60 rados -p $POOL put obj $dir/data || return 1
+    local -a acting=($(get_osds $POOL obj))
+    kill_daemons $dir TERM osd.${acting[0]} || return 1
+    wait_for_osd down ${acting[0]} || return 1
+    if ! timeout 60 rados -p $POOL get obj $dir/out; then
+        echo "WRONG no read after osd.${acting[0]} was stopped"
+        ceph pg dump pgs
+        return 1
+    fi
+    cmp $dir/data $dir/out || return 1
 }
 
 main read-lease "$@"
