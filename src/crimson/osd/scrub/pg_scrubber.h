@@ -37,6 +37,8 @@ class ScrubMetrics;
 struct blocked_range_t {
   hobject_t begin;
   hobject_t end;
+  /// the ScrubReserveRange that blocked it
+  const void *owner;
   seastar::shared_promise<> p;
 };
 
@@ -90,9 +92,11 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
 
   std::optional<blocked_range_t> blocked;
 
-  /// the targets of the running copy_froms, see running_copy_t
+  /// the targets of the running copy_froms and the objects of the other
+  /// running writes, see running_write_t
   std::multiset<hobject_t> running_copies;
-  seastar::condition_variable copy_done;
+  std::multiset<hobject_t> running_writes;
+  seastar::condition_variable write_done;
 
   std::optional<eversion_t> waiting_for_update;
 
@@ -239,27 +243,36 @@ public:
   }
 
   /**
-   * running_copy_t
+   * running_write_t
    *
-   * Exists while a copy_from replaces an object. It has been past
-   * wait_scrub(), but it can read its source for a long time before it gets a
-   * version. A scrub cannot see it in the log, so it waits for it here before
-   * it blocks the range.
+   * Exists while a client's request changes an object. It has been past
+   * wait_scrub(), but it can read for a long time before it gets a version. A
+   * scrub cannot see it in the log, so it waits for it here.
+   *
+   * It waits after it has blocked the range, or it might never find a moment
+   * without writes. But not for a copy_from: that waits for its source, which
+   * can be blocked by this scrub, or by one that waits for a copy_from too.
+   * The scrub waits for those before it blocks the range.
    */
-  class running_copy_t {
+  class running_write_t {
     PGScrubber &scrubber;
+    std::multiset<hobject_t> &running;
     const std::multiset<hobject_t>::iterator it;
   public:
     /// hoid must not be blocked
-    running_copy_t(PGScrubber &scrubber, const hobject_t &hoid)
-      : scrubber(scrubber), it(scrubber.running_copies.insert(hoid)) {
+    running_write_t(PGScrubber &scrubber, const hobject_t &hoid,
+		    bool is_copy_from)
+      : scrubber(scrubber),
+	running(is_copy_from ?
+		scrubber.running_copies : scrubber.running_writes),
+	it(running.insert(hoid)) {
       ceph_assert(!scrubber.is_blocked(hoid));
     }
-    running_copy_t(const running_copy_t&) = delete;
-    running_copy_t &operator=(const running_copy_t&) = delete;
-    ~running_copy_t() {
-      scrubber.running_copies.erase(it);
-      scrubber.copy_done.broadcast();
+    running_write_t(const running_write_t&) = delete;
+    running_write_t &operator=(const running_write_t&) = delete;
+    ~running_write_t() {
+      running.erase(it);
+      scrubber.write_done.broadcast();
     }
   };
 
@@ -398,10 +411,12 @@ public:
   }
 
 private:
-  /// does a copy_from replace an object in [begin, end)?
-  bool has_running_copies(
-    const hobject_t &begin, const hobject_t &end) const;
-  ifut<> wait_for_running_copies(hobject_t begin, hobject_t end);
+  /// is one of the running writes in [begin, end)?
+  static bool has_running(
+    const std::multiset<hobject_t> &running,
+    const hobject_t &begin, const hobject_t &end);
+  ifut<> wait_for_running(
+    const std::multiset<hobject_t> &running, hobject_t begin, hobject_t end);
 
   DoutPrefixProvider &get_dpp() override { return dpp; }
 

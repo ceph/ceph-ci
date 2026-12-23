@@ -526,7 +526,7 @@ ClientRequest::process_op(
     return op.op.op == CEPH_OSD_OP_COPY_FROM ||
       op.op.op == CEPH_OSD_OP_COPY_FROM2;
   });
-  std::optional<scrub::PGScrubber::running_copy_t> running_copy;
+  std::optional<scrub::PGScrubber::running_write_t> running_write;
 
   // An OSD can lose its copy of the object after the check for missing
   // objects: a scrub finds it damaged, or the recovery of another shard cannot
@@ -606,9 +606,9 @@ ClientRequest::process_op(
 	*this, pg->scrubber, &decltype(pg->scrubber)::wait_scrub,
 	m->get_hobj());
       // the scrub can have blocked the next range already
-    } while (is_copy_from && pg->scrubber.is_blocked(m->get_hobj()));
-    if (is_copy_from) {
-      running_copy.emplace(pg->scrubber, m->get_hobj());
+    } while (op_info.may_write() && pg->scrubber.is_blocked(m->get_hobj()));
+    if (op_info.may_write()) {
+      running_write.emplace(pg->scrubber, m->get_hobj(), is_copy_from);
     }
 
     DEBUGDPP("{}.{}: past scrub blocker, getting obc",
@@ -647,7 +647,7 @@ ClientRequest::process_op(
 
     DEBUGDPP("{}.{}: missing or not readable since the check, starting over",
 	     *pg, *this, this_instance_id);
-    running_copy.reset();
+    running_write.reset();
     // this also releases the locks
     obc_manager = pg->obc_loader.get_obc_manager(
       *(ihref.obc_orderer),
