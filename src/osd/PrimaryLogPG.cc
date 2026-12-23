@@ -5460,6 +5460,9 @@ int PrimaryLogPG::add_trim_to_ctx(
     }
     head_obc->obs.exists = false;
     head_obc->obs.oi = object_info_t(head_oid);
+    // The next object of this name must not start with it, see finish_ctx()
+    head_obc->ssc->exists = false;
+    head_obc->ssc->snapset = SnapSet();
     t->remove(head_oid);
   } else {
     dout(10) << __func__ << " " << coid << " writing updated snapset on " << head_oid

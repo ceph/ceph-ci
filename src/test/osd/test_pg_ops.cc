@@ -178,6 +178,7 @@ struct TestPG : public PrimaryLogPG {
   }
 
   using PrimaryLogPG::already_complete;
+  using PrimaryLogPG::close_op_ctx;
   using PrimaryLogPG::get_object_context;
   using PrimaryLogPG::waiting_for_ondisk;
 
@@ -493,4 +494,40 @@ TEST_F(PGOpsTest, UserVersionsInFlight)
     user_versions.push_back(reply->get_user_version());
   }
   EXPECT_EQ((vector<version_t>{1000, 1001, 1002, 1003}), user_versions);
+}
+
+// With the last clone of a deleted object its whiteout goes, too. An object
+// that is made again must not start with the snapset of the old one.
+TEST_F(PGOpsTest, SnapsetAfterTrim)
+{
+  const snapid_t snap = 4;
+  const hobject_t head = hoid("foo"), clone = hoid("foo", snap);
+  object_info_t clone_oi(clone), head_oi(head);
+  clone_oi.size = 10;
+  clone_oi.version = eversion_t(1, 1);
+  put_object(clone_oi);
+  SnapSet snapset;
+  snapset.seq = 8;
+  snapset.clones = {snap};
+  snapset.clone_snaps[snap] = {snap};
+  snapset.clone_size[snap] = clone_oi.size;
+  snapset.clone_overlap[snap];
+  head_oi.version = eversion_t(1, 2);
+  head_oi.set_flag(object_info_t::FLAG_WHITEOUT);
+  put_object(head_oi, snapset);
+
+  scoped_lock l{*pg};
+  auto head_obc = pg->get_object_context(head, false);
+  ASSERT_TRUE(head_obc);
+  ASSERT_TRUE(head_obc->obs.exists);
+  ASSERT_TRUE(head_obc->ssc->exists);
+  ASSERT_EQ(snapset.seq, head_obc->ssc->snapset.seq);
+
+  PrimaryLogPG::OpContextUPtr ctx;
+  ASSERT_EQ(0, pg->trim_object(true, clone, snap, &ctx));
+  // what the trimmer would log and submit now is not of interest
+  pg->close_op_ctx(ctx.release());
+  EXPECT_FALSE(head_obc->obs.exists);
+  EXPECT_FALSE(head_obc->ssc->exists);
+  EXPECT_EQ(snapid_t(0), head_obc->ssc->snapset.seq);
 }
