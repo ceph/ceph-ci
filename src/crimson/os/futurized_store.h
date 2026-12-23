@@ -296,6 +296,15 @@ public:
     return seastar::make_ready_future<bool>(false);
   }
 
+  /// The space of each part of the store that fills up on its own: only one, or
+  /// one for each store shard i, which has store index i / smp::count on
+  /// reactor i % smp::count.
+  virtual seastar::future<std::vector<store_statfs_t>> stat_by_shard() const {
+    return stat().then([](store_statfs_t st) {
+      return std::vector<store_statfs_t>{st};
+    });
+  }
+
   virtual seastar::future<> report_stats() { return seastar::now(); }
 
   virtual uuid_d get_fsid() const  = 0;
