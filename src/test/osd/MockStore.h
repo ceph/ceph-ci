@@ -36,8 +36,18 @@ private:
   /// Map of object -> error code to inject on next read
   std::map<ghobject_t, int> injected_read_errors;
   
-  /// Mutex to protect injected_read_errors map
+  /// Map of object -> error code to inject on next omap_iterate
+  std::map<ghobject_t, int> injected_omap_errors;
+
+  /// Mutex to protect the maps of injected errors
   std::mutex error_injection_mutex;
+
+  /// Return the error injected for this object, or 0, and clear it
+  int take_error(std::map<ghobject_t, int>& errors, const ghobject_t& oid) {
+    std::lock_guard<std::mutex> lock(error_injection_mutex);
+    auto node = errors.extract(oid);
+    return node ? node.mapped() : 0;
+  }
 
 public:
   MockStore(CephContext *cct, const std::string& path)
@@ -65,6 +75,12 @@ public:
   void inject_read_error(const ghobject_t& oid, int error_code) {
     std::lock_guard<std::mutex> lock(error_injection_mutex);
     injected_read_errors[oid] = error_code;
+  }
+
+  /// As inject_read_error(), for the next omap_iterate() call
+  void inject_omap_error(const ghobject_t& oid, int error_code) {
+    std::lock_guard<std::mutex> lock(error_injection_mutex);
+    injected_omap_errors[oid] = error_code;
   }
 
   /**
@@ -98,24 +114,24 @@ public:
     ceph::buffer::list& bl,
     uint32_t op_flags = 0) override
   {
-    // Check if we should inject an error for this object
-    int error_code = 0;
-    {
-      std::lock_guard<std::mutex> lock(error_injection_mutex);
-      auto it = injected_read_errors.find(oid);
-      if (it != injected_read_errors.end()) {
-        error_code = it->second;
-        // Clear the error after using it (one-time injection)
-        injected_read_errors.erase(it);
-      }
-    }
-
     // If we have an injected error, return it
-    if (error_code != 0) {
+    if (int error_code = take_error(injected_read_errors, oid)) {
       return error_code;
     }
 
     // Otherwise, call the parent implementation
     return MemStore::read(c, oid, offset, len, bl, op_flags);
+  }
+
+  int omap_iterate(
+    CollectionHandle &c,
+    const ghobject_t& oid,
+    omap_iter_seek_t start_from,
+    std::function<omap_iter_ret_t(std::string_view, std::string_view)> f) override
+  {
+    if (int error_code = take_error(injected_omap_errors, oid)) {
+      return error_code;
+    }
+    return MemStore::omap_iterate(c, oid, std::move(start_from), std::move(f));
   }
 };

@@ -19,6 +19,7 @@
 #include <signal.h>
 #include "osd/ECCommon.h"
 #include "osd/ECBackend.h"
+#include "osd/ECCommonL.h"
 #include "osd/ECMsgTypes.h"
 #include "osd/osd_perf_counters.h"
 #include "messages/MOSDECSubOpWrite.h"
@@ -2681,4 +2682,71 @@ TEST(ECCommon, get_min_avail_to_read_shards_zones_local_backfill_not_displaced_b
 
   ASSERT_TRUE(read_request.shard_reads.contains(shard_id_t(1)));
   EXPECT_EQ(read_request.shard_reads.at(shard_id_t(1)).pg_shard, local_backfill);
+}
+
+// As the plugins do it for a legacy EC pool
+class MockErasureCodeL : public MockErasureCode {
+public:
+  using MockErasureCode::MockErasureCode;
+  using MockErasureCode::minimum_to_decode;
+
+  int minimum_to_decode(const std::set<int> &want_to_read,
+    const std::set<int> &available,
+    std::map<int, std::vector<std::pair<int, int>>> *minimum) override
+  {
+    std::set<int> ids = want_to_read;
+    if (!std::ranges::includes(available, want_to_read)) {
+      if (available.size() < get_data_chunk_count()) {
+        return -EIO;
+      }
+      ids = {available.begin(),
+             std::next(available.begin(), get_data_chunk_count())};
+    }
+    for (int id : ids) {
+      (*minimum)[id] = {{0, get_sub_chunk_count()}};
+    }
+    return 0;
+  }
+};
+
+// A legacy EC pool, where a read of shard 0 fails and another OSD, which is
+// being backfilled, has a copy of that shard.
+TEST(ECCommonL, send_all_remaining_reads_other_copy_of_shard)
+{
+  using ECLegacy::ECCommonL;
+  const pg_shard_t failed(0, shard_id_t(0));
+  const pg_shard_t good(1, shard_id_t(1));
+  const pg_shard_t to_recover(2, shard_id_t(2));
+  const pg_shard_t copy(3, shard_id_t(0));
+  const hobject_t hoid(object_t("obj"), "", CEPH_NOSNAP, 0, 0, "");
+
+  ECListenerStub listenerStub;
+  listenerStub.acting_shards = {failed, good, to_recover};
+  listenerStub.backfill_shards = {copy};
+  listenerStub.shard_missing[to_recover].add(
+    hoid, eversion_t(1, 2), eversion_t(1, 1), false);
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCodeL(2, 3));
+  ECLegacy::ECUtilL::stripe_info_t sinfo(2, 1, 8192);
+  ECCommonL::ReadPipeline pipeline(g_ceph_context, ec_impl, sinfo,
+                                   &listenerStub);
+
+  const std::vector<std::pair<int, int>> subchunks = {{0, 1}};
+  std::map<hobject_t, std::set<int>> want_to_read = {{hoid, {2}}};
+  std::map<hobject_t, ECCommonL::read_request_t> to_read;
+  to_read.emplace(hoid, ECCommonL::read_request_t(
+    {ec_align_t(0, 8192, 0)}, {{failed, subchunks}, {good, subchunks}}, false));
+  ECCommonL::ReadOp rop(0, 1, false, true, nullptr, OpRequestRef(),
+                        std::move(want_to_read), std::move(to_read));
+  rop.obj_to_source[hoid] = {failed, good};
+  rop.complete[hoid].errors[failed] = -EIO;
+
+  ASSERT_EQ(0, pipeline.send_all_remaining_reads(hoid, rop));
+  const auto& need = rop.to_read.at(hoid).need;
+  ASSERT_EQ(1u, need.size());
+  EXPECT_EQ(copy, need.begin()->first);
+
+  // The other copy cannot be read either
+  rop.obj_to_source[hoid].insert(copy);
+  rop.complete[hoid].errors[copy] = -EIO;
+  EXPECT_EQ(-EIO, pipeline.send_all_remaining_reads(hoid, rop));
 }

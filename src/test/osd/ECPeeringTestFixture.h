@@ -260,6 +260,14 @@ public:
     const std::vector<std::string>& expected_data);
 
   /**
+   * As run_parallel_recovery(), but only start it: this does not wait, and does
+   * not expect that all of the objects can be recovered.
+   */
+  void start_parallel_recovery(
+    const std::vector<std::string>& obj_names,
+    bool recover_primary);
+
+  /**
    * Counts calls to run_parallel_recovery() (and therefore run_recovery(),
    * which delegates to it) made since this fixture instance was constructed
    * (i.e. since the start of the current TEST_P). Lets a test assert that it
@@ -271,9 +279,7 @@ public:
 private:
   void do_run_parallel_recovery_impl(
     const std::vector<std::string>& obj_names,
-    bool recover_primary,
-    const std::vector<std::string>& expected_data,
-    int instance);
+    bool recover_primary);
 
   /**
    * Helper to check recovery completion and queue appropriate events.

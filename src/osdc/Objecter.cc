@@ -3221,15 +3221,20 @@ void Objecter::op_post_split_op_complete(Op* op, bs::error_code ec, int rc) {
 
     unique_lock sl(op->session->lock);
 
-    if (rc != -EAGAIN) {
+    const int result = rc == -EAGAIN && op->split_cancel_rc ?
+      op->split_cancel_rc : rc;
+    if (result != -EAGAIN) {
       sul.unlock();
       op->trace.event("post op complete");
       // This removes from session and unlocks sl.
-      complete_op_reply(op, ec, op->session, sl, rc);
+      complete_op_reply(op, ec, op->session, sl, result);
     } else {
       _session_op_remove(op->session, op);
       sl.unlock();
       op->split_op_tids.reset();
+      // Arm the timeout again, with the same deadline: it may fire while the op
+      // is in no session, and then it does not find it.
+      op->timeout_tid = 0;
       ceph_tid_t tid = 0;
       _op_submit(op, sul, &tid);
     }
@@ -3259,8 +3264,8 @@ void Objecter::op_submit(Op *op, ceph_tid_t *ptid, int *ctx_budget)
 // silently lose its deadline.  So re-point it at the current tid.  The deadline
 // itself is absolute, so this is a re-target, not a restart: the timeout stays
 // per op rather than per attempt.  Ops that are resubmitted keeping their tid
-// (retry_writes_after_first_reply, the split-read redrive) fall out here
-// without touching the timer.
+// (retry_writes_after_first_reply) fall out here without touching the timer.
+// The split-read redrive keeps its tid as well, but clears op->timeout_tid.
 void Objecter::_maybe_arm_op_timeout(Op *op)
 {
   if (!op->timeout_deadline || op->tid == op->timeout_tid)
@@ -3594,6 +3599,8 @@ int Objecter::op_cancel(OSDSession *s, ceph_tid_t tid, int r,
   Op *op = p->second;
   if (op->split_op_tids) {
     auto tids = *op->split_op_tids; // intentional copy.
+    // (rwlock is held exclusively by our callers)
+    op->split_cancel_rc = r;
     sl.unlock();
 
     // An op with split ops is not actually active, but has child ops which
