@@ -1149,6 +1149,10 @@ private:
     std::vector<int> *osds,
     ps_t *ppps) const;
   int _pick_primary(const std::vector<int>& osds) const;
+  /// the shard of the primary in acting, see pg_to_acting_osds(), or NO_SHARD
+  shard_id_t find_primary_shard(const pg_pool_t& pool, const pg_t& pgid,
+				const std::vector<int>& acting,
+				int primary) const;
   void _remove_nonexistent_osds(const pg_pool_t& pool, std::vector<int>& osds) const;
 
   void _apply_primary_affinity(ps_t seed, const pg_pool_t& pool,
