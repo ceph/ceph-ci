@@ -16,7 +16,8 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
     int seed,
-    bool check_consistency) {
+    bool check_consistency,
+    bool partial_writes) {
   switch (sequence) {
     case Sequence::SEQUENCE_SEQ0:
       [[fallthrough]];
@@ -66,11 +67,14 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
       return std::make_unique<ReadInjectSequence>(obj_size_range, seed,
                                                   sequence, km, mappinglayers, check_consistency);
     case Sequence::SEQUENCE_SEQ10:
-      return std::make_unique<Seq10>(obj_size_range, seed, km, mappinglayers, check_consistency);
+      return std::make_unique<Seq10>(obj_size_range, seed, km, mappinglayers,
+                                     check_consistency, partial_writes);
     case Sequence::SEQUENCE_SEQ19:
-      return std::make_unique<Seq19>(obj_size_range, seed, km, mappinglayers, check_consistency);
+      return std::make_unique<Seq19>(obj_size_range, seed, km, mappinglayers,
+                                     check_consistency, partial_writes);
     case Sequence::SEQUENCE_SEQ25:
-      return std::make_unique<Seq25>(obj_size_range, seed, km, mappinglayers, check_consistency);
+      return std::make_unique<Seq25>(obj_size_range, seed, km, mappinglayers,
+                                     check_consistency, partial_writes);
     default:
       ceph_abort_msg("Unrecognised sequence");
   }
@@ -155,10 +159,14 @@ void EcIoSequence::select_random_shard_to_inject_read_error(
 void EcIoSequence::select_random_shard_to_inject_write_error(
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>>
-        mappinglayers) {
+        mappinglayers,
+    bool partial_writes) {
   // Write errors do not support injecting to the primary OSD
   if (km) {
-    shard_to_inject = rng(1, km->first + km->second - 1);
+    // With partial writes a data shard gets nothing of a write to another one,
+    // so an error there may not take effect. The parity is always written.
+    const int first = partial_writes ? km->first : 1;
+    shard_to_inject = rng(first, km->first + km->second - 1);
   }
   if (mappinglayers) {
     int count = std::ranges::count(mappinglayers->first, 'D');
@@ -299,7 +307,7 @@ ceph::io_exerciser::Seq10::Seq10(
     std::pair<int, int> obj_size_range, int seed,
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
-    bool check_consistency)
+    bool check_consistency, bool partial_writes)
     : EcIoSequence(obj_size_range, seed, check_consistency),
       offset(0),
       length(1),
@@ -311,7 +319,8 @@ ceph::io_exerciser::Seq10::Seq10(
       test_all_sizes(
           false)  // Only test obj_size(rand()) due to time constraints
 {
-  select_random_shard_to_inject_write_error(km, mappinglayers);
+  select_random_shard_to_inject_write_error(km, mappinglayers,
+                                            partial_writes);
   // We will inject specifically as part of our sequence in this sequence
   setup_inject = false;
   if (!test_all_sizes) {
@@ -415,7 +424,7 @@ ceph::io_exerciser::Seq19::Seq19(
     std::pair<int, int> obj_size_range, int seed,
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
-    bool check_consistency)
+    bool check_consistency, bool partial_writes)
     : EcIoSequence(
           std::make_pair(static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE),
                          static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE)),
@@ -425,7 +434,8 @@ ceph::io_exerciser::Seq19::Seq19(
              {8, 5, WRITE_TRUNCATE_MIN_SIZE, WRITE_TRUNCATE_MAX_SIZE}}),
       case_idx(0),
       stage(Stage::INJECT_ERROR) {
-  select_random_shard_to_inject_write_error(km, mappinglayers);
+  select_random_shard_to_inject_write_error(km, mappinglayers,
+                                            partial_writes);
   // We inject specifically as part of our sequence in this sequence
   setup_inject = false;
 }
@@ -495,7 +505,7 @@ ceph::io_exerciser::Seq25::Seq25(
     std::pair<int, int> obj_size_range, int seed,
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>> mappinglayers,
-    bool check_consistency)
+    bool check_consistency, bool partial_writes)
     : EcIoSequence(
           std::make_pair(static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE),
                          static_cast<int>(WRITE_TRUNCATE_OBJECT_SIZE)),
@@ -509,7 +519,8 @@ ceph::io_exerciser::Seq25::Seq25(
   add_case<FailedWriteFullOp, WriteFullOp>(10);
   add_case<FailedWriteFullOp, WriteFullOp>(30);
 
-  select_random_shard_to_inject_write_error(km, mappinglayers);
+  select_random_shard_to_inject_write_error(km, mappinglayers,
+                                            partial_writes);
   // We inject specifically as part of our sequence in this sequence
   setup_inject = false;
 }

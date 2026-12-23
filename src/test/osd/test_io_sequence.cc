@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <new>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -15,6 +17,8 @@
 #include "common/io_exerciser/ObjectModel.h"
 
 using ceph::io_exerciser::EcIoSequence;
+using ceph::io_exerciser::InjectWriteErrorOp;
+using ceph::io_exerciser::IoOp;
 using ceph::io_exerciser::IoSequence;
 using ceph::io_exerciser::ObjectModel;
 using ceph::io_exerciser::OpType;
@@ -72,7 +76,7 @@ TEST(IoSequence, EcSequencesHaveTheirOwnId) {
        s < static_cast<int>(Sequence::SEQUENCE_END); s++) {
     const Sequence seq = static_cast<Sequence>(s);
     auto sequence = EcIoSequence::generate_sequence(
-        seq, {1, 32}, std::make_pair(2, 2), std::nullopt, 1, false);
+        seq, {1, 32}, std::make_pair(2, 2), std::nullopt, 1, false, true);
     ASSERT_TRUE(sequence) << seq;
     EXPECT_EQ(sequence->get_id(), seq);
     EXPECT_EQ(static_cast<int>(sequence->getNextSupportedSequenceId()), s + 1);
@@ -89,7 +93,7 @@ TEST(IoSequence, NoReadErrorDuringConsistencyCheck) {
     // The seed decides on the type of the error
     for (int seed = 1; seed <= 6; seed++) {
       auto sequence = EcIoSequence::generate_sequence(
-          seq, {1, 32}, std::make_pair(2, 2), std::nullopt, seed, true);
+          seq, {1, 32}, std::make_pair(2, 2), std::nullopt, seed, true, true);
       ASSERT_TRUE(sequence) << seq;
       if (!dynamic_cast<ReadInjectSequence*>(sequence.get())) {
         break;
@@ -135,6 +139,48 @@ TEST(IoSequence, NoReadErrorDuringConsistencyCheck) {
     }
   }
   EXPECT_GT(sequences, 0);
+}
+
+// A write has to fail while a write error is active, so the shard with the
+// error must be one that gets every write. With partial writes that is the
+// parity only. The primary never gets an error.
+TEST(IoSequence, WriteErrorOnShardThatGetsEveryWrite) {
+  const int k = 4;
+  const int m = 2;
+  for (bool partial_writes : {false, true}) {
+    int sequences = 0;
+    for (int s = static_cast<int>(Sequence::SEQUENCE_BEGIN);
+         s < static_cast<int>(Sequence::SEQUENCE_END); s++) {
+      const Sequence seq = static_cast<Sequence>(s);
+      std::set<int> shards;
+      for (int i = 1; i <= 100; i++) {
+        // Seeds far from each other: std::default_random_engine begins with a
+        // small number for each small seed
+        const int seed = i * 20000003;
+        auto sequence = EcIoSequence::generate_sequence(
+            seq, {1, 32}, std::make_pair(k, m), std::nullopt, seed, false,
+            partial_writes);
+        ASSERT_TRUE(sequence) << seq;
+        if (dynamic_cast<ReadInjectSequence*>(sequence.get())) {
+          break;
+        }
+        std::unique_ptr<IoOp> op;
+        do {
+          op = sequence->next();
+          ASSERT_NE(op->getOpType(), OpType::Done) << seq;
+        } while (op->getOpType() != OpType::InjectWriteError);
+        shards.insert(static_cast<InjectWriteErrorOp&>(*op).shard);
+      }
+      if (shards.empty()) {
+        continue;
+      }
+      sequences++;
+      const std::set<int> expected =
+          partial_writes ? std::set<int>{4, 5} : std::set<int>{1, 2, 3, 4, 5};
+      EXPECT_EQ(shards, expected) << seq << " partial " << partial_writes;
+    }
+    EXPECT_GT(sequences, 0);
+  }
 }
 
 // A sequence asked not to check consistency must never issue a Consistency

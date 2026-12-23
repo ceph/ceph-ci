@@ -250,6 +250,7 @@ po::options_description get_options_description() {
       "number of objects (or object pairs) to exercise in parallel")(
       "testrecovery",
       "Inject errors during sequences to test recovery processes of OSDs. "
+      "All shards must be up, so there must be an OSD for each. "
       "A pool given with --pool needs a min_size of all shards")(
       "checkconsistency",
       "Test objects for consistency during IO sequences. Disabled by default.")(
@@ -892,6 +893,7 @@ ceph::io_sequence::tester::SelectErasurePool::SelectErasurePool(
       check_consistency(check_consistency),
       test_recovery(test_recovery),
       allow_pool_ec_optimizations(allow_pool_ec_optimizations),
+      pool_ec_optimizations(allow_pool_ec_optimizations),
       first_use(true),
       sep{cct, rng, vm, rados, dry_run, first_use} {
   if (isForced()) {
@@ -915,22 +917,7 @@ const std::string ceph::io_sequence::tester::SelectErasurePool::select() {
   std::string created_pool_name = "";
   if (!dry_run) {
     if (isForced()) {
-      int rc;
-      bufferlist outbl;
-      auto formatter = std::make_shared<JSONFormatter>(false);
-
-      ceph::messaging::osd::OSDPoolGetRequest osdPoolGetRequest{*force_value,
-                                                                "all"};
-      rc = send_mon_command(osdPoolGetRequest, rados, "OSDPoolGetRequest", {},
-                            &outbl, formatter.get());
-      ceph_assert(rc == 0);
-
-      JSONParser p;
-      bool success = p.parse(outbl.c_str(), outbl.length());
-      ceph_assert(success);
-
-      ceph::messaging::osd::OSDPoolGetReply pool_get_reply;
-      pool_get_reply.decode_json(&p);
+      auto pool_get_reply = getPool(*force_value);
 
       if (pool_get_reply.erasure_code_profile.has_value()) {
         pool_type = pg_pool_t::TYPE_ERASURE;
@@ -953,6 +940,12 @@ const std::string ceph::io_sequence::tester::SelectErasurePool::select() {
                         allow_pool_autoscaling, allow_pool_balancer,
                         allow_pool_deep_scrubbing, allow_pool_scrubbing,
                         allow_pool_ec_optimizations, true, test_recovery);
+
+      // Not always what was asked for: a pool given with --pool may have them,
+      // and osd_pool_default_flag_ec_optimizations gives them to new pools
+      pool_ec_optimizations =
+          getPool(force_value.value_or(created_pool_name))
+              .allow_ec_optimizations.value_or(false);
 
       if (!force_value)
       {
@@ -1001,10 +994,8 @@ void ceph::io_sequence::tester::SelectErasurePool::setApplication(
   ceph_assert(rc == 0);
 }
 
-// An injected write error marks the primary down, and only that OSD knows that
-// it has to fail the write when the client sends it again. Do not let another
-// OSD take writes while it is down.
-void ceph::io_sequence::tester::SelectErasurePool::requireAllShards(
+ceph::messaging::osd::OSDPoolGetReply
+ceph::io_sequence::tester::SelectErasurePool::getPool(
     const std::string& pool_name) {
   bufferlist outbl;
   auto formatter = std::make_shared<JSONFormatter>(false);
@@ -1020,14 +1011,25 @@ void ceph::io_sequence::tester::SelectErasurePool::requireAllShards(
 
   ceph::messaging::osd::OSDPoolGetReply pool_get_reply;
   pool_get_reply.decode_json(&p);
+  return pool_get_reply;
+}
+
+// An injected write error marks the primary down, and only that OSD knows that
+// it has to fail the write when the client sends it again. Do not let another
+// OSD take writes while it is down.
+void ceph::io_sequence::tester::SelectErasurePool::requireAllShards(
+    const std::string& pool_name) {
+  bufferlist outbl;
+  auto formatter = std::make_shared<JSONFormatter>(false);
+
+  auto pool_get_reply = getPool(pool_name);
   ceph_assert(pool_get_reply.size.has_value());
 
-  outbl.clear();
   ceph::messaging::osd::OSDPoolSetRequest min_size_request{
       pool_name, "min_size", std::to_string(*pool_get_reply.size),
       std::nullopt};
-  rc = send_mon_command(min_size_request, rados, "OSDPoolSetRequest", {},
-                        &outbl, formatter.get());
+  int rc = send_mon_command(min_size_request, rados, "OSDPoolSetRequest", {},
+                            &outbl, formatter.get());
   ceph_assert(rc == 0);
 }
 
@@ -1186,13 +1188,15 @@ ceph::io_sequence::tester::TestObject::TestObject(
     int balanced_read_percentage, GenerationType data_generation_type)
     : rng(rng), verbose(verbose), seqseed(seqseed), testrecovery(testrecovery), checkconsistency(checkconsistency),
       delete_objects(delete_objects), balanced_read_percentage(balanced_read_percentage),
-      data_generation_type(data_generation_type) {
+      data_generation_type(data_generation_type),
+      partial_writes(false) {
   if (dryrun) {
     int model_seed = rng();
     exerciser_model = std::make_unique<ceph::io_exerciser::ObjectModel>(
         primary_oid, secondary_oid, sbs.select(), model_seed, delete_objects);
   } else {
     const std::string pool = spo.select();
+    partial_writes = spo.get_pool_ec_optimizations();
     if (!dryrun) {
       if (!spo.is_replicated_pool()) {
 	ceph_assert(spo.getProfile());
@@ -1225,7 +1229,7 @@ ceph::io_sequence::tester::TestObject::TestObject(
   if (testrecovery) {
     seq = ceph::io_exerciser::EcIoSequence::generate_sequence(
         curseq, obj_size_range, pool_km, pool_mappinglayers,
-        seqseed.value_or(rng()), checkconsistency);
+        seqseed.value_or(rng()), checkconsistency, partial_writes);
   } else {
     seq = ceph::io_exerciser::IoSequence::generate_sequence(
         curseq, obj_size_range, seqseed.value_or(rng()), checkconsistency);
@@ -1264,7 +1268,7 @@ bool ceph::io_sequence::tester::TestObject::next() {
         if (testrecovery) {
           seq = ceph::io_exerciser::EcIoSequence::generate_sequence(
               curseq, obj_size_range, pool_km, pool_mappinglayers,
-              seqseed.value_or(rng()), checkconsistency);
+              seqseed.value_or(rng()), checkconsistency, partial_writes);
         } else {
           seq = ceph::io_exerciser::IoSequence::generate_sequence(
               curseq, obj_size_range, seqseed.value_or(rng()), checkconsistency);
@@ -1400,7 +1404,8 @@ void ceph::io_sequence::tester::TestRunner::list_sequence(bool testrecovery) {
   do {
     if (testrecovery) {
       seq = ceph::io_exerciser::EcIoSequence::generate_sequence(
-        s, obj_size_range, km, mappinglayers, seqseed.value_or(rng()), checkconsistency);
+        s, obj_size_range, km, mappinglayers, seqseed.value_or(rng()), checkconsistency,
+        spo.get_pool_ec_optimizations());
     }
     else {
       seq = ceph::io_exerciser::IoSequence::generate_sequence(

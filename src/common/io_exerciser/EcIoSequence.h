@@ -9,13 +9,16 @@ namespace io_exerciser {
 class EcIoSequence : public IoSequence {
  public:
   virtual bool is_supported(Sequence sequence) const override;
+  // partial_writes: the pool sends a write only to the shards that it changes,
+  // as with EC optimizations
   static std::unique_ptr<IoSequence> generate_sequence(
       Sequence s, std::pair<int, int> obj_size_range,
       std::optional<std::pair<int, int>> km,
       std::optional<std::pair<std::string_view, std::string_view>>
           mappinglayers,
       int seed,
-      bool check_consistency);
+      bool check_consistency,
+      bool partial_writes);
 
  protected:
   bool setup_inject;
@@ -42,7 +45,8 @@ class EcIoSequence : public IoSequence {
   void select_random_shard_to_inject_write_error(
       std::optional<std::pair<int, int>> km,
       std::optional<std::pair<std::string_view, std::string_view>>
-          mappinglayers);
+          mappinglayers,
+      bool partial_writes);
   void generate_random_read_inject_type();
   void generate_random_write_inject_type();
 };
@@ -75,7 +79,7 @@ class Seq10 : public EcIoSequence {
         std::optional<std::pair<int, int>> km,
         std::optional<std::pair<std::string_view, std::string_view>>
             mappinglayers,
-        bool check_consistency);
+        bool check_consistency, bool partial_writes);
 
   Sequence get_id() const override;
   std::string get_name() const override;
@@ -104,7 +108,7 @@ class Seq19 : public EcIoSequence {
         std::optional<std::pair<int, int>> km,
         std::optional<std::pair<std::string_view, std::string_view>>
             mappinglayers,
-        bool check_consistency);
+        bool check_consistency, bool partial_writes);
 
   Sequence get_id() const override;
   std::string get_name() const override;
@@ -134,7 +138,7 @@ class Seq25 : public EcIoSequence {
         std::optional<std::pair<int, int>> km,
         std::optional<std::pair<std::string_view, std::string_view>>
             mappinglayers,
-        bool check_consistency);
+        bool check_consistency, bool partial_writes);
 
   Sequence get_id() const override;
   std::string get_name() const override;
