@@ -4896,8 +4896,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 /**
  * Omap updates of an EC pool stay in the PG log until they are rolled forward.
- * These tests end the interval, or make a clone, while the log has updates of
- * an object that was removed or replaced since.
+ * Most of these tests end the interval, or make a clone, while the log has
+ * updates of an object that was removed or replaced since.
  */
 class TestECOmapWithPeering : public TestECFailoverWithPeering {
 public:
@@ -5000,6 +5000,23 @@ public:
       }
       EXPECT_EQ(vals, got) << "shard " << shard;
     }
+  }
+
+  /// The keys that a client finds from there on
+  std::vector<std::string> list_keys(
+    const std::string& obj, const ObjectStore::omap_iter_seek_t& start_from)
+  {
+    TestPG* pg = get_primary_test_pg();
+    std::vector<std::string> keys;
+    EXPECT_EQ(0, pg->get_backend()->omap_iterate(
+      pg->ch,
+      ghobject_t(make_test_object(obj), ghobject_t::NO_GEN, pg->pg_whoami.shard),
+      start_from,
+      [&keys](std::string_view key, std::string_view) {
+        keys.emplace_back(key);
+        return ObjectStore::omap_iter_ret_t::NEXT;
+      }));
+    return keys;
   }
 
   const pg_pool_t& get_pool() const {
@@ -5106,6 +5123,43 @@ TEST_P(TestECOmapWithPeering, ClearThenSetHeader) {
   });
   check_shards("obj", "new header", {{"both", "2"}});
   check_shards("cleared", "", {});
+}
+
+// A listing begins after a key, or at it, no matter whether the key is in the
+// store, in an update that is not rolled forward yet, or in both
+TEST_P(TestECOmapWithPeering, ListWithPendingUpdate) {
+  // As in the OSD, a write tells the shards what is committed, and they roll
+  // forward to there. So the second update brings the first to the store.
+  enable_log_trimming = true;
+  queue("obj", Kind::Update, std::nullopt, {{"a", "1"}, {"c", "1"}, {"e", "1"}});
+  event_loop->run_until_idle();
+  const int blocked = get_shard(k + m - 1);
+  suspend_primary_to_osd(blocked);
+  queue("obj", Kind::Update, std::nullopt, {{"b", "2"}, {"c", "2"}, {"d", "2"}});
+  event_loop->run_until_idle();
+
+  TestPG* pg = get_primary_test_pg();
+  const ghobject_t oid(make_test_object("obj"), ghobject_t::NO_GEN,
+                       pg->pg_whoami.shard);
+  bufferlist header;
+  std::map<std::string, bufferlist> stored;
+  ASSERT_EQ(0, get_osd_fixture(pg->pg_whoami.osd)->store->omap_get(
+    pg->ch, oid, &header, &stored));
+  ASSERT_EQ(3u, stored.size());
+  ASSERT_EQ("1", stored["c"].to_str());
+
+  using seek_t = ObjectStore::omap_iter_seek_t;
+  std::vector<std::string> rest{"a", "b", "c", "d", "e"};
+  EXPECT_EQ(rest, list_keys("obj", {"", seek_t::UPPER_BOUND}));
+  while (!rest.empty()) {
+    const std::string key = rest.front();
+    EXPECT_EQ(rest, list_keys("obj", {key, seek_t::LOWER_BOUND})) << "at " << key;
+    rest.erase(rest.begin());
+    EXPECT_EQ(rest, list_keys("obj", {key, seek_t::UPPER_BOUND})) << "after " << key;
+  }
+
+  unsuspend_primary_to_osd(blocked);
+  event_loop->run_until_idle();
 }
 
 TEST_P(TestECOmapWithPeering, UpdateBeforeDivergentRemove) {
