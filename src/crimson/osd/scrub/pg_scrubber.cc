@@ -1900,15 +1900,15 @@ void PGScrubber::log_snapset_errors(
     hobject_t clone_obj = hoid;
     clone_obj.snap = clone_snap;
 
-    auto errorstr = fmt::format("scrub {} {} : is an unexpected clone",
-                                pgid, clone_obj);
+    auto errorstr = fmt::format("{} {} {} : is an unexpected clone",
+                                prefix, pgid, clone_obj);
     ERRORDPP("{}", pg, errorstr);
     pg.get_clog_error() << errorstr;
   }
   // (b): orphan headless clone entry — the snap is in the object itself.
   if (snapset_error.headless() && hoid.is_snap()) {
-    auto errorstr = fmt::format("scrub {} {} : is an unexpected clone",
-                                pgid, hoid);
+    auto errorstr = fmt::format("{} {} {} : is an unexpected clone",
+                                prefix, pgid, hoid);
     ERRORDPP("{}", pg, errorstr);
     pg.get_clog_error() << errorstr;
   }
