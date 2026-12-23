@@ -555,6 +555,15 @@ TEST_P(KVTest, RocksDBSingleDeleteCheck) {
     run(prefix, "P|S|P|S");
     run(prefix, "PS");
     run(prefix, "P|SP|S");   // rewrite as single delete + put
+    {
+      // more rewrites than the checker reads versions of: still valid
+      std::string ops = "P|";
+      for (int i = 0; i < 300; ++i) {
+        ops += "SP|";
+      }
+      run(prefix, ops + "S");
+      ASSERT_EQ(base_viol, lsm_counter(db.get(), "single_delete_violations"));
+    }
     run(prefix, "P|D|S");    // delete only, then never touched again
     ASSERT_EQ(base_viol + 1, lsm_counter(db.get(), "single_delete_violations"));
     run(prefix, "P|P|S");    // two puts
@@ -567,7 +576,7 @@ TEST_P(KVTest, RocksDBSingleDeleteCheck) {
     ASSERT_EQ(base_viol + 5, lsm_counter(db.get(), "single_delete_violations"));
     run(prefix, "D|P|S");    // delete with nothing under it is harmless
     ASSERT_EQ(base_viol + 5, lsm_counter(db.get(), "single_delete_violations"));
-    ASSERT_EQ(base_checked + 13, lsm_counter(db.get(), "single_delete_checked"));
+    ASSERT_EQ(base_checked + 13 + 301, lsm_counter(db.get(), "single_delete_checked"));
   }
   db->close();
   g_conf().set_val_or_die("rocksdb_single_delete_check", "false");

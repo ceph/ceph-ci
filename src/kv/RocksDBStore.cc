@@ -717,10 +717,15 @@ void RocksDBStore::check_single_deletes(rocksdb::WriteBatch &bat)
         std::vector<kv_entry> h(batch.rbegin(), batch.rend());
         h.insert(h.end(), lsm.begin(), lsm.end());
         const char *problem = nullptr;
+        if (versions.size() >= max_versions) {
+          // a key rewritten with a single delete and a put each time has two
+          // versions per rewrite until a flush; every older single delete was
+          // checked when it was issued, so the newest versions are enough
+          dout(10) << __func__ << " checking the newest " << versions.size()
+                   << " versions of " << pretty_binary_string(key) << dendl;
+        }
         if (!st.ok()) {
           problem = "could not read the key history";
-        } else if (versions.size() >= max_versions) {
-          problem = "key history too long to check";
         } else if (h.empty()) {
           logger->inc(l_rocksdb_sd_check_absent);
         } else if (h[0] == kv_entry::del) {
