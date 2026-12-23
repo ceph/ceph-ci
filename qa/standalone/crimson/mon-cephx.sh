@@ -516,6 +516,41 @@ function TEST_key_removed() {
     no_osd_crashed $dir || return 1
 }
 
+# With auth_exit_on_failure, a running OSD must end when all monitors refuse it.
+function TEST_exit_when_refused() {
+    local dir=$1
+    start_cluster $dir 1 || return 1
+    # not "pid": kill_daemons changes that
+    local osd_pid=$(cat $dir/osd.0.pid)
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.0) \
+        config set auth_exit_on_failure 42 || return 1
+    ceph auth rm osd.0 || return 1
+
+    mark_logs $dir
+    kill_daemons $dir KILL mon || return 1
+    restart_mons $dir || return 1
+    if ! wait_for_log $dir 0 120 'server allowed_methods'; then
+        echo "SETUP FAILED: no monitor has refused the key"
+        return 1
+    fi
+    # each of the three has to refuse it in the same hunt
+    local i status=0
+    for ((i = 0; i < 60; i++)); do
+        kill -0 $osd_pid || break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "WRONG: osd.0 goes on"
+        return 1
+    fi
+    wait $osd_pid || status=$?
+    if [ $status != 42 ]; then
+        echo "WRONG: osd.0 ends with status $status, not 42"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
 main mon-cephx "$@"
 
 # Local Variables:
