@@ -46,6 +46,22 @@ void PGRecovery::start_pglogbased_recovery()
   pg->set_pglog_based_recovery_op(op.get());
 }
 
+bool PGRecovery::is_recovery_on_hold() const
+{
+  return pg->get_peering_state().get_osdmap()->test_flag(
+    CEPH_OSDMAP_NORECOVER);
+}
+
+void PGRecovery::on_active_actmap()
+{
+  LOG_PREFIX(PGRecovery::on_active_actmap);
+  if (!is_recovery_on_hold() &&
+      pg->is_recovering() && !pg->has_pglog_based_recovery_op()) {
+    DEBUGDPP("norecover is not set any more, resuming", *pg->get_dpp());
+    start_pglogbased_recovery();
+  }
+}
+
 PGRecovery::interruptible_future<seastar::stop_iteration>
 PGRecovery::start_recovery_ops(
   RecoveryBackend::RecoveryBlockingEvent::TriggerI& trigger,
@@ -64,6 +80,15 @@ PGRecovery::start_recovery_ops(
     co_return seastar::stop_iteration::yes;
   }
   ceph_assert(pg->is_recovering());
+
+  if (is_recovery_on_hold()) {
+    DEBUGDPP("norecover is set, pausing", *pg->get_dpp());
+    // The PG stays recovering and keeps its reservations, see
+    // on_active_actmap(). What a client waits for is recovered nevertheless,
+    // by UrgentRecovery.
+    pg->reset_pglog_based_recovery_op();
+    co_return seastar::stop_iteration::yes;
+  }
 
   // in ceph-osd the do_recovery() path handles both the pg log-based
   // recovery and the backfill, albeit they are separated at the layer
