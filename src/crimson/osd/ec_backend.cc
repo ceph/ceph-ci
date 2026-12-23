@@ -368,59 +368,100 @@ static bool updates_snap_map(const ECSubWrite &op)
     crimson::osd::PG::has_clone_entries(op.log_entries);
 }
 
-ECBackend::uncommitted_sub_write_t::uncommitted_sub_write_t(
-  ECBackend& backend,
-  const ECSubWrite& op)
-  : uncommitted{backend.uncommitted}
+static std::set<hobject_t> get_objects(const ECSubWrite& op)
 {
   if (op.t.get_num_ops() == 0) {
     // only the log changes
-    return;
+    return {};
   }
   // a write can also make a clone, which has its own log entry
   std::set<hobject_t> objects{op.soid};
   for (const auto& e : op.log_entries) {
     objects.insert(e.soid);
   }
+  return objects;
+}
+
+static std::set<hobject_t> get_objects(const ECSubRead& op)
+{
+  std::set<hobject_t> objects = op.attrs_to_read;
+  for (const auto& [obj, extents] : op.to_read) {
+    objects.insert(obj);
+  }
+  return objects;
+}
+
+ECBackend::pending_sub_op_t::pending_sub_op_t(
+  ECBackend& backend,
+  const ECSubWrite& op)
+  : pending{backend.uncommitted}
+{
+  add(get_objects(op));
+}
+
+ECBackend::pending_sub_op_t::pending_sub_op_t(
+  ECBackend& backend,
+  const ECSubRead& op)
+  : pending{backend.unread}
+{
+  add(get_objects(op));
+}
+
+void ECBackend::pending_sub_op_t::add(const std::set<hobject_t>& objects)
+{
   for (const auto& obj : objects) {
     entries.push_back(
-      uncommitted.emplace(obj, seastar::shared_promise<>{}));
+      pending.emplace(obj, seastar::shared_promise<>{}));
   }
 }
 
-void ECBackend::uncommitted_sub_write_t::release()
+void ECBackend::pending_sub_op_t::release()
 {
   for (auto& entry : entries) {
     entry->second.set_value();
-    uncommitted.erase(entry);
+    pending.erase(entry);
   }
   entries.clear();
+}
+
+seastar::future<>
+ECBackend::wait_for_sub_ops(
+  const sub_ops_t& pending,
+  const std::set<hobject_t>& objects)
+{
+  std::vector<seastar::future<>> sub_ops;
+  for (const auto& obj : objects) {
+    auto [it, end] = pending.equal_range(obj);
+    for (; it != end; ++it) {
+      sub_ops.push_back(it->second.get_shared_future());
+    }
+  }
+  if (sub_ops.empty()) {
+    return seastar::now();
+  }
+  return seastar::when_all_succeed(sub_ops.begin(), sub_ops.end());
 }
 
 seastar::future<>
 ECBackend::wait_for_sub_writes(const ECSubRead& op) const
 {
   LOG_PREFIX(ECBackend::wait_for_sub_writes);
-  std::vector<seastar::future<>> writes;
-  auto add_writes_to = [this, &writes](const hobject_t& obj) {
-    auto [it, end] = uncommitted.equal_range(obj);
-    for (; it != end; ++it) {
-      writes.push_back(it->second.get_shared_future());
-    }
-  };
-  for (const auto& [obj, extents] : op.to_read) {
-    add_writes_to(obj);
+  auto writes = wait_for_sub_ops(uncommitted, get_objects(op));
+  if (!writes.available()) {
+    DEBUGDPP("tid={} waiting for earlier sub-writes", dpp, op.tid);
   }
-  for (const auto& obj : op.attrs_to_read) {
-    if (!op.to_read.contains(obj)) {
-      add_writes_to(obj);
-    }
+  return writes;
+}
+
+seastar::future<>
+ECBackend::wait_for_sub_reads(const ECSubWrite& op) const
+{
+  LOG_PREFIX(ECBackend::wait_for_sub_reads);
+  auto reads = wait_for_sub_ops(unread, get_objects(op));
+  if (!reads.available()) {
+    DEBUGDPP("tid={} waiting for earlier sub-reads", dpp, op.tid);
   }
-  if (writes.empty()) {
-    return seastar::now();
-  }
-  DEBUGDPP("tid={} waiting for {} sub-writes", dpp, op.tid, writes.size());
-  return seastar::when_all_succeed(writes.begin(), writes.end());
+  return reads;
 }
 
 void ECBackend::on_actingset_changed(bool same_primary)
@@ -597,10 +638,14 @@ ECBackend::handle_sub_write(
 ECBackend::ll_read_ierrorator::future<>
 ECBackend::local_sub_read(ECSubRead op)
 {
-  co_await interruptor::make_interruptible(wait_for_sub_writes(op));
+  auto earlier_writes = wait_for_sub_writes(op);
+  pending_sub_op_t unread_op{*this, op};
+  co_await interruptor::make_interruptible(std::move(earlier_writes));
   auto read = handle_rep_read_op(op);
   const bool ready = read.available();
   auto reply = co_await std::move(read);
+  // the reply can start the next op, which may write what this one read
+  unread_op.release();
   if (ready) {
     // Don't reply on the caller's stack: ECExtentCache may still be
     // iterating its ops.
@@ -642,9 +687,10 @@ ECBackend::handle_local_sub_write(
 {
   LOG_PREFIX(ECBackend::handle_local_sub_write);
   const auto tid = op.tid;
-  uncommitted_sub_write_t uncommitted_write{*this, op};
+  auto earlier_reads = wait_for_sub_reads(op);
+  pending_sub_op_t uncommitted_write{*this, op};
   std::optional<seastar::semaphore_units<>> in_order;
-  if (!updates_snap_map(op)) {
+  if (!updates_snap_map(op) && earlier_reads.available()) {
     in_order = seastar::try_get_units(local_log_order, 1);
   }
   if (in_order) {
@@ -653,12 +699,14 @@ ECBackend::handle_local_sub_write(
     in_order->return_all();
     co_await std::move(committed);
   } else {
-    // The snap mapper reads the store, so it can wait, and the sub-writes
-    // must reach the log in order. op is on the caller's stack.
+    // The snap mapper reads the store, so it can wait, and so can the earlier
+    // reads. The sub-writes must reach the log in order. op is on the caller's
+    // stack.
     ECSubWrite held;
     held.claim(op);
     in_order = co_await interruptor::make_interruptible(
       seastar::get_units(local_log_order, 1));
+    co_await interruptor::make_interruptible(std::move(earlier_reads));
     auto [committed] = co_await submit_sub_write(
       from, std::move(held), pg);
     in_order->return_all();

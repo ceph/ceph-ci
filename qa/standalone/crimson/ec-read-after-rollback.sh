@@ -9,6 +9,9 @@
 # SIGSTOP, roll objects back, and write a part of each. When the shard goes on
 # it finds all the rollbacks, and behind them a read of each object.
 #
+# The other way round, a shard must not do a write before a read that it
+# received earlier: see write_after_read_test().
+#
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-read-after-rollback.sh
 
@@ -33,10 +36,12 @@ function run() {
 
 POOL=ecpool
 OSDS="0 1 2"
+K=2
+STRIPE_UNIT=16K
 # The more rollbacks the shard has to do, the later the last of them is done.
 OBJECTS=24
 
-# Three crimson OSDs on object store $2, and a k=2 m=1 pool with one PG, so
+# Crimson OSDs $OSDS on object store $2, and a k=$K m=1 pool with one PG, so
 # that the same OSD has shard 1 of all objects
 function setup_cluster() {
     local dir=$1
@@ -53,12 +58,12 @@ function setup_cluster() {
         run_crimson_osd $dir $id "${store_args[@]}" \
             --crimson-reactor-backend=epoll --debug-osd=20 || return 1
     done
-    # the first 16 KiB of an object are on shard 0, the next on shard 1
-    ceph osd erasure-code-profile set ecprofile k=2 m=1 stripe_unit=16K \
+    # the first $STRIPE_UNIT of an object are on shard 0, the next on shard 1
+    ceph osd erasure-code-profile set ecprofile k=$K m=1 stripe_unit=$STRIPE_UNIT \
         crush-failure-domain=osd || return 1
     create_pool $POOL 1 1 erasure ecprofile || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
-    ceph osd pool set $POOL min_size 2 || return 1
+    ceph osd pool set $POOL min_size $K || return 1
     wait_for_clean || return 1
 
     # A stopped OSD misses its heartbeats. No OSD may go down unless the test
@@ -129,6 +134,11 @@ function commits() {
 # how many reads osd.$2 has sent to other shards
 function reads_sent() {
     grep -c 'do_read_op: will send msg' $1/osd.$2.log
+}
+
+# how many EC writes osd.$2 has started as the primary
+function writes_started() {
+    grep -c 'start_rmw op=' $1/osd.$2.log
 }
 
 # wait_for_count <what> <number> <command>...: until it prints that number
@@ -256,6 +266,140 @@ function TEST_read_after_rollback_bluestore() {
 
 function TEST_read_after_rollback_seastore() {
     read_after_rollback_test $1 seastore
+}
+
+# The primary reads for a write as soon as it gets it, but sends the writes of a
+# PG in order. With shard 0 down, so that the primary has the parity:
+#
+# 1. Stop shard 2, and write to shard 2 of an object. The read for that does
+#    not end.
+# 2. Write 4 KiB to shard 1 of each of the other objects. That needs only the
+#    old data of shard 1 and of the parity. The primary has it in its cache,
+#    from another write before step 1, but does not send these writes before the
+#    first one. If it had to read, step 3 could not read before that read ends,
+#    and the reads of a PG end in order.
+# 3. Stop shard 1, and write all of shard 2 of each object. For the new parity
+#    the primary has to rebuild shard 0, and so it reads the three others.
+# 4. Let shard 2 go on. The primary sends the writes of steps 1 and 2.
+# 5. Let shard 1 go on. It finds the reads of step 3, and behind them the
+#    writes of step 2. The primary has read the parity before step 2 wrote to
+#    it, so shard 1 must do the same.
+#
+# If it does not, the data of shard 0 is lost. Without the order only SeaStore
+# is likely to fail: it starts a read again if a write gets in its way. In
+# BlueStore the write waits for a read that has started.
+function write_after_read_test() {
+    local dir=$1
+    local store=$2
+    local OSDS="0 1 2 3"
+    local K=3
+    # the larger the reads of step 3, the longer they take
+    local STRIPE_UNIT=256K
+    local chunk=$((256 * 1024))
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about the order of reads and writes"
+        return 1
+    fi
+    head -c $((3 * chunk)) /dev/urandom > $dir/old
+    head -c 4096 /dev/urandom > $dir/4k
+    head -c $chunk /dev/urandom > $dir/chunk
+    cp $dir/old $dir/expected
+    dd if=$dir/4k of=$dir/expected bs=4096 seek=$((chunk / 4096)) \
+        conv=notrunc 2>/dev/null || return 1
+    dd if=$dir/chunk of=$dir/expected bs=$chunk seek=2 \
+        conv=notrunc 2>/dev/null || return 1
+    local i
+    for ((i = 1; i <= OBJECTS; i++)); do
+        timeout 60 rados -p $POOL put obj$i $dir/old || return 1
+    done
+    timeout 60 rados -p $POOL put other $dir/old || return 1
+
+    local -a acting=($(get_osds $POOL obj1))
+    kill_daemons $dir KILL osd.${acting[0]} || return 1
+    ceph osd down --definitely-dead ${acting[0]} || return 1
+    wait_for_osd down ${acting[0]} || return 1
+    wait_for_peered || return 1
+    local primary=${acting[3]}
+    local frozen=${acting[1]}
+    # so that it has to read from the disk
+    kill_daemons $dir KILL osd.$frozen || return 1
+    start_osds $frozen || return 1
+    wait_for_peered || return 1
+    if [ $(get_primary $POOL obj1) != $primary ]; then
+        echo "SETUP FAILED: the primary does not have the parity"
+        return 1
+    fi
+    # what step 2 will replace, for the cache of the primary
+    for ((i = 1; i <= OBJECTS; i++)); do
+        timeout 60 rados -p $POOL put obj$i $dir/4k.before --offset $chunk || return 1
+    done
+
+    local -a clients=()
+    local before=$(reads_sent $dir $primary)
+    kill -STOP $(cat $dir/osd.${acting[2]}.pid) || return 1
+    timeout 240 rados -p $POOL put other $dir/4k --offset $((2 * chunk)) &
+    clients+=($!)
+    wait_for_count "reads sent for the first write" $((before + 1)) \
+        reads_sent $dir $primary || return 1
+
+    before=$(reads_sent $dir $primary)
+    local started=$(writes_started $dir $primary)
+    for ((i = 1; i <= OBJECTS; i++)); do
+        timeout 240 rados -p $POOL put obj$i $dir/4k --offset $chunk &
+        clients+=($!)
+    done
+    wait_for_count "writes to shard 1 started" $((started + OBJECTS)) \
+        writes_started $dir $primary || return 1
+    if [ $(reads_sent $dir $primary) != $before ]; then
+        echo "SETUP FAILED: the cache does not have the data for the writes to shard 1"
+        return 1
+    fi
+
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    before=$(reads_sent $dir $primary)
+    for ((i = 1; i <= OBJECTS; i++)); do
+        timeout 240 rados -p $POOL put obj$i $dir/chunk --offset $((2 * chunk)) &
+        clients+=($!)
+    done
+    wait_for_count "reads sent to rebuild shard 0" $((before + 2 * OBJECTS)) \
+        reads_sent $dir $primary || return 1
+
+    before=$(commits $dir $primary)
+    kill -CONT $(cat $dir/osd.${acting[2]}.pid) || return 1
+    wait_for_count "writes of steps 1 and 2 on the primary" $((before + 1 + OBJECTS)) \
+        commits $dir $primary || return 1
+
+    local result=0
+    local id
+    # the first write does not need shard 1
+    for id in ${clients[@]:1}; do
+        if ! kill -0 $id; then
+            echo "SETUP FAILED: a request completed without shard 1"
+            result=1
+        fi
+    done
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    for id in ${clients[@]}; do
+        if ! wait $id; then
+            echo "WRONG a request failed after the stopped shards went on"
+            result=1
+        fi
+    done
+    [ $result = 0 ] || return 1
+
+    # shard 0 is still down, so this uses the parity
+    check_objects $dir || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_write_after_read_bluestore() {
+    write_after_read_test $1 bluestore
+}
+
+function TEST_write_after_read_seastore() {
+    write_after_read_test $1 seastore
 }
 
 main ec-read-after-rollback "$@"
