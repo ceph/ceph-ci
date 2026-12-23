@@ -226,6 +226,11 @@ private:
   /// was before the request, as on the classic OSD.
   const bool initial_obs_exists;
 
+  /// obc->obs.oi.size as it was before the first op of this request, 0 if
+  /// the object did not exist. The writes of the request are only in txn, so
+  /// this is what a read of the request finds in the store.
+  const uint64_t initial_obs_size;
+
   SnapContext snapc; // writer snap context
   struct CloningContext {
     /// id of new clone, populated in prepare_cloning_ctx

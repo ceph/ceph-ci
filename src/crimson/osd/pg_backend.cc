@@ -257,7 +257,7 @@ static inline bool _read_verify_data(
 }
 
 PGBackend::read_ierrorator::future<>
-PGBackend::read(const ObjectState& os, OSDOp& osd_op,
+PGBackend::read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
 {
   const auto& oi = os.oi;
@@ -291,7 +291,7 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
       return read_errorator::now();
     }
   }
-  return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible(
+  return _read(oi.soid, stored_size, offset, length, op.flags).safe_then_interruptible(
     [&delta_stats, &oi, &osd_op](auto&& bl) -> read_errorator::future<> {
     if (!_read_verify_data(oi, bl)) {
       // crc mismatches
@@ -308,7 +308,7 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
 }
 
 PGBackend::read_ierrorator::future<>
-PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
+PGBackend::sparse_read(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
@@ -347,7 +347,7 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       osd_op.op.extent.length = 0;
       return read_errorator::now();
     }
-    return _read(os.oi.soid, os.oi.size, offset, adjusted_length, op.flags
+    return _read(os.oi.soid, stored_size, offset, adjusted_length, op.flags
     ).safe_then_interruptible(
       [&delta_stats, &os, &osd_op, offset](auto&& bl) -> read_errorator::future<> {
       if (!_read_verify_data(os.oi, bl)) {
@@ -427,7 +427,7 @@ namespace {
 }
 
 PGBackend::checksum_ierrorator::future<>
-PGBackend::checksum(const ObjectState& os, OSDOp& osd_op)
+PGBackend::checksum(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
 {
   // sanity tests and normalize the argments
   auto& checksum = osd_op.op.checksum;
@@ -467,7 +467,7 @@ PGBackend::checksum(const ObjectState& os, OSDOp& osd_op)
   }
 
   // read the chunk to be checksum'ed
-  return _read(os.oi.soid, os.oi.size, checksum.offset, checksum.length, osd_op.op.flags)
+  return _read(os.oi.soid, stored_size, checksum.offset, checksum.length, osd_op.op.flags)
   .safe_then_interruptible(
     [&osd_op](auto&& read_bl) mutable -> checksum_errorator::future<> {
     auto& checksum = osd_op.op.checksum;
@@ -502,7 +502,7 @@ PGBackend::checksum(const ObjectState& os, OSDOp& osd_op)
 }
 
 PGBackend::cmp_ext_ierrorator::future<>
-PGBackend::cmp_ext(const ObjectState& os, OSDOp& osd_op)
+PGBackend::cmp_ext(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
 {
   const ceph_osd_op& op = osd_op.op;
   uint64_t obj_size = os.oi.size;
@@ -521,10 +521,10 @@ PGBackend::cmp_ext(const ObjectState& os, OSDOp& osd_op)
   auto read_ext = ll_read_ierrorator::make_ready_future<ceph::bufferlist>();
   if (ext_len == 0) {
     logger().debug("{}: zero length extent", __func__);
-  } else if (!os.exists || os.oi.is_whiteout()) {
-    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+  } else if (op.extent.offset >= stored_size) {
+    logger().debug("{}: {} not in the store", __func__, os.oi.soid);
   } else {
-    read_ext = _read(os.oi.soid, os.oi.size, op.extent.offset, ext_len, 0);
+    read_ext = _read(os.oi.soid, stored_size, op.extent.offset, ext_len, 0);
   }
   return read_ext.safe_then_interruptible([&osd_op](auto&& read_bl)
     -> cmp_ext_errorator::future<> {
@@ -2311,6 +2311,7 @@ PGBackend::write_iertr::future<> PGBackend::tmapput(
 
 PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
   ObjectState& os,
+  uint64_t stored_size,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
   object_stat_sum_t& delta_stats,
@@ -2318,8 +2319,8 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
 {
   logger().debug("PGBackend::tmapup: {}", os.oi.soid);
   return PGBackend::write_iertr::now(
-  ).si_then([this, &os] {
-    return _read(os.oi.soid, os.oi.size, 0, os.oi.size, 0);
+  ).si_then([this, &os, stored_size] {
+    return _read(os.oi.soid, stored_size, 0, os.oi.size, 0);
   }).handle_error_interruptible(
     crimson::ct_error::enoent::handle([](auto &) {
       return seastar::make_ready_future<bufferlist>();
@@ -2363,6 +2364,7 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
 
 PGBackend::read_ierrorator::future<> PGBackend::tmapget(
   const ObjectState& os,
+  uint64_t stored_size,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats)
 {
@@ -2374,7 +2376,7 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
     return crimson::ct_error::enoent::make();
   }
 
-  return _read(oi.soid, os.oi.size, 0, oi.size, 0).safe_then_interruptible(
+  return _read(oi.soid, stored_size, 0, oi.size, 0).safe_then_interruptible(
     [&delta_stats, &osd_op](auto&& bl) -> read_errorator::future<> {
       logger().debug("PGBackend::tmapget: data length: {}", bl.length());
       osd_op.op.extent.length = bl.length();
