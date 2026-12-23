@@ -2286,7 +2286,7 @@ private:
           bool syncdataonly = false);
   int64_t _preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
                                  int iovcnt, int64_t offset,
-                                 bool write, bool clamp_to_int,
+                                 bool write, bufferlist wdata,
                                  Context *onfinish = nullptr,
                                  bufferlist *blp = nullptr,
                                  bool do_fsync = false, bool syncdataonly = false);

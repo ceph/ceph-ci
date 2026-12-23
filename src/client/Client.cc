@@ -12656,6 +12656,10 @@ int Client::write(int fd, const char *buf, loff_t size, loff_t offset)
   tout(cct) << size << std::endl;
   tout(cct) << offset << std::endl;
 
+  // copy the data before taking client_lock, the copy can be large
+  bufferlist bl;
+  bl.append(buf, std::min(size, (loff_t)INT_MAX));
+
   std::scoped_lock lock(client_lock);
   Fh *fh = get_filehandle(fd);
   if (!fh) {
@@ -12684,8 +12688,9 @@ int Client::write(int fd, const char *buf, loff_t size, loff_t offset)
 #else
   size = std::min(size, (loff_t)INT_MAX);
 #endif
-  bufferlist bl;
-  bl.append(buf, size);
+  if (bl.length() > size) {
+    bl.splice(size, bl.length() - size);
+  }
   int r = _write(fh, offset, size, std::move(bl));
   ldout(cct, 3) << "write(" << fd << ", \"...\", " << size << ", " << offset << ") = " << r << dendl;
   if (logger) {
@@ -12699,9 +12704,30 @@ int Client::pwritev(int fd, const struct iovec *iov, int iovcnt, int64_t offset)
   return _preadv_pwritev(fd, iov, iovcnt, offset, true);
 }
 
+/*
+ * Copy at most @maxlen bytes from the caller's iovecs into @bl. Callers do
+ * this before they take client_lock: the copy can be large and would stall
+ * everything else on the mount.
+ */
+static void copy_iovec_to_bufferlist(const struct iovec *iov, int iovcnt,
+                                     size_t maxlen, bufferlist *bl)
+{
+  for (int i = 0; i < iovcnt && maxlen > 0; i++) {
+    size_t len = std::min(iov[i].iov_len, maxlen);
+    if (len > 0) {
+      bl->append((const char *)iov[i].iov_base, len);
+      maxlen -= len;
+    }
+  }
+}
+
+/*
+ * For a write, @wdata is the payload, already copied from @iov by the caller
+ * (see copy_iovec_to_bufferlist()). It is not used for a read.
+ */
 int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
                                        int iovcnt, int64_t offset,
-                                       bool write, bool clamp_to_int,
+                                       bool write, bufferlist wdata,
                                        Context *onfinish, bufferlist *blp,
                                        bool do_fsync, bool syncdataonly)
 {
@@ -12714,53 +12740,37 @@ int64_t Client::_preadv_pwritev_locked(Fh *fh, const struct iovec *iov,
     if(iovcnt < 0) {
       return -EINVAL;
     }
-    size_t totallen = 0;
-    for (int i = 0; i < iovcnt; i++) {
-        totallen += iov[i].iov_len;
-    }
 
     /*
      * Some of the API functions take 64-bit size values, but only return
      * 32-bit signed integers. Clamp the I/O sizes in those functions so that
      * we don't do I/Os larger than the values we can return.
      */
-    bufferlist data;
-    if (clamp_to_int) {
+    size_t maxlen = INT_MAX;
 #if defined(__linux__)
-  /* We can't return bytes written larger than INT_MAX, clamp size to
-   * that or FSCRYPT_MAXIO_SIZE*/
-      Inode *in = fh->inode.get();
-      if (in->is_fscrypt_enabled()) {
-        totallen = std::min(totallen, (size_t)FSCRYPT_MAXIO_SIZE);
-      } else {
-        totallen = std::min(totallen, (size_t)INT_MAX);
-      }
-#else
-      totallen = std::min(totallen, (size_t)INT_MAX);
-#endif
-      size_t total_appended = 0;
-      for (int i = 0; i < iovcnt; i++) {
-        if (iov[i].iov_len > 0) {
-          if (total_appended + iov[i].iov_len >= totallen) {
-            data.append((const char *)iov[i].iov_base, totallen - total_appended);
-            break;
-          } else {
-            data.append((const char *)iov[i].iov_base, iov[i].iov_len);
-            total_appended += iov[i].iov_len;
-          }
-        }
-      }
-    } else {
-      for (int i = 0; i < iovcnt; i++) {
-        data.append((const char *)iov[i].iov_base, iov[i].iov_len);
-      }
+    /* We can't return bytes written larger than INT_MAX, clamp size to
+     * that or FSCRYPT_MAXIO_SIZE*/
+    if (fh->inode->is_fscrypt_enabled()) {
+      maxlen = FSCRYPT_MAXIO_SIZE;
     }
+#endif
 
     if (write) {
-        int64_t w = _write(fh, offset, totallen, std::move(data), onfinish, do_fsync, syncdataonly);
+        // the caller clamped to INT_MAX, it could not look at the inode
+        if (wdata.length() > maxlen) {
+          wdata.splice(maxlen, wdata.length() - maxlen);
+        }
+        size_t totallen = wdata.length();
+        int64_t w = _write(fh, offset, totallen, std::move(wdata), onfinish, do_fsync, syncdataonly);
         ldout(cct, 3) << "pwritev(" << fh << ", \"...\", " << totallen << ", " << offset << ") = " << w << dendl;
         return w;
     } else {
+        size_t totallen = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            totallen += iov[i].iov_len;
+        }
+        totallen = std::min(totallen, maxlen);
+
         bufferlist bl;
         int64_t r = _read(fh, offset, totallen, blp ? blp : &bl,
                           onfinish);
@@ -12790,6 +12800,10 @@ int Client::_preadv_pwritev(int fd, const struct iovec *iov, int iovcnt,
     if (onfinish == nullptr && logger) {
       inc_sync_in_flight();
     }
+    bufferlist wdata;
+    if (write) {
+      copy_iovec_to_bufferlist(iov, iovcnt, INT_MAX, &wdata);
+    }
     std::scoped_lock cl(client_lock);
     Fh *fh = get_filehandle(fd);
     if (!fh) {
@@ -12798,8 +12812,8 @@ int Client::_preadv_pwritev(int fd, const struct iovec *iov, int iovcnt,
       }
       return -EBADF;
     }
-    auto r = _preadv_pwritev_locked(fh, iov, iovcnt, offset, write, true,
-                                    onfinish, blp);
+    auto r = _preadv_pwritev_locked(fh, iov, iovcnt, offset, write,
+                                    std::move(wdata), onfinish, blp);
     if (onfinish == nullptr && logger) {
       dec_sync_in_flight();
     }
@@ -18024,6 +18038,10 @@ int Client::ll_write(Fh *fh, loff_t off, loff_t len, const char *data)
 #else
   len = std::min(len, (loff_t)INT_MAX);
 #endif
+  // copy the data before taking client_lock, the copy can be large
+  bufferlist bl;
+  bl.append(data, len);
+
   std::scoped_lock lock(client_lock);
   if (fh == NULL || !_ll_fh_exists(fh)) {
     ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
@@ -18040,8 +18058,6 @@ int Client::ll_write(Fh *fh, loff_t off, loff_t len, const char *data)
   tout(cct) << off << std::endl;
   tout(cct) << len << std::endl;
 
-  bufferlist bl;
-  bl.append(data, len);
   int r = _write(fh, off, len, std::move(bl));
   ldout(cct, 3) << "ll_write " << fh << " " << off << "~" << len << " = " << r
 		<< dendl;
@@ -18061,6 +18077,9 @@ int64_t Client::ll_writev(struct Fh *fh, const struct iovec *iov, int iovcnt, in
     inc_sync_in_flight();
   }
 
+  bufferlist wdata;
+  copy_iovec_to_bufferlist(iov, iovcnt, INT_MAX, &wdata);
+
   std::scoped_lock cl(client_lock);
   if (fh == NULL || !_ll_fh_exists(fh)) {
     ldout(cct, 3) << "(fh)" << fh << " is invalid" << dendl;
@@ -18069,7 +18088,7 @@ int64_t Client::ll_writev(struct Fh *fh, const struct iovec *iov, int iovcnt, in
     }
     return -EBADF;
   }
-  auto r = _preadv_pwritev_locked(fh, iov, iovcnt, off, true, true);
+  auto r = _preadv_pwritev_locked(fh, iov, iovcnt, off, true, std::move(wdata));
   if (logger) {
     dec_sync_in_flight();
   }
@@ -18094,7 +18113,7 @@ int64_t Client::ll_readv(struct Fh *fh, const struct iovec *iov, int iovcnt, int
     }
     return -EBADF;
   }
-  auto r = _preadv_pwritev_locked(fh, iov, iovcnt, off, false, true);
+  auto r = _preadv_pwritev_locked(fh, iov, iovcnt, off, false, {});
   if (logger) {
     dec_sync_in_flight();
   }
@@ -18126,6 +18145,11 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
       return retval;
     }
 
+    bufferlist wdata;
+    if (write) {
+      copy_iovec_to_bufferlist(iov, iovcnt, INT_MAX, &wdata);
+    }
+
     retval = 0;
     std::unique_lock cl(client_lock);
 
@@ -18147,8 +18171,9 @@ int64_t Client::ll_preadv_pwritev(struct Fh *fh, const struct iovec *iov,
       return retval;
     }
 
-    retval = _preadv_pwritev_locked(fh, iov, iovcnt, offset, write, true,
-                                    onfinish, bl, do_fsync, syncdataonly);
+    retval = _preadv_pwritev_locked(fh, iov, iovcnt, offset, write,
+                                    std::move(wdata), onfinish, bl, do_fsync,
+                                    syncdataonly);
     /* There are two scenarios with each having two cases to handle here
     1) async io
       1.a) r == 0:
