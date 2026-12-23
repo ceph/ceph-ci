@@ -6,6 +6,7 @@
 
 #include "seastar/core/sleep.hh"
 #include "seastar/core/loop.hh"
+#include "seastar/core/shared_mutex.hh"
 
 #include "crimson/common/coroutine.h"
 #include "crimson/common/errorator.h"
@@ -261,6 +262,34 @@ TEST_F(coroutine_test_t, interruptible_coroutine_interrupted)
     p.set_value(0);
     auto awaited = co_await std::move(ret);
     EXPECT_EQ(awaited, 2);
+  });
+}
+
+// The interruption is noticed only after the wait, when the coroutine may have
+// been given what it waited for. It must not keep that, so a lock has to come as
+// a guard.
+TEST_F(coroutine_test_t, interruptible_coroutine_interrupted_lock)
+{
+  run_scl([this]() -> seastar::future<> {
+    seastar::shared_mutex mutex;
+    co_await mutex.lock();
+    bool resumed = false;
+    auto ret = cwi(
+      [](auto) { return 2; },
+      [&mutex, &resumed]() -> interruptor::future<int> {
+	auto lock = co_await interruptor::make_interruptible(
+	  seastar::get_unique_lock(mutex));
+	resumed = true;
+	co_return 0;
+      });
+    interrupt();
+    mutex.unlock();
+    // the coroutine has the lock now, but has not run yet
+    EXPECT_FALSE(mutex.try_lock());
+    auto awaited = co_await std::move(ret);
+    EXPECT_EQ(awaited, 2);
+    EXPECT_FALSE(resumed);
+    EXPECT_TRUE(mutex.try_lock());
   });
 }
 
