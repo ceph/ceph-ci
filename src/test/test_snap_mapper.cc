@@ -11,6 +11,7 @@
 #include "common/map_cacher.hpp"
 #include "osd/osd_types_fmt.h"
 #include "osd/SnapMapper.h"
+#include "osd/purged_snaps.h"
 #include "common/Cond.h"
 
 #include "gtest/gtest.h"
@@ -35,38 +36,79 @@ string random_string(size_t size)
 }
 
 class PausyAsyncMap : public MapCacher::StoreDriver<string, bufferlist> {
+public:
+  /// What a RocksDB SingleDelete needs: each key removed with the
+  /// single-delete hint was set exactly once since it was last removed, and
+  /// was not last removed with a regular delete.
+  struct SingleDeleteHistory {
+    struct key_state_t {
+      unsigned sets = 0;
+      bool deleted = false;
+    };
+    map<string, key_state_t> keys;
+    uint64_t single = 0;
+    uint64_t violations = 0;
+    set<string> single_keys;
+
+    void record_set(const string &k) {
+      ++keys[k].sets;
+    }
+    void record_remove(const string &k, bool single_delete) {
+      key_state_t &st = keys[k];
+      if (single_delete) {
+        ++single;
+        single_keys.insert(k);
+        if (st.sets > 1 || (st.sets == 0 && st.deleted)) {
+          std::cout << "single delete violation " << k << " sets " << st.sets
+                    << " deleted " << st.deleted << std::endl;
+          ++violations;
+        }
+      }
+      st.sets = 0;
+      st.deleted = !single_delete;
+    }
+  };
+private:
   struct _Op {
-    virtual void operate(map<string, bufferlist> *store) = 0;
+    virtual void operate(map<string, bufferlist> *store,
+                         SingleDeleteHistory *history) = 0;
     virtual ~_Op() {}
   };
   typedef std::shared_ptr<_Op> Op;
   struct Remove : public _Op {
     set<string> to_remove;
-    explicit Remove(const set<string> &to_remove) : to_remove(to_remove) {}
-    void operate(map<string, bufferlist> *store) override {
+    bool single;
+    Remove(const set<string> &to_remove, bool single)
+      : to_remove(to_remove), single(single) {}
+    void operate(map<string, bufferlist> *store,
+                 SingleDeleteHistory *history) override {
       for (set<string>::iterator i = to_remove.begin();
 	   i != to_remove.end();
 	   ++i) {
 	store->erase(*i);
+        history->record_remove(*i, single);
       }
     }
   };
   struct Insert : public _Op {
     map<string, bufferlist> to_insert;
     explicit Insert(const map<string, bufferlist> &to_insert) : to_insert(to_insert) {}
-    void operate(map<string, bufferlist> *store) override {
+    void operate(map<string, bufferlist> *store,
+                 SingleDeleteHistory *history) override {
       for (map<string, bufferlist>::iterator i = to_insert.begin();
 	   i != to_insert.end();
 	   ++i) {
 	store->erase(i->first);
 	store->insert(*i);
+        history->record_set(i->first);
       }
     }
   };
   struct Callback : public _Op {
     Context *context;
     explicit Callback(Context *c) : context(c) {}
-    void operate(map<string, bufferlist> *store) override {
+    void operate(map<string, bufferlist> *store,
+                 SingleDeleteHistory *history) override {
       context->complete(0);
     }
   };
@@ -80,7 +122,10 @@ public:
       ops.push_back(Op(new Insert(i)));
     }
     void remove_keys(const set<string> &r) override {
-      ops.push_back(Op(new Remove(r)));
+      ops.push_back(Op(new Remove(r, false)));
+    }
+    void remove_keys_single(const set<string> &r) override {
+      ops.push_back(Op(new Remove(r, true)));
     }
     void add_callback(Context *c) override {
       callbacks.push_back(Op(new Callback(c)));
@@ -90,6 +135,7 @@ private:
 
   ceph::mutex lock = ceph::make_mutex("PausyAsyncMap");
   map<string, bufferlist> store;
+  SingleDeleteHistory history;
 
   class Doer : public Thread {
     static const size_t MAX_SIZE = 100;
@@ -98,6 +144,7 @@ private:
     ceph::condition_variable cond;
     int stopping;
     bool paused;
+    bool busy = false;
     list<Op> queue;
   public:
     explicit Doer(PausyAsyncMap *parent) :
@@ -118,6 +165,7 @@ private:
 	  ceph_assert(!queue.empty());
 	  ceph_assert(!paused);
 	  ops.swap(queue);
+          busy = true;
 	  cond.notify_all();
 	}
 	ceph_assert(!ops.empty());
@@ -128,9 +176,17 @@ private:
 	  if (!(rand()%3))
 	    usleep(1+(rand() % 5000));
 	  std::lock_guard l{parent->lock};
-	  (*i)->operate(&(parent->store));
+          (*i)->operate(&(parent->store), &(parent->history));
 	}
+        std::lock_guard l{lock};
+        busy = false;
+        cond.notify_all();
       }
+    }
+
+    void flush() {
+      std::unique_lock l{lock};
+      cond.wait(l, [this] { return queue.empty() && !busy; });
     }
 
     void pause() {
@@ -164,6 +220,19 @@ private:
 public:
   PausyAsyncMap() : doer(this) {
     doer.create("doer");
+  }
+  /// Wait until every submitted transaction has been applied
+  SingleDeleteHistory get_history() {
+    doer.flush();
+    std::lock_guard l{lock};
+    return history;
+  }
+  /// Remove a key behind the mapper's back
+  void corrupt_remove(const string &key) {
+    doer.flush();
+    std::lock_guard l{lock};
+    store.erase(key);
+    history.record_remove(key, false);
   }
   ~PausyAsyncMap() override {
     doer.join();
@@ -515,6 +584,37 @@ public:
       mapper->add_oid(obj, snaps, &t);
       driver->submit(&t);
     }
+  }
+
+  /// Lose an object's OBJ_ key, then map the object to the same snaps
+  /// again and remove it: each of its SNA_ keys is set twice before it is
+  /// removed. Returns the number of snaps.
+  size_t remap_after_lost_object_key() {
+    std::lock_guard l{lock};
+    create_snap();
+    hobject_t obj;
+    do {
+      obj = random_hobject();
+    } while (hobject_to_snap.count(obj));
+    set<snapid_t> snaps;
+    choose_random_snaps(3, &snaps);
+    add_object_to_snaps(obj, snaps);
+    driver->corrupt_remove(mapper->to_object_key(obj));
+    {
+      PausyAsyncMap::Transaction t;
+      mapper->add_oid(obj, snaps, &t);
+      driver->submit(&t);
+    }
+    {
+      PausyAsyncMap::Transaction t;
+      ceph_assert(mapper->remove_oid(obj, &t) == 0);
+      driver->submit(&t);
+    }
+    for (auto snap : snaps) {
+      snap_to_hobject[snap].erase(obj);
+    }
+    hobject_to_snap.erase(obj);
+    return snaps.size();
   }
 
   void create_object() {
@@ -948,6 +1048,42 @@ TEST_F(SnapMapperTest, More) {
 TEST_F(SnapMapperTest, MultiPG) {
   init(50);
   run();
+}
+
+// osd_snap_mapper_single_delete: every SNA_ key removed with the
+// single-delete hint was set exactly once since it was last removed, and
+// no other key uses the hint.
+TEST_F(SnapMapperTest, SingleDeleteMappings) {
+  g_ceph_context->_conf.set_val("osd_snap_mapper_single_delete", "true");
+  init(50);
+  run();
+  g_ceph_context->_conf.set_val("osd_snap_mapper_single_delete", "false");
+  auto history = driver->get_history();
+  std::cout << "single deletes " << history.single << std::endl;
+  EXPECT_GT(history.single, 0u);
+  EXPECT_EQ(history.violations, 0u);
+  for (auto& k : history.single_keys) {
+    EXPECT_EQ(k.find(ceph::osd::purged_snaps::mapping_prefix), 0u) << k;
+  }
+}
+
+TEST_F(SnapMapperTest, SingleDeleteMappingsOff) {
+  init(4);
+  run();
+  EXPECT_EQ(driver->get_history().single, 0u);
+}
+
+// A mapper that has lost an OBJ_ key sets that object's SNA_ keys a second
+// time when the object is mapped again; removing them with a single delete
+// would let RocksDB resurrect the first set. The history catches it.
+TEST_F(SnapMapperTest, SingleDeleteMappingsLostObjectKey) {
+  g_ceph_context->_conf.set_val("osd_snap_mapper_single_delete", "true");
+  init(1);
+  size_t snaps = get_tester().remap_after_lost_object_key();
+  g_ceph_context->_conf.set_val("osd_snap_mapper_single_delete", "false");
+  auto history = driver->get_history();
+  EXPECT_EQ(history.single, snaps);
+  EXPECT_EQ(history.violations, snaps);
 }
 
 // Check to_object_key against current format to detect accidental changes in encoding
