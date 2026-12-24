@@ -4980,16 +4980,18 @@ public:
 
   /// The omap in the store of each shard that has one must be as expected
   void check_shards(const std::string& obj, const std::string& header,
-                    const std::map<std::string, std::string>& vals)
+                    const std::map<std::string, std::string>& vals,
+                    snapid_t snap = CEPH_NOSNAP)
   {
+    hobject_t hoid = make_test_object(obj);
+    hoid.snap = snap;
     for (int shard : live_shards()) {
       TestPG* pg = get_test_pg_by_shard(shard);
       if (get_pool().is_nonprimary_shard(shard_id_t(shard))) {
         continue;
       }
       auto* store = get_osd_fixture(pg->pg_whoami.osd)->store.get();
-      const ghobject_t oid(make_test_object(obj), ghobject_t::NO_GEN,
-                           pg->pg_whoami.shard);
+      const ghobject_t oid(hoid, ghobject_t::NO_GEN, pg->pg_whoami.shard);
       bufferlist bl;
       std::map<std::string, bufferlist> out;
       ASSERT_EQ(0, store->omap_get(pg->ch, oid, &bl, &out)) << "shard " << shard;
@@ -5099,6 +5101,30 @@ TEST_P(TestECOmapWithPeering, UpdatesFromBeforeAReplace) {
     queue("obj", Kind::Update, std::nullopt, {{"new", "3"}});
   });
   check_shards("obj", "", {{"both", "2"}, {"new", "3"}});
+}
+
+// A clone gets the updates that are not rolled forward yet, but not those of an
+// object that had the name before
+TEST_P(TestECOmapWithPeering, CloneAfterRemove) {
+  end_interval_with_pending([&] {
+    queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+    queue("obj", Kind::Remove);
+    queue("obj", Kind::Update, std::nullopt, {{"both", "2"}, {"new", "2"}});
+    create_snapshot("obj", 0, false);
+    queue("obj", Kind::Update, "head", {{"new", "3"}});
+  });
+  check_shards("obj", "", {{"both", "2"}, {"new", "2"}}, 1);
+  check_shards("obj", "head", {{"both", "2"}, {"new", "3"}});
+}
+
+TEST_P(TestECOmapWithPeering, CloneAfterReplace) {
+  end_interval_with_pending([&] {
+    queue("obj", Kind::Update, "old header", {{"old", "1"}, {"both", "1"}});
+    queue("obj", Kind::Replace, std::nullopt, {{"both", "2"}});
+    queue("obj", Kind::Update, std::nullopt, {{"new", "3"}});
+    create_snapshot("obj", 0, false);
+  });
+  check_shards("obj", "", {{"both", "2"}, {"new", "3"}}, 1);
 }
 
 // All ops complete, and only some of them are rolled forward before activation
