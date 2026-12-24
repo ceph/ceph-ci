@@ -38,7 +38,7 @@ struct Record {
   bool passes_full = false;     ///< or forced: its client sends it to a full pool, too
   bool copy = false;            ///< has a COPY_FROM: its version is that of the source
   bool any_replica = false;     ///< not only the primary may answer it
-  bool rwordered = false;       ///< a read that waits for the writes before it
+  bool rwordered = false;       ///< a read sent with ORDER_READS_WRITES
   /// It may have been sent again. An OSD that has answered a read, or refused a
   /// write because the pool is full, may not know that and run it once more. So
   /// it can come after the writes that its client sent later. The checker finds
@@ -61,12 +61,14 @@ struct Record {
   bool refused = false;
 
   bool head_read() const { return env.snap == CEPH_NOSNAP; }
+  /// It waits for the lock of the head. A clone has a lock of its own, so a read
+  /// at a snapshot can run before the writes that its client sent earlier.
+  bool ordered() const { return may_write || (rwordered && head_read()); }
   /// Its client sent this one and then the other, and the OSD keeps their order.
   /// When the pool is full the client holds back those that do not pass a full
   /// pool, and only those: the others overtake them.
   bool in_order_with(const Record& later, bool held_back = true) const {
-    return client == later.client && (may_write || rwordered) &&
-      (later.may_write || later.rwordered) &&
+    return client == later.client && ordered() && later.ordered() &&
       (!held_back || passes_full || !later.passes_full);
   }
   /// It took effect before the other one did, whatever the replies say

@@ -978,6 +978,39 @@ TEST_F(ClientOpsModel, OrderedReadsAndTheWritesOfTheirClient)
   EXPECT_TRUE(check()) << explained;
 }
 
+// A clone has a lock of its own, so a read of it does not wait for the writes of
+// the head
+TEST_F(ClientOpsModel, OrderedReadAtASnapshotAndTheWritesOfItsClient)
+{
+  WOp first, second;
+  first.write(0, bl("aaaa"));
+  second.write(0, bl("bbbb"));
+  apply(first);
+  apply(second, SnapContext(5, {5}));
+  ASSERT_EQ(1u, base.clones.size());
+  // The write that was sent before the read takes effect after a write of another
+  // client, and that one was sent after the reply to the read
+  auto overtakes = [&] (snapid_t snap, const string& data, uint64_t version) {
+    burst.clear();
+    burst.reserve(3);
+    write(0, "cccc", 4);
+    auto& r = read(data, version);
+    r.rwordered = true;
+    r.env.snap = snap;
+    r.end = r.start + 1;
+    auto& other = write(0, "dddd", 3);
+    other.client = 1;
+    after(other, r);
+    return check().has_value();
+  };
+  EXPECT_TRUE(overtakes(5, "aaaa", 1)) << explained;
+  // It still has to get the right data
+  EXPECT_FALSE(overtakes(5, "bbbb", 2));
+  // A read of the head waits for the writes before it
+  EXPECT_FALSE(overtakes(CEPH_NOSNAP, "bbbb", 2));
+  EXPECT_NE(string::npos, explained.find("(stale read)")) << explained;
+}
+
 TEST_F(ClientOpsModel, FailedGuardOfAWriteSawTheVersionInItsReply)
 {
   write(0, "aaaa", 1);

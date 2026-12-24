@@ -71,9 +71,10 @@ explains all replies since the last such moment:
 * A ``COPY_FROM`` returns the version of its source. That says which state of the
   source was read, and it must be one that was current while the copy ran. It
   says nothing about the order of the copy and other writes of its target.
-* A read with ``ORDER_READS_WRITES`` stays in the order of the writes of its
-  client. If the connection breaks before its reply arrives, the client sends it
-  again, and then it may see later writes, too.
+* A read of the head with ``ORDER_READS_WRITES`` stays in the order of the writes
+  of its client. If the connection breaks before its reply arrives, the client
+  sends it again, and then it may see later writes, too. A read at a snapshot
+  need not wait for these writes: a clone has a lock of its own.
 * ``ENOENT`` comes with the last version of the PG, which is no lower than that
   of any write to the object before it. It takes an OSD that keeps this version
   when PGs merge, and that counts the writes to an erasure coded pool that are
