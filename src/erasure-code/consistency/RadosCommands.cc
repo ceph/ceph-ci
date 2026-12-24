@@ -2,6 +2,7 @@
 #include "common/ceph_json.h"
 #include "common/json/OSDStructures.h"
 #include "erasure-code/ErasureCodePlugin.h"
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
 
 using RadosCommands = ceph::consistency::RadosCommands;
@@ -184,7 +185,11 @@ ceph::ErasureCodeProfile RadosCommands::get_ec_profile_for_pool(const std::strin
 }
 
 /**
- * Get chunk size for pool with the supplied name
+ * Get chunk size for pool with the supplied name. Assert on failure.
+ *
+ * The stripe_unit of the profile is not enough: it can have a unit, as in 4K,
+ * and without one the monitor chooses the size when it creates the pool. So
+ * take the size from the stripe width of the pool.
  *
  * @param pool_name string Name of the pool to get chunk size of
  * @return int the chunk size of the pool
@@ -192,7 +197,34 @@ ceph::ErasureCodeProfile RadosCommands::get_ec_profile_for_pool(const std::strin
 int RadosCommands::get_ec_chunk_size_for_pool(const std::string& pool_name)
 {
   ceph::ErasureCodeProfile profile = get_ec_profile_for_pool(pool_name);
-  return (profile.contains("stripe_unit") ? std::stol(profile["stripe_unit"]) : 4096);
+  // A profile of the lrc plugin can have a mapping in place of k
+  const int k = profile.contains("k")
+    ? std::stoi(profile["k"])
+    : std::ranges::count(profile["mapping"], 'D');
+  ceph_assert(k > 0);
+
+  ceph::bufferlist outbl;
+  int rc = rados.mon_command(R"({"prefix": "osd dump", "format": "json"})",
+                             {}, &outbl, nullptr);
+  ceph_assert(rc == 0);
+
+  JSONParser p;
+  bool success = p.parse(outbl.c_str(), outbl.length());
+  ceph_assert(success);
+
+  JSONObj *pools = p.find_obj("pools");
+  ceph_assert(pools);
+  int stripe_width = 0;
+  for (auto it = pools->find_first(); !it.end(); ++it) {
+    std::string name;
+    JSONDecoder::decode_json("pool_name", name, *it);
+    if (name == pool_name) {
+      JSONDecoder::decode_json("stripe_width", stripe_width, *it);
+      break;
+    }
+  }
+  ceph_assert(stripe_width > 0);
+  return stripe_width / k;
 }
 
 /**
