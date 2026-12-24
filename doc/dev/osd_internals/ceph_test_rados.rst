@@ -383,7 +383,7 @@ Example YAML configuration::
         ops: 400000
         max_seconds: 600
         objects: 1024
-        size: 16384
+        object_size: 16384
         op_weights:
           read: 100
           write: 100
