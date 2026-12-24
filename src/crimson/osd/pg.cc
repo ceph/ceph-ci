@@ -517,6 +517,7 @@ void PG::prepare_write(pg_info_t &info,
 {
   std::map<string,bufferlist> km;
   std::string key_to_remove;
+  const eversion_t last_written = last_written_info.last_update;
   if (dirty_big_info || dirty_info) {
     int ret = prepare_info_keymap(
       shard_services.get_cct(),
@@ -539,7 +540,9 @@ void PG::prepare_write(pg_info_t &info,
   if (!km.empty()) {
     t.omap_setkeys(coll_ref->get_cid(), pgmeta_oid, km);
   }
-  if (!key_to_remove.empty()) {
+  // Only if last_update went back: otherwise PGMeta::load() ignores the old
+  // _fastinfo, and SeaStore looks through the whole log for a key to remove.
+  if (!key_to_remove.empty() && info.last_update < last_written) {
     t.omap_rmkey(coll_ref->get_cid(), pgmeta_oid, key_to_remove);
   }
 }
