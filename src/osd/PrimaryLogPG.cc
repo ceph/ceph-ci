@@ -9700,10 +9700,23 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
 
   // An op that had to wait for reads runs again from the start, and so does one
   // that was not finished when the interval changed. Drop what the run before
-  // returned, except for the reads that have finished since.
+  // returned, except for the reads that have finished since. The run before
+  // has also cut the length of a read to the size of the object, which may be
+  // longer by now: start with the length that the client sent.
+  auto& sent_ops = ctx->op->sent_ops;
+  if (sent_ops.empty()) {
+    sent_ops.reserve(ctx->ops->size());
+    for (const auto& osd_op : *ctx->ops) {
+      sent_ops.push_back(osd_op.op);
+    }
+  }
   for (unsigned i = 0; i < ctx->ops->size(); ++i) {
     if (!ctx->op_finishers.contains(i)) {
       auto& osd_op = (*ctx->ops)[i];
+      // not an update: the data of a WRITE is cut together with its length
+      if (!ceph_osd_op_mode_modify(osd_op.op.op)) {
+	osd_op.op = sent_ops[i];
+      }
       osd_op.outdata.clear();
       osd_op.rval = 0;
     }
