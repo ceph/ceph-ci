@@ -147,6 +147,9 @@ int MonClient::get_monmap_and_config()
   messenger = Messenger::create_client_messenger(
     cct, "temp_mon_client");
   ceph_assert(messenger);
+  // ms_pfs may be in the configuration that we are about to fetch, and
+  // with ms_pfs = require the monitors refuse us without a key exchange
+  messenger->allow_key_exchange();
   messenger->add_dispatcher_head(this, Dispatcher::PRIORITY_HIGH);
   messenger->start();
   auto shutdown_msgr = make_scope_guard([this] {
