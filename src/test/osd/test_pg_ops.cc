@@ -415,6 +415,20 @@ struct TestPG : public PrimaryLogPG {
     pgbackend->run_recovery_op(h, CEPH_MSG_PRIO_DEFAULT);
   }
 
+  // The log gets a delete of the object that this OSD has not done yet.
+  // Returns the version of the delete.
+  eversion_t miss_delete(const hobject_t &oid, eversion_t prior_version) {
+    mempool::osd_pglog::list<pg_log_entry_t> entries;
+    entries.emplace_back(pg_log_entry_t::DELETE, oid, get_next_version(),
+                         prior_version, info.last_user_version + 1,
+                         osd_reqid_t(), utime_t(), 0);
+    ObjectStore::Transaction t;
+    recovery_state.merge_new_log_entries(entries, t, nullopt, nullopt);
+    write_if_dirty(t);
+    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
+    return entries.back().version;
+  }
+
   // Writes the log and the missing set and loads them again. This is what
   // read_state() does if osd_debug_verify_missing_on_start is set.
   void check_stored_missing() {
@@ -1546,3 +1560,34 @@ TEST_P(RepairTest, WrittenBeforeEnd)
 }
 
 INSTANTIATE_TEST_SUITE_P(PGOps, RepairTest, ::testing::Values(0, 1));
+
+// The OSD ends between the two transactions of remove_missing_object(): the
+// object is gone, and the missing set still has the version that was removed.
+// The OSD has to start again.
+TEST_F(PGOpsTest, RecoveryDeleteInterrupted)
+{
+  const hobject_t foo = hoid("foo");
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {write(0, "data")}));
+  }
+  wait_for_commits();
+  ASSERT_EQ(1u, con->replies.size());
+  const eversion_t written = con->replies.back()->get_replay_version();
+
+  C_SaferCond done;
+  {
+    scoped_lock l{*pg};
+    const eversion_t deleted = pg->miss_delete(foo, written);
+    ASSERT_TRUE(pg->is_missing_object(foo));
+    pg->check_stored_missing();
+    pg->remove_missing_object(foo, deleted, &done);
+    // The second transaction waits for the PG lock
+    ASSERT_TRUE(pg->is_missing_object(foo));
+    pg->check_stored_missing();
+  }
+  ASSERT_EQ(0, done.wait());
+  scoped_lock l{*pg};
+  EXPECT_FALSE(pg->is_missing_object(foo));
+  pg->check_stored_missing();
+}

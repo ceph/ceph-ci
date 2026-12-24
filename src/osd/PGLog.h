@@ -1793,9 +1793,13 @@ public:
 	    if (debug_verify_stored_missing) {
 	      auto miter = missing.get_items().find(i->soid);
 	      if (i->is_delete()) {
+		// Recovery removes the object first, and then the entry in the
+		// missing set in another transaction. If the OSD ended
+		// between the two, 'have' is the version that was removed.
 		ceph_assert(miter == missing.get_items().end() ||
 		       (miter->second.need == i->version &&
-			miter->second.have == eversion_t()));
+			(miter->second.is_delete() ||
+			 miter->second.have == eversion_t())));
 	      } else {
 		ceph_assert(miter != missing.get_items().end());
 		if (ec_optimizations_enabled) {
