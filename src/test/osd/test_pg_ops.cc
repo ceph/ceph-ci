@@ -785,6 +785,45 @@ TEST_F(PGOpsTest, StatAndWriteDoNotWait)
   EXPECT_EQ(200u, stat_size(con->replies[2]->get_ops()[0]));
 }
 
+// A write to an EC pool may read first, and has no version until then. A scrub
+// must wait for it: some shards could be scrubbed before the write changes
+// them, and others after that.
+TEST_F(PGOpsTest, ScrubWaitsForReadsOfWrite)
+{
+  pg->make_pool_erasure();
+  object_info_t oi(hoid("foo"));
+  oi.size = 1000;
+  oi.version = eversion_t(1, 1);
+  put_object(oi);
+
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  TestScrubber scrubber(pg.get());
+  const hobject_t begin, end = hobject_t::get_max();
+  EXPECT_TRUE(scrubber.can_scrub(begin, end));
+
+  // a read alone changes nothing
+  pg->run(request(1, "foo", {read(0, 4)}));
+  ASSERT_EQ(1u, backend.held_reads.size());
+  EXPECT_TRUE(scrubber.can_scrub(begin, end));
+  backend.finish_read();
+  ASSERT_EQ(1u, con->replies.size());
+
+  backend.hold_writes = true;
+  pg->run(request(2, "foo", {cmpext(0, "xxxx"), write(0, "data")}));
+  ASSERT_EQ(1u, backend.held_reads.size());
+  ASSERT_TRUE(backend.held_writes.empty());
+  EXPECT_FALSE(scrubber.can_scrub(begin, end)) << "the write reads";
+  // other objects do not matter
+  EXPECT_TRUE(scrubber.can_scrub(begin, hoid("foo")));
+
+  backend.finish_read();
+  ASSERT_EQ(1u, backend.held_writes.size());
+  EXPECT_FALSE(scrubber.can_scrub(begin, end)) << "the write is not applied";
+  backend.submit_next();
+  EXPECT_TRUE(scrubber.can_scrub(begin, end));
+}
+
 // The user versions of an object rise, also if a write of it runs after a
 // delete that is not logged yet
 TEST_F(PGOpsTest, UserVersionsInFlight)

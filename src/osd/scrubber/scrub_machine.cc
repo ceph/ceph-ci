@@ -532,12 +532,17 @@ WaitLastUpdate::WaitLastUpdate(my_context ctx)
  *  read roundtrip. That means that on the Primary we need to wait for
  *  last_update_applied (the replica side, even on EC, is still safe
  *  since the actual transaction will already be readable by commit time.
+ *
+ *  A write that needs reads before it can be logged, e.g. for a class method,
+ *  gets its version while we wait for it here. Look into the log each time.
+ *  That ends, as new writes to the chunk are blocked now (or preempt it).
  */
 void WaitLastUpdate::on_new_updates(const UpdatesApplied&)
 {
   DECLARE_LOCALS;  // 'scrbr' & 'pg_id' aliases
   dout(10) << "WaitLastUpdate::on_new_updates(const UpdatesApplied&)" << dendl;
 
+  scrbr->set_subset_last_update(scrbr->search_log_for_updates());
   if (scrbr->has_pg_marked_new_updates()) {
     post_event(InternalAllUpdates{});
   } else {
