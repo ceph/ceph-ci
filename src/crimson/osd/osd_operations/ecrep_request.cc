@@ -98,6 +98,17 @@ ECRepRequest::with_pg_interruptible(
     co_return;
   }
   if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
+    // The primary does not wait until a stray has activated. Until the message
+    // that makes the stray undo its divergent writes is in the store, the
+    // objects have what the PG has given up.
+    if (!pg->is_peered()) {
+      logger().debug("{}: waiting until this shard has activated", *this);
+    }
+    co_await interruptor::make_interruptible(this->template with_blocking_event<
+      PGActivationBlocker::BlockingEvent
+      >([pg](auto &&trigger) {
+	return pg->wait_for_peered_blocker.wait(std::move(trigger));
+      }));
     // EC reads: distinguish client vs recovery generated via priority
     // matching classic: priority_to_scheduler_class for recovery EC reads
     cost = std::max<int>((*read)->get_cost(), 1);
