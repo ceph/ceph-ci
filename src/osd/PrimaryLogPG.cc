@@ -9698,11 +9698,14 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     return -EINVAL;
   }
 
-  // An op that had to wait for reads runs again from the start. Drop what the
-  // first run returned, except for the reads that have finished since.
+  // An op that had to wait for reads runs again from the start, and so does one
+  // that was not finished when the interval changed. Drop what the run before
+  // returned, except for the reads that have finished since.
   for (unsigned i = 0; i < ctx->ops->size(); ++i) {
     if (!ctx->op_finishers.contains(i)) {
-      (*ctx->ops)[i].outdata.clear();
+      auto& osd_op = (*ctx->ops)[i];
+      osd_op.outdata.clear();
+      osd_op.rval = 0;
     }
   }
 
