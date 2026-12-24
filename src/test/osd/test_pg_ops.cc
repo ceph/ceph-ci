@@ -785,6 +785,39 @@ TEST_F(PGOpsTest, ResultsAfterIntervalChange)
   EXPECT_EQ(0, ops[1].rval) << "this op did not run";
 }
 
+// The length of a read is cut to the size of the object, and that of a compare
+// as well. If the op runs again in a new interval the object may be longer.
+TEST_F(PGOpsTest, ReadRunsAgainOnLongerObject)
+{
+  pg->make_pool_erasure();
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {write(0, "abcd")}));
+  }
+  wait_for_commits();
+  {
+    scoped_lock l{*pg};
+    pg->run(request(3, "foo", {read(2, 10), cmpext(0, "abcdefgh")}));
+    ASSERT_EQ(1u, pg->backend->held_reads.size());
+    change_interval();
+    ASSERT_TRUE(pg->backend->held_reads.empty());
+    pg->run(request(2, "foo", {write(4, "efgh")}));
+  }
+  wait_for_commits();
+  {
+    scoped_lock l{*pg};
+    pg->run_requeued(*osd);
+    ASSERT_EQ(1u, pg->backend->held_reads.size());
+    pg->backend->finish_read();
+  }
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3}), con->tids());
+  EXPECT_EQ(0, con->replies[2]->get_result());
+  auto &ops = con->replies[2]->get_ops();
+  ASSERT_EQ(2u, ops.size());
+  EXPECT_EQ("cdefgh", ops[0].outdata.to_str());
+  EXPECT_EQ(0, ops[1].rval) << "the end was not compared";
+}
+
 // A write that is not committed can still be lost, so an ordered read that
 // comes after it must not be answered before it
 TEST_F(PGOpsTest, OrderedStatWaitsForCommit)
