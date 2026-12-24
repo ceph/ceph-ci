@@ -8,6 +8,7 @@ overrides:
       - \(POOL_APP_NOT_ENABLED\)
 tasks:
 - workunit:
+    timeout: 6h
     clients:
       client.0:
         - cls
