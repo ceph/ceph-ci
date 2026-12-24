@@ -328,7 +328,8 @@ void PGLog::proc_replica_log(
     nullptr,
     ec_optimizations_enabled,
     pool.get_relative_shard(from.shard),
-    this);
+    this,
+    lu);
 
   if (lu < oinfo.last_update) {
     dout(10) << " peer osd." << from << " last_update now " << lu << dendl;
@@ -413,7 +414,8 @@ void PGLog::rewind_divergent_log(eversion_t newhead,
     rollbacker,
     ec_optimizations_enabled,
     pool.get_relative_shard(shard.shard),
-    this);
+    this,
+    newhead);
 
   // Do not wait for activation to lower last_complete: if peering is
   // interrupted first, the next primary uses it to decide whether to fetch
@@ -551,7 +553,8 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
       rollbacker,
       ec_optimizations_enabled,
       pool.get_relative_shard(toosd.shard),
-      this);
+      this,
+      lower_bound);
 
     info.last_update = log.head = olog.head;
 
