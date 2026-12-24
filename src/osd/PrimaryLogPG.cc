@@ -18650,6 +18650,78 @@ void PrimaryLogPG::scrub_after_reads_of_write()
 }
 
 
+void PrimaryLogPG::force_object_missing(
+  ScrubberPasskey,
+  const set<pg_shard_t>& peers,
+  const hobject_t& soid,
+  eversion_t version,
+  bool changed)
+{
+  // The PG was clean when the scrub began, but since then a read may have found
+  // a bad copy, of this object or of another one, and started its recovery.
+  if (recovering.count(soid)) {
+    // It may no longer be missing here, but its recovery has not ended yet.
+    // The scrub after the repair reports it if there is still a bad copy.
+    dout(10) << __func__ << " " << soid << " is already recovering" << dendl;
+    return;
+  }
+
+  set<pg_shard_t> not_missing;
+  for (const auto& peer : peers) {
+    const auto *missing = maybe_get_shard_missing(peer);
+    if (!missing || !missing->is_missing(soid)) {
+      not_missing.insert(peer);
+    }
+  }
+  dout(10) << __func__ << " " << soid << " on osd." << not_missing << " of osd."
+	   << peers << dendl;
+  if (not_missing.empty()) {
+    return;
+  }
+
+  ObjectContextRef obc = object_contexts.lookup(soid);
+  const bool in_use = obc && !obc->rwstate.can_get_read_lock();
+  if (in_use && not_missing.contains(pg_whoami)) {
+    // on_local_recover() could not get the lock that it needs
+    dout(10) << __func__ << " " << soid << " is in use: " << obc->rwstate
+	     << dendl;
+    return;
+  }
+
+  // Recovery has to ask for the version that the other copies have now
+  const auto& missing = recovery_state.get_pg_log().get_missing();
+  if (missing.is_missing(soid)) {
+    version = missing.get_items().at(soid).need;
+  } else if (changed || in_use) {
+    // Do not make an object context for this. In an EC pool it would keep the
+    // attributes of a bad copy after the recovery of the object.
+    bool exists = false;
+    eversion_t now;
+    if (obc) {
+      exists = obc->obs.exists;
+      now = obc->obs.oi.version;
+    } else if (bufferlist bv;
+	       pgbackend->objects_get_attr(soid, OI_ATTR, &bv) >= 0) {
+      try {
+	now = object_info_t(bv).version;
+	exists = true;
+      } catch (const ceph::buffer::error&) {
+	dout(0) << __func__ << " " << soid << " has a corrupt object info"
+		<< dendl;
+      }
+    }
+    if (!exists) {
+      dout(10) << __func__ << " " << soid << " has been deleted" << dendl;
+      return;
+    }
+    // a write that an EC pool still prepares is not in the log yet
+    if (now <= info.last_update) {
+      version = now;
+    }
+  }
+  recovery_state.force_object_missing(not_missing, soid, version);
+}
+
 int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ctx)
 {
   OpRequestRef op = ctx->op;

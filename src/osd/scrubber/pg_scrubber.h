@@ -1005,9 +1005,11 @@ class PgScrubber : public ScrubPgIF,
   ScrubMapBuilder replica_scrubmap_pos;
   ScrubMap replica_scrubmap;
 
+ protected:
   // the backend, handling the details of comparing maps & fixing objects
   std::unique_ptr<ScrubBackend> m_be;
 
+ private:
   /**
    * we mark the request priority as it arrived. It influences the queuing
    * priority when we wait for local updates

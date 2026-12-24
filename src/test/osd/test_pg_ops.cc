@@ -38,6 +38,7 @@
 #include "osd/PrimaryLogPG.h"
 #include "osd/ReplicatedBackend.h"
 #include "osd/scrubber/PrimaryLogScrub.h"
+#include "osd/scrubber/scrub_backend.h"
 #include "osdc/Objecter.h"
 #include "test/osd/MockConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
@@ -192,7 +193,7 @@ struct TestBackend : public ReplicatedBackend {
   }
 };
 
-// Only asks whether a chunk can be scrubbed now
+// Runs single steps of a scrub
 struct TestScrubber : public PrimaryLogScrub {
   using PrimaryLogScrub::PrimaryLogScrub;
 
@@ -203,16 +204,59 @@ struct TestScrubber : public PrimaryLogScrub {
     set_subset_last_update(search_log_for_updates());
     return has_pg_marked_new_updates();
   }
+
+  // A repair has compared the copies of an object that this OSD and another one
+  // have. The copy on one of them cannot be read. As there is no other OSD, its
+  // scrub map is made here. Returns the number of damaged objects.
+  int find_bad_copy(const hobject_t &oid, pg_shard_t bad, pg_shard_t other) {
+    ObjectStore *store = m_osds->store;
+    ScrubMap::object copy;
+    struct stat st;
+    ceph_assert(0 == store->stat(m_pg->ch, ghobject_t(oid), &st));
+    copy.size = st.st_size;
+    ceph_assert(0 <= store->getattrs(m_pg->ch, ghobject_t(oid), copy.attrs));
+
+    m_active_target.emplace(m_pg_id, scrub_level_t::deep);
+    m_active = true;
+    m_be = make_unique<ScrubBackend>(*this, *m_pg, m_pg_whoami, true,
+                                     scrub_level_t::deep,
+                                     set<pg_shard_t>{m_pg_whoami, other});
+    m_be->new_chunk();
+    copy.read_error = (bad == m_pg_whoami);
+    m_be->get_primary_scrubmap().objects[oid] = copy;
+    copy.read_error = (bad == other);
+    ScrubMap others;
+    others.objects[oid] = copy;
+    auto reply = ceph::make_message<MOSDRepScrubMap>(m_pg_id,
+                                                     get_osdmap_epoch(), other);
+    ::encode(others, reply->get_data());
+    m_be->decode_received_map(other, *reply);
+    m_be->scrub_compare_maps(true, get_snap_mapper_accessor());
+    // no writes wait for this chunk any more
+    m_start = m_end = hobject_t::get_max();
+    return m_be->authoritative_peers_count();
+  }
+
+  // The end of the repair, when all chunks are done
+  void repair_bad_copies() {
+    m_be->scrub_process_inconsistent();
+    m_active = false;
+    m_active_target.reset();
+    m_be.reset();
+  }
 };
 
 struct TestPG : public PrimaryLogPG {
   TestBackend *const backend;
+  TestScrubber *const scrubber;
 
   TestPG(OSDService *service, OSDMapRef osdmap, const PGPool &pool,
          spg_t pgid, ECExtentCache::LRU &lru)
     : PrimaryLogPG(service, osdmap, pool, map<string, string>(), pgid, lru),
-      backend(new TestBackend(this, coll, ch, service->store, cct)) {
+      backend(new TestBackend(this, coll, ch, service->store, cct)),
+      scrubber(new TestScrubber(this)) {
     pgbackend.reset(backend);
+    m_scrubber.reset(scrubber);
   }
 
   using PrimaryLogPG::already_complete;
@@ -336,6 +380,54 @@ struct TestPG : public PrimaryLogPG {
     return oids;
   }
 
+  // Another OSD that has all objects of the PG, as far as the PG knows
+  void add_peer(pg_shard_t peer) {
+    const_cast<map<pg_shard_t, pg_info_t>&>(
+      recovery_state.get_peer_info())[peer] = info;
+  }
+
+  // As PgScrubber::scrub_finish(): _scrub_finish() drops the object contexts
+  // that are not in use, and then the bad copies are marked as missing
+  void end_repair() {
+    object_contexts.clear();
+    scrubber->repair_bad_copies();
+  }
+
+  bool has_context(const hobject_t &oid) {
+    return object_contexts.lookup(oid) != nullptr;
+  }
+
+  // The version of the object that this OSD has to recover, if any
+  eversion_t needed_version(pg_shard_t shard, const hobject_t &oid) const {
+    const auto *missing = maybe_get_shard_missing(shard);
+    pg_missing_item item;
+    if (missing && missing->is_missing(oid, &item)) {
+      return item.need;
+    }
+    return eversion_t();
+  }
+
+  // What recover_replicas() does for an object that another OSD misses
+  void recover_on_replica(const hobject_t &oid, eversion_t need) {
+    auto *h = pgbackend->open_recovery_op();
+    bool work_started = false;
+    prep_object_replica_pushes(oid, need, h, &work_started);
+    pgbackend->run_recovery_op(h, CEPH_MSG_PRIO_DEFAULT);
+  }
+
+  // Writes the log and the missing set and loads them again. This is what
+  // read_state() does if osd_debug_verify_missing_on_start is set.
+  void check_stored_missing() {
+    ObjectStore::Transaction t;
+    write_if_dirty(t);
+    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
+    PGLog loaded(cct);
+    ostringstream errors;
+    loaded.read_log_and_missing(osd->store, ch, pgmeta_oid, info, errors, false,
+                                pool.info.allows_ecoptimizations(), true,
+                                &pool.info);
+  }
+
   struct Dup {
     eversion_t version;
     version_t user_version = 0;
@@ -413,6 +505,8 @@ protected:
     OSDMapTestHelpers::add_osd(osdmap, 0);
     OSDMapTestHelpers::mark_osd_up(osdmap, 0);
     osdmap->require_osd_release = ceph_release_t(CEPH_RELEASE);
+    // comes with the release: a missing set can have deletes
+    osdmap->set_flag(CEPH_OSDMAP_RECOVERY_DELETES);
     osd->get_service().publish_map(osdmap);
 
     spg_t pgid(pg_t(0, pool_id));
@@ -1358,3 +1452,97 @@ TEST_F(PGOpsTest, ReturnvecOverflow)
   ASSERT_EQ(1u, con->replies.size());
   EXPECT_EQ(-EOVERFLOW, con->replies[0]->get_result());
 }
+
+// A repair finds a bad copy, but marks it as missing only when it ends. Clients
+// may write to the object or delete it before that. The parameter is the OSD
+// that has the bad copy, 0 is the primary.
+class RepairTest : public PGOpsTest,
+                   public ::testing::WithParamInterface<int> {
+protected:
+  const hobject_t foo = hoid("foo");
+  const pg_shard_t bad = pg_shard_t(GetParam());
+  const pg_shard_t peer = pg_shard_t(1);
+  eversion_t found; // the version that the repair saw
+
+  void SetUp() override {
+    PGOpsTest::SetUp();
+    found = run_and_commit(1, write(0, "first"));
+    scoped_lock l{*pg};
+    pg->add_peer(peer);
+    ASSERT_EQ(1, pg->scrubber->find_bad_copy(foo, bad, peer));
+  }
+
+  // Returns the version of the op
+  eversion_t run_and_commit(ceph_tid_t tid, const OSDOp &op) {
+    {
+      scoped_lock l{*pg};
+      pg->run(request(tid, "foo", {op}));
+    }
+    wait_for_commits();
+    EXPECT_EQ(tid, con->replies.size());
+    EXPECT_EQ(0, con->replies.back()->get_result());
+    return con->replies.back()->get_replay_version();
+  }
+
+  // Goes on after the end of the repair of an object that is deleted now
+  void recover_deleted() {
+    const eversion_t need = pg->needed_version(bad, foo);
+    EXPECT_EQ(eversion_t(), need) << "osd." << bad << " waits for a version "
+      "that no OSD has";
+    if (bad == peer && need != eversion_t()) {
+      pg->recover_on_replica(foo, need);
+    }
+    EXPECT_FALSE(pg->is_missing_object(foo));
+    // aborts if the missing set does not fit the log
+    pg->check_stored_missing();
+  }
+};
+
+TEST_P(RepairTest, NotChanged)
+{
+  scoped_lock l{*pg};
+  pg->end_repair();
+  EXPECT_EQ(found, pg->needed_version(bad, foo));
+  pg->check_stored_missing();
+}
+
+TEST_P(RepairTest, DeletedBeforeEnd)
+{
+  run_and_commit(2, OSDOp(CEPH_OSD_OP_DELETE));
+  scoped_lock l{*pg};
+  pg->end_repair();
+  recover_deleted();
+}
+
+// The delete is not in the log yet, as an EC pool may still read or wait for
+// other writes
+TEST_P(RepairTest, DeleteInFlightAtEnd)
+{
+  {
+    scoped_lock l{*pg};
+    auto &backend = *pg->backend;
+    backend.hold_writes = true;
+    pg->run(request(2, "foo", {OSDOp(CEPH_OSD_OP_DELETE)}));
+    ASSERT_EQ(1u, backend.held_writes.size());
+    pg->end_repair();
+    EXPECT_EQ(eversion_t(), pg->needed_version(bad, foo));
+    backend.submit_next();
+  }
+  wait_for_commits();
+  scoped_lock l{*pg};
+  recover_deleted();
+}
+
+TEST_P(RepairTest, WrittenBeforeEnd)
+{
+  const eversion_t written = run_and_commit(2, write(0, "second"));
+  ASSERT_LT(found, written);
+  scoped_lock l{*pg};
+  pg->end_repair();
+  EXPECT_EQ(written, pg->needed_version(bad, foo));
+  // it could have the attributes of the bad copy
+  EXPECT_FALSE(pg->has_context(foo));
+  pg->check_stored_missing();
+}
+
+INSTANTIATE_TEST_SUITE_P(PGOps, RepairTest, ::testing::Values(0, 1));
