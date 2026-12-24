@@ -41,6 +41,9 @@ namespace mirror {
 
 namespace {
 
+// default client_readahead_max_periods of the local mount
+const uint64_t LOCAL_MOUNT_READAHEAD_MAX_PERIODS = 16;
+
 const std::string SERVICE_DAEMON_DIR_COUNT_KEY("directory_count");
 const std::string SERVICE_DAEMON_PEER_INIT_FAILED_KEY("peer_init_failed");
 
@@ -203,6 +206,17 @@ void FSMirror::init(Context *on_finish) {
     on_finish->complete(r);
     return;
   }
+
+  // The files are read front to back through this mount, a few megabytes
+  // at a time, so how much of a file is in flight is up to the readahead.
+  // The client's default (4 object periods) is too little when the reads
+  // are slow. Set as a default, a configured value still wins.
+  auto cct = reinterpret_cast<CephContext*>(m_cluster->cct());
+  cct->_conf.set_val_default("client_readahead_max_periods",
+                             stringify(LOCAL_MOUNT_READAHEAD_MAX_PERIODS));
+  dout(10) << ": local mount client_readahead_max_periods="
+           << cct->_conf.get_val<int64_t>("client_readahead_max_periods")
+           << dendl;
 
   r = mount(m_cluster, m_filesystem, true, &m_mount);
   if (r < 0) {
