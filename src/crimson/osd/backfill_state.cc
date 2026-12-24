@@ -387,6 +387,8 @@ BackfillState::Enqueuing::update_on_peers(const hobject_t& check)
     auto &peers = backfill.second.second;
     backfill_listener().enqueue_push(soid, obj_v, peers);
   }
+  // does nothing if a push of the object is on its way
+  backfill_state().progress_tracker->keep(primary_bi.begin);
   return result;
 }
 
@@ -817,14 +819,14 @@ bool BackfillState::ProgressTracker::tracked_objects_completed() const
 bool BackfillState::ProgressTracker::enqueue_push(const hobject_t& obj)
 {
   const auto [it, first_seen] = registry.try_emplace(
-    obj, registry_item_t{op_stage_t::enqueued_push, std::nullopt});
+    obj, registry_item_t{op_stage_t::enqueued_push, {}});
   if (first_seen) {
     // multiple targets may enqueue the same object; only count it once
     ++num_pending_pushes;
   } else if (it->second.stage != op_stage_t::enqueued_push) {
     // Pushed or dropped before, but an earlier object is not done yet. A client
     // write made another push necessary, see expect_standalone_push().
-    it->second = registry_item_t{op_stage_t::enqueued_push, std::nullopt};
+    it->second = registry_item_t{op_stage_t::enqueued_push, {}};
     ++num_pending_pushes;
   }
   return first_seen;
@@ -833,12 +835,67 @@ bool BackfillState::ProgressTracker::enqueue_push(const hobject_t& obj)
 void BackfillState::ProgressTracker::enqueue_drop(const hobject_t& obj)
 {
   registry.try_emplace(
-    obj, registry_item_t{op_stage_t::enqueued_drop, pg_stat_t{}});
+    obj, registry_item_t{op_stage_t::enqueued_drop, {}});
+}
+
+void BackfillState::ProgressTracker::keep(const hobject_t& obj)
+{
+  // Without num_bytes: that of a target starts with what it has.
+  object_stat_sum_t stats;
+  stats.num_objects = 1;
+  stats.num_object_clones = obj.is_snap();
+
+  if (!registry.empty()) {
+    // One entry for all objects in a row, as there can be very many, unless the
+    // last_backfill of a target is between them.
+    const auto last = std::prev(registry.end());
+    const auto& targets = peering_state().get_backfill_targets();
+    if (last->second.stage == op_stage_t::kept &&
+        last->first < obj &&
+        std::none_of(
+          std::begin(targets), std::end(targets),
+          [this, &obj, &last](const auto& bt) {
+            const auto& last_backfill = peering_state().get_peer_last_backfill(bt);
+            return last->first <= last_backfill && last_backfill < obj;
+          })) {
+      auto node = registry.extract(last);
+      node.key() = obj;
+      node.mapped().stats.add(stats);
+      registry.insert(std::end(registry), std::move(node));
+      return;
+    }
+  }
+  const auto [it, first_seen] = registry.try_emplace(
+    obj, registry_item_t{op_stage_t::kept, stats});
+  if (!first_seen && it->second.stage != op_stage_t::enqueued_push) {
+    it->second.stats.add(stats);
+  }
+}
+
+void BackfillState::ProgressTracker::apply_stats(
+  const hobject_t& obj,
+  const object_stat_sum_t& delta_stats)
+{
+  const auto [it, first_seen] = registry.try_emplace(
+    obj, registry_item_t{op_stage_t::kept, delta_stats});
+  // What is pushed is counted as it is at the end of the push.
+  if (!first_seen && it->second.stage != op_stage_t::enqueued_push) {
+    it->second.stats.add(delta_stats);
+  }
+}
+
+void BackfillState::ProgressTracker::count_on_targets(
+  const hobject_t& obj,
+  const object_stat_sum_t& stats)
+{
+  pg_stat_t pg_stats;
+  pg_stats.stats.sum = stats;
+  peering_state().update_complete_backfill_object_stats(obj, pg_stats);
 }
 
 void BackfillState::ProgressTracker::complete_to(
   const hobject_t& obj,
-  const pg_stat_t& stats,
+  const object_stat_sum_t& stats,
   bool may_push_to_max)
 {
   LOG_PREFIX(BackfillState::ProgressTracker::complete_to);
@@ -860,10 +917,7 @@ void BackfillState::ProgressTracker::complete_to(
          it->second.stage != op_stage_t::enqueued_push;
        it = registry.erase(it)) {
     auto& [soid, item] = *it;
-    assert(item.stats);
-    peering_state().update_complete_backfill_object_stats(
-      soid,
-      *item.stats);
+    count_on_targets(soid, item.stats);
     assert(soid > new_last_backfill);
     new_last_backfill = soid;
   }
@@ -888,12 +942,9 @@ void BackfillState::ProgressTracker::complete_drops()
        it != std::end(registry);
        it = registry.erase(it)) {
     const auto& [soid, item] = *it;
-    ceph_assert(item.stage == op_stage_t::enqueued_drop);
-    assert(item.stats);
-    DEBUGDPP("draining drop obj={}", pg(), soid);
-    peering_state().update_complete_backfill_object_stats(
-      soid,
-      *item.stats);
+    ceph_assert(item.stage != op_stage_t::enqueued_push);
+    DEBUGDPP("draining obj={}", pg(), soid);
+    count_on_targets(soid, item.stats);
     assert(soid > new_last_backfill);
     new_last_backfill = soid;
   }
@@ -911,6 +962,23 @@ void BackfillState::enqueue_standalone_push(
 void BackfillState::expect_standalone_push(const hobject_t &obj)
 {
   progress_tracker->enqueue_push(obj);
+}
+
+void BackfillState::apply_stats(
+  const hobject_t& obj,
+  const object_stat_sum_t& delta_stats)
+{
+  if (obj > last_backfill_started ||
+      obj <= backfill_machine.peering_state->earliest_backfill()) {
+    return;
+  }
+  // Reads do not matter for a target, and very many objects can only be read.
+  object_stat_sum_t changes = delta_stats;
+  changes.num_rd = 0;
+  changes.num_rd_kb = 0;
+  if (!changes.is_zero()) {
+    progress_tracker->apply_stats(obj, changes);
+  }
 }
 
 void BackfillState::expect_lost_delete(const hobject_t &obj)

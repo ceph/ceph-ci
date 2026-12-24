@@ -51,9 +51,11 @@ struct BackfillState {
     // current convention where the backend layer is responsible
     // for tracking replicas.
     hobject_t object;
-    pg_stat_t stat;
-    ObjectPushed(hobject_t object)
-      : object(std::move(object)) {
+    /// what the object, as it was pushed, adds to the stats of the targets
+    object_stat_sum_t stat;
+    explicit ObjectPushed(hobject_t object, const object_stat_sum_t& stat = {})
+      : object(std::move(object)),
+        stat(stat) {
     }
   };
 
@@ -354,6 +356,10 @@ public:
   /// Delete obj from the targets that ignored the entry, if Enqueuing will not
   void on_lost_delete_logged(const hobject_t &obj, const eversion_t &v);
 
+  /// Count a client write for the targets whose last_backfill has not passed
+  /// obj yet. PeeringState::apply_op_stats() does it for the others.
+  void apply_stats(const hobject_t& obj, const object_stat_sum_t& delta_stats);
+
   /// Call this before the PG log is trimmed: takes the entries that our list
   /// of the primary's objects still needs, unless the backfill is suspended.
   void on_log_trim(const eversion_t& trim_to);
@@ -497,16 +503,18 @@ struct BackfillState::PGFacade {
 std::ostream &operator<<(std::ostream &out, const BackfillState::PGFacade &pg);
 
 class BackfillState::ProgressTracker {
-  // TODO: apply_stat,
   enum class op_stage_t {
     enqueued_push,
     enqueued_drop,
     completed_push,
+    // the targets had it already
+    kept,
   };
 
   struct registry_item_t {
     op_stage_t stage;
-    std::optional<pg_stat_t> stats;
+    // is added to those of the targets when last_backfill gets here
+    object_stat_sum_t stats;
   };
 
   BackfillMachine& backfill_machine;
@@ -526,6 +534,7 @@ class BackfillState::ProgressTracker {
   PGFacade& pg() {
     return *backfill_machine.pg;
   }
+  void count_on_targets(const hobject_t&, const object_stat_sum_t&);
 
 public:
   ProgressTracker(BackfillMachine& backfill_machine)
@@ -541,9 +550,13 @@ public:
 
   bool enqueue_push(const hobject_t&);
   void enqueue_drop(const hobject_t&);
-  void complete_to(const hobject_t&, const pg_stat_t&, bool may_push_to_max);
+  // Enqueuing goes past an object that no target needs
+  void keep(const hobject_t&);
+  void apply_stats(const hobject_t&, const object_stat_sum_t& delta_stats);
+  void complete_to(
+    const hobject_t&, const object_stat_sum_t&, bool may_push_to_max);
 
-  // drain all remaining drop entries from the registry, updating stats.
+  // drain all remaining entries, none of them a pending push, updating stats
   void complete_drops();
 };
 
