@@ -237,7 +237,7 @@ function backfill_with_writes() {
     local OSD_ARGS="$PACED_BACKFILL"
     setup_cluster $dir || return 1
     timeout 300 rados -p $POOL bench 120 write -b 65536 -t 16 \
-        --max-objects 900 --no-cleanup --run-name cold > /dev/null || return 1
+        --max-objects 2000 --no-cleanup --run-name cold > /dev/null || return 1
     local oid n
     for oid in $HOT; do
         make_file $dir/$oid 64
