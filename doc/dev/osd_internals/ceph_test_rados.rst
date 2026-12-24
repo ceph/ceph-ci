@@ -399,7 +399,8 @@ Workload examples are in ``qa/suites/rados/thrash*/workloads/``.
    The Teuthology wrapper automatically splits ``write`` and ``append``
    weights into regular and ``_excl`` halves. This does not happen at
    the CLI level: specify both variants explicitly when invoking the
-   binary directly.
+   binary directly. An operation in ``op_weights`` that the task does not
+   know is an error.
 
 Examples
 --------
