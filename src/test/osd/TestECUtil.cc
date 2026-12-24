@@ -2152,3 +2152,62 @@ TEST(ECUtil, ro_range_to_shard_range)
     }
   }
 }
+
+TEST(ECUtil, shard_extent_map_insert_and_move_edge_cases)
+{
+  stripe_info_t s(2, 1, 8192);
+  shard_extent_map_t dst(&s);
+  bufferlist bl0;
+  bl0.append(std::string(4096, 'a'));
+  dst.insert_in_shard(shard_id_t(0), 0, std::move(bl0));
+  ASSERT_FALSE(dst.empty());
+  const uint64_t orig_ro_start = dst.get_ro_start();
+  const uint64_t orig_ro_end = dst.get_ro_end();
+  const uint64_t orig_start = dst.get_start_offset();
+  const uint64_t orig_end = dst.get_end_offset();
+
+  // Inserting an empty shard_extent_map_t (const& and &&) must not corrupt bounds
+  shard_extent_map_t empty1(&s);
+  dst.insert(empty1);
+  ASSERT_FALSE(dst.empty());
+  EXPECT_EQ(orig_ro_start, dst.get_ro_start());
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+  EXPECT_EQ(orig_start, dst.get_start_offset());
+  EXPECT_EQ(orig_end, dst.get_end_offset());
+
+  shard_extent_map_t empty2(&s);
+  dst.insert(std::move(empty2));
+  ASSERT_FALSE(dst.empty());
+  EXPECT_EQ(orig_ro_start, dst.get_ro_start());
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+  EXPECT_EQ(orig_start, dst.get_start_offset());
+  EXPECT_EQ(orig_end, dst.get_end_offset());
+
+  // Inserting a parity-only shard_extent_map_t (invalid_offset bounds) must not
+  // corrupt dst's ro_end / end_offset with invalid_offset.
+  shard_extent_map_t parity_only(&s);
+  bufferlist pbl;
+  pbl.append(std::string(4096, 'p'));
+  parity_only.insert_in_shard(shard_id_t(2), 0, std::move(pbl));
+  ASSERT_TRUE(parity_only.empty());
+  dst.insert(std::move(parity_only));
+  ASSERT_FALSE(dst.empty());
+  EXPECT_TRUE(dst.contains_shard(shard_id_t(2)));
+  EXPECT_EQ(orig_ro_start, dst.get_ro_start());
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+  EXPECT_EQ(orig_start, dst.get_start_offset());
+  EXPECT_EQ(orig_end, dst.get_end_offset());
+
+  // Self-move must be a safe no-op
+  dst.insert(std::move(dst));
+  ASSERT_FALSE(dst.empty());
+  EXPECT_TRUE(dst.contains_shard(shard_id_t(0)));
+  EXPECT_EQ(orig_ro_end, dst.get_ro_end());
+
+  // Move constructor must leave moved-from shard_extent_map_t empty
+  shard_extent_map_t moved(std::move(dst));
+  EXPECT_TRUE(dst.empty());
+  EXPECT_FALSE(moved.empty());
+  EXPECT_TRUE(moved.contains_shard(shard_id_t(0)));
+  EXPECT_EQ(orig_ro_end, moved.get_ro_end());
+}

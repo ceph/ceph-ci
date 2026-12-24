@@ -44,7 +44,7 @@ struct bufferlist_test_type {
       bufferlist split(
 	key offset,
 	key len,
-	bufferlist &bu) const {
+	const bufferlist &bu) const {
 	bufferlist bl;
 	bl.substr_of(bu, offset, len);
 	return bl;
@@ -431,4 +431,72 @@ TYPED_TEST(IntervalMapTest, append_buffer_in_loop) {
       FAIL();
     }
   }
+}
+
+TYPED_TEST(IntervalMapTest, intersect_edge_cases) {
+  USING_WITH_MERGE;
+  imap m;
+  m.insert(10, 20, gen(20)); // [10, 30)
+  m.insert(40, 10, gen(10)); // [40, 50)
+
+  // Zero-length intersection, including strictly inside an existing interval
+  ASSERT_TRUE(m.intersect(0, 0).empty());
+  ASSERT_TRUE(m.intersect(10, 0).empty());
+  ASSERT_TRUE(m.intersect(20, 0).empty());
+  ASSERT_TRUE(m.intersect(30, 0).empty());
+
+  // Non-overlapping
+  ASSERT_TRUE(m.intersect(0, 10).empty());
+  ASSERT_TRUE(m.intersect(30, 10).empty());
+  ASSERT_TRUE(m.intersect(50, 10).empty());
+
+  // Exact match (no split)
+  auto exact = m.intersect(10, 20);
+  ASSERT_EQ(10, exact.get_start_off());
+  ASSERT_EQ(30, exact.get_end_off());
+
+  // Left-clipped, right-clipped, both-sides-clipped, and multi-interval
+  auto left = m.intersect(15, 20);
+  ASSERT_EQ(15, left.get_start_off());
+  ASSERT_EQ(30, left.get_end_off());
+
+  auto right = m.intersect(5, 15);
+  ASSERT_EQ(10, right.get_start_off());
+  ASSERT_EQ(20, right.get_end_off());
+
+  auto mid = m.intersect(15, 10);
+  ASSERT_EQ(15, mid.get_start_off());
+  ASSERT_EQ(25, mid.get_end_off());
+
+  auto both = m.intersect(20, 25);
+  ASSERT_EQ(20, both.get_start_off());
+  ASSERT_EQ(45, both.get_end_off());
+}
+
+TYPED_TEST(IntervalMapTest, move_insert_and_self_move) {
+  USING_WITH_MERGE;
+  imap dst;
+  dst.insert(0, 10, gen(10));
+  dst.insert(30, 10, gen(10));
+
+  imap src;
+  src.insert(10, 20, gen(20));
+  src.insert(50, 5, gen(5));
+
+  dst.insert(std::move(src));
+  ASSERT_TRUE(src.empty());
+  ASSERT_EQ(0, dst.get_start_off());
+  ASSERT_EQ(55, dst.get_end_off());
+
+  // Move-insert empty map
+  imap empty_map;
+  dst.insert(std::move(empty_map));
+  ASSERT_EQ(0, dst.get_start_off());
+  ASSERT_EQ(55, dst.get_end_off());
+
+  // Self-move must be a safe no-op
+  dst.insert(std::move(dst));
+  ASSERT_FALSE(dst.empty());
+  ASSERT_EQ(0, dst.get_start_off());
+  ASSERT_EQ(55, dst.get_end_off());
 }
