@@ -276,6 +276,9 @@ add_executable(unittest_pg_ops
 )
 add_ceph_unittest(unittest_pg_ops)
 add_dependencies(unittest_pg_ops cls_version)
+if(WITH_CEPHFS)
+  add_dependencies(unittest_pg_ops cls_cephfs)
+endif()
 target_link_libraries(unittest_pg_ops osd os global-static common ${BLKID_LIBRARIES})
 
 # unittest ECTransaction (Legacy)

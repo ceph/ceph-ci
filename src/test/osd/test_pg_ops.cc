@@ -22,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include "cls/cephfs/cls_cephfs.h"
 #include "cls/version/cls_version_types.h"
 #include "common/Cond.h"
 #include "common/Finisher.h"
@@ -233,6 +234,10 @@ struct TestPG : public PrimaryLogPG {
   // the PG does not get as far as being active. An op that has to wait for the
   // writes before it is run again by run_requeued().
   void run(const OpRequestRef &op) {
+    if (op->includes_pg_op()) {
+      do_pg_op(op);
+      return;
+    }
     auto *m = static_cast<MOSDOp*>(op->get_nonconst_req());
     auto obc = get_object_context(m->get_hobj(), op->may_write());
     ceph_assert(obc);
@@ -299,6 +304,30 @@ struct TestPG : public PrimaryLogPG {
     osd->objecter->op_cancel(tid, r);
     finisher->wait_for_empty();
     finisher->stop();
+  }
+
+  // The PG has to recover this version of the object, which the store does not
+  // have. Each object needs a version of its own.
+  void miss_object(const hobject_t &oid, eversion_t version) {
+    recovery_state.force_object_missing(pg_whoami, oid, version);
+  }
+
+  // The object is in the store now
+  void recover_object(const hobject_t &oid, eversion_t version) {
+    ObjectStore::Transaction t;
+    recovery_state.recover_got(oid, version, false, t);
+    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
+    requeue_object_waiters(waiting_for_unreadable_object,
+                           OpWaitingList::UNREADABLE_OBJECT);
+  }
+
+  // The objects that ops wait for, as they have to be recovered first
+  vector<hobject_t> waited_for() const {
+    vector<hobject_t> oids;
+    for (auto &[oid, ops] : waiting_for_unreadable_object) {
+      oids.push_back(oid);
+    }
+    return oids;
   }
 
   struct Dup {
@@ -1097,6 +1126,96 @@ TEST_F(PGOpsTest, RepliesToFailedCopy)
       EXPECT_EQ(-ENOENT, ops[1].rval);
     }
   }
+}
+
+// cephfs-data-scan lists the first objects of the files that have no scrub tag
+// yet. The primary cannot tell this for an object that it still has to recover,
+// and has to wait for that. It must not wait for other objects, that the filter
+// leaves out by their names.
+TEST_F(PGOpsTest, FilteredListWaitsForRecovery)
+{
+  ClassHandler::ClassData *cls;
+  if (ClassHandler::get_instance().open_class("cephfs", &cls) != 0) {
+    GTEST_SKIP() << "no class cephfs in "
+                 << g_ceph_context->_conf->osd_class_dir;
+  }
+  const string tag = "scrub1";
+  auto put = [&] (const string &name, bool tagged) {
+    object_info_t oi(hoid(name));
+    oi.version = eversion_t(1, 1);
+    map<string, string> xattrs;
+    if (tagged) {
+      bufferlist value;
+      encode(tag, value);
+      xattrs["scrub_tag"] = value.to_str();
+    }
+    put_object(oi, SnapSet(), xattrs);
+  };
+  put("1.00000000", false);
+  put("2.00000000", true);
+  put("5.00000000", false);
+  put("6.00000000", false);
+  // the PG needs a version for each object that it misses
+  {
+    scoped_lock l{*pg};
+    for (ceph_tid_t tid : {1, 2, 3}) {
+      pg->run(request(tid, "other", {write(0, "data")}));
+    }
+  }
+  wait_for_commits();
+  ASSERT_EQ(3u, con->replies.size());
+
+  scoped_lock l{*pg};
+  const map<string, pair<eversion_t, bool>> missing = {
+    // made while this OSD was down
+    {"3.00000000", {con->replies[0]->get_replay_version(), false}},
+    {"4.00000001", {con->replies[1]->get_replay_version(), false}},
+    // tagged while this OSD was down
+    {"5.00000000", {con->replies[2]->get_replay_version(), true}}};
+  for (auto &[name, newest] : missing) {
+    pg->miss_object(hoid(name), newest.first);
+  }
+
+  bufferlist filter;
+  encode(string("cephfs.inode_tag"), filter);
+  InodeTagFilterArgs args;
+  args.scrub_tag = tag;
+  args.encode(filter);
+
+  // as a client does
+  vector<string> listed, waited_for;
+  collection_list_handle_t from;
+  for (ceph_tid_t tid = 4; ; ++tid) {
+    ASSERT_GT(20u, tid) << "the list does not end";
+    ObjectOperation list;
+    list.pg_nls(100, filter, from, osdmap->get_epoch());
+    con->replies.clear();
+    pg->run(request(tid, "", {list.ops[0]}));
+    if (con->replies.empty()) {
+      ASSERT_EQ(1u, pg->waited_for().size());
+      const hobject_t oid = pg->waited_for().front();
+      auto &[version, tagged] = missing.at(oid.oid.name);
+      waited_for.push_back(oid.oid.name);
+      put(oid.oid.name, tagged);
+      pg->recover_object(oid, version);
+      pg->run_requeued(*osd);
+    }
+    ASSERT_EQ((vector<ceph_tid_t>{tid}), con->tids());
+    ASSERT_LE(0, con->replies[0]->get_result());
+    pg_nls_response_t response;
+    auto p = con->replies[0]->get_ops()[0].outdata.cbegin();
+    decode(response, p);
+    for (auto &entry : response.entries) {
+      listed.push_back(entry.oid);
+    }
+    if (con->replies[0]->get_result() == 1) {
+      break;
+    }
+    ASSERT_LT(from, response.handle);
+    from = response.handle;
+  }
+  EXPECT_EQ((vector<string>{"1.00000000", "3.00000000", "6.00000000"}), listed);
+  EXPECT_EQ((vector<string>{"3.00000000", "5.00000000"}), waited_for);
 }
 
 // A write that returns too much with RETURNVEC fails. The object context must
