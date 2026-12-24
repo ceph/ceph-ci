@@ -645,6 +645,44 @@ TEST_F(PGOpsTest, ResentBeforeErrorIsLogged)
   EXPECT_TRUE(pg->waiting_for_ondisk.empty());
 }
 
+// A failed op runs again if the interval changes before its error is in the PG
+// log. By then an earlier write has come, and it fails in another place. Its
+// reply must have the results of that run only.
+TEST_F(PGOpsTest, ResultsAfterIntervalChange)
+{
+  OSDOp create(CEPH_OSD_OP_CREATE);
+  create.op.flags = CEPH_OSD_OP_FLAG_EXCL;
+  {
+    scoped_lock l{*pg};
+    auto &backend = *pg->backend;
+    backend.hold_log_entries = true;
+    pg->run(request(2, "foo", {create, cmpext(0, "data")},
+                    CEPH_OSD_FLAG_RETURNVEC));
+    ASSERT_EQ(1u, backend.held_log_entries.size());
+    EXPECT_TRUE(con->replies.empty());
+
+    ObjectStore::Transaction t;
+    pg->on_change(t);
+    ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+    backend.hold_log_entries = false;
+    pg->run(request(1, "foo", {write(0, "data")}));
+  }
+  // the write has a lock on the object until it is committed
+  wait_for_commits();
+  {
+    scoped_lock l{*pg};
+    pg->run_requeued(*osd);
+  }
+  wait_for_commits();
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(0, con->replies[0]->get_result());
+  EXPECT_EQ(-EEXIST, con->replies[1]->get_result());
+  auto &ops = con->replies[1]->get_ops();
+  ASSERT_EQ(2u, ops.size());
+  EXPECT_EQ(-EEXIST, ops[0].rval);
+  EXPECT_EQ(0, ops[1].rval) << "this op did not run";
+}
+
 // A write that is not committed can still be lost, so an ordered read that
 // comes after it must not be answered before it
 TEST_F(PGOpsTest, OrderedStatWaitsForCommit)
