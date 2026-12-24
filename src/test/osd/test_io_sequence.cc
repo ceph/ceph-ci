@@ -26,6 +26,7 @@ using ceph::io_exerciser::IoSequence;
 using ceph::io_exerciser::ObjectModel;
 using ceph::io_exerciser::OpType;
 using ceph::io_exerciser::ReadInjectSequence;
+using ceph::io_exerciser::Seq10;
 using ceph::io_exerciser::Seq15;
 using ceph::io_exerciser::Sequence;
 
@@ -427,4 +428,26 @@ TEST(ObjectModel, FailedWriteSendsNewData) {
   check(TripleFailedWriteOp::generate(0, 1, 2, 1, 6, 2), {0, 2, 6, 7});
   check(SingleFailedWriteTruncateOp::generate(3, 2, 4), {3, 4});
   check(DoubleFailedWriteTruncateOp::generate(5, 3, 2, 10), {5, 6, 7});
+}
+
+// Seq10 built in zeroed memory and in memory full of 1 (true in every bool)
+// must issue the same ops, clearing every write error it injects.
+TEST(EcIoSequence, Seq10IgnoresPriorMemoryContents) {
+  alignas(Seq10) uint32_t zeroed[sizeof(Seq10) / sizeof(uint32_t) + 1] = {};
+  alignas(Seq10) uint32_t filled[sizeof(Seq10) / sizeof(uint32_t) + 1];
+  for (auto& word : filled) {
+    word = 0x01010101;
+  }
+  auto* a = new (zeroed) Seq10({1, 32}, 1, std::make_pair(2, 2), std::nullopt,
+                               false, false);
+  auto* b = new (filled) Seq10({1, 32}, 1, std::make_pair(2, 2), std::nullopt,
+                               false, false);
+  auto a_ops = run_sequence(*a);
+  auto b_ops = run_sequence(*b);
+  a->~Seq10();
+  b->~Seq10();
+  EXPECT_EQ(a_ops, b_ops);
+  EXPECT_EQ(std::count(b_ops.begin(), b_ops.end(), OpType::InjectWriteError),
+            std::count(b_ops.begin(), b_ops.end(),
+                       OpType::ClearWriteErrorInject));
 }
