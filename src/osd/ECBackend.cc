@@ -529,7 +529,11 @@ void ECBackend::handle_sub_read(
         // if we are doing fast reads, it's possible for one of the shard
         // reads to cross paths with another update and get a (harmless)
         // ENOENT.  Suppress the message to the cluster log in that case.
-        if (r == -ENOENT && get_parent()->get_pool().fast_read) {
+        // Reads of object class methods are always fast reads, and the
+        // method may remove the object before the last shard has read it.
+        if (r == -ENOENT &&
+            (get_parent()->get_pool().fast_read ||
+             get_parent()->get_log().get_log().last_update_was_delete(hoid))) {
           dout(5) << __func__ << ": Error " << r
 		  << " reading " << hoid << ", fast read, probably ok"
 		  << dendl;

@@ -388,6 +388,11 @@ public:
       return objects.count(oid);
     }
 
+    /// The log has updates of the object, and the last of them deleted it
+    bool last_update_was_delete(const hobject_t& oid) const {
+      return logged_object(oid) && objects.at(oid)->is_delete();
+    }
+
     bool logged_req(const osd_reqid_t &r) const {
       if (!(indexed_data & PGLOG_INDEXED_CALLER_OPS)) {
         index_caller_ops();
