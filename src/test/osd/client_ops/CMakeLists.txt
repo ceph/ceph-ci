@@ -38,7 +38,6 @@ add_executable(ceph_test_rados_client_ops
   actors_rgw_queue.cc
   actors_watch.cc
   client_ops.cc
-  ${CMAKE_SOURCE_DIR}/src/cls/cmpomap/client.cc
   )
 target_include_directories(ceph_test_rados_client_ops PRIVATE
   ${CMAKE_SOURCE_DIR}/src/rgw
@@ -48,6 +47,7 @@ target_link_libraries(ceph_test_rados_client_ops
   client_ops_model
   json_structures
   cls_2pc_queue_client
+  cls_cmpomap_client
   cls_journal_client
   cls_lock_client
   cls_log_client
@@ -77,26 +77,22 @@ add_executable(unittest_client_ops_model
   )
 add_ceph_unittest(unittest_client_ops_model)
 add_dependencies(unittest_client_ops_model
+  cls_2pc_queue
+  cls_fifo
   cls_lock
   cls_log
+  cls_otp
   cls_rbd
   cls_refcount
+  cls_rgw
+  cls_rgw_gc
+  cls_sem_set
   cls_version
   )
-if(WITH_RADOSGW)
-  target_include_directories(unittest_client_ops_model PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/rgw
-    ${CMAKE_SOURCE_DIR}/src/rgw/driver/rados
-    )
-  add_dependencies(unittest_client_ops_model
-    cls_2pc_queue
-    cls_fifo
-    cls_otp
-    cls_rgw
-    cls_rgw_gc
-    cls_sem_set
-    )
-endif()
+target_include_directories(unittest_client_ops_model PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/rgw
+  ${CMAKE_SOURCE_DIR}/src/rgw/driver/rados
+  )
 target_link_libraries(unittest_client_ops_model
   client_ops_model
   cls_refcount_client

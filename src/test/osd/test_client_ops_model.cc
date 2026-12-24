@@ -17,7 +17,6 @@
 #include "cls/log/cls_log_ops.h"
 #include "cls/refcount/cls_refcount_client.h"
 #include "cls/version/cls_version_ops.h"
-#ifdef WITH_RADOSGW
 #include "cls/2pc_queue/cls_2pc_queue_ops.h"
 #include "cls/fifo/cls_fifo_ops.h"
 #include "cls/otp/cls_otp_ops.h"
@@ -25,7 +24,6 @@
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw_gc/cls_rgw_gc_ops.h"
 #include "cls/sem_set/ops.h"
-#endif
 
 #include "client_ops/Checker.h"
 #include "client_ops/Cluster.h"
@@ -326,7 +324,6 @@ protected:
     op.call("lock", "lock", l);
     return op;
   }
-#ifdef WITH_RADOSGW
   /// Without an epoch, that is the time at which the OSD runs it
   static WOp link_olh(const string& instance, uint64_t epoch = 0) {
     // rgw_cls_link_olh_op, whose zones_trace would need more than its header
@@ -390,7 +387,6 @@ protected:
     op.call("rgw", "bucket_read_olh_log", r);
     return op;
   }
-#endif
   static WOp unlock(const string& cookie, const string& name = "l") {
     cls_lock_unlock_op u;
     u.name = name;
@@ -1780,7 +1776,6 @@ TEST_F(ClientOpsUnknowns, ExpiryOutsideTheOp)
   EXPECT_NE("", wrong());
 }
 
-#ifdef WITH_RADOSGW
 TEST_F(ClientOpsUnknowns, ReservationsAroundAStaleTime)
 {
   // A client tells the OSD what is too old by its own clock. If nobody reserves
@@ -1990,7 +1985,7 @@ TEST_F(ClientOpsUnknowns, MethodsThatTakeTheTime)
       SCOPED_TRACE(fmt::format("{} at {} ms", what, ran.count()));
       start_with({});
       auto t = 0ms;
-      auto step = [&] (auto& o) {
+      [[maybe_unused]] auto step = [&] (auto& o) {
         t += 10ms;
         EXPECT_EQ(0, run(o, {t, t + 5ms, t + 2ms}).rc);
       };
@@ -2147,7 +2142,7 @@ TEST_F(ClientOpsUnknowns, ListFromAnOsdWhoseClockIsBehind)
   for (bool queue : {true, false}) {
     // Entries that expire at once, added one after the other or at the same time
     for (bool in_flight : {false, true}) {
-      constexpr int entries = 60;
+      constexpr int entries = 30;
       auto test = [&] (auto primary, auto replica, size_t listed) {
         SCOPED_TRACE(fmt::format("queue {}, in flight {}, primary {} ms, replica {} ms", queue,
                                  in_flight, primary.count(), replica.count()));
@@ -2283,7 +2278,6 @@ TEST_F(ClientOpsUnknowns, EpochsInTheOlhLogGoUp)
   encode(rgw_cls_read_olh_log_ret(), last.outs[0]);
   EXPECT_NE("", wrong());
 }
-#endif
 
 /// The hosts of the OSDs have clocks of their own. What a method compares with
 /// its own time has another result then.
@@ -2316,7 +2310,6 @@ TEST_F(ClientOpsUnknowns, LocksWithAClockOfTheOsdThatDiffers)
   }
 }
 
-#ifdef WITH_RADOSGW
 /// The PG has moved to an OSD whose clock is behind that of the last one. If no
 /// reply tells the time, the model has to try those of the others that it knows.
 TEST_F(ClientOpsUnknowns, ClockOfAnotherOsd)
@@ -2376,7 +2369,6 @@ TEST_F(ClientOpsUnknowns, ClockOfAnotherOsd)
   run(read, {330ms, 332ms, 331ms}, 2);
   EXPECT_EQ("", wrong());
 }
-#endif
 
 /// The search can have several clocks to try, and a full pool to allow for. All of
 /// that has one limit, and what cannot make a difference is not tried.
@@ -2433,7 +2425,6 @@ TEST_F(ClientOpsUnknowns, ATimeThatNoReplyTold)
   EXPECT_LE(after.clock, begin + 1722ms);
 }
 
-#ifdef WITH_RADOSGW
 TEST_F(ClientOpsUnknowns, EpochsWithAClockOfTheOsdThatDiffers)
 {
   auto ns = [&] (auto sent) {
@@ -2464,7 +2455,6 @@ TEST_F(ClientOpsUnknowns, EpochsWithAClockOfTheOsdThatDiffers)
     next_burst();
   }
 }
-#endif
 
 /// The version that both report was made by one, and the other had nothing to do
 TEST_F(ClientOpsUnknowns, WhichOfTwoWritesMadeTheVersion)

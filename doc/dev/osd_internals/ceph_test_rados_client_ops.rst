@@ -65,9 +65,9 @@ explains all replies since the last such moment:
   space before those ran: it must have made the object larger, or a new one. If
   only that explains the replies, the pool must have been full at that time.
 * A write that was answered before another was sent comes before it.
-* A read sees all writes that were answered before it was sent. If its reply has
-  a version, that is the state it must agree with. This also holds for reads from
-  replicas and for direct reads from EC shards.
+* A read sees all writes that were answered before it was sent. This also holds
+  for reads from replicas and for direct reads from EC shards. If the reply to a
+  read of the head has a version, that is the state it must agree with.
 * A ``COPY_FROM`` returns the version of its source. That says which state of the
   source was read, and it must be one that was current while the copy ran. It
   says nothing about the order of the copy and other writes of its target.
@@ -75,10 +75,10 @@ explains all replies since the last such moment:
   of its client. If the connection breaks before its reply arrives, the client
   sends it again, and then it may see later writes, too. A read at a snapshot
   need not wait for these writes: a clone has a lock of its own.
-* ``ENOENT`` comes with the last version of the PG, which is no lower than that
-  of any write to the object before it. It takes an OSD that keeps this version
-  when PGs merge, and that counts the writes to an erasure coded pool that are
-  still on their way to the shards.
+* ``ENOENT`` for a read that only the primary may answer comes with the last
+  version of the PG, which is no lower than that of any write to the object before
+  it. This also holds after PGs were merged, and while writes to an erasure coded
+  pool are still on their way to the shards.
 * A failed op has changed nothing.
 
 If there is no such order the test fails and prints the replies.
@@ -170,7 +170,8 @@ Usage
 
 .. option:: --pool <pool>
 
-   The pool for data objects: replicated, or erasure coded with overwrites.
+   The pool for data objects. It has to be given. In an erasure coded pool without
+   overwrites only the activities that need none run.
 
 .. option:: --meta-pool <pool>
 
@@ -181,8 +182,8 @@ Usage
 
 .. option:: --runtime <seconds>
 
-   How long to start new activities. Those that run are finished, and all
-   objects deleted.
+   How long to start new activities. The default is 60. Those that run are
+   finished, and all objects deleted.
 
 .. option:: --actors <name>[,<name>...]
 
@@ -222,10 +223,19 @@ Usage
 
    Print every op with its reply, and when snapshots were created and deleted.
 
+.. option:: --class-dir <directory>
+
+   Where the ``libcls_*.so`` files are, if not in the ``osd_class_dir`` of
+   ``ceph.conf``. The test loads the object classes itself, so the host that it
+   runs on needs them, too. They are in the package ``ceph-base``.
+
+``--help`` lists the other options and the defaults.
+
 Activities that the pools do not allow are left out, and the output says so.
 It is a failure when one that ``--actors`` names is among them.
 
-The OSDs have to allow all classes::
+The OSDs have to allow the object classes that the clients use. By default they
+do. If the lists were changed::
 
    osd class load list = *
    osd class default list = *
@@ -298,13 +308,18 @@ Reading a Failure
 
 ::
 
-   FAILED: object client_ops.4215.99.rbd-image.1.2.rbd_data.x1.0000000000000001 in pool ec:
-   client 2 tid 2016 [15782,15794] truncate-tail [truncate 233472] snapc 6d=[6d,67] = 0 v565
-     no write made v565
+   FAILED: object client_ops.3779256.66030611.rgw-multipart.14.2.bucket.4__multipart__key1.2~a1.meta in pool ec:
+   client 1 tid 8040 [95933,95957] rgw-head-stat-prefetch [call version.read in=11b,getxattrs,stat,read 0~4194304] = 0 v2576
+     on v2576: output of op 3: length 0, expected 1640; first difference at 0
+   read:
 
-   the burst, from v560 (size 1048576, snapset 6d={}):
-     client 2 tid 2016 [15782,15794] truncate-tail [truncate 233472] snapc 6d=[6d,67] = 0 v565
-     client 0 tid 2018 [15795,15815] create-truncate0 [create,truncate 0] snapc 6d=[6d,67] = 0 v575
+   expected:
+   00000000  c4 3e 4f b7 d7 28 75 b2  3c 99 f6 f5 c0 9a 0a c8  |.>O..(u.<.......|
+   00000010  b4 f3 9d 34 aa 0c a0 dd  2c 4e 45 73 93 7e 35 f3  |...4....,NEs.~5.|
+
+   the burst, from v2572 (size 1640, snapset 0={}):
+     client 1 tid 8036 [95837,95948] lock-exists [stat,call lock.lock in=60b] snapc 0=[] = 0 v2576
+     client 1 tid 8040 [95933,95957] rgw-head-stat-prefetch [call version.read in=11b,getxattrs,stat,read 0~4194304] = 0 v2576
    before that, since the last audit:
      ...
 
@@ -312,13 +327,19 @@ Each line is one op vector: the client and the tid, which are also in the OSD's
 log; when it was sent and answered, on one counter for all ops; the shape; the
 ops, where ``[7@4096]`` is a truncate sequence number and size; the snapshot
 context; the result, and the user version in the reply. The first op is the one
-that does not fit. *The burst* has all that were in flight together with it, or
-since the object was last idle.
+that does not fit, and the lines after it say why: here the read of a vector
+returned nothing, although the object had 1640 bytes. *The burst* has all that
+were in flight together with it, or since the object was last idle.
 
 To see what the OSD did, look for the tid in the log of the primary at ``debug
 osd = 20``.
 
 Some other lines:
+
+``FAILED: object ... in pool ...: ...``, and then ``since the last audit:``
+  All replies were right, but the object was not when it was read back. The first
+  line says what differs. The others are the ops since it was last read back and
+  was right.
 
 ``The replies are right if the clocks of the hosts differ by up to 1 s``
   After a failure. Only times do not fit, so look at the clocks first.
@@ -385,4 +406,6 @@ When a client changes what it sends, change its activity in
 ``src/test/osd/client_ops/actors_*.cc``. A new shape needs a name and nothing
 else: the model works from the ops. It only has to be taught an op or a class
 API function that no client used before. ``unittest_client_ops_model`` tests the
-model and the checker without a cluster.
+model and the checker without a cluster. Run it with
+``ctest -R unittest_client_ops_model`` in the build directory: that tells it where
+the object classes are.
