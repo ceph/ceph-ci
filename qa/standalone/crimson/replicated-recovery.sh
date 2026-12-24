@@ -1142,6 +1142,36 @@ function TEST_backfill_primary_loses_its_role() {
     no_osd_crashed $dir || return 1
 }
 
+HOT="hot1 hot2 hot3 hot4 hot5 hot6 hot7 hot8"
+
+# One change of a hot object, and the same to the file that has its data. $3
+# is the last snapshot, if there is one.
+function hot_write() {
+    local dir=$1
+    local oid=$2
+    local snap=$3
+    local file=$dir/$oid.data
+    case $((RANDOM % 4)) in
+        0)
+            # a new object right after the old one is deleted
+            make_file $dir/$oid.write $((8 + RANDOM % 60))
+            timeout 120 rados -p $POOL rm $oid || return 1
+            timeout 120 rados -p $POOL put $oid $dir/$oid.write || return 1
+            cp $dir/$oid.write $file
+            ;;
+        1)
+            make_file $dir/$oid.write 5
+            timeout 120 rados -p $POOL append $oid $dir/$oid.write || return 1
+            cat $dir/$oid.write >> $file
+            ;;
+        *)
+            [ -n "$snap" ] || return 0
+            timeout 120 rados -p $POOL rollback $oid $snap || return 1
+            cp $dir/$oid.at.$snap $file
+            ;;
+    esac
+}
+
 # With 0 every backfill waits until the number is raised again.
 function set_max_backfills() {
     local number=$1
@@ -1150,6 +1180,125 @@ function set_max_backfills() {
         CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$id) \
             config set osd_max_backfills $number || return 1
     done
+}
+
+# Clients write while a backfill is on its way. mClock lets the target take a
+# push when it has room for an object of the average size in the PG. The target
+# gets the number of objects from the progress of the backfill, and had the
+# number of bytes from each client write. If these do not belong together, a
+# push can count as much as the whole PG, and the backfill nearly stops.
+#
+# PACED_BACKFILL allows 200 pushes in a second.
+function TEST_backfill_keeps_its_pace_with_client_writes() {
+    local dir=$1
+
+    local OSD_ARGS="$PACED_BACKFILL"
+    setup_cluster $dir || return 1
+    timeout 300 rados -p $POOL bench 60 write -b 65536 -t 16 \
+        --max-objects 2000 --no-cleanup --run-name cold > /dev/null || return 1
+    # These come first in the backfill. After the snapshot, each write to one
+    # of them makes a clone, and that is one more object for the target.
+    local -a first=($(timeout 60 rados -p $POOL ls | head -4))
+    timeout 60 rados -p $POOL mksnap snap || return 1
+    head -c 4096 /dev/urandom > $dir/more
+
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]}
+    set_max_backfills 0 || return 1
+    ceph osd out ${acting[1]} || return 1
+    wait_for_pg_state backfill_wait || return 1
+    set_max_backfills 1 || return 1
+    # it has passed the first ones
+    local i
+    for ((i = 0; i < 600; i++)); do
+        [ $(grep -c 'update_peers_last_backfill: new_last_backfill=' \
+            $dir/osd.$primary.log) -gt 8 ] && break
+        sleep 0.1
+    done
+    local start=$SECONDS writes=0
+    while [[ "$(pg_state)" != *clean* ]]; do
+        if [ $((SECONDS - start)) -gt 30 ]; then
+            timeout 60 ceph pg ls-by-pool $POOL
+            echo "WRONG: the backfill is not done after $((SECONDS - start))" \
+                "seconds, it needs about 10"
+            return 1
+        fi
+        timeout 60 rados -p $POOL append ${first[$((writes % 4))]} $dir/more \
+            || return 1
+        writes=$((writes + 1))
+    done
+    echo "the backfill took $((SECONDS - start)) seconds with $writes writes"
+    if [ $writes = 0 ]; then
+        echo "SETUP FAILED: no write during the backfill"
+        return 1
+    fi
+    no_osd_crashed $dir
+}
+
+# Clients delete, create and roll back the same few objects all the time while
+# a copy is backfilled. The backfill is held back until they run.
+function TEST_backfill_with_rollbacks_and_deletes() {
+    local dir=$1
+
+    local OSD_ARGS="$PACED_BACKFILL"
+    setup_cluster $dir || return 1
+    timeout 300 rados -p $POOL bench 60 write -b 65536 -t 16 \
+        --max-objects 2000 --no-cleanup --run-name cold > /dev/null || return 1
+    put_objects $dir $HOT || return 1
+
+    set_max_backfills 0 || return 1
+    local -a acting=($(get_osds $POOL obj))
+    echo "acting ${acting[*]}: moving a copy away from osd.${acting[1]}"
+    ceph osd out ${acting[1]} || return 1
+    wait_for_pg_state backfill_wait || return 1
+
+    local round=0 in_backfill=0
+    local snap= oid client
+    while true; do
+        case "$(pg_state)" in
+            *backfilling*) in_backfill=$((in_backfill + 1));;
+            *backfill*|*remapped*|*degraded*|*recover*|*peering*|*activating*);;
+            *clean*) break;;
+        esac
+        round=$((round + 1))
+        if [ $round = 500 ]; then
+            echo "the PG does not get clean"
+            timeout 60 ceph pg ls-by-pool $POOL
+            return 1
+        fi
+        if [ $((round % 4)) = 2 ] && [ $round -lt 40 ]; then
+            snap=snap$round
+            timeout 120 rados -p $POOL mksnap $snap || return 1
+            for oid in $HOT; do
+                cp $dir/$oid.data $dir/$oid.at.$snap
+            done
+        fi
+        local -a clients=()
+        for oid in $HOT; do
+            hot_write $dir $oid $snap &
+            clients+=($!)
+        done
+        if [ $round = 4 ]; then
+            set_max_backfills 1 || return 1
+        fi
+        for client in ${clients[@]}; do
+            if ! wait $client; then
+                echo "a write failed"
+                no_osd_crashed $dir
+                return 1
+            fi
+        done
+    done
+    echo "$round rounds of writes, $in_backfill of them during the backfill"
+    if [ $in_backfill -lt 3 ]; then
+        echo "too few writes during the backfill: this test says nothing"
+        return 1
+    fi
+    wait_for_clean || return 1
+    local result=0
+    check_every_copy $dir || result=1
+    no_osd_crashed $dir || result=1
+    return $result
 }
 
 # change_object <dir> <object> <change>...
