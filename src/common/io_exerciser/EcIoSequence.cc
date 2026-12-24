@@ -52,6 +52,8 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
       [[fallthrough]];
     case Sequence::SEQUENCE_SEQ17:
       [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ18:
+      [[fallthrough]];
     case Sequence::SEQUENCE_SEQ20:
       [[fallthrough]];
     case Sequence::SEQUENCE_SEQ21:
@@ -419,7 +421,7 @@ ceph::io_exerciser::Seq19::Seq19(
 }
 
 Sequence ceph::io_exerciser::Seq19::get_id() const {
-  return Sequence::SEQUENCE_SEQ18;
+  return Sequence::SEQUENCE_SEQ19;
 }
 
 std::string ceph::io_exerciser::Seq19::get_name() const {
