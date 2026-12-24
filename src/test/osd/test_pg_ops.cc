@@ -942,3 +942,93 @@ TEST_F(PGOpsTest, RepliesToFailedCopy)
     }
   }
 }
+
+// cephfs-data-scan lists the first objects of the files that have no scrub tag
+// yet. The primary cannot tell this for an object that it still has to recover,
+// and has to wait for that. It must not wait for other objects, that the filter
+// leaves out by their names.
+TEST_F(PGOpsTest, FilteredListWaitsForRecovery)
+{
+  ClassHandler::ClassData *cls;
+  if (ClassHandler::get_instance().open_class("cephfs", &cls) != 0) {
+    GTEST_SKIP() << "no class cephfs in "
+                 << g_ceph_context->_conf->osd_class_dir;
+  }
+  const string tag = "scrub1";
+  auto put = [&] (const string &name, bool tagged) {
+    object_info_t oi(hoid(name));
+    oi.version = eversion_t(1, 1);
+    map<string, string> xattrs;
+    if (tagged) {
+      bufferlist value;
+      encode(tag, value);
+      xattrs["scrub_tag"] = value.to_str();
+    }
+    put_object(oi, SnapSet(), xattrs);
+  };
+  put("1.00000000", false);
+  put("2.00000000", true);
+  put("5.00000000", false);
+  put("6.00000000", false);
+  // the PG needs a version for each object that it misses
+  {
+    scoped_lock l{*pg};
+    for (ceph_tid_t tid : {1, 2, 3}) {
+      pg->run(request(tid, "other", {write(0, "data")}));
+    }
+  }
+  wait_for_commits();
+  ASSERT_EQ(3u, con->replies.size());
+
+  scoped_lock l{*pg};
+  const map<string, pair<eversion_t, bool>> missing = {
+    // made while this OSD was down
+    {"3.00000000", {con->replies[0]->get_replay_version(), false}},
+    {"4.00000001", {con->replies[1]->get_replay_version(), false}},
+    // tagged while this OSD was down
+    {"5.00000000", {con->replies[2]->get_replay_version(), true}}};
+  for (auto &[name, newest] : missing) {
+    pg->miss_object(hoid(name), newest.first);
+  }
+
+  bufferlist filter;
+  encode(string("cephfs.inode_tag"), filter);
+  InodeTagFilterArgs args;
+  args.scrub_tag = tag;
+  args.encode(filter);
+
+  // as a client does
+  vector<string> listed, waited_for;
+  collection_list_handle_t from;
+  for (ceph_tid_t tid = 4; ; ++tid) {
+    ASSERT_GT(20u, tid) << "the list does not end";
+    ObjectOperation list;
+    list.pg_nls(100, filter, from, osdmap->get_epoch());
+    con->replies.clear();
+    pg->run(request(tid, "", {list.ops[0]}));
+    if (con->replies.empty()) {
+      ASSERT_EQ(1u, pg->waited_for().size());
+      const hobject_t oid = pg->waited_for().front();
+      auto &[version, tagged] = missing.at(oid.oid.name);
+      waited_for.push_back(oid.oid.name);
+      put(oid.oid.name, tagged);
+      pg->recover_object(oid, version);
+      pg->run_requeued(*osd);
+    }
+    ASSERT_EQ((vector<ceph_tid_t>{tid}), con->tids());
+    ASSERT_LE(0, con->replies[0]->get_result());
+    pg_nls_response_t response;
+    auto p = con->replies[0]->get_ops()[0].outdata.cbegin();
+    decode(response, p);
+    for (auto &entry : response.entries) {
+      listed.push_back(entry.oid);
+    }
+    if (con->replies[0]->get_result() == 1) {
+      break;
+    }
+    ASSERT_LT(from, response.handle);
+    from = response.handle;
+  }
+  EXPECT_EQ((vector<string>{"1.00000000", "3.00000000", "6.00000000"}), listed);
+  EXPECT_EQ((vector<string>{"3.00000000", "5.00000000"}), waited_for);
+}
