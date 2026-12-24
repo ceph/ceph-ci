@@ -24,6 +24,14 @@ an EC pool, otherwise size - min_size, or zone size - 1 with zones):
   pg_num            double or halve the pool's pg_num (split/merge), one at a time
 Quiesce resets reweight and primary-affinity to 1.
 
+Errors in the object store, only while every PG is clean:
+  ec_read_error       (EC) fail the reads of one shard for a while
+  ec_write_interrupt  (EC) have an OSD marked down when one of its writes only
+                      lacks the commit of one shard
+  data_error          (replicated) fail the reads of a few objects on their
+                      primary, which has to repair them; only while nothing
+                      else is broken or moves
+
 Multi-zone pools also get:
   upmap_zone, upmap_flip  re-place or swap a PG's zone blocks (for a
                           replicated pool a swap moves the primary's zone)
@@ -57,6 +65,7 @@ import argparse
 import json
 import os
 import random
+import shlex
 import signal
 import socket
 import subprocess
@@ -97,6 +106,16 @@ def ceph_json(cmd, quiet=False):
         return json.loads(out) if out else None
     except json.JSONDecodeError:
         return None
+
+
+def rados(*args, timeout=90, text=True):
+    """The output of a rados command, or None if it fails or takes too long."""
+    try:
+        r = subprocess.run(["rados", *args], capture_output=True, text=text,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    return r.stdout if r.returncode == 0 else None
 
 
 def datacenter_osds():
@@ -334,6 +353,11 @@ class Workloads:
                 f"--testrecovery --object ioseqrec --object_copy ioseqrec_copy "
                 f"--allow_pool_scrubbing --allow_pool_deep_scrubbing "
                 f"--balanced_read_percentage 0 --seed {{seed}}{ioseq_opts}")
+        if "clientops" in self.args.workloads:
+            meta = "" if self.cluster.omap else " --meta-pool rbd"
+            specs["clientops"] = (
+                f"{BIN}/ceph_test_rados_client_ops --pool {pool}{meta} "
+                f"--runtime 600 --seed {{seed}}")
         if "rbd" in self.args.workloads:
             specs["rbd"] = f"python3 {here}/rbd_roundtrip.py {{seed}} {pool}"
         if "probe" in self.args.workloads:
@@ -652,6 +676,8 @@ class Chaos:
         self.pending_restart = {}
         self.partial_until = -1
         self.dup_acting_seen = set()
+        self.data_errors = set()    # objects that a_data_error() has used
+        self.bad_objects = {}       # those of them that may still be bad
         self.stopped_by = None
 
     def on_sigterm(self, signum, frame):
@@ -888,6 +914,167 @@ class Chaos:
         if new != n:
             self.record(f"pg_num {self.cluster.pool} {n} -> {new}")
             ceph(f"osd pool set {self.cluster.pool} pg_num {new}")
+
+    def _all_shards_there(self):
+        pgs = self.cluster.pgs()
+        return not self.failover and bool(pgs) and \
+            all("active+clean" in p["state"] for p in pgs)
+
+    def a_ec_read_error(self):
+        """Fail the reads of one shard for a while: the OSDs have to
+        reconstruct it."""
+        if not self._all_shards_there():
+            return
+        n = self.cluster.zone_size
+        shard = random.randrange(n)
+        kind = random.randrange(2)      # EIO, or as if the shard were missing
+        # reads try the shards of one zone first
+        shards = range(shard, self.cluster.size, n) if kind == 0 else [shard]
+        args = [f"{self.cluster.pool} '*' {s} {kind}" for s in shards]
+        osds = [o for o in self.cluster.all_osds
+                if ("osd", o) not in self.daemons.stopped]
+        self.record(f"ec_read_error {args}")
+        for o in osds:
+            for a in args:
+                ceph(f"tell osd.{o} injectecreaderr {a} "
+                     f"{random.randrange(20)} {random.randint(1, 100)}", quiet=True)
+        time.sleep(random.randint(5, 15))
+        for o in osds:
+            for a in args:
+                ceph(f"tell osd.{o} injectecclearreaderr {a}", quiet=True)
+
+    def a_ec_write_interrupt(self):
+        """Have an OSD marked down, while it runs on, when one of its writes
+        only lacks the commit of one shard."""
+        up = [o for o in self.cluster.all_osds
+              if ("osd", o) not in self.daemons.stopped]
+        if not up or not self._all_shards_there():
+            return
+        o = random.choice(up)
+        args = f"{self.cluster.pool} '*' 0 2"
+        self.record(f"ec_write_interrupt osd.{o}")
+        ceph(f"tell osd.{o} injectecwriteerr {args} {random.randrange(200)} 1",
+             quiet=True)
+        time.sleep(random.randint(5, 15))
+        ceph(f"tell osd.{o} injectecclearwriteerr {args}", quiet=True)
+
+    def _undisturbed(self):
+        """Whether every OSD is up, and every PG clean and not in a deep scrub."""
+        down, _ = self.unavailable()
+        pgs = self.cluster.all_pgs()
+        harmless = {"active", "clean", "scrubbing", "snaptrim", "snaptrim_wait"}
+        return not self.failover and not down and bool(pgs) and \
+            all({"active", "clean"} <= set(p["state"].split("+")) <= harmless
+                for p in pgs) and self.cluster.pg_num_settled()
+
+    def _locate(self, ns, obj):
+        """The PG of an object and the OSD that is its primary (-1 if none is),
+        or None, None if the command fails."""
+        where = ceph_json(f"osd map {self.cluster.pool} {shlex.quote(obj)} "
+                          f"{shlex.quote(ns)}", quiet=True) or {}
+        return where.get("pgid"), where.get("acting_primary")
+
+    def _read_errors_on(self, osds):
+        """Have reads of bad objects fail. The OSDs get to know that a moment
+        after the command. Return whether these have."""
+        option = "bluestore_debug_inject_read_err"
+        ceph(f"config set osd {option} true")
+        for _ in range(10):
+            osds = [o for o in osds if (ceph_json(
+                f"tell osd.{o} config get {option}", quiet=True) or {}).get(option) != "true"]
+            if not osds:
+                return True
+            time.sleep(1)
+        log(f"  data_error: {option} is still off on OSDs {osds}")
+        return False
+
+    def _repair_bad_objects(self):
+        """Read the objects that a_data_error() made bad, so that their primary
+        repairs them, and forget those that are good again."""
+        for (ns, obj), (o, existed) in list(self.bad_objects.items()):
+            where = "-p", self.cluster.pool, "-N", ns
+            # From the primary, whatever ceph.conf says: the other copies are
+            # good. Look at the length: a read of an empty object succeeds
+            # without a read of the bad copy.
+            if rados("--rados_replica_read_policy=default", *where, "get", obj, "-",
+                     text=False):
+                good = self._locate(ns, obj)[1] == o
+            else:
+                # An object takes its error with it when it is deleted. Look
+                # for it in the list, as a stat can fail for other reasons
+                listed = rados(*where, "ls") if existed else None
+                good = listed is not None and obj not in listed.splitlines()
+            if good:
+                del self.bad_objects[ns, obj]
+
+    def a_data_error(self):
+        """Fail the reads of a few objects on the primary, which has to get
+        them back from another copy. It only can while the PG is clean. If it
+        is not, a read waits, but a copy_from of the object fails, and with it
+        a workload. A repair makes the PG unclean too, so take one object per
+        PG, and end with all of them repaired."""
+        if not self._undisturbed():
+            return
+        time.sleep(10)          # an earlier action may not show in the PG states yet
+        if not self._undisturbed():
+            return
+        pool = self.cluster.pool
+        # "namespace TAB object", and a third field if it has a locator
+        listed = [tuple(line.split("\t")) for line in
+                  (rados("-p", pool, "ls", "--all") or "").splitlines()]
+        # never one twice: if its primary has changed, the bad copy may be left
+        objects = [o for o in listed if len(o) == 2 and o not in self.data_errors]
+        # pg_num can have changed, so look again where those are that are left
+        pgs = {self._locate(*o)[0] for o in self.bad_objects}
+        if None in pgs:
+            return
+        chosen = {}
+        for ns, obj in random.sample(objects, min(20, len(objects))):
+            pgid, primary = self._locate(ns, obj)
+            stat = rados("-p", pool, "-N", ns, "stat", obj)
+            # the error in an object without data would stay
+            if pgid is None or primary < 0 or pgid in pgs or \
+                    not stat or stat.strip().endswith(", size 0"):
+                continue
+            pgs.add(pgid)
+            chosen[ns, obj] = primary
+            if len(chosen) == 5:
+                break
+        if not chosen and not self.bad_objects:
+            return
+        self.record("data_error " + (", ".join(
+            f"{ns}/{obj} on osd.{o}" for (ns, obj), o in chosen.items())
+            or "only repairs what was left"))
+        balancing = (ceph_json("balancer status", quiet=True) or {}).get("active")
+        if balancing:
+            ceph("balancer off", quiet=True)
+        try:
+            # The errors have an effect only while this is on, and only then an
+            # object that is deleted takes its error with it. Turn it off after
+            # that, so that one that is left does no harm later, and the deep
+            # scrub in quiesce() does not find it.
+            if not self._read_errors_on(
+                    {*chosen.values(), *(o for o, _ in self.bad_objects.values())}):
+                return
+            self._repair_bad_objects()
+            for (ns, obj), o in chosen.items():
+                self.data_errors.add((ns, obj))
+                ceph(f"tell osd.{o} injectdataerr {pool} {shlex.quote(f'{ns}/{obj}')}",
+                     quiet=True)
+                # If it was deleted just before that, the error waits for a new
+                # object of this name
+                self.bad_objects[ns, obj] = \
+                    o, rados("-p", pool, "-N", ns, "stat", obj) is not None
+            time.sleep(random.randint(5, 15))
+            self._repair_bad_objects()
+        finally:
+            ceph("config set osd bluestore_debug_inject_read_err false")
+            self.bad_objects = {n: (o, False) for n, (o, _) in self.bad_objects.items()}
+            if self.bad_objects:
+                log("  data_error: may still be bad: " + ", ".join(
+                    f"{ns}/{obj} on osd.{o}" for (ns, obj), (o, _) in self.bad_objects.items()))
+            if balancing:
+                ceph("balancer on", quiet=True)
 
     # ---- checks -----------------------------------------------------------
 
@@ -1135,6 +1322,14 @@ def spare_osd(cluster):
     return all(len(osds) > cluster.zone_size for osds in cluster.zones.values())
 
 
+def erasure(cluster):
+    return cluster.erasure
+
+
+def replicated(cluster):
+    return not cluster.erasure
+
+
 def multi_zone_ec(cluster):
     return cluster.multi_zone and cluster.erasure
 
@@ -1160,6 +1355,9 @@ ACTIONS = {
     "reweight": (2, spare_osd),
     "primary_affinity": (1, any_pool),
     "pg_num": (1, any_pool),
+    "ec_read_error": (1, erasure),
+    "ec_write_interrupt": (1, erasure),
+    "data_error": (1, replicated),
 }
 DEFAULT_ACTIONS = ",".join(f"{n}={w}" for n, (w, _) in ACTIONS.items())
 

@@ -10,6 +10,9 @@ P=$(command -v patchelf) || { echo "patchelf not found"; exit 1; }
 mkdir -p $S/bin $S/lib
 cp -a $BUILD/bin/ceph-osd $BUILD/bin/ceph-mon $BUILD/bin/ceph_test_rados \
       $BUILD/bin/ceph_test_rados_io_sequence $BUILD/bin/rados $S/bin/
+if [ -e $BUILD/bin/ceph_test_rados_client_ops ]; then
+    cp -a $BUILD/bin/ceph_test_rados_client_ops $S/bin/
+fi
 cp -a $BUILD/lib/*.so $BUILD/lib/*.so.* $S/lib/ 2>/dev/null
 for f in $S/bin/* $S/lib/*.so*; do
     [ -L "$f" ] && continue

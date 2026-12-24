@@ -222,8 +222,10 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
    Comma-separated ``action=weight`` pairs; leave an action out to disable
    it. The actions are ``mark_down``, ``out_in``, ``kill_restart``,
    ``upmap_items``, ``rm_upmap``, ``repeer``, ``deep_scrub``, ``reweight``,
-   ``primary_affinity``, ``pg_num`` and, with two zones, ``upmap_zone``,
-   ``upmap_flip``, ``zone_partial`` (erasure coded only) and
+   ``primary_affinity``, ``pg_num``, for an erasure coded pool
+   ``ec_read_error`` and ``ec_write_interrupt``, for a replicated pool
+   ``data_error``, and, with two zones,
+   ``upmap_zone``, ``upmap_flip``, ``zone_partial`` (erasure coded only) and
    ``zone_failover``. ``out_in`` and ``reweight`` apply only where each zone
    has more OSDs than the pool keeps in it, so that CRUSH can still place
    every PG.
@@ -231,7 +233,9 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
 .. option:: --workloads LIST
 
    Default: ``rados,ioseq,rbd,probe``. ``ioseqrec`` adds a
-   ``ceph_test_rados_io_sequence --testrecovery`` client.
+   ``ceph_test_rados_io_sequence --testrecovery`` client, and ``clientops`` a
+   :doc:`osd_internals/ceph_test_rados_client_ops` client, which has to be
+   built too.
 
 .. option:: --read-policies LIST
 
@@ -292,7 +296,14 @@ Workloads and probes
    workload and the probes check reads against an in-memory copy.
 Faults
    Each cycle runs 1 to ``--max-actions`` weighted random actions. Faults that
-   take one OSD down or out keep each zone within its failure budget.
+   take one OSD down or out keep each zone within its failure budget. While
+   every PG is clean, ``ec_read_error`` fails the reads of one shard, and
+   ``ec_write_interrupt`` has an OSD marked down when one of its writes only
+   lacks the commit of one shard. ``data_error`` fails the reads of a few
+   objects on their primary, which has to repair them from another copy. In a
+   PG that is not clean it cannot, and a ``copy_from`` of such an object then
+   fails, so ``data_error`` also waits until all OSDs are up and no PG moves,
+   and no other action runs until the objects are repaired.
 Zone failures
    ``zone_failover`` fails a zone's OSDs, its monitor or both for
    ``--hold-cycles`` cycles while the workloads go on, then revives them.
