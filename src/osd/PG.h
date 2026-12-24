@@ -1297,6 +1297,14 @@ protected:
     const hobject_t &begin, const hobject_t &end) = 0;
 
   /**
+   * returns true if a write of an object in [begin, end) still waits for reads
+   * that it needs. Such a write has no version yet, and is in no log. The
+   * scrubber is told when it has got further.
+   */
+  virtual bool has_write_waiting_for_reads(
+    const hobject_t &begin, const hobject_t &end) const = 0;
+
+  /**
    * Initiate the process that will create our scrub map for the Primary.
    * (triggered by MSG_OSD_REP_SCRUB)
    */

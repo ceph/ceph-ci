@@ -332,6 +332,7 @@ void PrimaryLogPG::OpContext::finish_read(PrimaryLogPG *pg)
     // Restart the op context now that all reads have been
     // completed. Read failures will be handled by the op finisher
     pg->execute_ctx(this);
+    pg->scrub_after_reads_of_write();
   }
 }
 
@@ -3032,6 +3033,7 @@ void PrimaryLogPG::on_coroutine_complete()
     dout(20) << __func__ << ": requeuing " << waiting_for_coro_op.size() << " ops" << dendl;
     requeue_ops(waiting_for_coro_op, OpWaitingList::CORO);
   }
+  scrub_after_reads_of_write();
 }
 
 PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_manifest_detail(
@@ -18582,6 +18584,29 @@ bool PrimaryLogPG::_range_available_for_scrub(const hobject_t& begin,
     more = object_contexts.get_next(next.first, &next);
   }
   return true;
+}
+
+bool PrimaryLogPG::has_write_waiting_for_reads(const hobject_t& begin,
+					       const hobject_t& end) const
+{
+  auto in_range = [&](const OpContext *ctx) {
+    const hobject_t& soid = ctx->obc->obs.oi.soid;
+    return ctx->op->may_write() && soid >= begin && soid < end;
+  };
+  return (active_coro_ctx && in_range(active_coro_ctx)) ||
+    std::any_of(in_progress_async_reads.begin(), in_progress_async_reads.end(),
+		[&](const auto& p) { return in_range(p.second); });
+}
+
+// A scrub that waited for the write has to look again. If the write has
+// changed something, the scrub now waits until that is applied. If it has not,
+// nothing else would tell the scrub to go on.
+void PrimaryLogPG::scrub_after_reads_of_write()
+{
+  if (is_primary() && m_scrubber) {
+    m_scrubber->on_applied_when_primary(
+      recovery_state.get_last_update_applied());
+  }
 }
 
 

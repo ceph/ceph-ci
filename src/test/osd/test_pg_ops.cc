@@ -36,6 +36,7 @@
 #include "osd/OSD.h"
 #include "osd/PrimaryLogPG.h"
 #include "osd/ReplicatedBackend.h"
+#include "osd/scrubber/PrimaryLogScrub.h"
 #include "osdc/Objecter.h"
 #include "test/osd/MockConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
@@ -190,6 +191,19 @@ struct TestBackend : public ReplicatedBackend {
   }
 };
 
+// Only asks whether a chunk can be scrubbed now
+struct TestScrubber : public PrimaryLogScrub {
+  using PrimaryLogScrub::PrimaryLogScrub;
+
+  // [start, end) was selected, so that new writes to it have to wait
+  bool can_scrub(const hobject_t &start, const hobject_t &end) {
+    m_start = start;
+    m_end = end;
+    set_subset_last_update(search_log_for_updates());
+    return has_pg_marked_new_updates();
+  }
+};
+
 struct TestPG : public PrimaryLogPG {
   TestBackend *const backend;
 
@@ -210,7 +224,9 @@ struct TestPG : public PrimaryLogPG {
   // pending until the backend finishes it. Call this before object contexts are
   // loaded, as these keep the xattrs then.
   void make_pool_erasure() {
-    const_cast<pg_pool_t&>(pool.info).type = pg_pool_t::TYPE_ERASURE;
+    auto &info = const_cast<pg_pool_t&>(pool.info);
+    info.type = pg_pool_t::TYPE_ERASURE;
+    info.set_flag(pg_pool_t::FLAG_EC_OVERWRITES);
   }
 
   // What do_op() does with an op after its checks. These would stop it, as
@@ -460,6 +476,14 @@ protected:
     return op;
   }
 
+  static OSDOp cmpext(uint64_t offset, const string &data) {
+    OSDOp op(CEPH_OSD_OP_CMPEXT);
+    op.op.extent.offset = offset;
+    op.op.extent.length = data.size();
+    op.indata.append(data);
+    return op;
+  }
+
   // The size in the output of a STAT
   static uint64_t stat_size(const OSDOp &op) {
     uint64_t size = 0;
@@ -694,6 +718,45 @@ TEST_F(PGOpsTest, StatAndWriteDoNotWait)
   }
   EXPECT_EQ(100u, stat_size(con->replies[1]->get_ops()[0]));
   EXPECT_EQ(200u, stat_size(con->replies[2]->get_ops()[0]));
+}
+
+// A write to an EC pool may read first, and has no version until then. A scrub
+// must wait for it: some shards could be scrubbed before the write changes
+// them, and others after that.
+TEST_F(PGOpsTest, ScrubWaitsForReadsOfWrite)
+{
+  pg->make_pool_erasure();
+  object_info_t oi(hoid("foo"));
+  oi.size = 1000;
+  oi.version = eversion_t(1, 1);
+  put_object(oi);
+
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  TestScrubber scrubber(pg.get());
+  const hobject_t begin, end = hobject_t::get_max();
+  EXPECT_TRUE(scrubber.can_scrub(begin, end));
+
+  // a read alone changes nothing
+  pg->run(request(1, "foo", {read(0, 4)}));
+  ASSERT_EQ(1u, backend.held_reads.size());
+  EXPECT_TRUE(scrubber.can_scrub(begin, end));
+  backend.finish_read();
+  ASSERT_EQ(1u, con->replies.size());
+
+  backend.hold_writes = true;
+  pg->run(request(2, "foo", {cmpext(0, "xxxx"), write(0, "data")}));
+  ASSERT_EQ(1u, backend.held_reads.size());
+  ASSERT_TRUE(backend.held_writes.empty());
+  EXPECT_FALSE(scrubber.can_scrub(begin, end)) << "the write reads";
+  // other objects do not matter
+  EXPECT_TRUE(scrubber.can_scrub(begin, hoid("foo")));
+
+  backend.finish_read();
+  ASSERT_EQ(1u, backend.held_writes.size());
+  EXPECT_FALSE(scrubber.can_scrub(begin, end)) << "the write is not applied";
+  backend.submit_next();
+  EXPECT_TRUE(scrubber.can_scrub(begin, end));
 }
 
 // The user versions of an object rise, also if a write of it runs after a
