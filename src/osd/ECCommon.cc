@@ -2100,12 +2100,12 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
         object_in_cache = true;
       } else {
         std::optional<object_info_t> old_oi = get_object_info_from_obc(obc);
-        if (old_oi) {
+        if (old_oi && !inner_op.delete_first) {
           old_object_size = old_oi->size;
         }
       }
-      if (inner_op.delete_first) {
-        // The rest of the transaction makes a new object.
+      if (inner_op.delete_first && !inner_op.has_source()) {
+        // The rest of the transaction starts with an empty object.
         old_object_size = 0;
       }
 
