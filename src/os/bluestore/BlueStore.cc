@@ -2932,16 +2932,21 @@ int BlueStore::_reload_logger()
   return r;
 }
 
+void BlueStore::_log_single_delete_counters(const char *when)
+{
+  dout(1) << when << " onode single deletes "
+          << logger->get(l_bluestore_onode_single_delete)
+          << " sd rewrites " << logger->get(l_bluestore_onode_sd_rewrite)
+          << " cleared " << logger->get(l_bluestore_onode_sd_cleared)
+          << " probes " << logger->get(l_bluestore_onode_sd_probe)
+          << " ineligible " << logger->get(l_bluestore_onode_sd_ineligible)
+          << " omap single deletes " << logger->get(l_bluestore_omap_single_delete_count)
+          << dendl;
+}
+
 void BlueStore::_shutdown_logger()
 {
-  dout(1) << __func__ << " onode single deletes "
-	  << logger->get(l_bluestore_onode_single_delete)
-	  << " sd rewrites " << logger->get(l_bluestore_onode_sd_rewrite)
-	  << " cleared " << logger->get(l_bluestore_onode_sd_cleared)
-	  << " probes " << logger->get(l_bluestore_onode_sd_probe)
-	  << " ineligible " << logger->get(l_bluestore_onode_sd_ineligible)
-	  << " omap single deletes " << logger->get(l_bluestore_omap_single_delete_count)
-	  << dendl;
+  _log_single_delete_counters(__func__);
   cct->get_perfcounters_collection()->remove(logger);
   delete logger;
 }
@@ -14741,6 +14746,11 @@ uint8_t BlueStore::_rm_onode_key(TransContext *txc, OnodeRef& o)
   if (o->kv_present && o->onode.is_sd_safe() && _onode_sd_in_scope(o->oid)) {
     txc->t->rm_single_key(PREFIX_OBJ, o->key.c_str(), o->key.size());
     logger->inc(l_bluestore_onode_single_delete);
+    // daemons that are killed never reach _shutdown_logger()
+    if (uint64_t n = logger->get(l_bluestore_onode_single_delete);
+        (n & (n - 1)) == 0 || n % 65536 == 0) {
+      _log_single_delete_counters("so far");
+    }
     hist = Onode::KV_HIST_CLEAN;
   } else {
     // a delete with no put left under it does not change the history

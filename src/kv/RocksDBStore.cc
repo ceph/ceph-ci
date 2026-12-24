@@ -748,7 +748,8 @@ void RocksDBStore::check_single_deletes(rocksdb::WriteBatch &bat)
         }
         logger->inc(l_rocksdb_sd_checked);
         // daemons that are killed never reach close()
-        if (logger->get(l_rocksdb_sd_checked) % 65536 == 0) {
+        if (uint64_t n = logger->get(l_rocksdb_sd_checked);
+            (n & (n - 1)) == 0 || n % 65536 == 0) {
           log_single_delete_counters("so far");
         }
         if (problem) {
