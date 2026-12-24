@@ -1,0 +1,16 @@
+overrides:
+  ceph:
+    conf:
+      osd:
+        osd_class_load_list: "*"
+        osd_class_default_list: "*"
+    log-ignorelist:
+      - \(POOL_APP_NOT_ENABLED\)
+tasks:
+- workunit:
+    # 147-175 minutes under valgrind; 4h still ends a hang before the
+    # 6 hour job limit
+    timeout: 4h
+    clients:
+      client.0:
+        - cls/test_cls_2pc_queue.sh

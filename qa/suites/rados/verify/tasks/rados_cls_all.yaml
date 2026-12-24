@@ -7,7 +7,25 @@ overrides:
     log-ignorelist:
       - \(POOL_APP_NOT_ENABLED\)
 tasks:
+# test_cls_2pc_queue.sh runs in rados_cls_2pc_queue.yaml: under valgrind
+# the two together take about 6 hours, the lab's limit for a whole job.
+# The workunit task cannot leave a script out of "cls", so list the rest.
 - workunit:
     clients:
       client.0:
-        - cls
+        - cls/test_cls_cas.sh
+        - cls/test_cls_cmpomap.sh
+        - cls/test_cls_hello.sh
+        - cls/test_cls_journal.sh
+        - cls/test_cls_lock.sh
+        - cls/test_cls_log.sh
+        - cls/test_cls_numops.sh
+        - cls/test_cls_rbd.sh
+        - cls/test_cls_refcount.sh
+        - cls/test_cls_rgw.sh
+        - cls/test_cls_rgw_gc.sh
+        - cls/test_cls_rgw_stats.sh
+        - cls/test_cls_sdk.sh
+        - cls/test_cls_timeindex.sh
+        - cls/test_cls_user.sh
+        - cls/test_neocls_sem_set.sh
