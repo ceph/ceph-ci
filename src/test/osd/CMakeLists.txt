@@ -275,7 +275,7 @@ add_executable(unittest_pg_ops
   $<TARGET_OBJECTS:unit-main>
 )
 add_ceph_unittest(unittest_pg_ops)
-add_dependencies(unittest_pg_ops cls_version)
+add_dependencies(unittest_pg_ops cls_hello cls_version)
 if(WITH_CEPHFS)
   add_dependencies(unittest_pg_ops cls_cephfs)
 endif()

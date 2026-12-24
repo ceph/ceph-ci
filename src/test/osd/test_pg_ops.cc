@@ -219,6 +219,7 @@ struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::close_op_ctx;
   using PrimaryLogPG::get_object_context;
   using PrimaryLogPG::projected_log;
+  using PrimaryLogPG::state_set;
   using PrimaryLogPG::waiting_for_ondisk;
 
   // The PG treats its pool as an erasure coded one from now on: a read is
@@ -230,15 +231,20 @@ struct TestPG : public PrimaryLogPG {
     info.set_flag(pg_pool_t::FLAG_EC_OVERWRITES);
   }
 
-  // What do_op() does with an op after its checks. These would stop it, as
-  // the PG does not get as far as being active. An op that has to wait for the
-  // writes before it is run again by run_requeued().
+  // What do_op() does with an op after its checks. Most of these are left out:
+  // they would stop it, as the PG does not get as far as being active. An op
+  // that has to wait for the writes before it, or for a missing object, is run
+  // again by run_requeued().
   void run(const OpRequestRef &op) {
     if (op->includes_pg_op()) {
       do_pg_op(op);
       return;
     }
     auto *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+    if (is_unreadable_object(m->get_hobj())) {
+      wait_for_unreadable_object(m->get_hobj(), op);
+      return;
+    }
     auto obc = get_object_context(m->get_hobj(), op->may_write());
     ceph_assert(obc);
     auto *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
@@ -510,6 +516,14 @@ protected:
     OSDOp op(CEPH_OSD_OP_READ);
     op.op.extent.offset = offset;
     op.op.extent.length = length;
+    return op;
+  }
+
+  static OSDOp call(const string &cls, const string &method) {
+    OSDOp op(CEPH_OSD_OP_CALL);
+    op.op.cls.class_len = cls.size();
+    op.op.cls.method_len = method.size();
+    op.indata.append(cls + method);
     return op;
   }
 
@@ -993,12 +1007,7 @@ protected:
   }
 
   static OSDOp version_read() {
-    const string cls = "version", method = "read";
-    OSDOp op(CEPH_OSD_OP_CALL);
-    op.op.cls.class_len = cls.size();
-    op.op.cls.method_len = method.size();
-    op.indata.append(cls + method);
-    return op;
+    return call("version", "read");
   }
 
   // Runs the ops in one request, and returns the output of each. The caller has
@@ -1255,6 +1264,61 @@ TEST_F(PGOpsTest, FilteredListWaitsForRecovery)
   }
   EXPECT_EQ((vector<string>{"1.00000000", "3.00000000", "6.00000000"}), listed);
   EXPECT_EQ((vector<string>{"3.00000000", "5.00000000"}), waited_for);
+}
+
+// A class method shares the lock of the object with a write that is not
+// committed, and finds that the copy of the primary is bad. To get the object
+// back from another OSD the primary needs the lock, so it must not start with
+// that before the write is committed. Writes that come later must wait, too.
+TEST_F(PGOpsTest, RepairWaitsForCommit)
+{
+  ClassHandler::ClassData *cls;
+  ASSERT_EQ(0, ClassHandler::get_instance().open_class("hello", &cls))
+    << "in " << g_ceph_context->_conf->osd_class_dir;
+  const hobject_t foo = hoid("foo");
+  // behind the back of the PG
+  auto store_data = [&] (const string &data) {
+    bufferlist bl;
+    bl.append(data);
+    ObjectStore::Transaction t;
+    t.write(pg->get_coll(), ghobject_t(foo), 0, bl.length(), bl);
+    ASSERT_EQ(0, store->queue_transaction(pg->ch, std::move(t)));
+  };
+  {
+    scoped_lock l{*pg};
+    auto &backend = *pg->backend;
+    // a repair does not start before the PG is clean
+    pg->state_set(PG_STATE_CLEAN);
+    backend.hold_commits = true;
+    pg->run(request(1, "foo", {write(0, "data")}));
+    ASSERT_EQ(1u, backend.held_commits.size());
+    const eversion_t version = backend.held_commits.begin()->first;
+
+    store_data("bad!");
+    // reads the object and writes it in upper case
+    pg->run(request(2, "foo", {call("hello", "turn_it_to_11")}));
+    EXPECT_FALSE(pg->is_missing_object(foo)) << "the write is not committed";
+    pg->run(request(3, "foo", {write(4, "more")}));
+    EXPECT_EQ(1u, backend.held_commits.size()) << "a later write did not wait";
+
+    backend.hold_commits = false;
+    backend.commit(version);
+    pg->run_requeued(*osd);
+    ASSERT_TRUE(pg->is_missing_object(foo));
+    EXPECT_EQ((vector<hobject_t>{foo}), pg->waited_for());
+
+    store_data("data");
+    pg->recover_object(foo, version);
+    pg->run_requeued(*osd);
+  }
+  wait_for_commits();
+  scoped_lock l{*pg};
+  pg->run(request(4, "foo", {read(0, 0)}));
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3, 4}), con->tids());
+  for (auto &reply : con->replies) {
+    EXPECT_EQ(0, reply->get_result());
+  }
+  EXPECT_EQ("DATAmore", con->replies[3]->get_ops()[0].outdata.to_str());
 }
 
 // A write that returns too much with RETURNVEC fails. The object context must

@@ -18672,6 +18672,26 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
     return -EAGAIN;
   }
 
+  // on_local_recover() must get the read lock of the object when the data has
+  // been pulled. It does not while a write is waiting for its commit. That
+  // can be so here if this op shares the write lock, like a class method that
+  // reads and writes, or if it takes no lock (SKIPRWLOCKS). Then run the op
+  // again when nothing else has a lock on the object.
+  RWState &rwstate = ctx->obc->rwstate;
+  const int own_locks = ctx->lock_type == RWState::RWNONE ? 0 : 1;
+  if (rwstate.count > own_locks) {
+    dout(10) << __func__ << " " << soid << " is in use: " << rwstate << dendl;
+    if (own_locks) {
+      // the ops that wait already came after those that have a lock
+      ctx->obc->waiters.push_front(op);
+    } else {
+      ctx->obc->waiters.push_back(op);
+    }
+    rwstate.inc_waiters();
+    op->mark_delayed("waiting for rw locks");
+    return -EAGAIN;
+  }
+
   ceph_assert(!recovery_state.get_pg_log().get_missing().is_missing(soid));
   auto& oi = ctx->new_obs.oi;
   eversion_t v = oi.version;
