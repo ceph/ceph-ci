@@ -21,6 +21,9 @@ struct Msgr2KexConfig {
   // ms_pfs_groups that this OpenSSL offers, in order of preference;
   // empty only if pfs_mode is OFF, or REQUIRE with no usable group
   std::vector<uint16_t> pfs_groups;
+  // ms_pfs is off, and pfs_mode is only for connections that we open
+  // (allow_key_exchange)
+  bool connect_only = false;
   uint64_t key_update_bytes = 0;
   ceph::coarse_mono_clock::duration key_update_interval{};
 

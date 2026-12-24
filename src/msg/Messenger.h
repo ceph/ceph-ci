@@ -263,8 +263,9 @@ public:
   }
 
   /**
-   * Do the msgr2 key exchange with peers that want it even if ms_pfs is
-   * off.  For a messenger that connects before the configuration has been
+   * On the connections that this messenger opens, do the msgr2 key
+   * exchange with peers that want it even if ms_pfs is off.  For a
+   * messenger that connects before the current configuration has been
    * fetched from the monitors.  Call it before the first connection.
    */
   virtual void allow_key_exchange() {}

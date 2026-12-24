@@ -1085,6 +1085,9 @@ int Monitor::preinit()
   messenger->set_auth_client(this);
   messenger->set_auth_server(this);
   mgr_messenger->set_auth_client(this);
+  // A new monitor, or one that was down when ms_pfs = require was set in
+  // the configuration database, only gets the setting from the others.
+  messenger->allow_key_exchange();
 
   auth_registry.refresh_config();
 
