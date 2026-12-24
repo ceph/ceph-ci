@@ -70,6 +70,10 @@ public:
       const std::set<std::string> &to_remove) override {
       t->omap_rmkeys(cid, hoid, to_remove);
     }
+    void remove_keys_single(
+      const std::set<std::string> &to_remove) override {
+      t->omap_rmkeys_single(cid, hoid, to_remove);
+    }
     void add_callback(
       Context *c) override {
       t->register_on_applied(c);
@@ -333,6 +337,9 @@ private:
   const int64_t pool;
   const shard_id_t shard;
   const std::string shard_prefix;
+  /// remove mapping keys with the single-delete hint
+  /// (osd_snap_mapper_single_delete)
+  const bool single_delete_mappings;
   SnapMapper(
     CephContext* cct,
     MapCacher::StoreDriver<std::string, ceph::buffer::list> *driver,

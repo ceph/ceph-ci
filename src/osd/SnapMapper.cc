@@ -268,7 +268,15 @@ int OSDriver::get_next_or_current(
     shard_id_t shard ///< [in] shard
     )
     : cct(cct), backend(driver), mask_bits(bits), match(match), pool(pool),
-      shard(shard), shard_prefix(make_shard_prefix(shard)) {
+      shard(shard), shard_prefix(make_shard_prefix(shard)),
+#ifdef WITH_CRIMSON
+      // crimson's flush_and_reset_backend() sets in-flight keys again
+      single_delete_mappings(false)
+#else
+      single_delete_mappings(
+        cct->_conf.get_val<bool>("osd_snap_mapper_single_delete"))
+#endif
+  {
     dout(10) << *this << __func__ << dendl;
     update_bits(mask_bits);
   }
@@ -609,7 +617,7 @@ int SnapMapper::update_snaps(
       dout(20) << __func__ << " rm " << i << dendl;
     }
   }
-  backend.remove_keys(to_remove, t);
+  backend.remove_keys(to_remove, t, single_delete_mappings);
   return 0;
 }
 
@@ -799,7 +807,7 @@ int SnapMapper::_remove_oid(
       dout(20) << *this << __func__ << "::rm " << i << dendl;
     }
   }
-  backend.remove_keys(to_remove, t);
+  backend.remove_keys(to_remove, t, single_delete_mappings);
   return 0;
 }
 
