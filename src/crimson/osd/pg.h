@@ -14,6 +14,7 @@
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/sharded.hh>
+#include <seastar/core/condition-variable.hh>
 
 #include <fmt/ostream.h>
 
@@ -865,6 +866,10 @@ public:
   bool is_deleted() const {
     return peering_state.is_deleted();
   }
+  /// The OSD is shutting down, or the PG was merged into another one
+  bool is_stopping() const {
+    return stopping;
+  }
   uint64_t get_last_user_version() const {
     return get_info().last_user_version;
   }
@@ -932,6 +937,15 @@ public:
   seastar::future<> read_state(crimson::os::BackendStore store);
 
   void do_peering_event(PGPeeringEvent& evt, PeeringCtx &rctx);
+
+  /// While an event waits for a read, only other events may use PeeringState.
+  bool is_handling_peering_event() const {
+    return peering_state.is_dispatching_peering_event();
+  }
+  /// Check again after this: there can be a new one.
+  seastar::future<> wait_for_peering_event() {
+    return peering_event_handled.wait();
+  }
 
   void handle_advance_map(cached_map_t next_map, PeeringCtx &rctx);
   void handle_activate_map(PeeringCtx &rctx);
@@ -1418,6 +1432,7 @@ private:
   // whether the system is shutting down, as we don't need to track
   // continuations here.
   bool stopping = false;
+  seastar::condition_variable peering_event_handled;
 
   // Rendezvous state owned by the target PG of a pending merge.
   // sources is keyed by source pgid so re-registration is naturally
