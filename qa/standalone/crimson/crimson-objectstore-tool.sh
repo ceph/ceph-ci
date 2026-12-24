@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # crimson-objectstore-tool on the SeaStore of an OSD that has a shard of an
-# erasure coded PG.
+# erasure coded PG, or a replicated PG.
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
 
 function run() {
@@ -78,6 +78,44 @@ function TEST_ec_shard() {
     local json=$(store_tool $dir $id --op list | grep '"obj"')
     if ! store_tool $dir $id "$json" get-bytes $dir/bytes || ! [ -s $dir/bytes ]; then
         echo "WRONG object: cannot read $json"
+        result=1
+    fi
+    return $result
+}
+
+function TEST_pg_info() {
+    local dir=$1
+    run_mon $dir a || return 1
+    run_mgr $dir x || return 1
+    local id
+    for id in 0 1; do
+        run_crimson_osd $dir $id --osd-objectstore=seastore \
+            --seastore-device-size=16G --crimson-reactor-backend=epoll || return 1
+    done
+    create_pool reppool 1 1 replicated || return 1
+    ceph osd pool set reppool size 2 || return 1
+    wait_for_clean || return 1
+    dd if=/dev/urandom of=$dir/data bs=4096 count=1 || return 1
+    local i
+    for ((i = 0; i < 10; i++)); do
+        rados -p reppool put obj $dir/data || return 1
+    done
+    flush_pg_stats || return 1
+    local pg=$(get_pg reppool obj)
+    local version=$(ceph pg ls-by-pool reppool -f json | jq -r '.pg_stats[0].version')
+    kill_daemons $dir TERM osd.1 || return 1
+
+    local result=0
+    store_tool $dir 1 --pgid $pg --op info > $dir/info || return 1
+    local updated=$(sed -n 's/.*"last_update": "\(.*\)".*/\1/p' $dir/info | head -1)
+    echo "PG $pg: version $version, last_update $updated"
+    if [ "$updated" != "$version" ]; then
+        echo "WRONG last_update: --op info does not print what is on disk"
+        result=1
+    fi
+    local pgs=$(store_tool $dir 1 --op list-pgs)
+    if [ "$pgs" != $pg ]; then
+        echo "WRONG list-pgs: the OSD has the PG $pg, not:" $pgs
         result=1
     fi
     return $result
