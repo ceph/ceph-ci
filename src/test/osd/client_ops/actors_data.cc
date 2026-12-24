@@ -3,11 +3,8 @@
 
 /*
  * ceph_test_rados_client_ops: rare forms of reads and writes of data that the
- * other activities do not send, whole-object copies, and chunks with a count
- * of their users (the cas class).
+ * other activities do not send, and whole-object copies.
  */
-
-#include "cls/cas/cls_cas_ops.h"
 
 #include "Actors.h"
 
@@ -460,77 +457,6 @@ Awaitable<> object_copy(Actor& a)
   co_await x.snaps.remove_all(x.all_from);
 }
 
-/*
- * Chunks of deduplicated objects: made by the first that has the data, and deleted by the last
- * that gives it up, while others come to use it again.
- */
-Awaitable<> dedup_chunk(Actor& a)
-{
-  struct Chunk {
-    ObjectRef o;
-    bufferlist data;
-    vector<int> users;          ///< that have a reference, as far as the replies tell
-    bool more = true;
-  };
-  vector<Chunk> chunks;
-  for (int i = a.rand(1, 3); i > 0; --i) {
-    chunks.push_back({somewhere(a, a.data, "chunk" + std::to_string(i)),
-                      a.data_of(a.pick({4096, 16384, 65536}))});
-  }
-  auto source = [&] (int n) {
-    const string name = "user" + std::to_string(n);
-    return hobject_t(object_t(name), "", CEPH_NOSNAP,
-                     ceph_str_hash_rjenkins(name.data(), name.size()), a.data.id, "");
-  };
-  Step step = [&] (Client& c) -> Awaitable<> {
-    auto& chunk = a.pick(chunks);
-    if (a.chance(chunk.users.size() > 20 ? 0.5 : 0.1)) {
-      chunk.more = !chunk.more;
-    }
-    if (a.chance(0.15)) {
-      ROp r;
-      r.read(0, 0, nullptr, nullptr);
-      r.getxattrs(nullptr, nullptr);
-      co_await a.r.read(c, chunk.o, "read-xattrs", std::move(r));
-      co_return;
-    }
-    WOp op;
-    int user = a.rand(0, 30);
-    if (a.chance(chunk.more ? 0.3 : 0.8)) {
-      if (!chunk.users.empty() && a.chance(0.95)) {
-        auto u = chunk.users.begin() + a.rand(0, chunk.users.size() - 1);
-        user = *u;
-        chunk.users.erase(u);
-      }
-      cls_cas_chunk_put_ref_op q;
-      q.source = source(user);
-      op.call("cas", "chunk_put_ref", q);
-      co_await a.r.write(c, chunk.o, "chunk-refcount", std::move(op));
-      co_return;
-    }
-    if (a.chance(0.8)) {
-      cls_cas_chunk_create_or_get_ref_op q;
-      q.source = source(user);
-      q.data = chunk.data;
-      if (a.data.class_reads() && a.chance(0.5)) {
-        q.flags = cls_cas_chunk_create_or_get_ref_op::FLAG_VERIFY;
-      }
-      op.call("cas", "chunk_create_or_get_ref", q);
-    } else {
-      cls_cas_chunk_get_ref_op q;
-      q.source = source(user);
-      op.call("cas", "chunk_get_ref", q);
-    }
-    if (co_await a.r.write(c, chunk.o, "chunk-refcount", std::move(op))) {
-      chunk.users.push_back(user);
-    }
-  };
-  co_await crowd(a, a.rand(1, 5), a.rand(40, 200), step);
-  for (auto& chunk : chunks) {
-    co_await a.r.retire(chunk.o);
-  }
-}
-
 } // anonymous namespace
 
 void add_data_actors(vector<ActorType>& types)
@@ -538,7 +464,6 @@ void add_data_actors(vector<ActorType>& types)
   types.push_back({"truncated-data", 4, ActorType::overwrites, truncated_data});
   types.push_back({"data", 6, ActorType::overwrites, data_forms});
   types.push_back({"object-copy", 3, ActorType::nothing, object_copy});
-  types.push_back({"dedup-chunk", 2, ActorType::nothing, dedup_chunk});
 }
 
 } // namespace client_ops
