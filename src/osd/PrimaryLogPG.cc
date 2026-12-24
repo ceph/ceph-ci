@@ -331,7 +331,11 @@ void PrimaryLogPG::OpContext::finish_read(PrimaryLogPG *pg)
     }
     // Restart the op context now that all reads have been
     // completed. Read failures will be handled by the op finisher
+    const bool write = op && op->may_write();
     pg->execute_ctx(this);
+    if (write) {
+      pg->kick_scrub_waiting_for_write();
+    }
   }
 }
 
@@ -3039,6 +3043,7 @@ void PrimaryLogPG::do_op(OpRequestRef& op, ThreadPool::TPHandle *handle)
 void PrimaryLogPG::on_coroutine_complete()
 {
   ceph_assert(coro_op_in_flight);
+  const bool write = active_coro_op && active_coro_op->may_write();
   coro_resumer = nullptr;
   coro_op_in_flight = false;
   // the handles point into this coroutine's stack, which is freed once
@@ -3057,6 +3062,10 @@ void PrimaryLogPG::on_coroutine_complete()
   if (!waiting_for_coro_op.empty()) {
     dout(20) << __func__ << ": requeuing " << waiting_for_coro_op.size() << " ops" << dendl;
     requeue_ops(waiting_for_coro_op, OpWaitingList::CORO);
+  }
+
+  if (write) {
+    kick_scrub_waiting_for_write();
   }
 }
 
@@ -18502,6 +18511,34 @@ void PrimaryLogPG::do_replica_scrub_map(OpRequestRef op)
     return;
   }
   m_scrubber->map_from_replica(op);
+}
+
+bool PrimaryLogPG::range_has_unlogged_write(const hobject_t& begin,
+                                            const hobject_t& end) const
+{
+  auto in_range = [&begin, &end](const hobject_t& soid) {
+    const hobject_t head = soid.get_head();
+    return head >= begin && head < end;
+  };
+  // the op yields in its coroutine for a sync read
+  if (coro_op_in_flight && active_coro_op && active_coro_op->may_write() &&
+      in_range(active_coro_op->get_req<MOSDOp>()->get_hobj())) {
+    return true;
+  }
+  return std::any_of(
+    in_progress_async_reads.begin(), in_progress_async_reads.end(),
+    [&in_range](const auto& read) {
+      const OpContext* ctx = read.second;
+      return ctx->op && ctx->op->may_write() &&
+             in_range(ctx->obc->obs.oi.soid);
+    });
+}
+
+void PrimaryLogPG::kick_scrub_waiting_for_write()
+{
+  if (is_scrub_active()) {
+    osd->queue_scrub_pushes_update(this, is_scrub_blocking_ops());
+  }
 }
 
 bool PrimaryLogPG::_range_available_for_scrub(const hobject_t& begin,

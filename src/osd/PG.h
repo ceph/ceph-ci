@@ -1296,6 +1296,13 @@ protected:
     const hobject_t &begin, const hobject_t &end) = 0;
 
   /**
+   * true if a write to an object in [begin, end) passed the scrub check
+   * but has no log entry yet: it waits for a read
+   */
+  virtual bool range_has_unlogged_write(
+    const hobject_t &begin, const hobject_t &end) const = 0;
+
+  /**
    * Initiate the process that will create our scrub map for the Primary.
    * (triggered by MSG_OSD_REP_SCRUB)
    */

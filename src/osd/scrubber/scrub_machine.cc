@@ -481,8 +481,6 @@ sc::result NewChunk::react(const SelectedChunkFree&)
 {
   DECLARE_LOCALS;  // 'scrbr' & 'pg_id' aliases
   dout(10) << "NewChunk::react(const SelectedChunkFree&)" << dendl;
-
-  scrbr->set_subset_last_update(scrbr->search_log_for_updates());
   return transit<WaitPushes>();
 }
 
@@ -502,11 +500,13 @@ WaitPushes::WaitPushes(my_context ctx)
 sc::result WaitPushes::react(const ActivePushesUpd&)
 {
   DECLARE_LOCALS;  // 'scrbr' & 'pg_id' aliases
+  const bool unlogged_write = scrbr->chunk_has_unlogged_write();
   dout(10)
     << "WaitPushes::react(const ActivePushesUpd&) pending_active_pushes: "
-    << scrbr->pending_active_pushes() << dendl;
+    << scrbr->pending_active_pushes() << " unlogged write: " << unlogged_write
+    << dendl;
 
-  if (!scrbr->pending_active_pushes()) {
+  if (!scrbr->pending_active_pushes() && !unlogged_write) {
     // done waiting
     return transit<WaitLastUpdate>();
   }
@@ -521,6 +521,10 @@ WaitLastUpdate::WaitLastUpdate(my_context ctx)
     , NamedSimply(context<ScrubMachine>().m_scrbr, "Session/Act/WaitLastUpdate")
 {
   dout(10) << " -- state -->> Session/Act/WaitLastUpdate" << dendl;
+  DECLARE_LOCALS;  // 'scrbr' & 'pg_id' aliases
+
+  // not before WaitPushes: writes it waited for are logged by now
+  scrbr->set_subset_last_update(scrbr->search_log_for_updates());
   post_event(UpdatesApplied{});
 }
 

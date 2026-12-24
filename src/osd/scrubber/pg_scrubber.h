@@ -509,6 +509,11 @@ class PgScrubber : public ScrubPgIF,
 
   int pending_active_pushes() const final { return m_pg->active_pushes; }
 
+  bool chunk_has_unlogged_write() const final
+  {
+    return m_pg->range_has_unlogged_write(m_start, m_end);
+  }
+
   void on_init() final;
   void on_replica_init() final;
   void replica_handling_done() final;

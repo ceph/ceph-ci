@@ -132,6 +132,9 @@ struct ScrubMachineListener {
 
   virtual int pending_active_pushes() const = 0;
 
+  /// a write to the chunk passed write_blocked_by_scrub() but is not logged
+  virtual bool chunk_has_unlogged_write() const = 0;
+
   virtual int build_primary_map_chunk() = 0;
 
   virtual int build_replica_map_chunk() = 0;

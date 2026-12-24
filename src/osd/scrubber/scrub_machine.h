@@ -692,6 +692,12 @@ struct NewChunk : sc::state<NewChunk, ActiveScrubbing>, NamedSimply {
  * Objectstore, hence scrub waits until the correct data is readable
  * (in-flight data to the Objectstore is not readable until written to
  * disk, termed 'applied' here)
+ *
+ * Also wait for writes to the chunk that passed write_blocked_by_scrub()
+ * before the chunk was selected, and still wait for a read (an EC op's
+ * sync read in its coroutine, or EC async reads). They have no log entry
+ * yet, so the chunk's last update would miss them. ActivePushesUpd is
+ * sent when such a write is logged.
  */
 struct WaitPushes : sc::state<WaitPushes, ActiveScrubbing>, NamedSimply {
 

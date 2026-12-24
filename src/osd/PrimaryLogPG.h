@@ -1575,6 +1575,9 @@ protected:
   // -- scrub --
   bool _range_available_for_scrub(
     const hobject_t &begin, const hobject_t &end) override;
+  bool range_has_unlogged_write(
+    const hobject_t &begin, const hobject_t &end) const override;
+  void kick_scrub_waiting_for_write();
 
   void _split_into(pg_t child_pgid, PG *child,
                    unsigned split_bits) override;
