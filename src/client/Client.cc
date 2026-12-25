@@ -2519,7 +2519,6 @@ int Client::make_request(MetaRequest *request,
     ceph_assert(request->aborted());
     ceph_assert(!request->got_unsafe);
     r = request->get_abort_code();
-    request->item.remove_myself();
     unregister_request(request);
     put_request(request);
     return r;
@@ -2555,8 +2554,29 @@ int Client::make_request(MetaRequest *request,
   return r;
 }
 
+// put a request on the lists that fsync and syncfs wait for
+void Client::register_unsafe_request(MetaRequest *req, MetaSession *session)
+{
+  session->unsafe_requests.push_back(&req->unsafe_item);
+  if (is_dir_operation(req)) {
+    Inode *dir = req->inode();
+    ceph_assert(dir);
+    dir->unsafe_ops.push_back(&req->unsafe_dir_item);
+  }
+  if (req->target) {
+    req->target->unsafe_ops.push_back(&req->unsafe_target_item);
+  }
+}
+
 void Client::unregister_request(MetaRequest *req)
 {
+  req->item.remove_myself();
+  if (req->unsafe_item.remove_myself()) {
+    req->unsafe_dir_item.remove_myself();
+    req->unsafe_target_item.remove_myself();
+    signal_context_list(req->waitfor_safe);
+  }
+
   mds_requests.erase(req->tid);
   if (req->tid == oldest_tid) {
     map<ceph_tid_t, MetaRequest*>::iterator p = mds_requests.upper_bound(oldest_tid);
@@ -3322,16 +3342,7 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
   // Handle unsafe reply
   if (!is_safe) {
     request->got_unsafe = true;
-    session->unsafe_requests.push_back(&request->unsafe_item);
-    if (is_dir_operation(request)) {
-      Inode *dir = request->inode();
-      ceph_assert(dir);
-      dir->unsafe_ops.push_back(&request->unsafe_dir_item);
-    }
-    if (request->target) {
-      InodeRef &in = request->target;
-      in->unsafe_ops.push_back(&request->unsafe_target_item);
-    }
+    register_unsafe_request(request, session.get());
   }
 
   // Only signal the caller once (on the first reply):
@@ -3359,13 +3370,6 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
   if (is_safe) {
     // the filesystem change is committed to disk
     // we're done, clean up
-    if (request->got_unsafe) {
-      request->unsafe_item.remove_myself();
-      request->unsafe_dir_item.remove_myself();
-      request->unsafe_target_item.remove_myself();
-      signal_context_list(request->waitfor_safe);
-    }
-    request->item.remove_myself();
     unregister_request(request);
   }
   if (is_unmounting())
@@ -3834,26 +3838,23 @@ void Client::resend_unsafe_requests(MetaSession *session)
   }
 }
 
+// Add a sub to gather for every request on the list. It is not enough to wait
+// for the last one: another mds may be slower with an older request.
+static void gather_unsafe_requests(const xlist<MetaRequest*>& reqs,
+                                   C_GatherBuilder& gather)
+{
+  for (const auto& req : reqs) {
+    req->waitfor_safe.push_back(gather.new_sub());
+  }
+}
+
 void Client::wait_unsafe_requests()
 {
-  list<MetaRequest*> last_unsafe_reqs;
+  C_GatherBuilder gather(cct);
   for (const auto &p : mds_sessions) {
-    const auto s = p.second;
-    if (!s->unsafe_requests.empty()) {
-      MetaRequest *req = s->unsafe_requests.back();
-      req->get();
-      last_unsafe_reqs.push_back(req);
-    }
+    gather_unsafe_requests(p.second->unsafe_requests, gather);
   }
-
-  for (list<MetaRequest*>::iterator p = last_unsafe_reqs.begin();
-       p != last_unsafe_reqs.end();
-       ++p) {
-    MetaRequest *req = *p;
-    if (req->unsafe_item.is_on_list())
-      wait_on_context_list(req->waitfor_safe);
-    put_request(req);
-  }
+  wait_on_gather(gather);
 }
 
 void Client::kick_requests_closed(MetaSession *session)
@@ -3868,27 +3869,24 @@ void Client::kick_requests_closed(MetaSession *session)
 	req->kick = true;
 	req->caller_cond->notify_all();
       }
-      req->item.remove_myself();
       if (req->got_unsafe) {
 	lderr(cct) << __func__ << " removing unsafe request " << req->get_tid() << dendl;
-	req->unsafe_item.remove_myself();
 	if (is_dir_operation(req)) {
 	  Inode *dir = req->inode();
 	  ceph_assert(dir);
 	  dir->set_async_err(-EIO);
 	  lderr(cct) << "kick_requests_closed drop req of inode(dir) : "
 		     <<  dir->ino  << " " << req->get_tid() << dendl;
-	  req->unsafe_dir_item.remove_myself();
 	}
 	if (req->target) {
 	  InodeRef &in = req->target;
 	  in->set_async_err(-EIO);
 	  lderr(cct) << "kick_requests_closed drop req of inode : "
 		     <<  in->ino  << " " << req->get_tid() << dendl;
-	  req->unsafe_target_item.remove_myself();
 	}
-	signal_context_list(req->waitfor_safe);
 	unregister_request(req);
+      } else {
+        req->item.remove_myself();
       }
     }
   }
@@ -4853,6 +4851,22 @@ void Client::wait_on_context_list(std::vector<Context*>& ls)
   bool done = false;
   int r;
   ls.push_back(new C_Cond(cond, &done, &r));
+  std::unique_lock l{client_lock, std::adopt_lock};
+  cond.wait(l, [&done] { return done;});
+  l.release();
+}
+
+// wait until all subs of the gather have completed
+void Client::wait_on_gather(C_GatherBuilder& gather)
+{
+  if (!gather.has_subs()) {
+    return;
+  }
+  ceph::condition_variable cond;
+  bool done = false;
+  int r;
+  gather.set_finisher(new C_Cond(cond, &done, &r));
+  gather.activate();
   std::unique_lock l{client_lock, std::adopt_lock};
   cond.wait(l, [&done] { return done;});
   l.release();
@@ -13694,7 +13708,6 @@ void Client::C_nonblocking_fsync_state::advance()
                        << " flush_wait " << flush_wait
                        << " flush_completed " << flush_completed
                        << " result " << result
-                       << " waitfor_safe " << waitfor_safe
                        << " onfinish " << onfinish
                        << dendl;
 
@@ -13724,15 +13737,14 @@ void Client::C_nonblocking_fsync_state::advance()
     ldout(clnt->cct, 10) << __func__ <<": in->unsafe_ops=" << in->unsafe_ops.size() << dendl;
 
     if (!syncdataonly && !in->unsafe_ops.empty()) {
-      waitfor_safe = true;
       clnt->flush_mdlog_sync(in);
 
-      advancer = new C_nonblocking_fsync_state_advancer(clnt, this);
-      req = in->unsafe_ops.back();
-      ldout(clnt->cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
-
-      req->get();
-      req->waitfor_safe.push_back(advancer);
+      ldout(clnt->cct, 15) << "waiting on unsafe requests, last tid "
+                           << in->unsafe_ops.back()->get_tid() << dendl;
+      C_GatherBuilder gather(clnt->cct,
+                             new C_nonblocking_fsync_state_advancer(clnt, this));
+      gather_unsafe_requests(in->unsafe_ops, gather);
+      gather.activate();
       // ------------  here is a state machine break point
       return;
     }
@@ -13742,11 +13754,6 @@ void Client::C_nonblocking_fsync_state::advance()
   case 1:
     ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case 1" << dendl;
     progress = 2;
-
-    if (waitfor_safe) {
-      clnt->put_request(req);
-      waitfor_safe = false;
-    }
 
     if (flush_wait && !flush_completed) {
       // wait on a real reply instead of guessing
@@ -13918,12 +13925,11 @@ int Client::_fsync(Inode *in, bool syncdataonly)
   if (!syncdataonly && !in->unsafe_ops.empty()) {
     flush_mdlog_sync(in);
 
-    MetaRequest *req = in->unsafe_ops.back();
-    ldout(cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
-
-    req->get();
-    wait_on_context_list(req->waitfor_safe);
-    put_request(req);
+    ldout(cct, 15) << "waiting on unsafe requests, last tid "
+                   << in->unsafe_ops.back()->get_tid() << dendl;
+    C_GatherBuilder gather(cct);
+    gather_unsafe_requests(in->unsafe_ops, gather);
+    wait_on_gather(gather);
   }
 
   if (nullptr != object_cacher_completion) { // wait on a real reply instead of guessing

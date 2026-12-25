@@ -1236,6 +1236,7 @@ protected:
                    mds_rank_t use_mds=-1, bufferlist *pdirbl=0,
                    size_t feature_needed=ULONG_MAX);
   void put_request(MetaRequest *request);
+  void register_unsafe_request(MetaRequest *request, MetaSession *session);
   void unregister_request(MetaRequest *request);
 
   int verify_reply_trace(int r, MetaSession *session, MetaRequest *request,
@@ -1326,6 +1327,7 @@ protected:
   void wake_up_session_caps(MetaSession *s, bool reconnect);
 
   void wait_on_context_list(std::vector<Context*>& ls);
+  void wait_on_gather(C_GatherBuilder& gather);
   void signal_context_list(std::vector<Context*>& ls) {
     finish_contexts(cct, ls, 0);
   }
@@ -2070,14 +2072,12 @@ private:
     ceph_tid_t flush_tid;
     InodeRef tmp_ref;
     utime_t start;
-    MetaRequest *req;
 
     // we need to keep track of where we are
     int progress;
     bool flush_wait;
     bool flush_completed;
     int result;
-    bool waitfor_safe;
 
     C_nonblocking_fsync_state(Client *clnt, Inode *in, bool syncdataonly, Context *onfinish)
       : clnt(clnt), in(in), syncdataonly(syncdataonly), onfinish(onfinish) {
@@ -2087,7 +2087,6 @@ private:
       flush_wait = false;
       flush_completed = false;
       result = 0;
-      waitfor_safe = false;
     }
 
     void advance();
