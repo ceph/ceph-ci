@@ -90,6 +90,7 @@ public:
   std::vector<Context*> waitfor_reply;  // async only: the first reply
 
   InodeRef target;
+  inodeno_t created_ino;  // set if a CREATE did not just open an existing file
   UserPerm perms;
 
   explicit MetaRequest(int op) :

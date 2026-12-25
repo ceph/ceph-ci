@@ -4,6 +4,7 @@
 #ifndef CEPH_CLIENT_METASESSION_H
 #define CEPH_CLIENT_METASESSION_H
 
+#include "include/interval_set.h"
 #include "include/types.h"
 #include "include/utime.h"
 #include "include/xlist.h"
@@ -63,6 +64,10 @@ struct MetaSession {
 
   // async creates and unlinks that the mds has not answered yet
   uint64_t num_async_dirops = 0;
+
+  // Inode numbers that the mds lets us pick for new files. Each one is good for
+  // a single create, even if that fails.
+  interval_set<inodeno_t> delegated_inos;
 
   ceph::ref_t<MClientCapRelease> release;
 

@@ -1263,6 +1263,7 @@ protected:
   void set_late_err(MetaRequest *request, int r);
   void update_request_stats(MetaRequest *request);
 
+  void parse_create_reply(MetaRequest *request, MetaSession *session);
   int verify_reply_trace(int r, MetaSession *session, MetaRequest *request,
 			 const MConstRef<MClientReply>& reply,
 			 InodeRef *ptarget, bool *pcreated,

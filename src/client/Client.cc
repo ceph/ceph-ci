@@ -2317,39 +2317,40 @@ void Client::dump_mds_requests(Formatter *f)
   f->close_section();
 }
 
+// The reply to a CREATE tells if there is a new file, and it may bring inode
+// numbers for later ones.
+void Client::parse_create_reply(MetaRequest *request, MetaSession *session)
+{
+  const auto& extra_bl = request->reply->get_extra_bl();
+  if (extra_bl.length() == 0) {
+    return;
+  }
+  auto p = extra_bl.cbegin();
+  // Check size to determine how to decode payload from mds
+  if (extra_bl.length() > 8 &&
+      session->mds_features.test(CEPHFS_FEATURE_DELEG_INO)) {
+    openc_response_t ocres;
+    decode(ocres, p);
+    request->created_ino = ocres.created_ino;
+    session->delegated_inos.union_of(ocres.delegated_inos);
+    ldout(cct, 10) << __func__ << " delegated_inos: " << ocres.delegated_inos
+                   << dendl;
+  } else {
+    // u64 containing number of created ino
+    decode(request->created_ino, p);
+  }
+  ldout(cct, 10) << __func__ << " created ino " << request->created_ino << dendl;
+}
+
 int Client::verify_reply_trace(int r, MetaSession *session,
 			       MetaRequest *request, const MConstRef<MClientReply>& reply,
 			       InodeRef *ptarget, bool *pcreated,
 			       const UserPerm& perms)
 {
   // check whether this request actually did the create, and set created flag
-  bufferlist extra_bl;
-  inodeno_t created_ino;
-  bool got_created_ino = false;
+  const inodeno_t created_ino = request->created_ino;
+  const bool got_created_ino = created_ino != inodeno_t();
   std::unordered_map<vinodeno_t, Inode*>::iterator p;
-
-  extra_bl = reply->get_extra_bl();
-  if (extra_bl.length()) {
-    // Check size to determine how to decode payload from mds
-    if (extra_bl.length() > 8 && session->mds_features.test(CEPHFS_FEATURE_DELEG_INO)) {
-     struct openc_response_t	ocres;
-
-     decode(ocres, extra_bl);
-     created_ino = ocres.created_ino;
-     /*
-      * The userland cephfs client doesn't have a way to do an async create
-      * (yet), so just discard delegated_inos for now. Eventually we should
-      * store them and use them in create calls, even if they are synchronous,
-      * if only for testing purposes.
-      */
-     ldout(cct, 10) << "delegated_inos: " << ocres.delegated_inos << dendl;
-    } else {
-     // u64 containing number of created ino
-     decode(created_ino, extra_bl);
-    }
-    ldout(cct, 10) << "make_request created ino " << created_ino << dendl;
-    got_created_ino = true;
-  }
 
   if (pcreated)
     *pcreated = got_created_ino;
@@ -2906,6 +2907,11 @@ MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
   auto m = make_message<MClientSession>(CEPH_SESSION_REQUEST_OPEN);
   m->metadata = metadata;
   m->supported_features = myfeatures;
+  if (!(async_dirop_caps & CEPH_CAP_DIR_CREATE)) {
+    // The mds has only so many inode numbers for a session. Those that it gives
+    // to us are missing for the creates that let the mds pick one.
+    m->supported_features.erase(CEPHFS_FEATURE_DELEG_INO);
+  }
   m->metric_spec = feature_bitset_t(CEPHFS_METRIC_FEATURES_ALL);
   session->con->send_message2(std::move(m));
   return session;
@@ -3434,6 +3440,9 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
 
   ceph_assert(!request->reply);
   request->reply = reply;
+  if (request->get_op() == CEPH_MDS_OP_CREATE) {
+    parse_create_reply(request, session.get());
+  }
   insert_trace(request, session.get());
 
   // Handle unsafe reply
@@ -3814,6 +3823,8 @@ void Client::send_reconnect(MetaSession *session)
   session->readonly = false;
 
   session->release.reset();
+  // the new mds will give us others
+  session->delegated_inos.clear();
 
   // reset my cap seq number
   session->seq = 0;

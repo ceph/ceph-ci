@@ -41,6 +41,7 @@ void MetaSession::dump(Formatter *f, bool cap_dump) const
   }
   f->dump_string("state", get_state_name());
   f->dump_unsigned("num_async_dirops", num_async_dirops);
+  f->dump_unsigned("num_delegated_inos", delegated_inos.size());
 }
 
 void MetaSession::enqueue_cap_release(inodeno_t ino, uint64_t cap_id, ceph_seq_t iseq,
