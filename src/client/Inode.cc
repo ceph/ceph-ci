@@ -657,6 +657,10 @@ void Inode::set_async_err(int r)
   for (const auto &fh : fhs) {
     fh->async_err = r;
   }
+  if (is_dir()) {
+    // most likely nobody has the directory open now, keep it for later
+    dirop_err.set(r);
+  }
 }
 
 bool Inode::has_recalled_deleg()

@@ -19,6 +19,7 @@
 
 #include "osdc/ObjectCacher.h"
 
+#include "AsyncError.h"
 #include "InodeRef.h"
 #include "MetaSession.h"
 #include "UserPerm.h"
@@ -320,6 +321,10 @@ struct Inode : RefCountedObject {
   std::list<Delegation> delegations;
 
   xlist<MetaRequest*> unsafe_ops;
+
+  // directory only: error of the last op in here that was lost after its
+  // caller was told that it is done
+  AsyncError dirop_err;
 
   std::set<Fh*> fhs;
 

@@ -46,6 +46,9 @@ struct Fh {
   // bytes we wrote via this Fh).
   int async_err = {0};
 
+  // position in inode->dirop_err
+  uint64_t dirop_err_seq;
+
   int take_async_err()
   {
       int e = async_err;

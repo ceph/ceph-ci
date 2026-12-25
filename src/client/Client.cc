@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace std::literals::string_view_literals;
 
@@ -282,7 +283,7 @@ int Client::get_fd_inode(int fd, InodeRef *in) {
 dir_result_t::dir_result_t(InodeRef in, const UserPerm& perms, int fd)
   : inode(std::move(in)), offset(0), next_offset(2),
     release_count(0), ordered_count(0), cache_index(0), start_shared_gen(0),
-    perms(perms), fd(fd)
+    perms(perms), fd(fd), dirop_err_seq(inode->dirop_err.sample())
   { }
 
 void dir_result_t::dentry::print(std::ostream& os) const
@@ -2595,6 +2596,22 @@ void Client::unregister_request(MetaRequest *req)
   put_request(req);
 }
 
+// The caller of this request believes that it is done, but it is not. Report
+// that from the next fsync of the directory or file, and from sync_fs().
+void Client::set_late_err(MetaRequest *req, int r)
+{
+  lderr(cct) << "lost " << ceph_mds_op_name(req->get_op()) << " "
+             << req->get_tid() << " on " << req->get_filepath() << ": "
+             << cpp_strerror(r) << dendl;
+  if (is_dir_operation(req)) {
+    req->inode()->set_async_err(r);
+  }
+  if (req->target) {
+    req->target->set_async_err(r);
+  }
+  sync_fs_err = r;
+}
+
 void Client::put_request(MetaRequest *request)
 {
   ceph_assert(request->ref >= 1);
@@ -3870,20 +3887,7 @@ void Client::kick_requests_closed(MetaSession *session)
 	req->caller_cond->notify_all();
       }
       if (req->got_unsafe) {
-	lderr(cct) << __func__ << " removing unsafe request " << req->get_tid() << dendl;
-	if (is_dir_operation(req)) {
-	  Inode *dir = req->inode();
-	  ceph_assert(dir);
-	  dir->set_async_err(-EIO);
-	  lderr(cct) << "kick_requests_closed drop req of inode(dir) : "
-		     <<  dir->ino  << " " << req->get_tid() << dendl;
-	}
-	if (req->target) {
-	  InodeRef &in = req->target;
-	  in->set_async_err(-EIO);
-	  lderr(cct) << "kick_requests_closed drop req of inode : "
-		     <<  in->ino  << " " << req->get_tid() << dendl;
-	}
+        set_late_err(req, -EIO);
 	unregister_request(req);
       } else {
         req->item.remove_myself();
@@ -13838,6 +13842,10 @@ void Client::C_nonblocking_fsync_state::advance()
     }
   }
 
+  if (int err = in->dirop_err.take_unreported(); result == 0) {
+    result = err;
+  }
+
   if (result == 0) {
     ldout(clnt->cct, 10) << "ino " << in->ino << " has no uncommitted writes" << dendl;
   } else {
@@ -13967,7 +13975,9 @@ int Client::_fsync(Inode *in, bool syncdataonly)
 int Client::_fsync(Fh *f, bool syncdataonly)
 {
   ldout(cct, 8) << "_fsync(" << f << ", " << (syncdataonly ? "dataonly)":"data+metadata)") << dendl;
-  return _fsync(f->inode.get(), syncdataonly);
+  int r = _fsync(f->inode.get(), syncdataonly);
+  int err = f->inode->dirop_err.check_and_advance(&f->dirop_err_seq);
+  return r < 0 ? r : err;
 }
 
 int Client::fstat(int fd, struct stat *stbuf, const UserPerm& perms, int mask)
@@ -14722,7 +14732,8 @@ int Client::_sync_fs()
     client_lock.lock();
   }
 
-  return 0;
+  // metadata ops that were lost since the last call
+  return std::exchange(sync_fs_err, 0);
 }
 
 int Client::sync_fs()
@@ -17657,7 +17668,9 @@ int Client::ll_fsyncdir(dir_result_t *dirp)
   tout(cct) << (uintptr_t)dirp << std::endl;
 
   std::scoped_lock lock(client_lock);
-  return _fsync(dirp->inode.get(), false);
+  int r = _fsync(dirp->inode.get(), false);
+  int err = dirp->inode->dirop_err.check_and_advance(&dirp->dirop_err_seq);
+  return r < 0 ? r : err;
 }
 
 int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
@@ -18230,11 +18243,10 @@ int Client::ll_fsync(Fh *fh, bool syncdataonly)
 
   std::scoped_lock lock(client_lock);
   int r = _fsync(fh, syncdataonly);
-  if (r) {
-    // If we're returning an error, clear it from the FH
-    fh->take_async_err();
-  }
-  return r;
+  // If we're returning an error, clear it from the FH. Otherwise report what
+  // may have gone wrong in the background.
+  int err = fh->take_async_err();
+  return r < 0 ? r : err;
 }
 
 int Client::ll_sync_inode(Inode *in, bool syncdataonly)
@@ -18248,7 +18260,9 @@ int Client::ll_sync_inode(Inode *in, bool syncdataonly)
   tout(cct) << (uintptr_t)in << std::endl;
 
   std::scoped_lock lock(client_lock);
-  return _fsync(in, syncdataonly);
+  int r = _fsync(in, syncdataonly);
+  int err = in->dirop_err.take_unreported();
+  return r < 0 ? r : err;
 }
 
 int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)

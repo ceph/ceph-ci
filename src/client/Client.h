@@ -334,6 +334,8 @@ struct dir_result_t {
   struct dirent de;
 
   int fd;                // fd attached using fdopendir (-1 if none)
+
+  uint64_t dirop_err_seq; // position in inode->dirop_err
 };
 
 /**
@@ -1238,6 +1240,7 @@ protected:
   void put_request(MetaRequest *request);
   void register_unsafe_request(MetaRequest *request, MetaSession *session);
   void unregister_request(MetaRequest *request);
+  void set_late_err(MetaRequest *request, int r);
 
   int verify_reply_trace(int r, MetaSession *session, MetaRequest *request,
 			 const MConstRef<MClientReply>& reply,
@@ -2485,6 +2488,9 @@ private:
 
   // cap flushing
   ceph_tid_t last_flush_tid = 1;
+
+  // for the next sync_fs() to return, set when a metadata op was lost
+  int sync_fs_err = 0;
 
   xlist<Inode*> delayed_list;
   int num_flushing_caps = 0;
