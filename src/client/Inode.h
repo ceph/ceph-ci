@@ -322,6 +322,12 @@ struct Inode : RefCountedObject {
 
   xlist<MetaRequest*> unsafe_ops;
 
+  // The async create or unlink of this file, until the mds has answered it.
+  MetaRequest *async_op = nullptr;
+
+  // directory only: the same for everything in here, by dentry name
+  std::map<std::string, MetaRequest*, std::less<>> async_dirops;
+
   // directory only: error of the last op in here that was lost after its
   // caller was told that it is done
   AsyncError dirop_err;

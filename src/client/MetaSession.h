@@ -61,6 +61,9 @@ struct MetaSession {
   xlist<MetaRequest*> unsafe_requests;
   std::set<ceph_tid_t> flushing_caps_tids;
 
+  // async creates and unlinks that the mds has not answered yet
+  uint64_t num_async_dirops = 0;
+
   ceph::ref_t<MClientCapRelease> release;
 
   MetaSession(mds_rank_t mds_num, ConnectionRef con, const entity_addrvec_t& addrs)
@@ -72,6 +75,7 @@ struct MetaSession {
     ceph_assert(flushing_caps.empty());
     ceph_assert(requests.empty());
     ceph_assert(unsafe_requests.empty());
+    ceph_assert(num_async_dirops == 0);
   }
 
   xlist<Inode*> &get_dirty_list() { return dirty_list; }

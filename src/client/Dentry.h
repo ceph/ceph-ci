@@ -117,6 +117,7 @@ public:
   std::string alternate_name;
   bool is_renaming = false;
   bool primary_link = false; // the mds told us that this is no hard link
+  int num_requests = 0; // requests in progress that name this dentry
 
 private:
   // ref and the LRU pin are protected by client_lock. Kept here

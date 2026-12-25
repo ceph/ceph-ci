@@ -51,6 +51,8 @@ void MetaRequest::dump(Formatter *f) const
   f->dump_int("retry_attempt", retry_attempt);
 
   f->dump_int("got_unsafe", got_unsafe);
+  f->dump_bool("async", async);
+  f->dump_bool("async_pending", async_pending);
 
   f->dump_unsigned("uid", head.caller_uid);
   f->dump_unsigned("gid", head.caller_gid);

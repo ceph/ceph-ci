@@ -171,6 +171,12 @@ enum {
   l_c_fscrypt_dec_lat,
   l_c_fscrypt_rd_lat,
   l_c_fscrypt_wr_lat,
+  l_c_async_unlink,
+  l_c_async_dirops,
+  l_c_async_dirop_err,
+  l_c_async_dirop_no_caps,
+  l_c_async_dirop_limit,
+  l_c_async_dirop_other,
   l_c_last,
 };
 
@@ -949,6 +955,15 @@ public:
   void configure_async_dirops();
   void touch_dirop(Inode *diri);
   int dirop_caps_wanted(const Inode *diri) const;
+  bool mds_allows_dirop(MetaRequest *req, MetaSession *session);
+  bool can_go_async(MetaRequest *req, MetaSession *session, int need);
+  bool send_async_dirop(MetaRequest *req, MetaSession *session);
+  bool send_async_unlink(MetaRequest *req, MetaSession *session);
+  void start_async_dirop(MetaRequest *req, MetaSession *session, int caps);
+  void finish_async_dirop(MetaRequest *req, MetaSession *session, int r);
+  MetaRequest *find_async_dirop(const MetaRequest *req);
+  void wait_async_dirops(Inode *in);
+  void wait_async_dirops();
 
   void send_cap(Inode *in, MetaSession *session, Cap *cap, int flags,
 		int used, int want, int retain, int flush,
@@ -1246,6 +1261,7 @@ protected:
   void register_unsafe_request(MetaRequest *request, MetaSession *session);
   void unregister_request(MetaRequest *request);
   void set_late_err(MetaRequest *request, int r);
+  void update_request_stats(MetaRequest *request);
 
   int verify_reply_trace(int r, MetaSession *session, MetaRequest *request,
 			 const MConstRef<MClientReply>& reply,
@@ -1263,7 +1279,7 @@ protected:
 		    bool drop_cap_releases=false);
   MRef<MClientRequest> build_client_request(MetaRequest *request, mds_rank_t mds);
   void kick_requests(MetaSession *session);
-  void kick_requests_closed(MetaSession *session);
+  void kick_requests_closed(MetaSession *session, int err);
   void handle_client_request_forward(const MConstRef<MClientRequestForward>& reply);
   void handle_client_reply(const MConstRef<MClientReply>& reply);
   bool is_dir_operation(MetaRequest *request);
@@ -2512,6 +2528,7 @@ private:
 
   // Dc and Du, as far as client_async_dirops lets us use them
   int async_dirop_caps = 0;
+  uint64_t async_dirops_max = 0;
 
   ceph::condition_variable mount_cond, sync_cond;
 

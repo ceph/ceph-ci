@@ -63,6 +63,16 @@ public:
   bool kick = false;
   bool success = false;
 
+  // The caller would like to return before the mds replies. Only looked at
+  // when the request is sent for the first time.
+  bool try_async = false;
+  // The caller did, so nobody waits for the reply.
+  bool async = false;
+  // async, and the first reply is still to come
+  bool async_pending = false;
+  // refs on caps of the directory that we hold until then
+  int async_caps = 0;
+
   // readdir result
   dir_result_t *dirp = NULL;
 
@@ -77,6 +87,7 @@ public:
   ceph::condition_variable *caller_cond = NULL;   // who to take up
   ceph::condition_variable *dispatch_cond = NULL; // who to kick back
   std::vector<Context*> waitfor_safe;
+  std::vector<Context*> waitfor_reply;  // async only: the first reply
 
   InodeRef target;
   UserPerm perms;

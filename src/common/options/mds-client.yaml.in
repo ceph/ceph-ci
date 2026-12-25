@@ -705,3 +705,16 @@ options:
   - client_async_dirops
   flags:
   - runtime
+- name: client_async_dirops_max
+  type: uint
+  level: dev
+  desc: Number of async creates and unlinks that may wait for a reply from one MDS
+  long_desc: When this many are waiting, the next ones are sent the normal way,
+    which slows the application down to the speed of the MDS.
+  default: 512
+  services:
+  - mds_client
+  see_also:
+  - client_async_dirops
+  flags:
+  - runtime
