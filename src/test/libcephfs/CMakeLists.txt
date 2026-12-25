@@ -113,6 +113,22 @@ if(WITH_LIBCEPHFS)
   install(TARGETS ceph_test_libcephfs_newops
     DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+  add_executable(ceph_test_libcephfs_async_dirops
+    async_dirops.cc
+  )
+  target_link_libraries(ceph_test_libcephfs_async_dirops
+    ceph-common
+    cephfs
+    ${UNITTEST_LIBS}
+    ${EXTRALIBS}
+    ${CMAKE_DL_LIBS}
+    )
+  if(HAVE_LINK_COPY_DT_NEEDED_ENTRIES)
+    target_link_options(ceph_test_libcephfs_async_dirops PRIVATE -Wl,--copy-dt-needed-entries)
+  endif()
+  install(TARGETS ceph_test_libcephfs_async_dirops
+    DESTINATION ${CMAKE_INSTALL_BINDIR})
+
   # uses fork, not available on Windows
   if(NOT WIN32)
     add_executable(ceph_test_libcephfs_reclaim
