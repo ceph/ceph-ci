@@ -4155,7 +4155,7 @@ void Client::get_cap_ref(Inode *in, int cap)
     ldout(cct, 5) << __func__ << " got first FILE_BUFFER ref on " << *in << dendl;
     in->iget();
   }
-  if ((cap & CEPH_CAP_FILE_CACHE) &&
+  if (!in->is_dir() && (cap & CEPH_CAP_FILE_CACHE) &&
       in->cap_refs[CEPH_CAP_FILE_CACHE] == 0) {
     ldout(cct, 5) << __func__ << " got first FILE_CACHE ref on " << *in << dendl;
     in->iget();
@@ -4193,7 +4193,7 @@ void Client::put_cap_ref(Inode *in, int cap)
 	}
       }
     }
-    if (last & CEPH_CAP_FILE_CACHE) {
+    if (!in->is_dir() && (last & CEPH_CAP_FILE_CACHE)) {
       ldout(cct, 5) << __func__ << " dropped last FILE_CACHE ref on " << *in << dendl;
       ++put_nref;
 
@@ -4542,7 +4542,9 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
   int revoking = implemented & ~issued;
 
   int orig_used = used;
-  used = adjust_caps_used_for_lazyio(used, issued, implemented);
+  if (!in->is_dir()) {
+    used = adjust_caps_used_for_lazyio(used, issued, implemented);
+  }
 
   int retain = wanted | used | CEPH_CAP_PIN;
   if (!is_unmounting() && in->nlink > 0) {
@@ -4565,6 +4567,12 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	retain |= CEPH_CAP_ANY_RD;
     }
   }
+  if (in->is_dir()) {
+    // These bits are for async create and unlink here. The mds can't fragment
+    // or export the directory while we have them, so don't keep them longer
+    // than needed.
+    retain &= ~CEPH_CAP_ANY_DIR_OPS | wanted | used;
+  }
 
   ldout(cct, 10) << __func__ << " on " << *in
 	   << " wanted " << ccap_string(wanted)
@@ -4580,7 +4588,7 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
   if (in->caps.empty())
     return;   // guard if at end of func
 
-  if (!(orig_used & CEPH_CAP_FILE_BUFFER) &&
+  if (!in->is_dir() && !(orig_used & CEPH_CAP_FILE_BUFFER) &&
       (revoking & used & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO))) {
     if (_release(in.get()))
       used &= ~(CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO);
@@ -5028,7 +5036,8 @@ void Client::check_cap_issue(Inode *in, unsigned issued)
 {
   unsigned had = in->caps_issued();
 
-  if ((issued & CEPH_CAP_FILE_CACHE) &&
+  if (!in->is_dir() &&
+      (issued & CEPH_CAP_FILE_CACHE) &&
       !(had & CEPH_CAP_FILE_CACHE))
     in->cache_gen++;
 
@@ -5231,7 +5240,7 @@ void Client::remove_session_caps(MetaSession *s, int err)
       put_inode(in.get());
     }
     caps &= CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER;
-    if (caps && !in->caps_issued_mask(caps, true)) {
+    if (!in->is_dir() && caps && !in->caps_issued_mask(caps, true)) {
       if (err == -EBLOCKLISTED) {
 	if (in->oset.dirty_or_tx) {
 	  lderr(cct) << __func__ << " still has dirty data on " << *in << dendl;
@@ -6519,7 +6528,11 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
     else if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_WR))
       in->recall_deleg(true);
 
-    used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
+    if (in->is_dir()) {
+      used = 0; // no cached data to flush or drop
+    } else {
+      used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
+    }
     if ((used & revoked & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)) &&
 	!_flush(in, new C_Client_FlushComplete(this, in))) {
       // waitin' for flush
@@ -12074,6 +12087,10 @@ int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
 
   if ((f->mode & CEPH_FILE_MODE_RD) == 0 && !read_for_write)
     return -EBADF;
+
+  // Fr on a directory is for async unlink, don't wait for it in get_caps()
+  if (f->inode->is_dir())
+    return -EISDIR;
 
   // zero bytes read is not supported by osd
   if (size == 0) {
