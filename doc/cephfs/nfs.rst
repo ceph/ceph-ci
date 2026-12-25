@@ -84,6 +84,23 @@ For example::
     [client]
             mon host = [v2:192.168.1.7:3300,v1:192.168.1.7:6789], [v2:192.168.1.8:3300,v1:192.168.1.8:6789], [v2:192.168.1.9:3300,v1:192.168.1.9:6789]
 
+Do not enable :confval:`client_async_dirops` for NFS-Ganesha. With this option
+libcephfs can return from a create or an unlink before the MDS has made the
+change. NFS clients rely on such a change being on disk when the server
+replies, so they do not repeat it if the server crashes, and the change is lost.
+
+The option is off by default. If other libcephfs or ceph-fuse clients of the
+cluster should use it, exclude the NFS gateways first:
+
+.. prompt:: bash #
+
+   ceph config set client.nfs client_async_dirops false
+   ceph config set client client_async_dirops true
+
+The first command applies to all clients whose name starts with
+``client.nfs.``, as the names of the gateways that the ``nfs`` Manager module
+creates do.
+
 Mount using NFSv4 clients
 =========================
 

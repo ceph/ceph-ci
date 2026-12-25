@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The new `client_async_dirops` option (default: `false`) lets ceph-fuse
+          and libcephfs create and unlink files without waiting for the MDS in
+          directories that no other client uses. Do not enable it for NFS
+          gateways.

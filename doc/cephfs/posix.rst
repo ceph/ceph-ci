@@ -106,18 +106,19 @@ clients hold. Other clients do not see the change until the MDS has recorded
 it in its journal: a lookup or a directory listing that arrives earlier waits
 for that.
 
-ceph-fuse, libcephfs, and kernel clients mounted with ``wsync`` do not return
-from a namespace operation until the MDS has made the change. After the call
-returns, a process on any other host sees the change, and it sees the changes
-of one process in the order in which that process made them.
+By default, ceph-fuse and libcephfs do not return from a namespace operation
+until the MDS has made the change. Kernel clients mounted with ``wsync`` do not
+either. After the call returns, a process on any other host sees the change, and
+it sees the changes of one process in the order in which that process made them.
 
-Kernel clients mount with ``nowsync`` by default since kernel version 5.16.
-With ``nowsync``, a client can create or unlink a file in a directory
-without waiting for the MDS, but only while the MDS has given it exclusive
-capabilities on that directory, including the capability to create or to
-unlink files there. This needs no configuration: the MDS gives a client these
-capabilities after its first create or unlink in a directory that no other
-client is using. The client sends the request to the MDS at once, and the call
+Kernel clients mount with ``nowsync`` by default since kernel version 5.16. For
+ceph-fuse and libcephfs, :confval:`client_async_dirops` does the same, but it is
+off by default. With one of these, a client can create or unlink a file in a
+directory without waiting for the MDS, but only while the MDS has given it
+exclusive capabilities on that directory, including the capability to create or
+to unlink files there. The MDS gives a client these capabilities by itself,
+after its first create or unlink in a directory that no other client is
+using. The client sends the request to the MDS at once, and the call
 can return before the MDS has made the change. This does not change what
 processes on other hosts see. When one of them looks up or lists the
 directory, the MDS revokes the first client's capabilities, and the lookup or
@@ -129,10 +130,19 @@ on, for its own data safety, can call fsync(2) on the directory, which waits
 for them, or mount with ``wsync``. Other clients do not need either to see the
 changes.
 
+If the MDS cannot make such a change, for example because the directory is
+full, the call that asked for it has returned already. With ceph-fuse and
+libcephfs, the next fsync(2) on the directory then returns the error. The same
+happens if the client loses its session before the MDS has made the change. If
+the change was the creation of a file, writes and fsync(2) on that file fail as
+well. Do not enable :confval:`client_async_dirops` for
+:doc:`NFS gateways <nfs>`.
+
 .. note:: MDSes since Squid (19.1.0) do not give clients the capabilities to
    create or to unlink files in a directory, so with these releases a
    ``nowsync`` mount waits for the MDS on creates and unlinks, as ``wsync``
-   does. This might change in a later release, so do not rely on it.
+   does, and ``client_async_dirops`` has no effect. This might change in a
+   later release, so do not rely on it.
 
 File data follows the same model. While only one client has a file open, that
 client can cache the file's data and buffer its writes. When a client on

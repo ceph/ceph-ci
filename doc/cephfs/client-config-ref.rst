@@ -38,6 +38,7 @@ Client Config Reference
 
 .. confval:: client_acl_type
 .. confval:: client_alternate_name_visible
+.. confval:: client_async_dirops
 .. confval:: client_cache_mid
 .. confval:: client_cache_size
 .. confval:: client_caps_release_delay
@@ -78,6 +79,8 @@ Developer Options
 
 .. important:: These options are internal. They are listed here only to complete the list of options.
 
+.. confval:: client_async_dirop_mask
+.. confval:: client_async_dirops_max
 .. confval:: client_debug_getattr_caps
 .. confval:: client_debug_inject_tick_delay
 .. confval:: client_inject_fixed_oldest_tid
