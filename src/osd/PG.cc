@@ -1770,9 +1770,6 @@ bool PG::try_reserve_recovery_space(
     } else {
       // backfill: the primary's size and this shard's current size, both
       // rounded up for this shard's number of objects
-      if (!num_objects) {
-	num_objects = info.stats.stats.sum.num_objects;
-      }
       primary_bytes = shard_num_bytes(primary_bytes, primary_num_objects);
       local_bytes = shard_num_bytes(local_bytes, local_num_objects);
     }
