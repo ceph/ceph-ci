@@ -5,6 +5,7 @@
 #define CEPH_CLIENT_INODE_H
 
 #include <numeric>
+#include <optional>
 
 #include "include/compat.h"
 #include "include/ceph_assert.h"
@@ -328,8 +329,12 @@ struct Inode : RefCountedObject {
   // directory only: the same for everything in here, by dentry name
   std::map<std::string, MetaRequest*, std::less<>> async_dirops;
 
-  // directory only: error of the last op in here that was lost after its
-  // caller was told that it is done
+  // directory only: the layout that new files in here get. We can rely on it
+  // while we have Dc, since the mds takes that back before it changes a layout.
+  std::optional<file_layout_t> new_file_layout;
+
+  // Directory: error of the last op in here that was lost after its caller was
+  // told that it is done. File: the same if that op was to create this file.
   AsyncError dirop_err;
 
   // directory only: until when to ask for Dc and Du, see touch_dirop()
@@ -384,6 +389,8 @@ struct Inode : RefCountedObject {
   void add_fh(Fh *f) {fhs.insert(f);}
   void rm_fh(Fh *f) {fhs.erase(f);}
   void set_async_err(int r);
+  // The mds doesn't know this file yet, only we do.
+  bool is_being_created() const;
   void dump(Formatter *f) const;
   void print(std::ostream&) const;
 

@@ -6,6 +6,7 @@
 #include "Dentry.h"
 #include "Dir.h"
 #include "Fh.h"
+#include "MetaRequest.h"
 #include "MetaSession.h"
 #include "ClientSnapRealm.h"
 #include "Delegation.h"
@@ -662,6 +663,11 @@ void Inode::set_async_err(int r)
     // most likely nobody has the directory open now, keep it for later
     dirop_err.set(r);
   }
+}
+
+bool Inode::is_being_created() const
+{
+  return async_op && async_op->get_op() == CEPH_MDS_OP_CREATE;
 }
 
 bool Inode::has_recalled_deleg()

@@ -171,12 +171,15 @@ enum {
   l_c_fscrypt_dec_lat,
   l_c_fscrypt_rd_lat,
   l_c_fscrypt_wr_lat,
+  l_c_async_create,
   l_c_async_unlink,
   l_c_async_dirops,
   l_c_async_dirop_err,
   l_c_async_dirop_no_caps,
   l_c_async_dirop_limit,
   l_c_async_dirop_other,
+  l_c_async_create_no_ino,
+  l_c_async_create_no_layout,
   l_c_last,
 };
 
@@ -924,6 +927,7 @@ public:
 		      inodeno_t realm, int flags, const UserPerm& perms);
   void remove_cap(Cap *cap, bool queue_release);
   void remove_all_caps(Inode *in);
+  void lose_cap(Cap *cap, int err);
   void remove_session_caps(MetaSession *session, int err);
   int mark_caps_flushing(Inode *in, ceph_tid_t *ptid);
   void adjust_session_flushing_caps(Inode *in, MetaSession *old_s, MetaSession *new_s);
@@ -958,9 +962,16 @@ public:
   bool mds_allows_dirop(MetaRequest *req, MetaSession *session);
   bool can_go_async(MetaRequest *req, MetaSession *session, int need);
   bool send_async_dirop(MetaRequest *req, MetaSession *session);
+  bool send_async_create(MetaRequest *req, MetaSession *session);
   bool send_async_unlink(MetaRequest *req, MetaSession *session);
   void start_async_dirop(MetaRequest *req, MetaSession *session, int caps);
   void finish_async_dirop(MetaRequest *req, MetaSession *session, int r);
+  bool handle_async_reply(MetaRequest *req, MetaSession *session,
+                          const InodeRef& new_file);
+  void remember_new_file_layout(MetaRequest *req, Inode *diri, Inode *in,
+                                MetaSession *session);
+  inodeno_t take_delegated_ino(MetaSession *session);
+  void lose_new_file(Inode *in, Dentry *dn, int r);
   MetaRequest *find_async_dirop(const MetaRequest *req);
   void wait_async_dirops(Inode *in);
   void wait_async_dirops();

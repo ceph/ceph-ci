@@ -49,6 +49,10 @@ struct Fh {
   // position in inode->dirop_err
   uint64_t dirop_err_seq;
 
+  // The mds failed to create this file after open() had returned. This isn't a
+  // flag of the inode, as the mds may use its number for another file later.
+  bool lost = false;
+
   int take_async_err()
   {
       int e = async_err;
