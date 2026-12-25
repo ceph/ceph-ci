@@ -130,6 +130,7 @@ enum {
   l_mdss_cap_acquisition_throttle,
   l_mdss_req_getvxattr_latency,
   l_mdss_req_file_blockdiff_latency,
+  l_mdss_req_rmtree_latency,
   l_mdss_last,
 };
 
@@ -183,6 +184,8 @@ public:
   void kill_session(Session *session, Context *on_safe);
   size_t apply_blocklist();
   void journal_close_session(Session *session, int state, Context *on_safe);
+  void close_deferred_denied_sessions();
+  void close_session_denied_reconnect(Session *session);
 
   size_t get_num_pending_reclaim() const { return client_reclaim_gather.size(); }
   Session *find_session_by_uuid(std::string_view uuid);
@@ -324,6 +327,7 @@ public:
 
   // unlink
   void handle_client_unlink(const MDRequestRef& mdr);
+  void handle_client_rmtree(const MDRequestRef& mdr);
   bool _dir_is_nonempty_unlocked(const MDRequestRef& mdr, CInode *rmdiri);
   bool _dir_is_nonempty(const MDRequestRef& mdr, CInode *rmdiri);
   bool _dir_has_snaps(const MDRequestRef& mdr, CInode *diri);
@@ -621,6 +625,7 @@ private:
   bool reconnect_evicting = false;  // true if I am waiting for evictions to complete
                             // before proceeding to reconnect_gather_finish
   time reconnect_start = clock::zero();
+  std::set<client_t> deny_close_deferred;  // close_session_denied_reconnect()
   time reconnect_last_seen = clock::zero();
   std::set<client_t> client_reconnect_gather;  // clients i need a reconnect msg from.
   std::set<client_t> client_reconnect_denied;  // clients whose reconnect msg have been denied .

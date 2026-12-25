@@ -2038,6 +2038,15 @@ CDentry *CDir::_load_dentry(
 	  mdcache->insert_taken_inos(in->ino());
           dn = add_primary_dentry(dname, in, std::move(alternate_name), first, last); // link
         }
+        if (inode->is_stray()) {
+          // A stray that was trimmed from the cache and is loaded again.
+          // Mark it as scan_stray_dir() marks what it finds when the rank
+          // starts, or nothing evaluates it when its last reference is
+          // dropped.
+          dn->state_set(CDentry::STATE_STRAY);
+          if (in->get_inode()->nlink == 0)
+            in->state_set(CInode::STATE_ORPHAN);
+        }
         dout(12) << "_fetched  got " << *dn << " " << *in << dendl;
 
         if (in->get_inode()->is_dirty_rstat())
@@ -2839,9 +2848,12 @@ void CDir::_commit(version_t want, int op_prio)
 void CDir::_committed(int r, version_t v)
 {
   if (r < 0) {
-    // the directory could be partly purged during MDS failover
-    if (r == -ENOENT && committed_version == 0 &&
-	!inode->is_base() && get_parent_dir()->inode->is_stray()) {
+    // The purge queue removes the objects of a directory that is in a stray
+    // directory. It can run an item that the previous MDS queued while this
+    // MDS has the directory in its cache, before the first commit of the
+    // dirfrag or after it.
+    if (r == -ENOENT &&
+        !inode->is_base() && get_parent_dir()->inode->is_stray()) {
       r = 0;
       if (inode->snaprealm)
 	inode->state_set(CInode::STATE_MISSINGOBJS);

@@ -1125,7 +1125,9 @@ int Session::check_access(std::string_view fs_name, CInode *in, unsigned mask,
    */
   const bool need_path = auth_caps.path_restricted();
   string path;
-  if (need_path && !in->is_base()) {
+  if (need_path && in->make_trash_prior_path(path)) {
+    dout(20) << __func__ << " trash prior path " << path << dendl;
+  } else if (need_path && !in->is_base()) {
     auto* dn = in->get_projected_parent_dn();
     auto* pdiri = dn->get_dir()->get_inode();
     if (pdiri) {
