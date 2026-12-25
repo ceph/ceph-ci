@@ -6674,6 +6674,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
         op_finisher = op_finisher_it->second.get();
       }
     }
+    if (!op_finisher) {
+      // A run from the start: drop what an earlier run left in outdata. The
+      // op runs again when its context's async reads complete, and a
+      // requeued message runs again with a new context.
+      osd_op.outdata.clear();
+    }
 
     // TODO: check endianness (ceph_le32 vs uint32_t, etc.)
     // The fields in ceph_osd_op are little-endian (according to the definition in rados.h),
