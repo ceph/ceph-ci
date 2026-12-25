@@ -18,9 +18,14 @@
 #include <string>
 #include <thread>
 
+#include <fmt/format.h>
+
 #include "cls/hello/cls_hello_ops.h"
+#include "common/ceph_json.h"
+#include "common/json/OSDStructures.h"
 #include "include/rados/librados.hpp"
 #include "include/encoding.h"
+#include "include/scope_guard.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
 #include "gtest/gtest.h"
@@ -211,6 +216,192 @@ TEST_P(TestClsHello, WriteReturnData) {
     ASSERT_EQ(-EOVERFLOW, rval);
     ASSERT_EQ("", std::string(out.c_str(), out.length()));
   }
+}
+
+// An EC read goes async and the OSD runs the whole op again when it
+// completes. The CALL runs both times.
+TEST_P(TestClsHello, SayHelloAfterRead) {
+  const std::string content = "data";
+  bufferlist data, in, read_out, out;
+  data.append(content);
+  ASSERT_EQ(0, ioctx.write_full("myobject", data));
+
+  ObjectReadOperation op;
+  int read_rval = -1;
+  int rval = -1;
+  op.read(0, content.size(), &read_out, &read_rval);
+  op.exec(method::say_hello, in, &out, &rval);
+  ASSERT_EQ(0, ioctx.operate("myobject", &op, nullptr));
+  ASSERT_EQ(0, read_rval);
+  ASSERT_EQ(0, rval);
+  ASSERT_EQ(content, read_out.to_str());
+  ASSERT_EQ("Hello, world!", out.to_str());
+}
+
+// The command's output, or "error <r>"
+static std::string osd_command(Rados& rados, int osd, const std::string& cmd)
+{
+  bufferlist out;
+  int r = rados.osd_command(osd, std::string(cmd), {}, &out, nullptr);
+  if (r != 0) {
+    return "error " + std::to_string(r);
+  }
+  std::string s = out.to_str();
+  if (!s.empty() && s.back() == '\n') {
+    s.pop_back();
+  }
+  return s;
+}
+
+static std::string inject_ec_write_error(Rados& rados, int osd,
+                                         const std::string& pool,
+                                         const std::string& oid,
+                                         int shard, int type)
+{
+  return osd_command(rados, osd, fmt::format(
+    R"({{"prefix": "injectecwriteerr", "pool": "{}", "objname": "{}", )"
+    R"("shardid": {}, "type": {}, "when": 0, "duration": 1}})",
+    pool, oid, shard, type));
+}
+
+static std::string clear_ec_write_error(Rados& rados, int osd,
+                                        const std::string& pool,
+                                        const std::string& oid,
+                                        int shard, int type)
+{
+  return osd_command(rados, osd, fmt::format(
+    R"({{"prefix": "injectecclearwriteerr", "pool": "{}", "objname": "{}", )"
+    R"("shardid": {}, "type": {}}})",
+    pool, oid, shard, type));
+}
+
+static int set_min_size(Rados& rados, const std::string& pool, int min_size)
+{
+  return rados.mon_command(fmt::format(
+    R"({{"prefix": "osd pool set", "pool": "{}", "var": "min_size", "val": "{}"}})",
+    pool, min_size), {}, nullptr, nullptr);
+}
+
+static int get_min_size(Rados& rados, const std::string& pool)
+{
+  bufferlist out;
+  int r = rados.mon_command(fmt::format(
+    R"({{"prefix": "osd pool get", "pool": "{}", "var": "min_size", "format": "json"}})",
+    pool), {}, &out, nullptr);
+  JSONParser p;
+  if (r != 0 || !p.parse(out.c_str(), out.length())) {
+    return -1;
+  }
+  int min_size = -1;
+  JSONDecoder::decode_json("min_size", min_size, &p);
+  return min_size;
+}
+
+static std::string last_update(Rados& rados, const std::string& pgid)
+{
+  bufferlist out;
+  JSONParser p;
+  if (rados.pg_command(pgid.c_str(), fmt::format(
+        R"({{"prefix": "pg", "cmd": "query", "pgid": "{}"}})", pgid),
+        {}, &out, nullptr) != 0 ||
+      !p.parse(out.c_str(), out.length()) || !p.find_obj("info")) {
+    return "";
+  }
+  std::string lu;
+  JSONDecoder::decode_json("last_update", lu, p.find_obj("info"));
+  return lu;
+}
+
+// A new interval with the same primary requeues a write that is waiting for
+// its commit. An EC PG takes the oldest log, so when only the primary has the
+// write's entry the entry is rolled back and the OSD runs the write again
+// from the same message. The reply carries the CALL's data once.
+TEST_P(TestClsHello, WriteReturnDataAfterRollback) {
+  SKIP_IF_CRIMSON();
+  if (pool_type != PoolType::FAST_EC) {
+    GTEST_SKIP() << "a replicated primary keeps its own log entries";
+  }
+  // The inject commands take the namespace up to the first '/', and the
+  // fixture's namespace holds one
+  IoCtx io;
+  ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), io));
+  const std::string oid = "write_return_data_after_rollback";
+  // Large enough for every shard to get a sub write
+  const std::string content(256 * 1024, 'a');
+  bufferlist data;
+  data.append(content);
+  ASSERT_EQ(0, io.write_full(oid, data));
+
+  ceph::messaging::osd::OSDMapRequest map_request{pool_name, oid, ""};
+  JSONFormatter f;
+  encode_json("OSDMapRequest", map_request, &f);
+  std::ostringstream map_cmd;
+  f.flush(map_cmd);
+  bufferlist map_out;
+  ASSERT_EQ(0, rados.mon_command(map_cmd.str(), {}, &map_out, nullptr));
+  JSONParser map_json;
+  ASSERT_TRUE(map_json.parse(map_out.c_str(), map_out.length()));
+  ceph::messaging::osd::OSDMapReply map;
+  map.decode_json(&map_json);
+  const int primary = map.acting_primary;
+  const int min_size = get_min_size(rados, pool_name);
+  ASSERT_LT(0, min_size);
+  ASSERT_LT(min_size, (int)map.acting.size());
+
+  ASSERT_FALSE(osd_command(rados, primary,
+    R"({"prefix": "config set", "var": "bluestore_debug_inject_read_err", "val": ["true"]})")
+    .starts_with("error"));
+  auto restore = make_scope_guard([&] {
+    set_min_size(rados, pool_name, min_size);
+    for (int shard = 0; shard < (int)map.acting.size(); ++shard) {
+      clear_ec_write_error(rados, primary, pool_name, oid, shard, 1);
+    }
+    clear_ec_write_error(rados, primary, pool_name, oid, 0, 2);
+    osd_command(rados, primary,
+      R"({"prefix": "config unset", "var": "bluestore_debug_inject_read_err"})");
+    io.remove(oid);
+  });
+  for (int shard = 0; shard < (int)map.acting.size(); ++shard) {
+    if (map.acting[shard] != primary) {
+      ASSERT_EQ("ok - drop write to shard",
+                inject_ec_write_error(rados, primary, pool_name, oid, shard, 1));
+    }
+  }
+
+  const std::string before = last_update(rados, map.pgid);
+  ASSERT_NE("", before);
+  bufferlist new_data, in, out;
+  new_data.append(content);
+  int rval = -1;
+  ObjectWriteOperation o;
+  o.write_full(new_data);
+  o.exec(method::write_return_data, in, &out, &rval);
+  std::unique_ptr<AioCompletion> c{rados.aio_create_completion()};
+  ASSERT_EQ(0, io.aio_operate(oid, c.get(), &o, librados::OPERATION_RETURNVEC));
+
+  // The query waits for the PG lock, which the write holds until it has
+  // sent its sub writes: a new last_update means the write ran and they
+  // were dropped
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  for (std::string after = before; after.empty() || after == before;
+       after = last_update(rados, map.pgid)) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  // A dropped sub write also arms a mark down of the primary, which the
+  // commits of the write's second run would set off
+  ASSERT_EQ("ok - 1 inject cleared",
+            clear_ec_write_error(rados, primary, pool_name, oid, 0, 2));
+
+  ASSERT_EQ(0, set_min_size(rados, pool_name, min_size + 1));
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  while (!c->is_complete()) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  ASSERT_EQ(42, c->get_return_value());
+  ASSERT_EQ(42, rval);
+  ASSERT_EQ("you might see this", out.to_str());
 }
 
 TEST_P(TestClsHello, Loud) {
