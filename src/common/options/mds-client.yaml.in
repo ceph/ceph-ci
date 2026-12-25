@@ -674,3 +674,34 @@ options:
   - mds_client
   flags:
   - runtime
+- name: client_async_dirops
+  type: bool
+  level: advanced
+  desc: Create and unlink files without waiting for the MDS
+  long_desc: A client that is the only user of a directory can create and unlink
+    files in it without waiting for the reply of the MDS. If the MDS fails the
+    operation later, the next fsync of the directory returns the error. When
+    this is turned on at runtime, unlinks use it right away, but creates only
+    after the client is mounted again. Leave this off for NFS gateways, because
+    NFS clients expect a create or unlink to be on disk when it returns.
+  default: false
+  services:
+  - mds_client
+  see_also:
+  - mds_allow_async_dirops
+  flags:
+  - runtime
+- name: client_async_dirop_mask
+  type: uint
+  level: dev
+  desc: Operations that client_async_dirops applies to
+  long_desc: 1 is unlink, 2 is create and 3 is both.
+  default: 3
+  min: 0
+  max: 3
+  services:
+  - mds_client
+  see_also:
+  - client_async_dirops
+  flags:
+  - runtime

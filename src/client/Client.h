@@ -945,6 +945,11 @@ public:
   void handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const MConstRef<MClientCaps>& m);
   void cap_delay_requeue(Inode *in);
 
+  // async create and unlink
+  void configure_async_dirops();
+  void touch_dirop(Inode *diri);
+  int dirop_caps_wanted(const Inode *diri) const;
+
   void send_cap(Inode *in, MetaSession *session, Cap *cap, int flags,
 		int used, int want, int retain, int flush,
 		ceph_tid_t flush_tid);
@@ -2504,6 +2509,9 @@ private:
   std::ofstream traceout;
 
   bool fscrypt_as;
+
+  // Dc and Du, as far as client_async_dirops lets us use them
+  int async_dirop_caps = 0;
 
   ceph::condition_variable mount_cond, sync_cond;
 

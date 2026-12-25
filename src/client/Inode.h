@@ -326,6 +326,9 @@ struct Inode : RefCountedObject {
   // caller was told that it is done
   AsyncError dirop_err;
 
+  // directory only: until when to ask for Dc and Du, see touch_dirop()
+  ceph::coarse_mono_time want_dirop_caps_until;
+
   std::set<Fh*> fhs;
 
   mds_rank_t dir_pin = MDS_RANK_NONE;

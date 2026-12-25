@@ -447,6 +447,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
   fscrypt_as = cct->_conf.get_val<bool>(
     "client_fscrypt_as");
 
+  configure_async_dirops();
+
   if (cct->_conf->client_acl_type == "posix_acl")
     acl_type = POSIX_ACL;
 
@@ -4352,6 +4354,43 @@ void Client::cap_delay_requeue(Inode *in)
   delayed_list.push_back(&in->delay_cap_item);
 }
 
+void Client::configure_async_dirops()
+{
+  async_dirop_caps = 0;
+  if (cct->_conf.get_val<bool>("client_async_dirops")) {
+    auto mask = cct->_conf.get_val<uint64_t>("client_async_dirop_mask");
+    if (mask & 1) {
+      async_dirop_caps |= CEPH_CAP_DIR_UNLINK;
+    }
+    if (mask & 2) {
+      async_dirop_caps |= CEPH_CAP_DIR_CREATE;
+    }
+  }
+}
+
+// Called for every create and unlink in a directory. More are likely to
+// follow, so ask the mds for the caps that let us do them async.
+void Client::touch_dirop(Inode *diri)
+{
+  if (!async_dirop_caps) {
+    return;
+  }
+  // same as the default of caps_wanted_delay_max in the kernel client
+  diri->want_dirop_caps_until =
+    ceph::coarse_mono_clock::now() + std::chrono::seconds(60);
+  // check_caps() gives the caps back when the directory has become idle
+  cap_delay_requeue(diri);
+}
+
+int Client::dirop_caps_wanted(const Inode *diri) const
+{
+  if (!async_dirop_caps || is_unmounting() ||
+      ceph::coarse_mono_clock::now() >= diri->want_dirop_caps_until) {
+    return 0;
+  }
+  return CEPH_CAP_ANY_SHARED | CEPH_CAP_FILE_EXCL | async_dirop_caps;
+}
+
 void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
 		      int flags, int used, int want, int retain,
 		      int flush, ceph_tid_t flush_tid)
@@ -4675,6 +4714,12 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
     send_cap(in.get(), session.get(), &cap, msg_flags, cap_used, wanted, retain,
 	     flushing, flush_tid);
     inc_caps_release();
+  }
+
+  if (in->is_dir() && dirop_caps_wanted(in.get()) &&
+      !in->delay_cap_item.is_on_list()) {
+    // check again later if we still want them
+    cap_delay_requeue(in.get());
   }
 }
 
@@ -16803,6 +16848,7 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   if (xattrs_bl.length() > 0)
     req->set_data(xattrs_bl);
 
+  touch_dirop(wdr.diri.get());
   res = make_request(req, perms, inp, created);
   if (res < 0) {
     goto reply_error;
@@ -17160,6 +17206,7 @@ int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
 
   req->set_inode(wdr.diri);
 
+  touch_dirop(wdr.diri.get());
   int res = make_request(req, perm);
 
   trim_cache();
@@ -19703,6 +19750,8 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
   static constexpr auto as_sv = std::to_array<std::string_view>({
     "client_acl_type",
     "client_alternate_name_visible",
+    "client_async_dirop_mask",
+    "client_async_dirops",
     "client_cache_mid",
     "client_cache_size",
     "client_caps_release_delay",
@@ -19786,6 +19835,10 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("client_fscrypt_as")) {
     fscrypt_as = cct->_conf.get_val<bool>(
       "client_fscrypt_as");
+  }
+  if (changed.count("client_async_dirops") ||
+      changed.count("client_async_dirop_mask")) {
+    configure_async_dirops();
   }
 }
 

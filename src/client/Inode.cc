@@ -376,6 +376,7 @@ int Inode::caps_wanted()
     // Fr and Fc are for async unlink and create here, an open directory
     // handle doesn't need them
     want &= ~CEPH_CAP_ANY_DIR_OPS;
+    want |= client->dirop_caps_wanted(this);
   }
   want |= caps_used();
   if (want & CEPH_CAP_FILE_BUFFER)
