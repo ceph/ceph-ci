@@ -65,11 +65,16 @@ public:
     ceph_assert(inode_xlist_link.get_list() == &inode->dentries);
     inode_xlist_link.remove_myself();
     inode.reset();
+    primary_link = false;
     dir->num_null_dentries++;
   }
   void mark_primary() {
     if (inode && inode->dentries.front() != this)
       inode->dentries.push_front(&inode_xlist_link);
+    primary_link = !!inode;
+  }
+  void clear_primary() {
+    primary_link = false;
   }
   void detach(void) {
     ceph_assert(!inode);
@@ -111,6 +116,7 @@ public:
   int cap_shared_gen = -1;
   std::string alternate_name;
   bool is_renaming = false;
+  bool primary_link = false; // the mds told us that this is no hard link
 
 private:
   // ref and the LRU pin are protected by client_lock. Kept here

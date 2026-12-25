@@ -32,6 +32,7 @@ void Dentry::dump(Formatter *f) const
     f->dump_unsigned("lease_seq", lease_seq);
   }
   f->dump_int("cap_shared_gen", cap_shared_gen);
+  f->dump_bool("primary_link", primary_link);
 }
 
 void Dentry::print(std::ostream& os) const

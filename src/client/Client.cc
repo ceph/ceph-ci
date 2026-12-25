@@ -1644,8 +1644,11 @@ void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, Me
     }
   }
   dn->cap_shared_gen = dn->dir->parent_inode->shared_gen;
-  if (dlease->mask & CEPH_LEASE_PRIMARY_LINK)
+  if (dlease->mask & CEPH_LEASE_PRIMARY_LINK) {
     dn->mark_primary();
+  } else {
+    dn->clear_primary();
+  }
   dn->alternate_name = std::move(dlease->alternate_name);
 }
 
