@@ -40,7 +40,11 @@ def wait_for_bench(manager, procs, pools, timeout, window=900):
     while not all(p.finished for p in procs):
         if time.time() >= deadline:
             now = count_objects(manager, pools)
-            if now is None or (objects is not None and now >= objects):
+            if now is None:
+                raise RuntimeError(
+                    f'radosbench did not finish within {timeout}s, and the '
+                    f'object count of its pools {pools} could not be read')
+            if objects is not None and now >= objects:
                 raise RuntimeError(
                     f'radosbench did not finish within {timeout}s, and its '
                     f'pools {pools} went from {objects} to {now} objects in '

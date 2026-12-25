@@ -81,5 +81,5 @@ def test_unreadable_object_count(clock):
         def get_pool_df(self, name):
             raise Exception('no mgr')
     manager = Broken(clock, 0, 0, 0)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match='could not be read'):
         radosbench.wait_for_bench(manager, [Proc(clock, 10 ** 9)], ['p'], 4800)
