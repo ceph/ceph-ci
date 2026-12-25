@@ -2715,7 +2715,8 @@ PG::already_complete(const osd_reqid_t& reqid)
     complete_op_t dupinfo{
       user_version,
       version,
-      ret};
+      ret,
+      std::move(op_returns)};
     // The backend does not know the errors that are only logged.
     auto logged = std::find_if(
       log_entry_update_waiting_on.begin(), log_entry_update_waiting_on.end(),
@@ -2725,8 +2726,10 @@ PG::already_complete(const osd_reqid_t& reqid)
     auto committed = logged != log_entry_update_waiting_on.end()
       ? logged->second.all_committed.get_shared_future()
       : backend->request_committed(reqid, version);
-    return std::move(committed).then([dupinfo] {
-      return seastar::make_ready_future<std::optional<complete_op_t>>(dupinfo);
+    return std::move(committed).then(
+      [dupinfo=std::move(dupinfo)]() mutable {
+      return seastar::make_ready_future<std::optional<complete_op_t>>(
+        std::move(dupinfo));
     });
   } else {
     return seastar::make_ready_future<std::optional<complete_op_t>>(std::nullopt);
