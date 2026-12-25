@@ -2767,6 +2767,49 @@ TEST_F(PeeringStateTest, Issue74218) {
   verify_logs();
 }
 
+// Multi-OSD test: a stray that only missed a partial write is a recovery source
+TEST_F(PeeringStateTest, PartialWriteStrayIsRecoverySource) {
+  // Scenario: 2+1 EC pool [0,1,2]
+  // Full write v1, then partial write v2 to shards 0,2 that is not completed
+  // OSD 2 down, shards move to empty OSDs [7,8,9], OSD 7 is the new primary
+  // Strays: OSD 0 has v2 on shard 0, OSD 1 has v1 on shard 1, which v2 did
+  // not write, so the object can be decoded from OSDs 0 and 1
+  //   Without the fix OSD 1 is not a source (last_update v1 < v2) and the
+  //   object is unfound
+  dout(0) << "== PartialWriteStrayIsRecoverySource ==" << dendl;
+  create_ec_pool(2, 1);
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  test_append_log_entry();
+  eversion_t v2 = test_append_log_entry(ss({0, 2}), ss({0, 2}), true);
+  osd_down(2, 2);
+  modify_up_acting(0, 7);
+  modify_up_acting(1, 8);
+  modify_up_acting(2, 9);
+  acting_primary = 7;
+  up_primary = 7;
+  for (int shard = 0; shard < 3; shard++) {
+    test_create_peering_state(7 + shard, shard);
+    test_init(7 + shard);
+    test_event_initialize(7 + shard);
+  }
+  get_ps(7)->set_backend_predicates(new MockECReadPred(2, 1),
+                                    new MockECRecPred(2, 1));
+  test_peering();
+
+  PeeringState *ps = get_ps(7);
+  EXPECT_TRUE(ps->is_active());
+  object_t oid("foo");
+  hobject_t soid(oid, oid.name, 0, 1234, pool_id, "");
+  EXPECT_TRUE(ps->get_missing_loc().needs_recovery(soid));
+  EXPECT_EQ(ps->get_pg_log().get_head(), v2);
+  EXPECT_FALSE(ps->have_unfound());
+  const std::set<pg_shard_t> expected = {pg_shard_t(0, shard_id_t(0)),
+                                         pg_shard_t(1, shard_id_t(1))};
+  EXPECT_EQ(ps->get_missing_loc().get_locations(soid), expected);
+}
 
 // Tests for the fix for https://tracker.ceph.com/issues/79706
 //
