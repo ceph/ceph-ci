@@ -58,7 +58,8 @@ protected:
 
   using options_t = std::map<std::string, std::string>;
 
-  static struct ceph_mount_info *new_mount(const options_t& options)
+  static struct ceph_mount_info *new_mount(const options_t& options,
+                                           const std::string& root = "/")
   {
     struct ceph_mount_info *cmount = nullptr;
     EXPECT_EQ(0, ceph_create(&cmount, nullptr));
@@ -72,7 +73,7 @@ protected:
     for (const auto& [name, value] : options) {
       EXPECT_EQ(0, ceph_conf_set(cmount, name.c_str(), value.c_str()));
     }
-    EXPECT_EQ(0, ceph_mount(cmount, "/"));
+    EXPECT_EQ(0, ceph_mount(cmount, root.c_str()));
     return cmount;
   }
 
@@ -83,12 +84,21 @@ protected:
     a = new_mount(options);
   }
 
+  // With several active MDSs, a client can start with any of them. This gets b
+  // a session with the one that has the directories. It couldn't open one
+  // later, while hold_replies() keeps that MDS from journaling.
+  void open_session_b()
+  {
+    EXPECT_EQ(0, ceph_setxattr(b, probe_dir.c_str(), "user.b", "x", 1, 0));
+  }
+
   // Nobody gets Fx on a directory while another client has a cap on it, so b
   // has to let go of it before a can go async again.
   void remount_b()
   {
     ceph_shutdown(b);
     b = new_mount({{"client_async_dirops", "false"}});
+    open_session_b();
   }
 
   void SetUp() override
@@ -97,10 +107,11 @@ protected:
     b = new_mount({{"client_async_dirops", "false"}});
     c = new_mount({{"client_async_dirops", "false"}});
     auto *info = ::testing::UnitTest::GetInstance()->current_test_info();
-    dir = fmt::format("/async_dirops.{}.{}", info->name(), getpid());
+    dir = fmt::format("/{}.{}.{}", info->test_suite_name(), info->name(), getpid());
     ASSERT_EQ(0, ceph_mkdir(a, dir.c_str(), 0777));
     probe_dir = dir + ".probe";
     ASSERT_EQ(0, ceph_mkdir(c, probe_dir.c_str(), 0777));
+    open_session_b();
   }
 
   void TearDown() override
@@ -153,12 +164,13 @@ protected:
     return names;
   }
 
-  int mds_command(const std::string& cmd, std::string *out = nullptr)
+  int mds_command(const std::string& cmd, std::string *out = nullptr,
+                  const char *rank = "0")
   {
     const char *cmdv[] = {cmd.c_str()};
     char *outb = nullptr, *outs = nullptr;
     size_t outb_len = 0, outs_len = 0;
-    int r = ceph_mds_command(c, "0", cmdv, 1, nullptr, 0,
+    int r = ceph_mds_command(c, rank, cmdv, 1, nullptr, 0,
                              &outb, &outb_len, &outs, &outs_len);
     if (out) {
       out->assign(outb ? outb : "", outb_len);
@@ -258,6 +270,49 @@ protected:
     } else {
       mds_config_unset("ms_inject_delay_probability");
     }
+  }
+
+  // With the dmclock scheduler, requests wait in a queue, and all else that a
+  // client sends may overtake them. After this the MDS takes two creates or
+  // unlinks per second from the clients that have mounted "/". There is another
+  // queue for each other root, and those are fast.
+  void slow_down_requests()
+  {
+    mds_config_set("mds_dmclock_enable", "true");
+    for (int i = 0; i < 100; i++) {
+      std::string out;
+      ASSERT_EQ(0, mds_command(
+        R"({"prefix": "qos set", "path": "/", "reservation": 6, "weight": 6, "limit": 6})",
+        &out));
+      JSONParser jp;
+      ASSERT_TRUE(jp.parse(out.c_str(), out.size())) << out;
+      bool done = false;
+      JSONDecoder::decode_json("return_code", done, &jp);
+      if (done) {
+        return;
+      }
+      std::this_thread::sleep_for(100ms);  // not enabled yet
+    }
+    FAIL() << "can't set the limit";
+  }
+
+  int quiesce_db(std::string_view args)
+  {
+    return mds_command(fmt::format(
+      R"({{"prefix": "quiesce db", "set_id": "{}", "await": true, {}}})",
+      dir.substr(1), args));
+  }
+
+  int quiesce(double timeout)
+  {
+    return quiesce_db(fmt::format(
+      R"("roots": ["{}"], "timeout": {:.1f}, "expiration": 60.0)",
+      dir, timeout));
+  }
+
+  int release_quiesce()
+  {
+    return quiesce_db(R"("release": true)");
   }
 
   int evict(struct ceph_mount_info *cmount)
@@ -1234,19 +1289,11 @@ TEST_F(AsyncDirops, Quiesce)
 {
   create_files("f", 2);
   ASSERT_NO_FATAL_FAILURE(warm_up());
-  auto quiesce_db = [this](std::string_view args) {
-    return mds_command(fmt::format(
-      R"({{"prefix": "quiesce db", "set_id": "{}", "await": true, {}}})",
-      dir.substr(1), args));
-  };
 
   hold_replies(true);
   expect_no_wait(0, [&] { return create(a, path("n0")); });
   expect_no_wait(0, [&] { return ceph_unlink(a, path("f0").c_str()); });
-  expect_wait(0, [&] {
-    return quiesce_db(fmt::format(
-      R"("roots": ["{}"], "timeout": 60.0, "expiration": 60.0)", dir));
-  });
+  expect_wait(0, [&] { return quiesce(60); });
   EXPECT_EQ(0u, counter(a, "async_dirops"));
 
   auto before = counter(a, "async_create");
@@ -1254,13 +1301,134 @@ TEST_F(AsyncDirops, Quiesce)
     return create(a, path("n1"));
   });
   EXPECT_EQ(std::future_status::timeout, fut.wait_for(2s));
-  EXPECT_EQ(0, quiesce_db(R"("release": true)"));
+  EXPECT_EQ(0, release_quiesce());
   EXPECT_EQ(0, fut.get());
   EXPECT_EQ(before, counter(a, "async_create"));
 
   EXPECT_EQ((std::set<std::string>{"f1", "n0", "n1"}), list(b, dir));
   remount_b();
   ASSERT_NO_FATAL_FAILURE(warm_up());
+}
+
+// The first unlink in a directory isn't async, it only makes the MDS prepare
+// for the next ones. That must not get in the way of a quiesce which has come
+// while the unlink had to wait for something else.
+TEST_F(AsyncDirops, QuiesceDuringFirstUnlink)
+{
+  // a hard link in another directory, so that b has no cap on this one
+  const auto link = dir + ".link";
+  ASSERT_EQ(0, create(b, path("f0")));
+  ASSERT_EQ(0, ceph_link(b, path("f0").c_str(), link.c_str()));
+  remount_b();
+  ASSERT_NO_FATAL_FAILURE(create_files("f1", 5));
+  // no lookups later on, they would have to wait too
+  ASSERT_EQ(0, stat_path(a, path("f0")));
+  ASSERT_EQ(0, stat_path(b, link));
+
+  // this locks the file until its reply comes
+  hold_replies(true);
+  auto unlink_link = std::async(std::launch::async, [&] {
+    return ceph_unlink(b, link.c_str());
+  });
+  EXPECT_EQ(std::future_status::timeout, unlink_link.wait_for(1s));
+  // and this has locked the directory by the time it needs the file
+  auto unlink_f0 = std::async(std::launch::async, [&] {
+    return ceph_unlink(a, path("f0").c_str());
+  });
+  EXPECT_EQ(std::future_status::timeout, unlink_f0.wait_for(1s));
+  expect_wait(0, [&] { return quiesce(20); });
+  EXPECT_EQ(0, release_quiesce());
+  EXPECT_EQ(0, unlink_link.get());
+  EXPECT_EQ(0, unlink_f0.get());
+}
+
+class AsyncDiropsQueue : public AsyncDirops {
+protected:
+  std::set<std::string> names;  // what has to be there in the end
+
+  void SetUp() override
+  {
+    AsyncDirops::SetUp();
+    ASSERT_NO_FATAL_FAILURE(create_files("old", 5));
+    ASSERT_NO_FATAL_FAILURE(warm_up());
+    ASSERT_NO_FATAL_FAILURE(slow_down_requests());
+  }
+
+  // The MDS sees the last of these about 5 s later.
+  void fill_queue()
+  {
+    for (int i = 0; i < 5; i++) {
+      auto name = fmt::format("new{}", i);
+      expect_no_wait(0, [&] { return create(a, path(name)); });
+      names.insert(name);
+      expect_no_wait(0, [&] {
+        return ceph_unlink(a, path(fmt::format("old{}", i)).c_str());
+      });
+    }
+    EXPECT_LT(5u, counter(a, "async_dirops"));
+  }
+
+  void check()
+  {
+    EXPECT_EQ(0u, counter(a, "async_dirops"));
+    EXPECT_EQ(0u, counter(a, "async_dirop_err"));
+    EXPECT_EQ(0, ceph_sync_fs(a));
+    EXPECT_EQ(names, list(a, dir));
+    EXPECT_EQ(names, list(b, dir));
+  }
+};
+
+// Another client looks at the directory. It has to see all that we have done.
+TEST_F(AsyncDiropsQueue, List)
+{
+  ASSERT_NO_FATAL_FAILURE(fill_queue());
+  auto *d = new_mount({}, dir);
+  EXPECT_EQ(names, list(d, "/"));
+  check();
+  ceph_shutdown(d);
+}
+
+TEST_F(AsyncDiropsQueue, Quiesce)
+{
+  ASSERT_NO_FATAL_FAILURE(fill_queue());
+  EXPECT_EQ(0, quiesce(30));
+  EXPECT_EQ(0u, counter(a, "async_dirops"));
+  EXPECT_EQ(0, release_quiesce());
+  check();
+}
+
+// Here the client also has something to flush, so it answers the MDS before it
+// has the replies.
+TEST_F(AsyncDiropsQueue, QuiesceDirtyDir)
+{
+  struct utimbuf times = {1000, 2000};
+  expect_no_wait(0, [&] { return ceph_utime(a, dir.c_str(), &times); });
+  ASSERT_NO_FATAL_FAILURE(fill_queue());
+  EXPECT_EQ(0, quiesce(30));
+  EXPECT_EQ(0u, counter(a, "async_dirops"));
+  EXPECT_EQ(0, release_quiesce());
+  check();
+}
+
+// Another MDS takes over the directory.
+TEST_F(AsyncDiropsQueue, Export)
+{
+  std::string out;
+  if (mds_command(R"({"prefix": "status"})", &out, "1") < 0) {
+    GTEST_SKIP() << "needs a second active MDS";
+  }
+  ASSERT_NO_FATAL_FAILURE(fill_queue());
+  ASSERT_EQ(0, mds_command(fmt::format(
+    R"({{"prefix": "export dir", "path": "{}", "rank": 1}})", dir), &out));
+  for (int i = 0; i < 300; i++) {
+    ASSERT_EQ(0, mds_command(R"({"prefix": "get subtrees"})", &out, "1"));
+    if (out.find(dir) != std::string::npos) {
+      break;
+    }
+    std::this_thread::sleep_for(100ms);
+  }
+  EXPECT_NE(std::string::npos, out.find(dir)) << out;
+  check();
 }
 
 // More files than the client has inode numbers for, and more than may be under
