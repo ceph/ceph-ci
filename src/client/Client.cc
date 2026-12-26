@@ -3364,10 +3364,24 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
 
   if (request->async_pending) {
     // This doesn't happen as long as the mds keeps the directory while we have
-    // caps for async ops in it. And we can't go to another mds: the caps are
-    // from this one, and so is the inode number of a new file.
+    // caps for async ops in it.
+    const mds_rank_t dest = fwd->get_dest_mds();
     lderr(cct) << __func__ << " mds." << mds << " forwarded async request "
-               << tid << " to mds." << fwd->get_dest_mds() << dendl;
+               << tid << " to mds." << dest << dendl;
+
+    if (request->get_op() == CEPH_MDS_OP_UNLINK && have_open_session(dest) &&
+        fwd->get_num_fwd() > request->num_fwd) {
+      // The other mds can do this just as well.
+      auto& dest_session = mds_sessions.at(dest);
+      session->num_async_dirops--;
+      dest_session->num_async_dirops++;
+      dest_session->unsafe_requests.push_back(&request->unsafe_item);
+      request->num_fwd = fwd->get_num_fwd();
+      request->retry_attempt = 0;
+      send_request(request, dest_session.get());
+      return;
+    }
+    // But a new file has an inode number that only this mds may use.
     finish_async_dirop(request, session.get(), -EIO);
     unregister_request(request);
     return;
