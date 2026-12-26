@@ -738,6 +738,24 @@ void Locker::request_drop_remote_locks(const MDRequestRef& mdr)
     }
   }
 
+  /* OP_FINISH also makes a peer give up the auth pins it took for this
+   * request. The request can carry on after this (see
+   * handle_quiesce_failure()), so forget those pins here: otherwise
+   * is_auth_pinned() keeps answering for pins that are gone. */
+  for (auto& [object, stat] : mdr->object_states) {
+    if (stat.remote_auth_pinned == MDS_RANK_NONE ||
+        mdr->more()->peers.count(stat.remote_auth_pinned) == 0) {
+      continue;
+    }
+    dout(10) << "request_drop_remote_locks forgetting remote auth pin on mds."
+             << stat.remote_auth_pinned << " on " << *object << dendl;
+    if (mdr->more()->is_remote_frozen_authpin &&
+        mdr->more()->rename_inode == object) {
+      mdr->more()->is_remote_frozen_authpin = false;
+    }
+    mdr->_clear_remote_auth_pinned(stat);
+  }
+
   mdr->more()->peers.clear(); /* we no longer have requests out to them, and
                                 * leaving them in can cause double-notifies as
                                 * this function can get called more than once */

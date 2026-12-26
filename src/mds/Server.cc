@@ -274,6 +274,8 @@ void Server::create_logger()
 		   "Request type snapshot difference latency");
     plb.add_time_avg(l_mdss_req_file_blockdiff_latency, "req_blockdiff_latency",
 		   "Request type file blockdiff latency");
+  plb.add_time_avg(l_mdss_req_rmtree_latency, "req_rmtree_latency",
+                   "Request type recursive unlink latency");
 
   plb.set_prio_default(PerfCountersBuilder::PRIO_DEBUGONLY);
   plb.add_u64_counter(l_mdss_dispatch_client_request, "dispatch_client_request",
@@ -601,6 +603,22 @@ void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)
 void Server::handle_client_session(const cref_t<MClientSession> &m)
 {
   version_t pv;
+
+  if (m->get_op() == CEPH_SESSION_REQUEST_OPEN &&
+      m->get_connection()->is_closed()) {
+    // The connection has been closed since the request arrived, typically
+    // while it was parked until clientreplay and the client reset its
+    // connection meanwhile.  The OPEN reply could never be delivered:
+    // opening the session would leave one the client does not know about,
+    // which is autoclosed (and the client blocklisted) later.  The client
+    // learns about the reset when it reconnects and reopens if it needs to.
+    // (is_closed() is the Connection's state, not a Session's.)
+    dout(1) << "handle_client_session dropping " << *m << " from "
+            << m->get_source() << ": con " << m->get_connection().get()
+            << " is closed" << dendl;
+    return;
+  }
+
   Session *session = mds->get_session(m);
 
   dout(3) << "handle_client_session " << *m << " from " << m->get_source() << dendl;
@@ -670,6 +688,7 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
       if (m->supported_features.test(CEPHFS_FEATURE_NOTIFY_SESSION_STATE)) {
 	if (session->is_open() && !mds->is_stopping()) {
           dout(10) << "currently already opened" << dendl;
+          session->deny_close_sent = false;
 
           auto reply = make_message<MClientSession>(CEPH_SESSION_OPEN,
                                                     session->get_push_seq());
@@ -816,6 +835,7 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 
       pv = mds->sessionmap.mark_projected(session);
       sseq = mds->sessionmap.set_state(session, Session::STATE_OPENING);
+      session->deny_close_sent = false;
       mds->sessionmap.touch_session(session);
       auto fin = new LambdaContext([log_session_status = std::move(log_session_status)](int r){
         ceph_assert(r == 0);
@@ -1035,15 +1055,27 @@ void Server::_session_logged(Session *session, uint64_t state_seq, bool open, ve
       // ms_handle_remote_reset() and realize they had in fact closed.
       // do this *before* sending the message to avoid a possible
       // race.
-      if (session->get_connection()) {
+      // only the close journaled for a denied reconnect, not a later one of
+      // a session that was reopened (e.g. force-opened) in between
+      const bool deny_close = session->deny_close_seq == state_seq;
+      if (session->get_connection() && !deny_close) {
         // Conditional because terminate_sessions will indiscrimately
         // put sessions in CLOSING whether they ever had a conn or not.
+        // After a denied reconnect the connection that carried the CLOSE is
+        // already disposable; the session may by now be attached to a new
+        // connection the client opened to reopen it, which must stay
+        // lossless.
         session->get_connection()->mark_disposable();
       }
 
       mds->mds_dmclock_scheduler->remove_session(session);
-      // reset session
-      mds->send_message_client(make_message<MClientSession>(CEPH_SESSION_CLOSE), session);
+      // reset session.  After a denied reconnect the client already has
+      // its CLOSE; a second one could hit a session it has since reopened
+      // on a new connection.
+      if (!deny_close)
+	mds->send_message_client(make_message<MClientSession>(CEPH_SESSION_CLOSE), session);
+      session->deny_close_sent = false;
+      session->deny_close_seq = 0;
       mds->sessionmap.set_state(session, Session::STATE_CLOSED);
       session->clear();
       metrics_handler->remove_session(session);
@@ -1107,6 +1139,7 @@ version_t Server::prepare_force_open_sessions(map<client_t,entity_inst_t>& cm,
 	session->is_closing() ||
 	session->is_killing()) {
       sseq = mds->sessionmap.set_state(session, Session::STATE_OPENING);
+      session->deny_close_sent = false;   // reopened: an earlier denial no longer applies
       auto q = cmm.find(p->first);
       if (q != cmm.end())
 	session->info.client_metadata.merge(q->second);
@@ -1579,6 +1612,84 @@ void Server::journal_close_session(Session *session, int state, Context *on_safe
   finish_flush_session(session, session->get_push_seq());
 }
 
+/*
+ * The client has just been sent CEPH_SESSION_CLOSE in reply to a reconnect.
+ * Clients treat that as final: the kernel client marks the session closed
+ * and drops its caps (handle_session()), libcephfs closes it
+ * (Client::_closed_mds_session()).  Nobody renews the session after that.
+ * Outside the reconnect phase nothing else would close it either:
+ * client_reconnect_denied is only acted on by reconnect_tick().  So the
+ * session would be autoclosed after session_autoclose and, with
+ * mds_session_blocklist_on_timeout, the client blocklisted, which kills its
+ * mount on every rank.
+ *
+ * This happens when the client's connection is reset while its session with
+ * us is still OPENING on the client: the kernel client answers any peer reset
+ * with a reconnect, and we deny it outside up:reconnect.  The session we hold
+ * may be one the client asked for, or one we force-opened when importing its
+ * caps (subtree export to us, rename); the latter usually holds those caps
+ * and is left to the session timeout below.  The reset itself came from a
+ * connection left in standby by an earlier denial; marking denied
+ * connections disposable (handle_client_reconnect) removes that cause.
+ *
+ * Close such a session now, as if the client had asked for it, when it holds
+ * nothing that needs fencing: no caps, leases, requests or delegated inode
+ * numbers.  Otherwise leave it to the session timeout, as before.
+ */
+void Server::close_session_denied_reconnect(Session *session)
+{
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+    // Before clientreplay (reconnect, rejoin), caps the client reconnected
+    // may still be in cap_imports rather than on the session, and rejoin
+    // keeps Session pointers.  Decide once rejoin is done.
+    dout(1) << __func__ << " " << session->info.inst << " deferred until "
+	    << "clientreplay/active (mds is " << ceph_mds_state_name(mds->get_state())
+	    << ")" << dendl;
+    deny_close_deferred.insert(session->get_client());
+    return;
+  }
+  if (session->is_importing()) {
+    session->deny_close_sent = false;
+    dout(1) << __func__ << " " << session->info.inst << " is being imported;"
+	    << " leaving it to the session timeout" << dendl;
+    return;
+  }
+  if (!session->caps.empty() || !session->leases.empty() ||
+      session->get_request_count() || !session->delegated_inos.empty()) {
+    session->deny_close_sent = false;
+    dout(1) << __func__ << " " << session->info.inst << " holds "
+	    << session->caps.size() << " caps, " << session->leases.size()
+	    << " leases, " << session->get_request_count() << " requests, "
+	    << session->delegated_inos.size() << " delegated inos;"
+	    << " leaving it to the session timeout" << dendl;
+    return;
+  }
+  dout(1) << __func__ << " " << session->info.inst << " state "
+	  << session->get_state_name() << ": holds no caps, closing it" << dendl;
+  mds->clog->info() << "closing session of " << session->info.inst
+		    << " after a denied reconnect (it holds no caps)";
+  journal_close_session(session, Session::STATE_CLOSING, NULL);
+  session->deny_close_seq = session->get_state_seq();
+}
+
+/*
+ * Called at clientreplay_start and active_start, before the waiters are
+ * kicked (a parked REQUEST_OPEN from the same client must find the session
+ * closing, not open).
+ */
+void Server::close_deferred_denied_sessions()
+{
+  auto clients = std::move(deny_close_deferred);
+  deny_close_deferred.clear();
+  for (auto c : clients) {
+    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(c.v));
+    if (!session || !session->deny_close_sent ||
+	!(session->is_open() || session->is_stale() || session->is_opening()))
+      continue;
+    close_session_denied_reconnect(session);
+  }
+}
+
 void Server::reconnect_clients(MDSContext *reconnect_done_)
 {
   reconnect_done = reconnect_done_;
@@ -1629,6 +1740,9 @@ void Server::handle_client_reconnect(const cref_t<MClientReconnect> &m)
     auto reply = make_message<MClientSession>(CEPH_SESSION_CLOSE);
     reply->metadata["error_string"] = "client cannot reconnect when file system flag" 
                                         " refuse_client_session is set";
+    // As below: the client drops the session and closes this connection; do
+    // not leave it in standby for a later connection to reuse and reset.
+    m->get_connection()->mark_disposable();
     mds->send_message(reply, m->get_connection());
     return;
   }
@@ -1636,7 +1750,18 @@ void Server::handle_client_reconnect(const cref_t<MClientReconnect> &m)
   if (!session->is_open()) {
     dout(0) << " ignoring msg from not-open session " << *m << dendl;
     auto reply = make_message<MClientSession>(CEPH_SESSION_CLOSE);
+    // The client drops the session on CLOSE and closes this connection.
+    // Do not keep it in standby: a later connection from the same client
+    // would reuse it as a "previous session" and get reset again.
+    m->get_connection()->mark_disposable();
     mds->send_message(reply, m->get_connection());
+    // An OPENING session is one whose open is still being journaled: once
+    // that completes it would be OPEN although the client has just been told
+    // it is closed.
+    if (session->is_opening() || session->is_stale()) {
+      session->deny_close_sent = true;
+      close_session_denied_reconnect(session);
+    }
     return;
   }
 
@@ -1698,9 +1823,18 @@ void Server::handle_client_reconnect(const cref_t<MClientReconnect> &m)
 
   if (deny) {
     auto r = make_message<MClientSession>(CEPH_SESSION_CLOSE);
+    if (session->get_connection())
+      session->get_connection()->mark_disposable();  // see above
     mds->send_message_client(r, session);
     if (session->is_open()) {
-      client_reconnect_denied.insert(session->get_client());
+      if (mds->is_reconnect() &&
+	  client_reconnect_gather.count(session->get_client())) {
+	// reconnect_tick() deals with it
+	client_reconnect_denied.insert(session->get_client());
+      } else {
+	session->deny_close_sent = true;
+	close_session_denied_reconnect(session);
+      }
     }
     return;
   }
@@ -2279,6 +2413,9 @@ void Server::perf_gather_op_latency(const cref_t<MClientRequest> &req, utime_t l
   case CEPH_MDS_OP_RMDIR:
     code = l_mdss_req_rmdir_latency;
     break;
+  case CEPH_MDS_OP_RMTREE:
+    code = l_mdss_req_rmtree_latency;
+    break;
   case CEPH_MDS_OP_RENAME:
     code = l_mdss_req_rename_latency;
     break;
@@ -2355,7 +2492,8 @@ void Server::early_reply(const MDRequestRef& mdr, CInode *tracei, CDentry *trace
   //_rename_finish() does not send dentry link/unlink message to replicas.
   // so do not set xlocks on dentries "done", the xlocks prevent dentries
   // that have projected linkages from getting new replica.
-  mds->locker->set_xlocks_done(mdr.get(), req->get_op() == CEPH_MDS_OP_RENAME);
+  mds->locker->set_xlocks_done(mdr.get(), req->get_op() == CEPH_MDS_OP_RENAME ||
+                                           req->get_op() == CEPH_MDS_OP_RMTREE);
 
   dout(10) << "early_reply " << reply->get_result() 
 	   << " (" << cpp_strerror(reply->get_result())
@@ -2479,8 +2617,12 @@ void Server::reply_client_request(const MDRequestRef& mdr, const ref_t<MClientRe
     mds->send_message_client(reply, session);
   }
 
-  if (client_inst.name.is_mds() && reply->get_op() == CEPH_MDS_OP_RENAME) {
-    mds->send_message(reply, mdr->client_request->get_connection());
+  if (client_inst.name.is_mds()) {
+    int op = reply->get_op();
+    if (op == CEPH_MDS_OP_RENAME || op == CEPH_MDS_OP_UNLINK ||
+        op == CEPH_MDS_OP_RMDIR || op == CEPH_MDS_OP_RMTREE ||
+        op == CEPH_MDS_OP_RMSNAP)
+      mds->send_message(reply, mdr->client_request->get_connection());
   }
 
   if (req->is_queued_for_replay()) {
@@ -2492,7 +2634,10 @@ void Server::reply_client_request(const MDRequestRef& mdr, const ref_t<MClientRe
   }
 
   // clean up request
+  bool kick_trash = req->get_op() == CEPH_MDS_OP_RMTREE;
   mdcache->request_finish(mdr);
+  if (kick_trash)
+    mdcache->get_trash_manager().kick();
 
   // take a closer look at tracei, if it happens to be a remote link
   if (tracei && 
@@ -2761,6 +2906,10 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
 
   switch (reply->get_op()) {
   case CEPH_MDS_OP_RENAME:
+  case CEPH_MDS_OP_UNLINK:
+  case CEPH_MDS_OP_RMDIR:
+  case CEPH_MDS_OP_RMTREE:
+  case CEPH_MDS_OP_RMSNAP:
     break;
   default:
     dout(5) << " unknown client op " << reply->get_op() << dendl;
@@ -2770,10 +2919,13 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   // MDCache::shutdown_export_strays(). -EAGAIN comes from
   // MDCache::request_forward(): the rename was not done, so migrate
   // the stray again.
+  std::unique_ptr<MDSMetaRequest> owned = std::move(it->second);
+  mds->internal_client_requests.erase(it);
+
   inodeno_t again;
   bool retry = false;
   if (reply->get_result() == -EAGAIN && mds->is_stopping()) {
-    auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
+    auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(owned.get());
     if (req) {
       auto dnl = req->dentry->get_projected_linkage();
       if (dnl->is_primary()) {
@@ -2782,9 +2934,12 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
       }
     }
   }
+  if (auto *treq = dynamic_cast<TrashManager::TrashMetaRequest*>(owned.get()))
+    mdcache->get_trash_manager().handle_reply(treq, reply->get_result());
 
-  // releases the dentry
-  mds->internal_client_requests.erase(it);
+  // releases the dentry. A stray that is migrated again below must not
+  // still carry this request's reintegration_reqid.
+  owned.reset();
 
   if (retry)
     mdcache->shutdown_export_stray_finish(again);
@@ -2964,6 +3119,9 @@ void Server::dispatch_client_request(const MDRequestRef& mdr)
   case CEPH_MDS_OP_UNLINK:
   case CEPH_MDS_OP_RMDIR:
     handle_client_unlink(mdr);
+    break;
+  case CEPH_MDS_OP_RMTREE:
+    handle_client_rmtree(mdr);
     break;
   case CEPH_MDS_OP_RENAME:
     handle_client_rename(mdr);
@@ -3540,6 +3698,12 @@ void Server::handle_peer_auth_pin_ack(const MDRequestRef& mdr, const cref_t<MMDS
  */
 bool Server::check_access(const MDRequestRef& mdr, CInode *in, unsigned mask)
 {
+  // Internal purge and rmtree run as the MDS. Path caps do not apply.
+  if (mdr->reqid.name.is_mds() && mdr->client_request &&
+      (mdr->client_request->get_op() == CEPH_MDS_OP_RMTREE ||
+       in->is_trash() || in->is_under_trash()))
+    return true;
+
   if (mdr->session) {
     std::string_view fs_name = mds->mdsmap->get_fs_name();
     bool check_qtine = in->is_under_quarantine()
@@ -4104,6 +4268,20 @@ CDentry* Server::rdlock_path_xlock_dentry(const MDRequestRef& mdr,
     return nullptr;
   }
 
+  // Names inside a trashed tree are gone from the namespace. Unlink and
+  // rmdir stay allowed so a client can still drop a cached child. The
+  // MDS itself, and the rmtree rename into the trash directory, proceed.
+  if ((diri->is_trash() || diri->is_under_trash()) &&
+      !(mdr->has_more() && mdr->more()->rmtree_ready) &&
+      !mdr->reqid.name.is_mds()) {
+    int op = mdr->client_request ? mdr->client_request->get_op() : -1;
+    if (op != CEPH_MDS_OP_UNLINK && op != CEPH_MDS_OP_RMDIR) {
+      dout(10) << "client op in trash on " << *diri << dendl;
+      respond_to_request(mdr, -ENOENT);
+      return nullptr;
+    }
+  }
+
   CDentry::linkage_t *dnl = dn->get_projected_linkage();
   if (dnl->is_null()) {
     if (!create && okexist) {
@@ -4207,6 +4385,34 @@ Server::rdlock_two_paths_xlock_destdn(const MDRequestRef& mdr, bool xlock_srcdn)
   if (!destdir->get_inode()->is_base() &&
       destdir->get_inode()->get_projected_parent_dir()->inode->is_stray()) {
     respond_to_request(mdr, -ENOENT);
+    return std::make_pair(nullptr, nullptr);
+  }
+
+  auto trash_blocked = [&](CInode *diri) {
+    return diri->is_trash() || diri->is_under_trash();
+  };
+  if ((trash_blocked(srcdir->get_inode()) || trash_blocked(destdir->get_inode())) &&
+      !(mdr->has_more() && mdr->more()->rmtree_ready) &&
+      !mdr->reqid.name.is_mds()) {
+    int op = mdr->client_request ? mdr->client_request->get_op() : -1;
+    if (op != CEPH_MDS_OP_UNLINK && op != CEPH_MDS_OP_RMDIR) {
+      dout(10) << "client rename touches trash" << dendl;
+      respond_to_request(mdr, -ENOENT);
+      return std::make_pair(nullptr, nullptr);
+    }
+  }
+
+  // The rank that holds the name moves the tree into its own trash.
+  // handle_client_rmtree() unlocked the path before it started the rename,
+  // and the name can be exported until it is locked again. Carrying on from
+  // here would be a rename between two ranks that holds a wrlock on a replica
+  // of the directory's filelock. The rank that holds the name cannot freeze
+  // the inode for the rename once it starts to change the state of that lock.
+  if (mdr->has_more() && mdr->more()->rmtree_ready && !srcdn->is_auth()) {
+    mds_rank_t auth = srcdn->authority().first;
+    dout(7) << "rmtree: " << *srcdn << " is not auth here any more, forwarding to mds."
+            << auth << dendl;
+    mdcache->request_forward(mdr, auth);
     return std::make_pair(nullptr, nullptr);
   }
 
@@ -8668,6 +8874,14 @@ void Server::_commit_peer_link(const MDRequestRef& mdr, int r, CInode *targeti)
   ceph_assert(g_conf()->mds_kill_link_at != 7);
 
   if (r == 0) {
+    // The last link went, and it was a remote one: the inode is a stray
+    // here. Flag it as _unlink_local() does, so that the stray is evaluated
+    // again when its last cap or replica goes. Without the flag it stays
+    // until the inode is no longer dirty.
+    if (targeti->get_inode()->nlink == 0) {
+      targeti->state_set(CInode::STATE_ORPHAN);
+    }
+
     // drop our pins, etc.
     mdr->cleanup();
 
@@ -8856,6 +9070,14 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
   ceph_assert(!dnl->is_null());
   CInode *in = dnl->get_inode();
 
+  // A client cannot name a stray dentry, an MDS can. What it links to is
+  // unlinked already, and the stray dentry to move it to would be this one.
+  if (dn->get_dir()->get_inode()->is_stray()) {
+    dout(7) << "handle_client_unlink on stray " << *dn << dendl;
+    respond_to_request(mdr, -ENOENT);
+    return;
+  }
+
   if (rmdir) {
     dout(7) << "handle_client_rmdir on " << *dn << dendl;
   } else {
@@ -8952,6 +9174,15 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
       if (in->snaprealm || follows + 1 > in->get_oldest_snap()) {
 	sr_t *new_srnode = in->prepare_new_srnode(follows);
 	in->record_snaprealm_past_parent(new_srnode, straydn->get_dir()->inode->find_snaprealm());
+	if (in->is_dir() && dn->get_dir()->get_inode()->is_trash()) {
+	  // The realm of a tree in trash was given every snapshot of the
+	  // realm the tree left, for what was in the tree (see
+	  // handle_client_rename). The tree is empty now. The directory
+	  // is only in the snapshots taken since it was made, and the
+	  // older ones would keep it in stray until they are removed.
+	  auto& past = new_srnode->past_parent_snaps;
+	  past.erase(past.begin(), past.lower_bound(in->get_oldest_snap()));
+	}
 	mdr->more()->desti_srnode = new_srnode;
       }
     }
@@ -9036,7 +9267,8 @@ void Server::_unlink_local(const MDRequestRef& mdr, CDentry *dn, CDentry *strayd
   auto pi = in->project_inode(mdr);
   {
     std::string t;
-    dn->make_path_string(t, true);
+    if (!in->make_trash_prior_path(t))
+      dn->make_path_string(t, true);
     dout(20) << " stray_prior_path = " << t << dendl;
     pi.inode->stray_prior_path = std::move(t);
   }
@@ -9612,6 +9844,57 @@ public:
  * destdn replicas need not also replicate srci.  this only works when 
  * destdn is leader.
  */
+void Server::handle_client_rmtree(const MDRequestRef& mdr)
+{
+  if (mdr->has_more() && mdr->more()->rmtree_ready) {
+    handle_client_rename(mdr);
+    return;
+  }
+
+  CDentry *dn = rdlock_path_xlock_dentry(mdr, false, true);
+  if (!dn)
+    return;
+
+  CDentry::linkage_t *dnl = dn->get_projected_linkage();
+  if (dnl->is_remote() || !dnl->is_primary() || !dnl->get_inode()->is_dir()) {
+    respond_to_request(mdr, -ENOTDIR);
+    return;
+  }
+  CInode *in = dnl->get_inode();
+  if (!check_access(mdr, dn->get_dir()->get_inode(), MAY_WRITE))
+    return;
+  if (!g_conf().get_val<bool>("mds_inject_rmtree_skip_snap_check") &&
+      (in->get_projected_inode()->rstat.rsnaps > 0 ||
+       (in->snaprealm && !in->snaprealm->srnode.snaps.empty()))) {
+    respond_to_request(mdr, -ENOTEMPTY);
+    return;
+  }
+  CInode *trash = mdcache->get_trash_inode();
+  if (!trash) {
+    respond_to_request(mdr, -EAGAIN);
+    return;
+  }
+
+  std::string hex;
+  in->name_stray_dentry(hex);
+  mdr->more()->filepath2 = filepath(dn->get_name(), dn->get_dir()->ino());
+  mdr->more()->filepath1 = filepath(hex, trash->ino());
+  mdr->more()->rmtree_ready = true;
+
+  // The source path is locked. Drop it and run the move as a depth-1 rename
+  // into this rank's trash directory, which takes locks in tree order.
+  mds->locker->request_drop_locks(mdr);
+  mdr->drop_local_auth_pins();
+  mdr->put_stickydirs();
+  mdr->locking_state = 0;
+  mdr->dir_root[0] = 0;
+  mdr->dir_root[1] = 0;
+  mdr->dn[0].clear();
+  mdr->dn[1].clear();
+
+  handle_client_rename(mdr);
+}
+
 void Server::handle_client_rename(const MDRequestRef& mdr)
 {
   const auto& req = mdr->client_request;
@@ -9628,8 +9911,8 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
     return;
   }
 
-  filepath destpath = req->get_filepath();
-  filepath srcpath = req->get_filepath2();
+  filepath destpath = mdr->get_filepath();
+  filepath srcpath = mdr->get_filepath2();
   if (srcpath.is_last_dot_or_dotdot() || destpath.is_last_dot_or_dotdot()) {
     respond_to_request(mdr, -EBUSY);
     return;
@@ -9676,9 +9959,13 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
   }
 
   // is this a stray migration, reintegration or merge? (sanity checks!)
+  bool into_trash = destdir->inode->is_trash() ||
+                    (mdr->has_more() && mdr->more()->rmtree_ready);
+  bool from_trash = srcdir->inode->is_trash() || srcdir->inode->is_under_trash();
   if (mdr->reqid.name.is_mds() &&
       !(MDS_INO_IS_STRAY(srcpath.get_ino()) &&
 	MDS_INO_IS_STRAY(destpath.get_ino())) &&
+      !into_trash && !from_trash &&
       !(destdnl->is_remote() &&
 	destdnl->get_remote_ino() == srci->ino())) {
     respond_to_request(mdr, -EINVAL);  // actually, this won't reply, but whatev.
@@ -9724,7 +10011,10 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
   // src+dest traces _must_ share a common ancestor for locking to prevent orphans
   if (destpath.get_ino() != srcpath.get_ino() &&
       !(req->get_source().is_mds() &&
-	MDS_INO_IS_STRAY(srcpath.get_ino()))) {  // <-- mds 'rename' out of stray dir is ok!
+	MDS_INO_IS_STRAY(srcpath.get_ino())) &&  // <-- mds 'rename' out of stray dir is ok!
+      !(mdr->has_more() && mdr->more()->rmtree_ready) &&
+      !destdir->inode->is_trash() &&
+      !srcdir->inode->is_trash()) {
     CInode *srcbase = srctrace[0]->get_dir()->get_inode();
     CInode *destbase = desttrace[0]->get_dir()->get_inode();
     // ok, extend srctrace toward root until it is an ancestor of desttrace.
@@ -9771,6 +10061,11 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
     // we need to update srci's ctime.  xlock its least contended lock to do that...
     lov.add_xlock(&srci->linklock);
     lov.add_xlock(&srci->snaplock);
+    if (mdr->has_more() && mdr->more()->rmtree_ready && srci->is_dir()) {
+      // Drop cached children and async-dirop lock caches on every client.
+      lov.add_wrlock(&srci->filelock);
+      lov.add_wrlock(&srci->nestlock);
+    }
 
     if (oldin) {
       // xlock oldin (for nlink--)
@@ -9809,20 +10104,37 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
   if (linkmerge)
     ceph_assert(srcdir->inode->is_stray() && srcdnl->is_primary() && destdnl->is_remote());
 
+  // Only before a witness is asked to prepare. A witness that has prepared
+  // commits when this request finishes, whatever the result.
+  if (mdr->has_more() && mdr->more()->rmtree_ready &&
+      mdr->more()->witnessed.empty() && mdr->more()->waiting_on_peer.empty()) {
+    if (!srci->is_dir()) {
+      respond_to_request(mdr, -ENOTDIR);
+      return;
+    }
+    if (!g_conf().get_val<bool>("mds_inject_rmtree_skip_snap_check") &&
+        (srci->get_projected_inode()->rstat.rsnaps > 0 ||
+         (srci->snaprealm && !srci->snaprealm->srnode.snaps.empty()))) {
+      respond_to_request(mdr, -ENOTEMPTY);
+      return;
+    }
+  }
+
+  bool dest_is_trash = destdir->inode->is_trash();
   if ((!mdr->has_more() || mdr->more()->witnessed.empty())) {
     if (!check_access(mdr, srcdir->get_inode(), MAY_WRITE))
       return;
 
-    if (!check_access(mdr, destdn->get_dir()->get_inode(), MAY_WRITE))
+    if (!dest_is_trash && !check_access(mdr, destdn->get_dir()->get_inode(), MAY_WRITE))
       return;
 
-    if (!linkmerge && !check_fragment_space(mdr, destdn->get_dir()))
+    if (!dest_is_trash && !linkmerge && !check_fragment_space(mdr, destdn->get_dir()))
       return;
 
-    if (!linkmerge && !check_dir_max_entries(mdr, destdn->get_dir()))
+    if (!dest_is_trash && !linkmerge && !check_dir_max_entries(mdr, destdn->get_dir()))
       return;
 
-    if (!check_access(mdr, srci, MAY_WRITE))
+    if (!dest_is_trash && !check_access(mdr, srci, MAY_WRITE))
       return;
   }
 
@@ -9863,7 +10175,8 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
     dout(20) << "src_realm " << *src_realm << dendl;
     dout(20) << "dest_realm " << *dest_realm << dendl;
     if (src_realm != dest_realm &&
-	src_realm->get_subvolume_ino() != dest_realm->get_subvolume_ino()) {
+	src_realm->get_subvolume_ino() != dest_realm->get_subvolume_ino() &&
+	!destdir->inode->is_trash()) {
       respond_to_request(mdr, -EXDEV);
       return;
     }
@@ -9933,9 +10246,25 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
 	mdr->more()->srci_srnode = new_srnode;
       } else if (srcdnl->is_primary()) {
 	snapid_t follows = src_realm->get_newest_seq();
+	// A tree that goes to trash leaves its realm with everything in it.
+	// The inodes below it that have client caps are moved to the new
+	// realm only when the tree gets one of its own, here and on every
+	// rank that holds part of it. Left on the old realm's lists, they
+	// outlive it on a rank that is stopping.
+	bool to_trash = destdir->inode->is_trash() && srci->is_dir();
 	if (src_realm != dest_realm &&
-	    (srci->snaprealm || follows + 1 > srci->get_oldest_snap())) {
+	    (srci->snaprealm || to_trash ||
+	     follows + 1 > srci->get_oldest_snap())) {
+	  bool first_realm = !srci->get_projected_srnode();
 	  sr_t *new_srnode = srci->prepare_new_srnode(follows);
+	  if (to_trash && first_realm) {
+	    // A realm starts out with the snapshots of the realm it leaves
+	    // that its inode is in. What is in the tree may be older than
+	    // the directory at the top of it (renamed into it), and in older
+	    // snapshots: take them all, or the trash walker unlinks such a
+	    // file with those snapshots unknown and they lose its data.
+	    new_srnode->current_parent_since = 1;
+	  }
 	  srci->record_snaprealm_past_parent(new_srnode, dest_realm);
 	  mdr->more()->srci_srnode = new_srnode;
 	}
@@ -9954,6 +10283,9 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
    * (currently, it can ignore rename effects, because the resolve
    * stage will sort them out.)
    */
+  if (destdir->inode->is_trash() && srci->is_dir())
+    mdcache->get_trash_manager().add_subtree_witnesses(mdr, srci);
+
   set<mds_rank_t> witnesses = mdr->more()->extra_witnesses;
   if (srcdn->is_auth())
     srcdn->list_replicas(witnesses);
@@ -10067,7 +10399,10 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
   // -- commit locally --
   C_MDS_rename_finish *fin = new C_MDS_rename_finish(this, mdr, srcdn, destdn, straydn);
 
-  journal_and_reply(mdr, srci, destdn, le, fin);
+  if (mdr->has_more() && mdr->more()->rmtree_ready)
+    journal_and_reply(mdr, nullptr, nullptr, le, fin);
+  else
+    journal_and_reply(mdr, srci, destdn, le, fin);
   mds->balancer->maybe_fragment(destdn->get_dir(), false);
 }
 
@@ -10102,6 +10437,16 @@ void Server::_rename_finish(const MDRequestRef& mdr, CDentry *srcdn, CDentry *de
   // did we import srci?  if so, explicitly ack that import that, before we unlock and reply.
 
   ceph_assert(g_conf()->mds_kill_rename_at != 7);
+
+  // A stray that another rank migrated to us (migrate_stray()) loses its
+  // state bits on the way. Set them as prepare_stray_dentry() and
+  // scan_stray_dir() do, so that the stray is evaluated again when it loses
+  // a reference, e.g. when a client closes the unlinked file.
+  if (destdnl->is_primary() && destdn->get_dir()->get_inode()->is_stray()) {
+    destdn->state_set(CDentry::STATE_STRAY);
+    if (in->is_auth() && in->get_inode()->nlink == 0)
+      in->state_set(CInode::STATE_ORPHAN);
+  }
 
   // clean up?
   // evaluate stray before dropping locks to avoid racing with
@@ -10379,6 +10724,11 @@ void Server::_rename_prepare(const MDRequestRef& mdr,
       spi->change_attr++;
       if (linkmerge)
 	spi->nlink--;
+      if (destdn->get_dir()->inode->is_trash()) {
+        std::string t;
+        srcdn->make_path_string(t, false);
+        spi->stray_prior_path = std::move(t);
+      }
     }
     if (tpi) {
       tpi->ctime = mdr->get_op_stamp();
@@ -10787,6 +11137,12 @@ void Server::_rename_apply(const MDRequestRef& mdr, CDentry *srcdn, CDentry *des
   // removing a new dn?
   if (srcdn->is_auth())
     srcdn->get_dir()->try_remove_unlinked_dn(srcdn);
+
+  if (destdn->get_linkage()->is_primary()) {
+    CInode *moved = destdn->get_linkage()->get_inode();
+    if (moved && moved->is_dir() && destdn->get_dir()->inode->is_trash())
+      mdcache->get_trash_manager().note_trashed(moved);
+  }
 }
 
 
@@ -11923,6 +12279,11 @@ void Server::handle_client_mksnap(const MDRequestRef& mdr)
     // no snaps in system dirs (root is ok)
     dout(5) << "is an internal system dir" << dendl;
     respond_to_request(mdr, -EPERM);
+    return;
+  }
+  if (diri->is_trash() || diri->is_under_trash()) {
+    dout(5) << "no snapshots under trash" << dendl;
+    respond_to_request(mdr, -ENOENT);
     return;
   }
   

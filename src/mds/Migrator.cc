@@ -30,6 +30,7 @@
 
 #include "common/filepath.h"
 #include "common/debug.h"
+#include "common/errno.h" // for cpp_strerror()
 #include "common/likely.h"
 
 #include "events/EExport.h"
@@ -950,6 +951,12 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   } else if (parent && parent->inode->is_stray()
              && parent->get_parent_dir()->ino() != MDS_INO_MDSDIR(dest)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": in stray directory" << dendl;
+    return;
+  } else if (dir->inode->is_trash()) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir << ": is the trash directory" << dendl;
+    return;
+  } else if (dir->inode->is_under_trash() && !mds->is_stopping()) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir << ": under trash" << dendl;
     return;
   } else if (dir->inode->is_quiesced()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": is quiesced" << dendl;
@@ -2498,13 +2505,18 @@ void Migrator::handle_export_discover(const cref_t<MExportDirDiscover> &m, bool 
     if (r < 0) {
       if (r == -EAGAIN) {
         dout(5) << "blocking import during quiesce" << dendl;
-        import_reverse_discovering(df);
-        mds->send_message_mds(make_message<MExportDirDiscoverAck>(df, m->get_tid(), false), from);
-        return;
       } else {
-        dout(7) << "failed to discover or not dir " << m->get_path() << ", NAK" << dendl;
-        ceph_abort();    // this shouldn't happen if the auth pins its path properly!!!!
+        /* The exporter holds its path, but our replica of it can be behind:
+         * a dentry that was unlinked and linked again stays null here until
+         * the dentry_link from its auth arrives, and messages from two ranks
+         * are not ordered. With MDS_TRAVERSE_PATH_LOCKED the traverse does
+         * not wait for such a dentry, so let the exporter cancel. */
+        dout(5) << "failed to discover " << m->get_path() << ": "
+                << cpp_strerror(r) << ", NAK" << dendl;
       }
+      import_reverse_discovering(df);
+      mds->send_message_mds(make_message<MExportDirDiscoverAck>(df, m->get_tid(), false), from);
+      return;
     }
 
     ceph_abort(); // this shouldn't happen; the get_inode above would have succeeded.
@@ -3355,6 +3367,8 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
   // did i just import mydir?
   if (dir->ino() == MDS_INO_MDSDIR(mds->get_nodeid()))
     mdcache->populate_mydir();
+
+  mdcache->get_trash_manager().note_imported(dir->inode);
 
   // is it empty?
   if (dir->get_num_head_items() == 0 &&
