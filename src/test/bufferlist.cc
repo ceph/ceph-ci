@@ -3175,6 +3175,30 @@ TEST(BufferList, PrepareIovsBoundaries) {
   }
 }
 
+TEST(BufferPtr, AdoptableLocalAndInvalidateCrc) {
+  auto owned = bufferptr(buffer::create_page_aligned(4096));
+  memset(owned.c_str(), 'A', owned.length());
+  EXPECT_TRUE(owned.is_adoptable_local());
+
+  // Populate raw CRC cache via bufferlist::crc32c(), mutate via c_str(),
+  // invalidate_crc(), and verify fresh CRC is computed.
+  bufferlist bl;
+  bl.append(owned);
+  uint32_t crc_before = bl.crc32c(-1);
+  owned.c_str()[0] = 'B';
+  owned.invalidate_crc();
+  uint32_t crc_after = bl.crc32c(-1);
+  bufferlist fresh;
+  fresh.append(buffer::copy(owned.c_str(), owned.length()));
+  EXPECT_NE(crc_before, crc_after);
+  EXPECT_EQ(fresh.crc32c(-1), crc_after);
+
+  // Non-owning raw_static must not be reported as adoptable
+  alignas(4096) char static_buf[4096] = {};
+  bufferptr stat_bp(buffer::create_static(sizeof(static_buf), static_buf));
+  EXPECT_FALSE(stat_bp.is_adoptable_local());
+}
+
 /*
  * Local Variables:
  * compile-command: "cd .. ; make unittest_bufferlist && 

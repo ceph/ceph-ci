@@ -681,7 +681,8 @@ public:
     laddr_hint_t laddr_hint,
     extent_len_t len,
     std::optional<LBAMapping> pos = std::nullopt,
-    placement_hint_t placement_hint = placement_hint_t::HOT) {
+    placement_hint_t placement_hint = placement_hint_t::HOT,
+    const ceph::bufferlist *data_bl = nullptr) {
     static_assert(is_data_type(T::TYPE));
     LOG_PREFIX(TransactionManager::alloc_data_extents);
     SUBDEBUGT(seastore_tm, "{} hint {}~0x{:x} phint={} ...",
@@ -694,7 +695,8 @@ public:
           {
             placement_hint, INIT_GENERATION, false, P_ADDR_NULL,
             epm->get_write_policy(T::TYPE, len)
-          });
+          },
+          data_bl);
       } catch (crimson::ct_error::eagain&) {}
       if (exts.empty()) {
         epm->maybe_wake_background();

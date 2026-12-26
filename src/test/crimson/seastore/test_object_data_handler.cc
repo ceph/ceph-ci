@@ -254,9 +254,8 @@ struct object_data_handler_test_t:
       len);
     bufferlist bl;
     bl.append(
-      bufferptr(
-	obj.known_contents,
-	offset,
+      ceph::buffer::copy(
+	obj.known_contents.c_str() + offset,
 	len));
     with_trans_intr(t, [&](auto &t) {
       return seastar::do_with(
@@ -1111,6 +1110,180 @@ TEST_P(object_data_handler_test_t, uninitialized_data_extents_full_coverage) {
     epm->check_usage();
     read(0, 140 << 10);
     read(0, 140 << 10, 0);
+  });
+}
+
+// Verify zero-copy page-aligned buffer adoption, CoW protection when an external
+// reference is held during delta overwrite, CRC cache invalidation on in-place
+// delta overwrite, non-adoption of raw_static, and slack guard against pinning
+// oversized raw allocations.
+TEST_P(object_data_handler_test_t, zero_copy_adopt_and_cow_overwrite) {
+  run_async([this] {
+    disable_max_extent_size();
+    enable_delta_based_overwrite();
+
+    auto raw_write = [this](objaddr_t off, bufferlist bl) {
+      auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return seastar::do_with(
+          std::move(bl),
+          ObjectDataHandler(MAX_OBJECT_SIZE),
+          [off, this, &t](auto &bl, auto &objhandler) {
+            return objhandler.write(
+              ObjectDataHandler::context_t{*tm, t, *head.onode},
+              off,
+              bl);
+          });
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    };
+
+    auto raw_read = [this](objaddr_t off, extent_len_t len) {
+      auto t = create_read_transaction();
+      return with_trans_intr(*t, [&](auto &t) {
+        return ObjectDataHandler(MAX_OBJECT_SIZE).read(
+          ObjectDataHandler::context_t{*tm, t, *head.onode},
+          off,
+          len);
+      }).unsafe_get();
+    };
+
+    // 1. Page-aligned 64 KiB write adopted zero-copy while caller retains a ref
+    constexpr extent_len_t SZ = 64 << 10;
+    auto shared_bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+    memset(shared_bp.c_str(), 'A', SZ);
+    {
+      bufferlist bl;
+      bl.append(shared_bp);
+      // Pre-populate raw CRC cache (just like msgr2 RX check_segment_crc)
+      (void)bl.crc32c(-1);
+      raw_write(0, std::move(bl));
+    }
+    if (!is_spdk_dma_active()) {
+      // Adopted into SeaStore cache, so raw_nref > 1
+      EXPECT_GT(shared_bp.raw_nref(), 1);
+    }
+
+    // Delta-based overwrite while shared_bp is still externally referenced:
+    // must CoW and leave shared_bp untouched.
+    {
+      bufferlist delta_bl;
+      delta_bl.append(std::string(4096, 'B'));
+      raw_write(4096, std::move(delta_bl));
+    }
+    for (extent_len_t i = 0; i < SZ; ++i) {
+      ASSERT_EQ(shared_bp[i], 'A');
+    }
+    {
+      auto got = raw_read(0, SZ);
+      std::string s = got.to_str();
+      ASSERT_EQ(s.size(), SZ);
+      for (extent_len_t i = 0; i < 4096; ++i) ASSERT_EQ(s[i], 'A');
+      for (extent_len_t i = 4096; i < 8192; ++i) ASSERT_EQ(s[i], 'B');
+      for (extent_len_t i = 8192; i < SZ; ++i) ASSERT_EQ(s[i], 'A');
+    }
+
+    // 2. Adopted buffer with cached CRC + no external ref: in-place delta
+    // overwrite MUST invalidate raw CRC cache so subsequent read().crc32c()
+    // returns the updated CRC (not the stale pre-overwrite CRC).
+    {
+      auto unique_bp = bufferptr(ceph::buffer::create_page_aligned(SZ));
+      memset(unique_bp.c_str(), 'C', SZ);
+      bufferlist bl;
+      bl.append(unique_bp);
+      uint32_t old_crc = bl.crc32c(-1);
+      unique_bp = bufferptr(); // drop external ref so raw_nref == 1 after write
+      raw_write(SZ, std::move(bl));
+
+      bufferlist delta_bl;
+      delta_bl.append(std::string(4096, 'D'));
+      raw_write(SZ, std::move(delta_bl));
+
+      auto got = raw_read(SZ, SZ);
+      uint32_t got_crc = got.crc32c(-1);
+      bufferlist fresh;
+      fresh.append(got.to_str());
+      uint32_t expected_crc = fresh.crc32c(-1);
+      EXPECT_NE(got_crc, old_crc);
+      EXPECT_EQ(got_crc, expected_crc);
+    }
+
+    // 3. Non-owning raw_static page-aligned buffer must NOT be adopted
+    {
+      alignas(4096) char static_buf[8192];
+      memset(static_buf, 'S', sizeof(static_buf));
+      bufferlist bl;
+      bl.append(bufferptr(ceph::buffer::create_static(sizeof(static_buf), static_buf)));
+      raw_write(2 * SZ, std::move(bl));
+      // Mutate caller's static storage: SeaStore's copy must be unaffected
+      memset(static_buf, 'X', sizeof(static_buf));
+      auto got = raw_read(2 * SZ, sizeof(static_buf));
+      std::string s = got.to_str();
+      for (char c : s) ASSERT_EQ(c, 'S');
+    }
+
+    // 4. Memory-amplification guards:
+    //  a) 4 KiB slice of a 1 MiB raw must NOT be adopted
+    //  b) 4 KiB slice of an 8 KiB raw must NOT be adopted (small_pool 2x guard)
+    //  c) 64 KiB slice of a 68 KiB raw must NOT be adopted (buddy 128 KiB > 64 KiB)
+    {
+      auto huge_bp = bufferptr(ceph::buffer::create_page_aligned(1 << 20));
+      memset(huge_bp.c_str(), 'H', 4096);
+      bufferlist bl;
+      bl.append(bufferptr(huge_bp, 0, 4096));
+      raw_write(3 * SZ, std::move(bl));
+      EXPECT_EQ(huge_bp.raw_nref(), 1);
+      auto got = raw_read(3 * SZ, 4096);
+      std::string s = got.to_str();
+      for (char c : s) ASSERT_EQ(c, 'H');
+
+      auto bp8k = bufferptr(ceph::buffer::create_page_aligned(8192));
+      memset(bp8k.c_str(), 'E', 4096);
+      bufferlist bl8k;
+      bl8k.append(bufferptr(bp8k, 0, 4096));
+      raw_write(3 * SZ + 4096, std::move(bl8k));
+      EXPECT_EQ(bp8k.raw_nref(), 1);
+      auto got8k = raw_read(3 * SZ + 4096, 4096).to_str();
+      for (char c : got8k) ASSERT_EQ(c, 'E');
+
+      constexpr extent_len_t K64 = 65536;
+      auto bp68k = bufferptr(ceph::buffer::create_page_aligned(K64 + 4096));
+      memset(bp68k.c_str(), 'B', K64);
+      bufferlist bl68k;
+      bl68k.append(bufferptr(bp68k, 0, K64));
+      raw_write(4 * SZ, std::move(bl68k));
+      EXPECT_EQ(bp68k.raw_nref(), 1);
+      auto got68k = raw_read(4 * SZ, K64).to_str();
+      ASSERT_EQ(got68k.size(), K64);
+      for (char c : got68k) ASSERT_EQ(c, 'B');
+
+      // Exact 64 KiB raw IS adopted zero-copy
+      auto bp64k = bufferptr(ceph::buffer::create_page_aligned(K64));
+      memset(bp64k.c_str(), 'Z', K64);
+      bufferlist bl64k;
+      bl64k.append(bp64k);
+      raw_write(4 * SZ + K64, std::move(bl64k));
+      EXPECT_GT(bp64k.raw_nref(), 1);
+      auto got64k = raw_read(4 * SZ + K64, K64).to_str();
+      ASSERT_EQ(got64k.size(), K64);
+      for (char c : got64k) ASSERT_EQ(c, 'Z');
+    }
+
+    // 5. Verify replay/restart (exercises ObjectDataBlock::apply_delta and
+    // record data_crc validation on disk)
+    restart();
+    {
+      auto got0 = raw_read(0, SZ).to_str();
+      for (extent_len_t i = 0; i < 4096; ++i) ASSERT_EQ(got0[i], 'A');
+      for (extent_len_t i = 4096; i < 8192; ++i) ASSERT_EQ(got0[i], 'B');
+      for (extent_len_t i = 8192; i < SZ; ++i) ASSERT_EQ(got0[i], 'A');
+      auto got1 = raw_read(SZ, SZ).to_str();
+      for (extent_len_t i = 0; i < 4096; ++i) ASSERT_EQ(got1[i], 'D');
+      for (extent_len_t i = 4096; i < SZ; ++i) ASSERT_EQ(got1[i], 'C');
+    }
+
+    disable_delta_based_overwrite();
+    enable_max_extent_size();
   });
 }
 
