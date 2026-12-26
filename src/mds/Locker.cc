@@ -1202,6 +1202,13 @@ void Locker::create_lock_cache(const MDRequestRef& mdr, CInode *diri, file_layou
       dout(10) << " unstable " << *p.lock << " on " << *obj << ", noop" << dendl;
       return;
     }
+    // Local locks are always stable.  If a quiesce waits for the quiescelock,
+    // it has invalidated the lock caches that were there when it came.  It
+    // would not notice a new one, and that would keep the lock.
+    if (p.lock->is_waiter_for(SimpleLock::WAIT_XLOCK)) {
+      dout(10) << " there is a waiter to xlock " << *p.lock << " on " << *obj << ", noop" << dendl;
+      return;
+    }
   }
 
   auto lock_cache = new MDLockCache(cap, opcode);
