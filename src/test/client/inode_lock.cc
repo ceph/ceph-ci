@@ -189,3 +189,36 @@ TEST(PerCpuSlots, SizesAndIndexes)
   unsigned cpu = ceph::cpu_index();
   (void)cpu;   // any value: it is masked by the users
 }
+
+/*
+ * The cache lines at the head of an inode, by who writes them (see
+ * Inode.h): a member added in the wrong place would bring back the false
+ * sharing they avoid, which only a benchmark would show.
+ */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+TEST(InodeLayout, WritersKeepTheirOwnCacheLines)
+{
+  constexpr size_t LINE = 64;
+#define FIRST(m) (offsetof(Inode, m) / LINE)
+#define LAST(m) ((offsetof(Inode, m) + sizeof(Inode::m) - 1) / LINE)
+  EXPECT_EQ(LINE, alignof(Inode));
+  // the ref counts, which lookups, opens and closes write
+  EXPECT_EQ(0u, FIRST(ll_ref));
+  // cached reads write it
+  EXPECT_LT(LAST(ll_ref), FIRST(fast_rd_refs));
+  // the holders of lock write its first line
+  EXPECT_EQ(0u, offsetof(Inode, lock) % LINE);
+  EXPECT_LT(LAST(fast_rd_refs), FIRST(lock));
+  // read by a getattr without any lock
+  EXPECT_LT(FIRST(lock), FIRST(fast_caps));
+  // what every reader reads
+  EXPECT_LT(LAST(fast_caps), FIRST(ino));
+  EXPECT_LT(LAST(fast_caps), FIRST(oset));
+  // buffered writers push to it without a lock
+  EXPECT_LT(LAST(auth_cap), FIRST(fast_writes));
+  EXPECT_LT(LAST(fast_writes), FIRST(shared_gen));
+#undef FIRST
+#undef LAST
+}
+#pragma GCC diagnostic pop
