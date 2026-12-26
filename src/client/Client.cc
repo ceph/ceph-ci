@@ -5210,6 +5210,19 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	     << " implemented " << ccap_string(cap.implemented)
 	     << " revoking " << ccap_string(revoking) << dendl;
 
+    /* are async ops still using what the mds wants back? */
+    if (in->is_dir() && (revoking & cap_used) &&
+	!(in->dirty_caps && (flags & CHECK_CAPS_NODELAY))) {
+      // All we could answer now is "not yet", and that can do harm. The mds may
+      // still have to look at some of the ops, and their cap releases are from
+      // before the revoke. After such an answer they could make it believe that
+      // we have nothing left to give back. put_cap_ref() gets us here again
+      // when the last op has its reply.
+      ldout(cct, 10) << " async ops still use " << ccap_string(revoking & cap_used)
+		     << dendl;
+      continue;
+    }
+
     if (in->wanted_max_size > in->max_size &&
 	in->wanted_max_size > in->requested_max_size &&
 	&cap == in->auth_cap)
