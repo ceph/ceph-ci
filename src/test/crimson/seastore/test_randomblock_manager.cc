@@ -186,3 +186,57 @@ TEST_F(rbm_test_t, open_read_write_test)
  });
 }
 
+TEST_F(rbm_test_t, writev_test)
+{
+ run_async([this] {
+   // Multi-buffer scatter-gather writev across 4 contiguous blocks
+   auto b0 = generate_extent(1);
+   auto b1 = generate_extent(2);
+   auto b2 = generate_extent(1);
+   bufferlist expected;
+   expected.append(b0);
+   expected.append(b1);
+   expected.append(b2);
+   ASSERT_EQ(expected.length(), 4 * block_size);
+
+   bufferlist to_write = expected;
+   paddr_t paddr = convert_abs_addr_to_paddr(
+     block_size, rbm_manager->get_device_id());
+   rbm_manager->writev(paddr, std::move(to_write)).unsafe_get();
+
+   auto read_back = bufferptr(ceph::buffer::create_page_aligned(4 * block_size));
+   read(block_size, read_back);
+   bufferlist got;
+   got.append(read_back);
+   ASSERT_EQ(got, expected);
+
+   // Persistence across close/reopen
+   close();
+   open();
+   auto read_back2 = bufferptr(ceph::buffer::create_page_aligned(4 * block_size));
+   read(block_size, read_back2);
+   bufferlist got2;
+   got2.append(read_back2);
+   ASSERT_EQ(got2, expected);
+
+   // Empty bufferlist writev must succeed cleanly as a no-op
+   bufferlist empty;
+   rbm_manager->writev(paddr, std::move(empty)).unsafe_get();
+
+   // Out-of-range writev must fail with erange
+   paddr_t oob = convert_abs_addr_to_paddr(
+     size - block_size, rbm_manager->get_device_id());
+   bufferlist oob_bl;
+   oob_bl.append(generate_extent(2));
+   bool got_erange = false;
+   rbm_manager->writev(oob, std::move(oob_bl)).handle_error(
+     crimson::ct_error::erange::handle([&got_erange] {
+       got_erange = true;
+       return seastar::now();
+     }),
+     crimson::ct_error::assert_all("expected erange")
+   ).get();
+   ASSERT_TRUE(got_erange);
+ });
+}
+

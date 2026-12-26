@@ -3138,6 +3138,43 @@ TEST(BufferList, ZeroSizedPtrRebuild) {
   EXPECT_TRUE(bl.is_contiguous());
 }
 
+TEST(BufferList, PrepareIovsBoundaries) {
+  // Empty bufferlist must produce 0 iov chunks (not a trailing empty iov)
+  {
+    bufferlist empty;
+    auto iovs = empty.prepare_iovs();
+    EXPECT_TRUE(iovs.empty());
+  }
+  // Exact multiple of IOV_MAX must produce exactly 1 chunk with IOV_MAX entries
+  {
+    bufferlist exact;
+    for (int i = 0; i < IOV_MAX; ++i) {
+      exact.push_back(buffer::copy("ab", 2));
+    }
+    ASSERT_EQ(static_cast<unsigned>(IOV_MAX), exact.get_num_buffers());
+    auto iovs = exact.prepare_iovs();
+    ASSERT_EQ(1u, iovs.size());
+    EXPECT_EQ(0u, iovs[0].offset);
+    EXPECT_EQ(static_cast<uint64_t>(IOV_MAX) * 2, iovs[0].length);
+    EXPECT_EQ(static_cast<size_t>(IOV_MAX), iovs[0].iov.size());
+  }
+  // IOV_MAX + 1 must produce 2 chunks: IOV_MAX and 1
+  {
+    bufferlist over;
+    for (int i = 0; i < IOV_MAX + 1; ++i) {
+      over.push_back(buffer::copy("x", 1));
+    }
+    auto iovs = over.prepare_iovs();
+    ASSERT_EQ(2u, iovs.size());
+    EXPECT_EQ(0u, iovs[0].offset);
+    EXPECT_EQ(static_cast<uint64_t>(IOV_MAX), iovs[0].length);
+    EXPECT_EQ(static_cast<size_t>(IOV_MAX), iovs[0].iov.size());
+    EXPECT_EQ(static_cast<uint64_t>(IOV_MAX), iovs[1].offset);
+    EXPECT_EQ(1u, iovs[1].length);
+    EXPECT_EQ(1u, iovs[1].iov.size());
+  }
+}
+
 /*
  * Local Variables:
  * compile-command: "cd .. ; make unittest_bufferlist && 
