@@ -135,3 +135,35 @@ TEST_F(CapabilityRevoke, PartialRegrantStaysRevoking)
   EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
   EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
 }
+
+// The client still uses Fr when it answers the revoke, and gives it back later
+TEST_F(CapabilityRevoke, PartialAckStaysRevoking)
+{
+  static constexpr int CAPS_IN_USE = CAPS_REDUCED | CEPH_CAP_FILE_RD;
+  ceph_seq_t old_seq = cap->get_last_seq();
+  ceph_seq_t seq = revoke(CAPS_REDUCED);
+
+  cap->confirm_receipt(seq, CAPS_IN_USE);
+  EXPECT_EQ(CAPS_REDUCED, cap->pending());
+  EXPECT_EQ(CAPS_IN_USE, cap->issued());
+  EXPECT_TRUE(cap->item_revoking_caps.is_on_list());
+  EXPECT_TRUE(cap->item_client_revoking_caps.is_on_list());
+
+  // A cap release from before the revoke, in a request that we get to only now.
+  // It says nothing about what the client has done since then.
+  cap->confirm_receipt(old_seq, CAPS_FULL & cap->issued());
+  EXPECT_EQ(CAPS_REDUCED, cap->pending());
+  EXPECT_EQ(CAPS_IN_USE, cap->issued());
+  EXPECT_TRUE(cap->item_revoking_caps.is_on_list());
+  EXPECT_TRUE(cap->item_client_revoking_caps.is_on_list());
+
+  // the same if we have revoked something else in the meantime
+  ceph_seq_t next_seq = revoke(CAPS_REDUCED & ~CEPH_CAP_FILE_CACHE);
+  cap->confirm_receipt(old_seq, CAPS_FULL & cap->issued());
+  EXPECT_EQ(CAPS_IN_USE, cap->issued());
+
+  cap->confirm_receipt(next_seq, CAPS_REDUCED & ~CEPH_CAP_FILE_CACHE);
+  EXPECT_EQ(cap->pending(), cap->issued());
+  EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
+  EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
+}
