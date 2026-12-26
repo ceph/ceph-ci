@@ -438,3 +438,32 @@ TEST_F(AttrCacheUpdate, FastPathMetaInsertsIntoEmptyCache)
 
   expect_attrs(attrs_of({{"_", "oi1"}, {"snapset", "ss1"}}), fast_attrs);
 }
+
+TEST_F(AttrCacheUpdate, DetachesOversizedBackingRaw)
+{
+  auto huge = ceph::buffer::ptr(ceph::buffer::create_page_aligned(4u << 20));
+  memcpy(huge.c_str(), "val1val2hdr1", 12);
+
+  ceph::bufferlist a1, hdr;
+  a1.append(ceph::buffer::ptr(huge, 0, 4));
+  hdr.append(ceph::buffer::ptr(huge, 8, 4));
+
+  {
+    ceph::os::Transaction t;
+    t.setattr(cid, g(head), "_a1", a1);
+    std::map<std::string, ceph::buffer::ptr, std::less<>> aset;
+    aset["_a2"] = ceph::buffer::ptr(huge, 4, 4);
+    t.setattrs(cid, g(head), aset);
+    t.omap_setheader(cid, g(head), hdr);
+    a1.clear();
+    aset.clear();
+    hdr.clear();
+    apply(t);
+  }
+
+  // Transaction and temporary bufferlists are gone; obc->attr_cache and
+  // omap_header must have detached from the 4 MiB backing raw.
+  EXPECT_EQ(huge.raw_nref(), 1);
+  expect_attrs(attrs_of({{"_a1", "val1"}, {"_a2", "val2"}}), head_attrs);
+  expect_header("hdr1", head_header);
+}
