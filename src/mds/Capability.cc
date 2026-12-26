@@ -197,13 +197,13 @@ int Capability::confirm_receipt(ceph_seq_t seq, unsigned caps) {
     // don't add bits
     _pending &= caps;
 
-    // if the revoking is not totally finished just add the
-    // new revoking caps back.
+    // If the revoking is not totally finished, remember what the client still
+    // has. calc_issued() needs that if an older message is processed later.
     if (was_revoking && revoking()) {
       CInode *in = get_inode();
       dout(10) << "revocation is not totally finished yet on " << *in
                << ", the session " << *session << dendl;
-      _revokes.emplace_back(_pending, last_sent, last_issue);
+      _revokes.emplace_back(_issued, last_sent, last_issue);
       if (!is_notable())
         mark_notable();
     }
