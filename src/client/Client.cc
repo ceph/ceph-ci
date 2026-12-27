@@ -792,6 +792,14 @@ void Client::_finish_init()
                         "Creates that were not async because no inode number was left");
     plb.add_u64_counter(l_c_async_create_no_layout, "async_create_no_layout",
                         "Creates that were not async because the layout was not known");
+    plb.add_u64_counter(l_c_blockdiff_scans, "blockdiff_scans",
+                        "Files whose objects the client listed for blockdiff");
+    plb.add_u64_counter(l_c_blockdiff_scans_ahead, "blockdiff_scans_ahead",
+                        "Blockdiff scans started before a caller asked for the ranges");
+    plb.add_u64_counter(l_c_blockdiff_listsnaps, "blockdiff_listsnaps",
+                        "Objects listed for blockdiff");
+    plb.add_time_avg(l_c_blockdiff_wait, "blockdiff_wait",
+                     "Time callers waited for the changed ranges of a file");
     logger.reset(plb.create_perf_counters());
     cct->get_perfcounters_collection()->add(logger.get());
 
@@ -929,6 +937,11 @@ void Client::shutdown()
   {
     std::scoped_lock l(timer_lock);
     timer.shutdown();
+  }
+
+  // its listings complete on objecter_finisher
+  if (blockdiff_scanner) {
+    blockdiff_scanner->shutdown();
   }
 
   objecter_finisher.wait_for_empty();
@@ -8276,6 +8289,15 @@ void Client::_unmount(bool abort)
     return true;
   });
 
+  // Scans left behind by callers that did not finish them. The replies
+  // are handled on objecter_finisher, which other completions can block
+  // on client_lock, so wait for them without it.
+  if (blockdiff_scanner) {
+    lock.unlock();
+    blockdiff_scanner->shutdown();
+    lock.lock();
+  }
+
   cwd.reset();
   root.reset();
 
@@ -11501,10 +11523,141 @@ static void cleanup_state(Client *client, struct scan_state_t *sst)
   delete sst;
 }
 
+BlockDiffScanner *Client::_get_blockdiff_scanner()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  if (!blockdiff_scanner) {
+    blockdiff_scanner = std::make_unique<BlockDiffScanner>(
+      cct, objecter, &objecter_finisher, logger.get(),
+      BlockDiffScanner::PerfIdx{l_c_blockdiff_scans, l_c_blockdiff_scans_ahead,
+                                l_c_blockdiff_listsnaps});
+    _set_blockdiff_limits();
+  }
+  return blockdiff_scanner.get();
+}
+
+void Client::_set_blockdiff_limits()
+{
+  blockdiff_scanner->set_limits(
+    cct->_conf.get_val<uint64_t>("client_file_blockdiff_max_concurrent_object_scans"),
+    cct->_conf.get_val<uint64_t>("client_file_blockdiff_max_inflight_object_scans"),
+    cct->_conf.get_val<uint64_t>("client_file_blockdiff_max_scan_backlog"));
+}
+
+/*
+ * The inode of a file in a snapshot, for a scan of its objects by the client.
+ *
+ * The objects can only be listed once everything that was written before
+ * the snapshot is on the OSDs, and a client that held the data buffered when
+ * the snapshot was taken may still be writing it. The MDS knows: until that
+ * client has flushed, the file lock of the snapshot inode does not allow
+ * reads, so nobody is given read caps on it and an open waits. That is what
+ * makes it safe to read a snapshot at all, and the same is used here. If the
+ * read caps are held nothing is asked. If not, an open waits for them,
+ * unless @ahead is set: then the answer is -EAGAIN and nothing waits.
+ */
+int Client::_blockdiff_snap_inode(const char *path, const UserPerm &perms,
+                                  bool ahead, InodeRef *in)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  int want = ceph_caps_for_mode(CEPH_FILE_MODE_RD);
+  // with the caps asked for, the lookup of the file itself waits like an open
+  int r = path_walk(cwd, filepath(path), in, perms,
+                    {.mask = ahead ? 0u : (unsigned)want});
+  if (r < 0) {
+    return r;
+  }
+  if ((*in)->snapid == CEPH_NOSNAP || !(*in)->is_file()) {
+    return -EINVAL;
+  }
+  if (should_check_perms()) {
+    r = may_open(*in, O_RDONLY, perms);
+    if (r < 0) {
+      return r;
+    }
+  }
+  if ((*in)->caps_issued_mask(want)) {
+    return 0;
+  }
+  if (ahead) {
+    return -EAGAIN;
+  }
+  Fh *fh = nullptr;
+  r = _open(*in, O_RDONLY, 0, &fh, perms);
+  if (r < 0) {
+    return r;
+  }
+  _release_fh(fh);
+  return 0;
+}
+
+/*
+ * Set up a blockdiff of a file where the client lists the objects itself.
+ *
+ * Nothing of the file is kept open or pinned: the snapshots do not change,
+ * so the scan only takes the values it needs. It is registered with the
+ * scanner, which starts it when there is room, at the latest when the
+ * ranges are asked for. @group says which scans count together against
+ * client_file_blockdiff_max_scan_backlog.
+ *
+ * With @ahead the call does not wait for snapshot data that is not flushed
+ * yet. It returns -EAGAIN then, and the caller comes back without @ahead
+ * when it needs the ranges.
+ */
+int Client::_file_blockdiff_direct_init(const char *path1, const char *path2,
+                                        const UserPerm &perms,
+                                        struct scan_state_t **state,
+                                        std::string_view group, bool ahead)
+{
+  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
+  if (!mref_reader.is_state_satisfied()) {
+    return -ENOTCONN;
+  }
+
+  std::unique_lock lock(client_lock);
+  InodeRef in1, in2;
+  int r = _blockdiff_snap_inode(path1, perms, ahead, &in1);
+  if (r < 0) {
+    return r;
+  }
+  r = _blockdiff_snap_inode(path2, perms, ahead, &in2);
+  if (r < 0) {
+    return r;
+  }
+  ldout(cct, 20) << __func__ << ": (snapid1, ino1, size)=(" << in1->snapid
+                 << "," << std::hex << in1->ino << std::dec << ","
+                 << in1->size <<")" << " (snapid2, ino2, size)=("
+                 << in2->snapid << "," << std::hex << in2->ino << std::dec
+                 << "," << in2->size << ")" << " ahead=" << ahead << dendl;
+  // as the MDS has it: the same file, the older snapshot first
+  if (in1->ino != in2->ino || in1->snapid > in2->snapid) {
+    return -EINVAL;
+  }
+
+  scan_state_t *sst = new scan_state_t();
+  sst->fd1 = sst->fd2 = -1;
+  sst->index = 0;
+  sst->scan = _get_blockdiff_scanner()->add(group, in1->ino, in1->snapid,
+                                            in2->snapid, in1->layout,
+                                            in2->layout, in1->size, in2->size);
+  *state = sst;
+  return 0;
+}
+
 int Client::file_blockdiff_init_state(const char* path1, const char* path2,
-				      const UserPerm &perms, struct scan_state_t **state)
+                                      const UserPerm &perms, struct scan_state_t **state,
+                                      std::string_view group, bool ahead)
 {
   ldout(cct, 20) << __func__ << dendl;
+
+  // read here and not kept: a caller may turn it on after the mount is made
+  if (cct->_conf.get_val<bool>("client_file_blockdiff_direct_scan")) {
+    return _file_blockdiff_direct_init(path1, path2, perms, state, group, ahead);
+  }
+  if (ahead) {
+    // the MDS scans only when it is asked for ranges
+    return -EOPNOTSUPP;
+  }
 
   InodeRef inode1, inode2;
   scan_state_t *sst = new scan_state_t();
@@ -11557,6 +11710,12 @@ int Client::file_blockdiff_init_state(const char* path1, const char* path2,
 
 int Client::file_blockdiff_finish(struct scan_state_t *state)
 {
+  if (state->scan) {
+    blockdiff_scanner->cancel(state->scan);
+    delete state;
+    return 0;
+  }
+
   std::unique_lock lock(client_lock);
 
   _close(state->fd1);
@@ -11574,6 +11733,17 @@ int Client::file_blockdiff(struct scan_state_t *state, const UserPerm &perms,
   }
 
   ldout(cct, 20) << __func__ << dendl;
+
+  if (state->scan) {
+    // no client_lock: the scanner has its own, and its replies must not
+    // wait behind whoever holds this one
+    utime_t start = ceph_clock_now();
+    int r = blockdiff_scanner->next(state->scan, blocks);
+    logger->tinc(l_c_blockdiff_wait, ceph_clock_now() - start);
+    ldout(cct, 10) << __func__ << ": result=" << r << " blocks="
+                   << blocks->size() << dendl;
+    return r;
+  }
 
   InodeRef inode1;
   InodeRef inode2;
@@ -20492,6 +20662,9 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
     "client_caps_release_delay",
     "client_deleg_break_on_open",
     "client_deleg_timeout",
+    "client_file_blockdiff_max_concurrent_object_scans",
+    "client_file_blockdiff_max_inflight_object_scans",
+    "client_file_blockdiff_max_scan_backlog",
     "client_fscrypt_as",
     "client_inject_write_delay_secs",
     "client_mount_timeout",
@@ -20517,6 +20690,12 @@ void Client::handle_conf_change(const ConfigProxy& conf,
 
   if (changed.count("client_permissions")) {
     client_permissions = cct->_conf.get_val<bool>("client_permissions");
+  }
+  if (blockdiff_scanner &&
+      (changed.count("client_file_blockdiff_max_concurrent_object_scans") ||
+       changed.count("client_file_blockdiff_max_inflight_object_scans") ||
+       changed.count("client_file_blockdiff_max_scan_backlog"))) {
+    _set_blockdiff_limits();
   }
   if (changed.count("fuse_default_permissions")) {
     fuse_default_permissions = cct->_conf.get_val<bool>("fuse_default_permissions");
