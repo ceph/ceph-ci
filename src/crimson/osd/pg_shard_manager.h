@@ -299,8 +299,18 @@ public:
 	logger.debug("{}: have_pg", opref);
 	return opref.with_pg(target_shard_services, pgref);
       }).handle_error(
-	crimson::ct_error::ecanceled::handle([&logger, &opref](auto) {
+	crimson::ct_error::ecanceled::handle(
+	  [&logger, &target_shard_services, &opref](auto) {
 	  logger.debug("{}: pg creation canceled, dropping", opref);
+	  opref.get_handle().exit();
+	  if (opref.requires_pg()) {
+	    auto osdmap = target_shard_services.get_map();
+	    if (osdmap->get_epoch() > opref.get_epoch_sent_at()) {
+	      return target_shard_services.send_incremental_map(
+		std::ref(opref.get_foreign_connection()),
+		opref.get_epoch_sent_at() + 1);
+	    }
+	  }
 	  return seastar::now();
 	})
       );
