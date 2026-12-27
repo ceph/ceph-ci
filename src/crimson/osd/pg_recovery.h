@@ -109,6 +109,7 @@ private:
 				eversion_t last_complete);
   friend class RecoveryBackend;
   friend class ReplicatedRecoveryBackend;
+  friend class ECRecoveryBackend;
   friend class crimson::osd::UrgentRecovery;
 
   interruptible_future<OperationThrottler::ThrottleReleaser>

@@ -49,6 +49,15 @@ ECRecoveryBackend::recover_object(
   assert(is_recovering(soid));
   return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
     [this, soid, need](auto head, auto obc) {
+    if (!obc->obs.exists && !pg.get_local_missing().is_missing(soid)) {
+      logger().debug("{}: obj={}, v={} not found on primary, pushing delete to missing peers",
+                     __func__, soid, need);
+      return push_delete(soid, need).then_interruptible([this, soid] {
+        object_stat_sum_t stat_diff;
+        stat_diff.num_objects_recovered = 1;
+        pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
+      });
+    }
     logger().debug("recover_object: loaded obc: {}", obc->obs.oi.soid);
     auto& recovery_waiter = get_recovering(soid);
     recovery_waiter.obc = obc;
@@ -61,8 +70,8 @@ ECRecoveryBackend::recover_object(
     RecoveryMessages m;
     continue_recovery_op(recovery_ops[soid], &m);
     dispatch_recovery_messages(m, 0/* FIXME: priority */);
-    return seastar::now();
-  }).handle_error_interruptible(
+    return interruptor::now();
+  }, false).handle_error_interruptible(
     crimson::osd::PG::load_obc_ertr::all_same_way([soid](auto& code) {
     // TODO: may need eio handling?
     logger().error("recover_object saw error code {}, ignoring object {}",
