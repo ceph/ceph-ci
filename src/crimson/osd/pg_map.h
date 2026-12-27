@@ -16,6 +16,8 @@
 #include "crimson/osd/osd_operation.h"
 #include "osd/osd_types.h"
 
+class OSDMap;
+
 namespace crimson::osd {
 class PG;
 
@@ -179,6 +181,12 @@ public:
    * Cancel pending creation of pgid.
    */
   void pg_creation_canceled(spg_t pgid);
+
+  /**
+   * Cancel any non-creating PG waiters whose pgid is no longer mapped
+   * to this OSD in the given OSDMap.
+   */
+  void cancel_unmapped_pg_creations(const OSDMap& osdmap, int whoami);
 
   void remove_pg(spg_t pgid);
 
