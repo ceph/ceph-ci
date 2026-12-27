@@ -62,15 +62,32 @@ ECRecoveryBackend::recover_object(
     auto& recovery_waiter = get_recovering(soid);
     recovery_waiter.obc = obc;
     recovery_waiter.obc->wait_recovery_read();
+    eversion_t ver = need;
+    if (obc->obs.exists &&
+        !pg.get_local_missing().is_missing(soid) &&
+        obc->obs.oi.version > ver) {
+      ver = obc->obs.oi.version;
+    }
+    auto rop = ECCommon::RecoveryBackend::recover_object(soid, ver, head, obc);
+    if (rop.missing_on.empty()) {
+      pg.get_recovery_handler()->on_global_recover(soid, object_stat_sum_t{}, false);
+      return interruptor::now();
+    }
     //logger().info("{}: starting {}", __func__, rop);
     assert(!recovery_ops.count(soid));
-    recovery_ops[soid] =
-      ECCommon::RecoveryBackend::recover_object(soid, need, head, obc);
-    assert(soid == recovery_ops[soid].hoid);
+    auto [it, inserted] = recovery_ops.emplace(soid, std::move(rop));
+    assert(inserted);
+    assert(soid == it->second.hoid);
+    // Capture the recovery completion future before dispatching messages,
+    // since on_global_recover() erases the recovering entry on completion.
+    // Waiting here keeps the obc RWREAD lock held and prevents UrgentRecovery,
+    // BackgroundRecovery, and BackfillState from proceeding until the EC
+    // recovery op actually finishes.
+    auto fut = recovery_waiter.wait_for_recovered();
     RecoveryMessages m;
-    continue_recovery_op(recovery_ops[soid], &m);
+    continue_recovery_op(it->second, &m);
     dispatch_recovery_messages(m, 0/* FIXME: priority */);
-    return interruptor::now();
+    return interruptor::make_interruptible(std::move(fut));
   }, false).handle_error_interruptible(
     crimson::osd::PG::load_obc_ertr::all_same_way([soid](auto& code) {
     // TODO: may need eio handling?
