@@ -451,6 +451,10 @@ void ECBackend::on_actingset_changed(bool same_primary)
   rmw_pipeline.pending_roll_forward.clear();
   read_pipeline.on_change();
   rmw_pipeline.on_change2();
+  if (!unlogged_local_tids.empty()) {
+    unlogged_local_tids.clear();
+    unlogged_local_cv.broadcast();
+  }
 }
 
 // As the classic log_operation() does for each transaction it applies:
@@ -509,6 +513,7 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
     &dpp);
   const auto tid = op->tid;
   INFODPP("tid={} hoid={} starting", dpp, tid, op->hoid);
+  unlogged_local_tids.insert(tid);
   rmw_pipeline.start_rmw(std::move(op));
   DEBUGDPP("tid={} started ec op", dpp, tid);
   return make_ready_future<rep_op_ret_t>(
@@ -740,6 +745,9 @@ ECBackend::handle_local_sub_write(
   if (in_order) {
     // none waits: apply it at once, as before
     auto committed = handle_sub_write(from, std::move(op), pg, std::nullopt);
+    if (unlogged_local_tids.erase(tid) && unlogged_local_tids.empty()) {
+      unlogged_local_cv.broadcast();
+    }
     in_order->return_all();
     co_await std::move(committed);
   } else {
@@ -756,6 +764,9 @@ ECBackend::handle_local_sub_write(
     }
     auto committed = handle_sub_write(
       from, std::move(held), pg, std::move(snap_txn));
+    if (unlogged_local_tids.erase(tid) && unlogged_local_tids.empty()) {
+      unlogged_local_cv.broadcast();
+    }
     units.return_all();
     co_await std::move(committed);
   }
@@ -775,7 +786,11 @@ ECBackend::handle_local_sub_write(
 ECBackend::interruptible_future<seastar::semaphore_units<>>
 ECBackend::order_local_log()
 {
-  return interruptor::make_interruptible(seastar::get_units(local_log_order, 1));
+  while (!unlogged_local_tids.empty()) {
+    co_await interruptor::make_interruptible(unlogged_local_cv.wait());
+  }
+  co_return co_await interruptor::make_interruptible(
+    seastar::get_units(local_log_order, 1));
 }
 
 ECBackend::interruptible_future<ECBackend::rep_write_ret_t>
