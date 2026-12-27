@@ -19,6 +19,7 @@ namespace {
 namespace crimson::osd {
 
 ObjectContextRegistry::ObjectContextRegistry(crimson::common::ConfigProxy &conf)
+  : conf(conf)
 {
   obc_lru.set_target_size(conf.get_val<uint64_t>("crimson_osd_obc_lru_size"));
   conf.add_observer(this);
@@ -26,8 +27,10 @@ ObjectContextRegistry::ObjectContextRegistry(crimson::common::ConfigProxy &conf)
 
 ObjectContextRegistry::~ObjectContextRegistry()
 {
-  // purge the cache to avoid leaks and complains from LSan
-  obc_lru.set_target_size(0UL);
+  conf.remove_observer(this);
+  // Invalidate any still-referenced OBCs and purge unreferenced ones so
+  // releasing a surviving ObjectContextRef cannot dereference a destroyed LRU.
+  invalidate_on_interval_change();
 }
 
 std::vector<std::string> ObjectContextRegistry::get_tracked_keys() const noexcept
