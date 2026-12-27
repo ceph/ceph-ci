@@ -6,7 +6,8 @@
 # CMPEXT+WRITE op waits for async reads; both wait without the PG lock,
 # after write_blocked_by_scrub(). A scrub chunk selected meanwhile must wait
 # until the op's write is logged, or the shards' maps are built on either
-# side of the write and the scrub reports "object info inconsistent".
+# side of the write and the scrub reports "object info inconsistent", or
+# "object info version incorrect" for a shard that partial writes left behind.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU Library Public License as published by
@@ -145,6 +146,7 @@ function _scrub_during_held_read() {
     local dir=$1
     local optimized=$2
     local kind=$3
+    local behind=${4:-false}
     local rounds=${ROUNDS:-5}
     local poolname=ecpool
     local obj=obj
@@ -172,6 +174,7 @@ function _scrub_during_held_read() {
     _wait_for_primary $poolname $obj $primary || return 1
     wait_for_clean || return 1
     _write_client $dir/client.py
+    head -c 16 /dev/zero | tr '\0' 'a' > $dir/data16
     local pgid=$(get_pg $poolname $obj)
 
     local round i
@@ -179,6 +182,11 @@ function _scrub_during_held_read() {
         # three stripe units, so that the op's write_full changes every shard
         head -c 12288 /dev/zero | tr '\0' 'a' > $dir/data
         rados -p $poolname put $obj $dir/data || return 1
+        if [ $behind = true ] ; then
+            # a partial write of shard 0: shard 1, the last to map, keeps
+            # the older version
+            rados -p $poolname put $obj $dir/data16 --offset 0 || return 1
+        fi
         local last_update=$(ceph pg $pgid query | jq -r '.info.last_update')
         local last_scrub=$(get_last_scrub_stamp $pgid)
         local maps=$(grep -c 'state -->> .*WaitReplicas' $dir/osd.$primary.log)
@@ -226,12 +234,79 @@ function TEST_scrub_during_ec_call_read() {
     _scrub_during_held_read $1 true call
 }
 
+function TEST_scrub_during_ec_call_read_shard_behind() {
+    _scrub_during_held_read $1 true call true
+}
+
 function TEST_scrub_during_ec_cmpext_write() {
     _scrub_during_held_read $1 true cmpext
 }
 
 function TEST_scrub_during_legacy_ec_cmpext_write() {
     _scrub_during_held_read $1 false cmpext
+}
+
+# A CALL op on an optimized EC pool runs in a coroutine, also when the PG
+# drops it before it sets the op's flags: two CALLs to a degraded object,
+# sent together, and check_backoff() drops the second once the first has
+# set a backoff. The coroutine's completion must not read the flags.
+function TEST_ec_call_dropped_by_backoff() {
+    local dir=$1
+    local poolname=ecpool
+    local obj=obj
+
+    run_mon $dir a || return 1
+    run_mgr $dir x || return 1
+    for id in 0 1 2 ; do
+        run_osd $dir $id --osd_backoff_on_degraded=true || return 1
+    done
+    create_ec_pool $poolname true k=2 m=1 || return 1
+    ceph osd pool set $poolname allow_ec_optimizations true || return 1
+    ceph osd pool set $poolname min_size 2 || return 1
+    wait_for_clean || return 1
+    head -c 12288 /dev/zero | tr '\0' 'a' > $dir/data
+    rados -p $poolname put $obj $dir/data || return 1
+
+    # the object misses a write on osd.$other, and recovery waits for an op
+    local primary=$(get_primary $poolname $obj)
+    local other=$(get_not_primary $poolname $obj)
+    ceph osd set noout || return 1
+    ceph osd set norecover || return 1
+    kill_daemons $dir TERM osd.$other || return 1
+    ceph osd down osd.$other || return 1
+    wait_for_peered || return 1
+    rados -p $poolname put $obj $dir/data || return 1
+    activate_osd $dir $other --osd_backoff_on_degraded=true || return 1
+    wait_for_osd up $other || return 1
+    wait_for_peered || return 1
+
+    cat > $dir/calls.py <<'EOF'
+import sys
+
+import rados
+
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+ioctx = cluster.open_ioctx(sys.argv[1])
+comps = [ioctx.aio_execute(sys.argv[2], 'hello', 'turn_it_to_11', b'')
+         for _ in range(2)]
+rets = []
+for c in comps:
+    c.wait_for_complete()
+    rets.append(c.get_return_value())
+ioctx.close()
+cluster.shutdown()
+print(f'returns {rets}')
+sys.exit(0 if rets == [0, 0] else 1)
+EOF
+    timeout 120 python3 $dir/calls.py $poolname $obj || return 1
+    grep -q "check_backoff .* has backoff .*call hello.turn_it_to_11" \
+        $dir/osd.$primary.log || return 1
+    ceph tell osd.$primary version || return 1
+    ceph osd unset norecover || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
 }
 
 # Scrubs complete, and find nothing, while ops that read and then write keep
@@ -242,8 +317,12 @@ function TEST_scrub_during_write_load() {
 
     run_mon $dir a || return 1
     run_mgr $dir x || return 1
+    # file-backed BlueStore does not give space back, and under this load
+    # each block file grows by over 1 GB a minute; 4 GiB leaves room for
+    # the RocksDB WAL (max_total_wal_size 1 GiB)
     for id in 0 1 2 ; do
-        run_osd $dir $id --debug-osd=5 --debug-ms=0 || return 1
+        run_osd $dir $id --debug-osd=5 --debug-ms=0 \
+            --bluestore_block_size=4294967296 || return 1
     done
     ceph osd set noscrub || return 1
     ceph osd set nodeep-scrub || return 1
@@ -269,10 +348,11 @@ function TEST_scrub_during_write_load() {
         pids+=" $!"
     done
 
-    local pool i
+    # not i: wait_for_scrub sets the caller's i
+    local pool n
     for pool in rep ecl eco ; do
         local pgid=$(get_pg $pool call)
-        for ((i=0; i < $scrubs; i++)); do
+        for ((n=0; n < $scrubs; n++)); do
             pg_scrub $pgid || return 1
             ! _pg_inconsistent $pgid || return 1
         done

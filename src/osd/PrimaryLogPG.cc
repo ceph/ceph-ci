@@ -3043,7 +3043,10 @@ void PrimaryLogPG::do_op(OpRequestRef& op, ThreadPool::TPHandle *handle)
 void PrimaryLogPG::on_coroutine_complete()
 {
   ceph_assert(coro_op_in_flight);
-  const bool write = active_coro_op && active_coro_op->may_write();
+  // an op that do_op_impl() dropped before its op info was set (no
+  // session, a backoff) wrote nothing
+  const bool write = active_coro_op &&
+    !active_coro_op->op_info_needs_init() && active_coro_op->may_write();
   coro_resumer = nullptr;
   coro_op_in_flight = false;
   // the handles point into this coroutine's stack, which is freed once
