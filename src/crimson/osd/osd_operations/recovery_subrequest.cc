@@ -34,6 +34,23 @@ RecoverySubRequest::with_pg_interruptible(
   LOG_PREFIX(RecoverySubRequest::with_pg_interruptible);
   DEBUGI("{}: {}", "RecoverySubRequest::with_pg", *this);
 
+  // A push or a recovery delete may be of a version whose log entry is still
+  // on its way: during async recovery, the Primary sends the replica a
+  // log-only write, and may recover the object right behind it. Handling the
+  // recovery message first would roll the replica's log forward beyond its
+  // head (see PeeringState::recover_got()). As the classic OSD does by queuing
+  // both in the PG's op queue - keep the order in which they have arrived.
+  // The stage is left at once: having entered it, all earlier writes are in
+  // the log. Holding it while waiting for the throttle would let the (lower
+  // priority) recovery block the client writes that follow.
+  if (!pgref->is_primary() &&
+      (m->get_type() == MSG_OSD_PG_PUSH ||
+       m->get_type() == MSG_OSD_PG_RECOVERY_DELETE)) {
+    co_await this->template enter_stage<interruptor>(
+      pgref->repop_pipeline.process);
+    handle.exit();
+  }
+
   // skip throttle for backfill control messages to avoid deadlock:
   // OP_BACKFILL_FINISH/PROGRESS/ACK must not be throttled since
   // primary waits for finish_ack which can never arrive if stuck
