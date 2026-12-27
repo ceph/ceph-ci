@@ -31,7 +31,12 @@ string rc_name(int rc)
 
 std::ostream& operator<<(std::ostream& out, const Record& r)
 {
+  auto time = [] (utime_t t) {
+    return fmt::format("{:02}:{:02}:{:02}.{:03}", t.sec() / 3600 % 24, t.sec() / 60 % 60,
+                       t.sec() % 60, t.usec() / 1000);
+  };
   out << "client " << r.client << " tid " << r.tid << " [" << r.start << "," << r.end << "] "
+      << time(utime_t(r.start_time)) << "-" << time(utime_t(r.end_time)) << " "
       << r.shape << " " << r.ops;
   if (r.may_write) {
     out << " snapc " << r.env.snapc;

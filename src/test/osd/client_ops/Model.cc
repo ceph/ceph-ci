@@ -1488,11 +1488,13 @@ OpResult run_model(const World& in, const vector<OSDOp>& ops,
 string show_difference(const bufferlist& model, const bufferlist& real, size_t at)
 {
   std::ostringstream ss;
-  auto show = [at] (const bufferlist& bl) {
-    const unsigned from = at > 16 ? at - 16 : 0;
+  // All of it if it is short: a lock, a header, an entry of an index
+  const bool all = std::max(real.length(), model.length()) <= 1024;
+  auto show = [at, all] (const bufferlist& bl) {
+    const unsigned from = !all && at > 16 ? at - 16 : 0;
     bufferlist part;
     if (bl.length() > from) {
-      part.substr_of(bl, from, std::min(48u, bl.length() - from));
+      part.substr_of(bl, from, std::min(all ? 1024u : 48u, bl.length() - from));
     }
     std::ostringstream h;
     part.hexdump(h);

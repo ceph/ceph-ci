@@ -309,7 +309,7 @@ Reading a Failure
 ::
 
    FAILED: object client_ops.3779256.66030611.rgw-multipart.14.2.bucket.4__multipart__key1.2~a1.meta in pool ec:
-   client 1 tid 8040 [95933,95957] rgw-head-stat-prefetch [call version.read in=11b,getxattrs,stat,read 0~4194304] = 0 v2576
+   client 1 tid 8040 [95933,95957] 11:42:07.518-11:42:07.603 rgw-head-stat-prefetch [call version.read in=11b,getxattrs,stat,read 0~4194304] = 0 v2576
      on v2576: output of op 3: length 0, expected 1640; first difference at 0
    read:
 
@@ -318,18 +318,19 @@ Reading a Failure
    00000010  b4 f3 9d 34 aa 0c a0 dd  2c 4e 45 73 93 7e 35 f3  |...4....,NEs.~5.|
 
    the burst, from v2572 (size 1640, snapset 0={}):
-     client 1 tid 8036 [95837,95948] lock-exists [stat,call lock.lock in=60b] snapc 0=[] = 0 v2576
-     client 1 tid 8040 [95933,95957] rgw-head-stat-prefetch [call version.read in=11b,getxattrs,stat,read 0~4194304] = 0 v2576
+     client 1 tid 8036 [95837,95948] 11:42:07.231-11:42:07.580 lock-exists [stat,call lock.lock in=60b] snapc 0=[] = 0 v2576
+     client 1 tid 8040 [95933,95957] 11:42:07.518-11:42:07.603 rgw-head-stat-prefetch [call version.read in=11b,getxattrs,stat,read 0~4194304] = 0 v2576
    before that, since the last audit:
      ...
 
 Each line is one op vector: the client and the tid, which are also in the OSD's
-log; when it was sent and answered, on one counter for all ops; the shape; the
-ops, where ``[7@4096]`` is a truncate sequence number and size; the snapshot
-context; the result, and the user version in the reply. The first op is the one
-that does not fit, and the lines after it say why: here the read of a vector
-returned nothing, although the object had 1640 bytes. *The burst* has all that
-were in flight together with it, or since the object was last idle.
+log; when it was sent and answered, on one counter for all ops, and as the time
+of day (UTC); the shape; the ops, where ``[7@4096]`` is a truncate sequence
+number and size; the snapshot context; the result, and the user version in the
+reply. The first op is the one that does not fit, and the lines after it say
+why: here the read of a vector returned nothing, although the object had 1640
+bytes. *The burst* has all that were in flight together with it, or since the
+object was last idle.
 
 To see what the OSD did, look for the tid in the log of the primary at ``debug
 osd = 20``.
