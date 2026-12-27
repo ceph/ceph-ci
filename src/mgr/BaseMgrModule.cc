@@ -381,7 +381,7 @@ ceph_notify_all(BaseMgrModule *self, PyObject *args)
   without_gil([&] {
     self->py_modules->notify_all(type, id);
   });
-  return nullptr;
+  Py_RETURN_NONE;
 }
 
 static PyObject*
