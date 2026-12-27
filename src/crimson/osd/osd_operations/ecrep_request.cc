@@ -62,13 +62,6 @@ ECRepRequest::with_pg_interruptible(
   ShardServices &shard_services, Ref<PG> pg,
   ECBackend *ec_backend)
 {
-  if (std::visit([&pg](const auto& m) {
-        return pg->can_discard_replica_op(*m);
-      }, req)) {
-    logger().debug("{}: discarding stale EC op", __func__);
-    co_return;
-  }
-
   // only throttle write/read ops -- replies must never be throttled
   // to avoid deadlock with the ops waiting for those replies
   if (auto* write = std::get_if<Ref<MOSDECSubOpWrite>>(&req)) {
@@ -80,6 +73,17 @@ ECRepRequest::with_pg_interruptible(
     // snapshot what this read must wait on, then immediately leave the stage
     // so throttling or disk I/O does not block subsequent sub-writes.
     co_await this->template enter_stage<interruptor>(pg->repop_pipeline.process);
+    co_await interruptor::make_interruptible(
+      this->template with_blocking_event<
+        PG_OSDMapGate::OSDMapBlocker::BlockingEvent
+      >([this, pg, min_epoch = (*read)->get_min_epoch()](auto &&trigger) {
+        return pg->osdmap_gate.wait_for_map(
+          std::move(trigger), min_epoch);
+      }));
+    if (pg->can_discard_replica_op(**read)) {
+      logger().debug("{}: discarding stale EC read", __func__);
+      co_return;
+    }
     auto sub_write_wait = ec_backend->wait_for_pending_sub_writes((*read)->op);
     this->handle.exit();
 
@@ -114,6 +118,13 @@ ECRepRequest::with_pg_interruptible(
     co_return;
   }
 
+  if (std::visit([&pg](const auto& m) {
+        return pg->can_discard_replica_op(*m);
+      }, req)) {
+    logger().debug("{}: discarding stale EC op", __func__);
+    co_return;
+  }
+
   co_await std::visit(overloaded{
     [] (Ref<MOSDECSubOpWrite>) -> interruptible_future<> {
       ceph_abort_msg("handled by with_write()");
@@ -142,6 +153,17 @@ ECRepRequest::with_write(
   // the log in the order they arrive even if handle_rep_write_op() waits.
   // Take the throttle after it, or it could reorder them.
   co_await this->template enter_stage<interruptor>(pg->repop_pipeline.process);
+  co_await interruptor::make_interruptible(
+    this->template with_blocking_event<
+      PG_OSDMapGate::OSDMapBlocker::BlockingEvent
+    >([this, pg, min_epoch = m->get_min_epoch()](auto &&trigger) {
+      return pg->osdmap_gate.wait_for_map(
+        std::move(trigger), min_epoch);
+    }));
+  if (pg->can_discard_replica_op(*m)) {
+    logger().debug("{}: discarding stale EC write", __func__);
+    co_return;
+  }
   // classic OSD uses SchedulerClass::immediate for EC write sub-ops
   // immediate bypasses mClock and goes directly to high_priority queue
   auto throttle = co_await interruptor::make_interruptible(
