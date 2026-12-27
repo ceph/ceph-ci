@@ -21,6 +21,18 @@ class WatchConState;
 
 struct OSDConnectionPriv : public crimson::net::Connection::user_private_t {
   using crosscore_ordering_t = smp_crosscore_ordering_t<crosscore_type_t::ONE_N>;
+  using dispatch_ordering_t = smp_crosscore_ordering_t<crosscore_type_t::ONE>;
+
+  // The core that the pipelines below belong to, where the first message came
+  // in. If the peer connects again, the messenger can move the connection to
+  // another core. Requests may still be in the pipelines then, so all this
+  // stays where it is, and the messages have to come here: see
+  // OSD::dispatch_on_home_core().
+  const core_id_t home_core = seastar::this_shard_id();
+  // only for the core that the connection is on: it is or was on another one
+  bool has_moved = false;
+  // the order of the messages that go from that core to home_core
+  dispatch_ordering_t dispatch_ordering;
 
   ConnectionPipeline client_request_conn_pipeline;
   ConnectionPipeline peering_request_conn_pipeline;

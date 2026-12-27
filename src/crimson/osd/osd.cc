@@ -1113,7 +1113,12 @@ OSD::ms_dispatch(crimson::net::ConnectionRef conn, MessageRef m)
   if (pg_shard_manager.is_stopping()) {
     return seastar::now();
   }
-  auto maybe_ret = do_ms_dispatch(conn, std::move(m));
+  std::optional<seastar::future<>> maybe_ret;
+  if (needs_home_core(*conn, *m)) {
+    maybe_ret = dispatch_on_home_core(conn, std::move(m));
+  } else {
+    maybe_ret = do_ms_dispatch(conn, std::move(m));
+  }
   if (!maybe_ret.has_value()) {
     return std::nullopt;
   }
@@ -1123,6 +1128,81 @@ OSD::ms_dispatch(crimson::net::ConnectionRef conn, MessageRef m)
     return std::move(ret);
   });
   return seastar::now();
+}
+
+/// Whether m has to go to another core, or has to wait for others that do
+bool OSD::needs_home_core(crimson::net::Connection &conn, const Message &m)
+{
+  switch (m.get_type()) {
+  case CEPH_MSG_OSD_MAP:
+  case MSG_COMMAND:
+  case MSG_OSD_MARK_ME_DOWN:
+  case MSG_MON_GET_PURGED_SNAPS_REPLY:
+    // for PRIMARY_CORE
+  case CEPH_MSG_OSD_OPREPLY:
+    // for the core that has sent the op
+  case CEPH_MSG_PING:
+    return false;
+  }
+  if (!conn.has_user_private()) {
+    return false;
+  }
+  auto &priv = get_osd_priv(&conn);
+  if (priv.home_core != seastar::this_shard_id()) {
+    priv.has_moved = true;
+  }
+  // Also after the connection has come back to home_core: messages from the
+  // other core can still be on the way.
+  return priv.has_moved;
+}
+
+/**
+ * The connection has moved, but its pipelines are still on their old core. Pass
+ * m on to that core, in the order in which the messages came in.
+ *
+ * This costs hops between the cores until the connection is closed. Pipelines
+ * on the new core would have to wait until the old ones are empty, and also for
+ * the requests that are on their way to the cores of the PGs. Or a request, such
+ * as a write from the primary, could overtake one from before the move.
+ */
+seastar::future<> OSD::dispatch_on_home_core(
+  crimson::net::ConnectionRef conn,
+  MessageRef m)
+{
+  LOG_PREFIX(OSD::dispatch_on_home_core);
+  auto &priv = get_osd_priv(&*conn);
+  const auto home_core = priv.home_core;
+  // before the first co_await, so in order
+  const auto seq = priv.dispatch_ordering.prepare_submit();
+  DEBUG("{}: {} is number {} to core {}", *conn, *m, seq, home_core);
+  auto f_conn = co_await conn.get_foreign();
+  co_await seastar::smp::submit_to(
+    home_core,
+    [this, seq, f_conn=std::move(f_conn), m=std::move(m)]() mutable {
+    return do_dispatch_on_home_core(
+      make_local_shared_foreign(std::move(f_conn)), std::move(m), seq);
+  });
+}
+
+seastar::future<> OSD::do_dispatch_on_home_core(
+  crimson::net::ConnectionRef conn,
+  MessageRef m,
+  uint64_t seq)
+{
+  LOG_PREFIX(OSD::do_dispatch_on_home_core);
+  auto &ordering = get_osd_priv(&*conn).dispatch_ordering;
+  while (!ordering.proceed_or_wait(seq)) {
+    co_await ordering.wait(seq);
+  }
+  if (pg_shard_manager.is_stopping()) {
+    co_return;
+  }
+  auto dispatched = do_ms_dispatch(conn, m);
+  if (!dispatched.has_value()) {
+    ERROR("{}: unhandled message {}", *conn, *m);
+    co_return;
+  }
+  co_await std::move(*dispatched);
 }
 
 std::optional<seastar::future<>>
@@ -1260,7 +1340,7 @@ OSD::do_ms_dispatch(
 
 void OSD::ms_handle_reset(crimson::net::ConnectionRef conn, bool is_replace)
 {
-  // Runs on the connection's home core. Disconnect every watch reachable over
+  // Runs on the connection's core. Disconnect every watch reachable over
   // this connection so notifies buffer (and are replayed on reconnect) and the
   // watch timeout can eventually reap it -- mirrors classic
   // WatchConState::reset() driven from OSD::ms_handle_reset(). Fire-and-forget:
@@ -1273,6 +1353,12 @@ void OSD::ms_handle_reset(crimson::net::ConnectionRef conn, bool is_replace)
     return;
   }
   auto& priv = get_osd_priv(&*conn);
+  if (priv.home_core != seastar::this_shard_id()) {
+    // Only the connection to another OSD moves: a client gets a new one when
+    // it connects again. OSDs have no watches.
+    INFO("{} has moved from core {} - nothing to reset", *conn, priv.home_core);
+    return;
+  }
   if (!priv.watch_conn_state) {
     INFO("{} has no watch connection state - nothing to reset", *conn);
     return;
