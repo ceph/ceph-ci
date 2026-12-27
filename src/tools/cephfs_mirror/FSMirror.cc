@@ -265,6 +265,16 @@ void FSMirror::init(Context *on_finish) {
            << cct->_conf.get_val<Option::size_t>("client_oc_size")
            << ", data sync threads=" << nr_threads << dendl;
 
+  // Let the mount find the changed blocks of a file by listing its objects
+  // itself. It keeps at that while the data sync threads copy, and starts on
+  // the files the crawler found before a thread gets to them, where the MDS
+  // only scans a few objects each time it is asked. Set as a default, a
+  // configured value still wins.
+  cct->_conf.set_val_default("client_file_blockdiff_direct_scan", "true");
+  dout(10) << ": local mount client_file_blockdiff_direct_scan="
+           << cct->_conf.get_val<bool>("client_file_blockdiff_direct_scan")
+           << dendl;
+
   r = mount(m_cluster, m_filesystem, true, &m_mount);
   if (r < 0) {
     m_init_failed = true;
