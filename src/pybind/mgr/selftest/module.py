@@ -467,6 +467,13 @@ class Module(MgrModule):
             }
         }
 
+        def get(what: str) -> None:
+            self.get(what)
+            self.get(what)
+            # Drop the cached object: a leaked one only shows up as growth
+            # if the next call has to build a new one.
+            self._ceph_notify_all(what, '')
+
         def osd_perf_query() -> None:
             query_id = self.add_osd_perf_query(osd_query)
             assert query_id is not None
@@ -521,7 +528,7 @@ class Module(MgrModule):
             osdmap.apply_incremental(inc)
 
         calls: Dict[str, Callable[[], Any]] = {
-            f'get {what}': partial(self.get, what)
+            f'get {what}': partial(get, what)
             for what in ('config', 'df', 'devices', 'health', 'mgr_map',
                          'mon_map', 'mon_status', 'osd_map', 'osd_stats',
                          'pg_dump', 'pg_summary', 'pool_stats', 'service_map')
