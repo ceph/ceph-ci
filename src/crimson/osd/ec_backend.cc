@@ -1,3 +1,5 @@
+#include <seastar/core/do_with.hh>
+#include <seastar/core/loop.hh>
 #include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
@@ -557,13 +559,93 @@ ECBackend::handle_sub_write(
   }
 }
 
+ECBackend::SubWriteCommitGuard
+ECBackend::register_pending_sub_write(const ECSubWrite &op)
+{
+  std::vector<hobject_t> oids;
+  auto add_oid = [&oids](const hobject_t &oid) {
+    if (oid != hobject_t() &&
+        std::find(oids.begin(), oids.end(), oid) == oids.end()) {
+      oids.push_back(oid);
+    }
+  };
+  add_oid(op.soid);
+  for (const auto &e : op.log_entries) {
+    add_oid(e.soid);
+  }
+  for (const auto &oid : op.temp_added) {
+    add_oid(oid);
+  }
+  for (const auto &oid : op.temp_removed) {
+    add_oid(oid);
+  }
+  if (oids.empty()) {
+    return {};
+  }
+  auto pr = seastar::make_lw_shared<seastar::shared_promise<>>();
+  const uint64_t seq = ++next_sub_write_seq;
+  for (const auto &oid : oids) {
+    pending_sub_writes[oid] = PendingSubWrite{seq, pr};
+  }
+  return SubWriteCommitGuard{this, seq, std::move(oids), std::move(pr)};
+}
+
+seastar::future<>
+ECBackend::wait_for_pending_sub_writes(const ECSubRead &op) const
+{
+  if (pending_sub_writes.empty()) {
+    return seastar::now();
+  }
+  std::vector<std::pair<uint64_t, seastar::lw_shared_ptr<seastar::shared_promise<>>>> waits;
+  auto check_oid = [&](const hobject_t &oid) {
+    auto it = pending_sub_writes.find(oid);
+    if (it != pending_sub_writes.end()) {
+      const auto &[seq, pr] = it->second;
+      if (std::none_of(waits.begin(), waits.end(),
+                       [seq](const auto &w) { return w.first == seq; })) {
+        waits.emplace_back(seq, pr);
+      }
+    }
+  };
+  for (const auto &[oid, _] : op.to_read) {
+    check_oid(oid);
+  }
+  for (const auto &oid : op.attrs_to_read) {
+    check_oid(oid);
+  }
+  for (const auto &oid : op.omap_headers_to_read) {
+    check_oid(oid);
+  }
+  for (const auto &[oid, _] : op.omap_read_from) {
+    check_oid(oid);
+  }
+  if (waits.empty()) {
+    return seastar::now();
+  }
+  if (waits.size() == 1) {
+    return waits[0].second->get_shared_future();
+  }
+  return seastar::do_with(
+    std::move(waits),
+    [](auto &ws) {
+      return seastar::parallel_for_each(
+        ws,
+        [](auto &w) { return w.second->get_shared_future(); });
+    });
+}
+
 ECBackend::ll_read_ierrorator::future<>
 ECBackend::local_sub_read(ECSubRead op)
 {
+  auto sub_write_wait = wait_for_pending_sub_writes(op);
+  const bool waited = !sub_write_wait.available();
+  if (waited) {
+    co_await interruptor::make_interruptible(std::move(sub_write_wait));
+  }
   auto read = handle_rep_read_op(op);
   const bool ready = read.available();
   auto reply = co_await std::move(read);
-  if (ready) {
+  if (!waited && ready) {
     // Don't reply on the caller's stack: ECExtentCache may still be
     // iterating its ops.
     co_await interruptor::make_interruptible(seastar::yield());
@@ -604,6 +686,7 @@ ECBackend::handle_local_sub_write(
 {
   LOG_PREFIX(ECBackend::handle_local_sub_write);
   const auto tid = op.tid;
+  auto commit_guard = register_pending_sub_write(op);
   const bool update_snaps = !op.backfill_or_async_recovery &&
     has_clone_entries(op.log_entries);
   std::optional<seastar::semaphore_units<>> in_order;
@@ -632,6 +715,7 @@ ECBackend::handle_local_sub_write(
     units.return_all();
     co_await std::move(committed);
   }
+  commit_guard.finish();
   ECListener& listener = pg;
   assert(listener.pgb_is_primary());
   ECSubWriteReply reply;
@@ -658,6 +742,7 @@ ECBackend::handle_rep_write_op(
   LOG_PREFIX(ECBackend::handle_rep_write_op);
   const auto tid = m->op.tid;
   DEBUGDPP("tid={} hoid={} from={}", dpp, tid, m->op.soid, m->op.from);
+  auto commit_guard = register_pending_sub_write(m->op);
   std::optional<ceph::os::Transaction> snap_txn;
   if (!m->op.backfill_or_async_recovery &&
       has_clone_entries(m->op.log_entries)) {
@@ -675,6 +760,8 @@ ECBackend::handle_rep_write_op(
     ).then_interruptible([&pg] {
       std::ignore = pg;
       assert(!pg.pgb_is_primary());
+    }).finally([commit_guard=std::move(commit_guard)]() mutable {
+      commit_guard.finish();
     }));
 }
 

@@ -7,6 +7,8 @@
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
 #include <seastar/core/semaphore.hh>
+#include <seastar/core/shared_future.hh>
+#include <seastar/core/shared_ptr.hh>
 #include "crimson/common/exception.h"
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
@@ -59,6 +61,9 @@ public:
   ll_read_ierrorator::future<> handle_rep_read_reply(ECSubReadReply& mop);
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
   ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
+  // Returns a future that resolves once any in-flight sub-writes to the
+  // objects read by `op` have committed to the local object store.
+  seastar::future<> wait_for_pending_sub_writes(const ECSubRead &op) const;
   // Resolves once every earlier local sub-write is in the log. Hold the
   // units while adding entries to the log another way, to keep the
   // entries in order.
@@ -132,6 +137,68 @@ private:
   // keeps the primary's own sub-writes, which can wait for
   // update_snap_map(), in order in the log
   seastar::semaphore local_log_order{1};
+
+  // Tracks in-flight sub-writes per object until their store transaction
+  // commits so subsequent ECSubReads on SeaStore cannot observe stale data
+  // from an earlier sub-write still queued in pending_txns.
+  struct PendingSubWrite {
+    uint64_t seq = 0;
+    seastar::lw_shared_ptr<seastar::shared_promise<>> pr;
+  };
+  std::map<hobject_t, PendingSubWrite> pending_sub_writes;
+  uint64_t next_sub_write_seq = 0;
+
+  struct SubWriteCommitGuard {
+    ECBackend* backend = nullptr;
+    uint64_t seq = 0;
+    std::vector<hobject_t> oids;
+    seastar::lw_shared_ptr<seastar::shared_promise<>> pr;
+
+    SubWriteCommitGuard() = default;
+    SubWriteCommitGuard(
+      ECBackend* backend,
+      uint64_t seq,
+      std::vector<hobject_t>&& oids,
+      seastar::lw_shared_ptr<seastar::shared_promise<>>&& pr)
+      : backend(backend), seq(seq), oids(std::move(oids)), pr(std::move(pr)) {}
+    SubWriteCommitGuard(const SubWriteCommitGuard&) = delete;
+    SubWriteCommitGuard& operator=(const SubWriteCommitGuard&) = delete;
+    SubWriteCommitGuard(SubWriteCommitGuard&& other) noexcept
+      : backend(std::exchange(other.backend, nullptr)),
+        seq(other.seq),
+        oids(std::move(other.oids)),
+        pr(std::move(other.pr)) {}
+    SubWriteCommitGuard& operator=(SubWriteCommitGuard&& other) noexcept {
+      if (this != &other) {
+        finish();
+        backend = std::exchange(other.backend, nullptr);
+        seq = other.seq;
+        oids = std::move(other.oids);
+        pr = std::move(other.pr);
+      }
+      return *this;
+    }
+    ~SubWriteCommitGuard() {
+      finish();
+    }
+    void finish() {
+      if (!backend) {
+        return;
+      }
+      auto* b = std::exchange(backend, nullptr);
+      for (const auto& oid : oids) {
+        auto it = b->pending_sub_writes.find(oid);
+        if (it != b->pending_sub_writes.end() && it->second.seq == seq) {
+          b->pending_sub_writes.erase(it);
+        }
+      }
+      if (pr) {
+        pr->set_value();
+        pr = nullptr;
+      }
+    }
+  };
+  SubWriteCommitGuard register_pending_sub_write(const ECSubWrite &op);
 
   void handle_sub_write(
     pg_shard_t from,

@@ -71,19 +71,23 @@ ECRepRequest::with_pg_interruptible(
 
   // only throttle write/read ops -- replies must never be throttled
   // to avoid deadlock with the ops waiting for those replies
-  int cost = 1; // irrelevant for immediate class
-  unsigned prio = 0;
-  bool needs_throttle = false;
-  SchedulerClass klass = SchedulerClass::immediate;
-
   if (auto* write = std::get_if<Ref<MOSDECSubOpWrite>>(&req)) {
     co_await with_write(shard_services, pg, *write);
     co_return;
   } else if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
+    // Enter repop_pipeline.process briefly so any preceding MOSDECSubOpWrite
+    // from the primary has registered its pending store commit before we
+    // snapshot what this read must wait on, then immediately leave the stage
+    // so throttling or disk I/O does not block subsequent sub-writes.
+    co_await this->template enter_stage<interruptor>(pg->repop_pipeline.process);
+    auto sub_write_wait = ec_backend->wait_for_pending_sub_writes((*read)->op);
+    this->handle.exit();
+
     // EC reads: distinguish client vs recovery generated via priority
     // matching classic: priority_to_scheduler_class for recovery EC reads
-    cost = std::max<int>((*read)->get_cost(), 1);
-    prio = static_cast<unsigned>((*read)->get_priority());
+    int cost = std::max<int>((*read)->get_cost(), 1);
+    unsigned prio = static_cast<unsigned>((*read)->get_priority());
+    SchedulerClass klass = SchedulerClass::immediate;
     if (static_cast<int>(prio) <=
          PeeringState::recovery_msg_priority_t::FORCED) {
       // recovery-generated EC read
@@ -95,12 +99,7 @@ ECRepRequest::with_pg_interruptible(
       // client-generated EC read → immediate
       klass = SchedulerClass::immediate;
     }
-    needs_throttle = true;
-  }
-
-  std::optional<OperationThrottler::ThrottleReleaser> throttle;
-  if (needs_throttle) {
-    auto releaser = co_await interruptor::make_interruptible(
+    auto throttle = co_await interruptor::make_interruptible(
       shard_services.get_throttle(
         scheduler::params_t{
           cost,
@@ -108,8 +107,13 @@ ECRepRequest::with_pg_interruptible(
           0,
           klass},
         scheduler::throttle_level_t::leaf));
-    throttle.emplace(std::move(releaser));
+    if (!sub_write_wait.available()) {
+      co_await interruptor::make_interruptible(std::move(sub_write_wait));
+    }
+    co_await pg->handle_rep_read_op(std::move(*read));
+    co_return;
   }
+
   co_await std::visit(overloaded{
     [] (Ref<MOSDECSubOpWrite>) -> interruptible_future<> {
       ceph_abort_msg("handled by with_write()");
@@ -117,8 +121,8 @@ ECRepRequest::with_pg_interruptible(
     [pg] (Ref<MOSDECSubOpWriteReply> concrete_req) {
       return pg->handle_rep_write_reply(std::move(concrete_req));
     },
-    [pg] (Ref<MOSDECSubOpRead> concrete_req) {
-      return pg->handle_rep_read_op(std::move(concrete_req));
+    [] (Ref<MOSDECSubOpRead>) -> interruptible_future<> {
+      ceph_abort_msg("handled above");
     },
     [ec_backend] (Ref<MOSDECSubOpReadReply> concrete_req) {
       return ec_backend->handle_rep_read_reply(
@@ -126,7 +130,6 @@ ECRepRequest::with_pg_interruptible(
       ).handle_error_interruptible(
         crimson::ct_error::assert_all("unexpected error"));
     }}, req);
-  // throttle destructs here if set
 }
 
 ECRepRequest::interruptible_future<>
