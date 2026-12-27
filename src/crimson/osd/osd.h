@@ -105,6 +105,11 @@ class OSD final : public crimson::net::Dispatcher,
 
   std::optional<seastar::future<>> do_ms_dispatch(crimson::net::ConnectionRef, MessageRef);
 
+  static bool needs_home_core(crimson::net::Connection &conn, const Message &m);
+  seastar::future<> dispatch_on_home_core(crimson::net::ConnectionRef, MessageRef);
+  seastar::future<> do_dispatch_on_home_core(
+    crimson::net::ConnectionRef, MessageRef, uint64_t seq);
+
   // mgr::WithStats methods
   // pg statistics including osd ones
   epoch_t min_last_epoch_clean = 0;
