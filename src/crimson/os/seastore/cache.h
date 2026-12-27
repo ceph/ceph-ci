@@ -2439,6 +2439,7 @@ void stage_visibility_handoff(Transaction& t,
     struct range_to_read_t {
       paddr_t addr = P_ADDR_NULL;
       load_range_t range;
+      TCachedExtentRef<T> extent;
     };
     struct extent_read_t {
       TCachedExtentRef<T> extent;
@@ -2446,7 +2447,7 @@ void stage_visibility_handoff(Transaction& t,
     };
     std::vector<range_to_read_t> ranges_to_read;
     std::vector<extent_read_t> extents_read;
-    std::vector<get_extent_iertr::future<>> read_extent_futs;
+    std::unordered_map<T*, size_t> extents_read_idx;
     const auto t_src = t.get_src();
     // get all the ranges of extents that are to be loaded
     for (auto &ext : extents) {
@@ -2455,12 +2456,14 @@ void stage_visibility_handoff(Transaction& t,
 	       t, *extent, ext.offset, ext.length);
       assert(extent->state == CachedExtent::extent_state_t::EXIST_CLEAN ||
 	     extent->state == CachedExtent::extent_state_t::CLEAN);
-      if (extents_read.empty() ||
-          extents_read.back().extent != extent) {
+      auto [it, inserted] = extents_read_idx.try_emplace(
+        extent.get(), extents_read.size());
+      if (inserted) {
         extents_read.emplace_back(extent, false);
       }
+      auto &ext_read = extents_read[it->second];
       if (extent->is_range_loaded(ext.offset, ext.length)) {
-        extents_read.back().fully_loaded = extent->is_fully_loaded();
+        ext_read.fully_loaded = extent->is_fully_loaded();
         continue;
       }
       if (!extent->is_pending_io()) {
@@ -2478,9 +2481,20 @@ void stage_visibility_handoff(Transaction& t,
       }
       for (auto &range : to_read.ranges) {
 	auto range_paddr = extent->get_paddr() + range.offset;
-	ranges_to_read.emplace_back(range_to_read_t{range_paddr, range});
+	ranges_to_read.emplace_back(range_to_read_t{range_paddr, range, extent});
       }
-      extents_read.back().fully_loaded = extent->is_fully_loaded();
+      ext_read.fully_loaded = extent->is_fully_loaded();
+    }
+    // If a later sub-range of the same extent finished loading it and triggered
+    // BufferSpace::to_full_ptr(), earlier ranges_to_read entries for that
+    // extent still point at detached hole buffers that were copied before disk
+    // I/O. Rebind them to the extent's full bufferptr before issuing readv.
+    for (auto &r : ranges_to_read) {
+      if (r.extent->is_fully_loaded()) {
+        auto range_len = r.range.ptr.length();
+        r.range.ptr = ceph::bufferptr(
+          r.extent->get_bptr(), r.range.offset, range_len);
+      }
     }
     paddr_t off = P_ADDR_NULL;
     extent_len_t len = 0;
