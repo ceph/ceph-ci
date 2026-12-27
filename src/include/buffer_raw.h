@@ -114,6 +114,12 @@ public:
       last_crc_offset.first = std::numeric_limits<size_t>::max();
       last_crc_offset.second = std::numeric_limits<size_t>::max();
     }
+    // Returns true iff this raw buffer is safe to adopt long-term on the
+    // current thread/shard (owning memory, no hidden external deleter sharing,
+    // and allocated on the local Seastar shard when applicable).
+    virtual bool is_adoptable_local() const noexcept {
+      return true;
+    }
   };
 
 } // inline namespace v15_2_0
