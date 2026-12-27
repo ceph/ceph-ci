@@ -156,6 +156,10 @@ struct OMapInnerNode
     this->set_layout_buf(this->get_bptr().c_str());
   }
 
+  void on_set_bptr() final {
+    this->reset_layout_buf(this->get_bptr().c_str());
+  }
+
   void on_clean_read() final {
     this->sync_children_capacity();
   }
@@ -421,6 +425,10 @@ struct OMapLeafNode
 
   void on_fully_loaded() final {
     this->set_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
+  }
+
+  void on_set_bptr() final {
+    this->reset_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
   }
 
   CachedExtentRef duplicate_for_write(Transaction&) final {
