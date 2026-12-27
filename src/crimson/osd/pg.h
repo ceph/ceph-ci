@@ -231,6 +231,14 @@ public:
     const eversion_t &v
     ) final {
     get_recovery_handler()->on_failed_recover(from, soid, v);
+    if (recovery_backend->is_recovering(soid)) {
+      auto& waiter = recovery_backend->get_recovering(soid);
+      if (waiter.obc) {
+        waiter.obc->drop_recovery_read();
+      }
+      waiter.set_recovered();
+      recovery_backend->remove_recovering(soid);
+    }
   }
 
   bool pg_is_repair() const override {
