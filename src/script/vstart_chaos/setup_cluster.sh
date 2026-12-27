@@ -48,6 +48,7 @@ if [ "$CRIMSON" = 1 ]; then
         -o "seastore_cbjournal_size=$SEASTORE_CBJ_SIZE" \
         -o "crimson_memory=$CRIMSON_MEM" \
         -o 'seastore_cachepin_size_pershard=512M' \
+        -o 'seastore_default_max_object_size=134217728' \
         -o 'osd_pool_default_pg_autoscale_mode=off' \
         -o 'osd_pool_default_crimson=true' \
         -o 'mon_debug_no_require_bluestore_for_ec_overwrites=true' \
