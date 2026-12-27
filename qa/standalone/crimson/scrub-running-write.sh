@@ -243,4 +243,99 @@ function TEST_scrub_waits_for_read_check() {
     no_osd_crashed $dir || return 1
 }
 
+# The OSD itself removes a watcher that has gone away, and that is a write, too.
+# Let it happen while the primary has not scanned the object yet, but the
+# replicas have.
+function watch_timeout_test() {
+    local dir=$1
+    local preemptions=$2
+
+    setup_cluster $dir || return 1
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    local name
+    for name in w1 w2 w3; do
+        timeout 60 rados -p rep put $name $dir/data || return 1
+    done
+    # The objects are listed in the order in which they are scanned.
+    local -a names=($(timeout 60 rados -p rep ls))
+    [ ${#names[@]} = 3 ] || return 1
+    local first=${names[0]}
+    local last=${names[2]}
+
+    local primary=$(get_primary rep $last)
+    local log=$dir/osd.$primary.log
+    local pgid=$(get_pg rep $last)
+    ceph tell osd.$primary config set osd_scrub_max_preemptions $preemptions ||
+        return 1
+    # longer than the time between two pings of the client
+    ceph tell osd.$primary config set osd_client_watch_timeout 12 || return 1
+    # Before each step of a deep scan, of which each object has at least two.
+    ceph tell osd.$primary config set osd_debug_deep_scrub_sleep 15 || return 1
+
+    # it ends when it can read something
+    mkfifo $dir/stdin || return 1
+    sleep 1000 > $dir/stdin &
+    local writer=$!
+    rados -p rep watch $last < $dir/stdin &
+    local watcher=$!
+    local i
+    for ((i = 0; i < 30; i++)); do
+        timeout 60 rados -p rep listwatchers $last | grep -q '^watcher=' && break
+        sleep 1
+    done
+    if [ $i = 30 ]; then
+        echo "SETUP FAILED: there is no watcher"
+        kill $writer $watcher
+        return 1
+    fi
+
+    local result=0
+    local scans=$(lines $log ":::$first:" 'sleeping for')
+    local scanned=$(lines $log ":::$last:" 'stat complete')
+    local timeouts=$(lines $log 'InternalClientRequest: got')
+    local stamp=$(get_last_scrub_stamp $pgid last_deep_scrub_stamp)
+    ceph pg deep-scrub $pgid || result=1
+    if ! wait_for_line $scans $log ":::$first:" 'sleeping for'; then
+        echo "SETUP FAILED: the scrub did not start"
+        result=1
+    fi
+    kill -9 $watcher
+    kill $writer
+    if ! wait_for_line $timeouts $log 'InternalClientRequest: got'; then
+        echo "SETUP FAILED: the watch did not time out"
+        result=1
+    fi
+    # for the write, if nothing holds it back
+    sleep 3
+    if [ $(lines $log ":::$last:" 'stat complete') != $scanned ]; then
+        echo "SETUP FAILED: the scan was faster than the timeout"
+        result=1
+    fi
+    ceph tell osd.$primary config set osd_debug_deep_scrub_sleep 0 || return 1
+    [ $result = 0 ] || return 1
+
+    if ! wait_for_scrub $pgid "$stamp" last_deep_scrub_stamp; then
+        echo "WRONG: the scrub does not end"
+        return 1
+    fi
+    if ceph pg ls-by-pool rep | grep inconsistent; then
+        echo "WRONG: pool rep is inconsistent"
+        return 1
+    fi
+    if timeout 60 rados -p rep listwatchers $last | grep '^watcher='; then
+        echo "WRONG: the watcher is still there"
+        return 1
+    fi
+    scrub_is_clean rep || return 1
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_watch_timeout_preempts_scrub() {
+    watch_timeout_test $1 5
+}
+
+function TEST_watch_timeout_waits_for_scrub() {
+    watch_timeout_test $1 0
+}
+
 main scrub-running-write "$@"

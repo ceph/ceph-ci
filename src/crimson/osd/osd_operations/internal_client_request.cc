@@ -85,6 +85,9 @@ InternalClientRequest::with_interruption()
     std::as_const(osd_ops), pg->get_pgid().pgid, *pg->get_osdmap());
   assert(ret == 0);
 
+  // As for the write of a client, see ClientRequest::process_op(): a scrub of
+  // the object has to see it on all shards or on none.
+  scrub::write_admission_t scrub_admission{false};
   while (true) {
     bool unfound = co_await pg->do_recover_missing(
       get_target_oid(), osd_reqid_t());
@@ -94,6 +97,13 @@ InternalClientRequest::with_interruption()
 	std::make_error_code(std::errc::operation_canceled),
 	fmt::format("{} is unfound, drop it!", get_target_oid()));
     }
+
+    co_await with_blocking_event<
+      scrub::PGScrubber::BlockingEvent, interruptor>(
+	[this, &scrub_admission](auto &&trigger) {
+	  return pg->scrubber.wait_scrub(
+	    std::move(trigger), get_target_oid(), true, &scrub_admission);
+	});
 
     const bool loaded = co_await pg->obc_loader.load_and_lock(
       obc_manager, pg->get_lock_type(op_info)
@@ -118,6 +128,7 @@ InternalClientRequest::with_interruption()
     // The primary has lost its copy since the check for missing objects, see
     // ClientRequest::process_op(). Release the lock and wait for the recovery.
     DEBUGDPP("{}: {} is missing, starting over", *pg, *this, get_target_oid());
+    scrub_admission.release();
     obc_manager = pg->obc_loader.get_obc_manager(
       *obc_orderer,
       get_target_oid());
@@ -136,6 +147,8 @@ InternalClientRequest::with_interruption()
 
   auto [submitted, completed] = co_await pg->submit_executer(
     std::move(ox), osd_ops);
+  // a scrub can find it in the log now
+  scrub_admission.release();
 
   co_await std::move(submitted);
 
