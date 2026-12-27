@@ -527,6 +527,11 @@ public:
     buf = _buf;
   }
 
+  void reset_layout_buf(char *_buf) {
+    assert(_buf != nullptr);
+    buf = _buf;
+  }
+
   uint32_t get_size() const {
     ceph_le32 &size = *layout.template Pointer<0>(buf);
     return uint32_t(size);
@@ -1178,6 +1183,13 @@ public:
   void set_layout_buf(char *_buf, extent_len_t _len) {
     assert(_len > 0);
     assert(buf == nullptr);
+    assert(_buf != nullptr);
+    buf = _buf;
+    len = _len;
+  }
+
+  void reset_layout_buf(char *_buf, extent_len_t _len) {
+    assert(_len > 0);
     assert(_buf != nullptr);
     buf = _buf;
     len = _len;

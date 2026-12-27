@@ -372,14 +372,22 @@ public:
       return etvr.get_extent_viewable_by_trans<ChildT>(
         t, static_cast<ChildT*>(child));
     } else if (me.is_pending()) {
-      auto &sparent = me.get_stable_for_key(key);
-      auto spos = sparent.lower_bound(key).get_offset();
-      auto child = sparent.children[spos];
-      if (is_valid_child_ptr(child)) {
-        return etvr.get_extent_viewable_by_trans<ChildT>(
-          t, static_cast<ChildT*>(child));
+      if (me.is_mutation_pending() || !copy_sources.empty()) {
+        auto &sparent = me.get_stable_for_key(key);
+        auto spos = sparent.lower_bound(key).get_offset();
+        auto child = sparent.children[spos];
+        if (is_valid_child_ptr(child)) {
+          return etvr.get_extent_viewable_by_trans<ChildT>(
+            t, static_cast<ChildT*>(child));
+        } else {
+          return child_pos_t<T>(&sparent, spos);
+        }
       } else {
-	return child_pos_t<T>(&sparent, spos);
+        // A relocated pending parent (e.g. EXIST_CLEAN / EXIST_MUTATION_PENDING
+        // from TransactionManager::relocate_logical_extent()) has no stable
+        // copy_sources; its children reside at the relocated LBA range and
+        // will be linked directly to `me` when loaded.
+        return child_pos_t<T>(&me, pos);
       }
     } else {
       return child_pos_t<T>(&me, pos);
@@ -391,8 +399,8 @@ public:
     assert(pos < me.get_size());
     assert(pos < children.capacity());
     assert(child);
-    ceph_assert(me.is_stable());
-    assert(child->_is_stable());
+    ceph_assert(me.is_stable() || (!me.is_mutation_pending() && copy_sources.empty()));
+    assert(me.is_stable() ? child->_is_stable() : !child->_is_stable());
     if (unlikely(children[pos] != nullptr)) {
       assert(is_valid_child_ptr(children[pos]));
     }
@@ -627,7 +635,9 @@ protected:
       copy_src->add_copy_dest(t, &dest);
       dest.copy_sources.emplace(copy_src);
     } else {
-      ceph_assert(src.is_initial_pending());
+      ceph_assert(src.is_initial_pending() ||
+                  src.is_exist_clean() ||
+                  src.is_exist_mutation_pending());
       for (auto &cs : src.copy_sources) {
 	cs->add_copy_dest(t, &dest);
       }
@@ -993,6 +1003,9 @@ protected:
       return etvr.peek_extent_viewable_by_trans(
 	t, dynamic_cast<CachedExtent*>(child));
     } else if (me.is_pending()) {
+      if (!me.is_mutation_pending() && copy_sources.empty()) {
+        return nullptr;
+      }
       auto &sparent = me.get_stable_for_key(key);
       auto spos = sparent.lower_bound(key).get_offset();
       auto child = sparent.children[spos];
