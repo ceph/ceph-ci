@@ -56,6 +56,7 @@ public:
   std::tuple<
     StartEvent,
     CommonOBCPipeline::Process::BlockingEvent,
+    scrub::PGScrubber::BlockingEvent,
     CommonOBCPipeline::WaitRepop::BlockingEvent,
     CompletionEvent
   > tracking_events;
