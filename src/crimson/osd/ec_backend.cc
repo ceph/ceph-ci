@@ -4,6 +4,7 @@
 #include "crimson/osd/pg.h"
 #include "crimson/osd/shard_services.h"
 #include "ec_backend.h"
+#include "crimson/osd/attr_cache_update.h"
 #include "include/Context.h"
 
 #include "osd/PGTransaction.h"
@@ -235,6 +236,7 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 	auto name = i.decode_string();
 	ceph::bufferlist bl;
         i.decode_bl(bl);
+	crimson::osd::detach_oversized_attr_buffer(bl);
 	t_pg->setattr(i.get_oid(op->oid).hobj,
 		      name,
 		      bl);
@@ -244,6 +246,9 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 	{
 	std::map<std::string, ceph::bufferlist, std::less<>> aset;
         i.decode_attrset(aset);
+	for (auto& [name, bl] : aset) {
+	  crimson::osd::detach_oversized_attr_buffer(bl);
+	}
 	t_pg->setattrs(i.get_oid(op->oid).hobj, aset);
 	}
 	break;
@@ -281,6 +286,7 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 	{
 	ceph::bufferlist bl;
 	i.decode_bl(bl);
+	crimson::osd::detach_oversized_attr_buffer(bl);
 	t_pg->omap_setheader(i.get_oid(op->oid).hobj, bl);
 	}
 	break;
