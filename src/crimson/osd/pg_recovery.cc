@@ -683,6 +683,9 @@ void PGRecovery::send_recovery_deletes(
   epoch_t min_epoch = pg->get_last_peering_reset();
   auto& recovering = pg->get_recovery_backend()->get_recovering(obj);
   for (const auto& peer : peers) {
+    if (recovering.is_pushing(peer)) {
+      continue;
+    }
     pg_missing_item item;
     if (peering_state.get_peer_missing(peer).is_missing(obj, &item)) {
       std::ignore = recovering.wait_for_pushes(peer);

@@ -209,6 +209,9 @@ public:
     seastar::future<> wait_for_pushes(pg_shard_t shard) {
       return pushes[shard].get_shared_future();
     }
+    bool is_pushing(pg_shard_t shard) const {
+      return pushes.contains(shard);
+    }
     bool has_pushes() const {
       return !pushes.empty();
     }

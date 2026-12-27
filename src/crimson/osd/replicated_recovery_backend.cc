@@ -44,28 +44,18 @@ ReplicatedRecoveryBackend::recover_object(
     return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
       [FNAME, this, soid, need](auto head, auto obc) {
 	    if (!obc->obs.exists) {
-	      // XXX: this recovery must be triggered by backfills and the corresponding
-	      //      object must have been deleted by some client request after the object
-	      //      is enqueued for push but before the lock is acquired by the recovery.
-	      //
-	      //      Abort the recovery in this case. A MOSDPGRecoveryDelete must have been
-	      //      sent, for this object to peers, by the client request that deleted it.
-	      DEBUGDPP("obj={}, v={} not found on primary, aborting backfill", pg, soid, need);
-      
-	      // if client delete request sent MOSDPGRecoveryDelete, we need to wait 
-	      // for MOSDPGRecoveryDeleteReply from peers. 
-	      auto& recovery_waiter = get_recovering(soid);
-	      if (recovery_waiter.has_pushes()) {
-	    	DEBUGDPP("obj={}, v={} waiting for pushes", pg, soid, need);
-	        return interruptor::make_interruptible(
-	          recovery_waiter.wait_for_all_pushes()
-	        ).then_interruptible([this, soid] {
-	          object_stat_sum_t stat_diff;
-	          stat_diff.num_objects_recovered = 1;
-	          pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
-	        });
-	      }
-	      return interruptor::now();
+	      // The object was deleted by a client request after recovery/backfill
+	      // was enqueued but before recover_object() acquired the obc lock.
+	      // While holding the obc read lock (preventing concurrent re-creates),
+	      // push the delete to any peers that still have it in peer_missing
+	      // and complete the recovery entry.
+	      DEBUGDPP("obj={}, v={} not found on primary, pushing delete to missing peers",
+	               pg, soid, need);
+	      return push_delete(soid, need).then_interruptible([this, soid] {
+	        object_stat_sum_t stat_diff;
+	        stat_diff.num_objects_recovered = 1;
+	        pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
+	      });
 	    }
       DEBUGDPP("loaded obc: {}", pg, obc->obs.oi.soid);
       auto& recovery_waiter = get_recovering(soid);
@@ -128,6 +118,9 @@ ReplicatedRecoveryBackend::maybe_push_shards(
                                                    false);
     } else {
       // no pulls, no pushes
+      pg.get_recovery_handler()->on_global_recover(soid,
+                                                   object_stat_sum_t{},
+                                                   false);
     }
     return seastar::make_ready_future<>();
   }).handle_exception_interruptible([this, soid](auto e) {
@@ -212,14 +205,15 @@ RecoveryBackend::push_delete(
     auto iter = pg.get_shard_missing().find(shard);
     if (iter == pg.get_shard_missing().end())
       return seastar::make_ready_future<>();
-    if (iter->second.is_missing(soid)) {
+    pg_missing_item item;
+    if (iter->second.is_missing(soid, &item)) {
       DEBUGDPP("will remove {} from {}", pg, soid, shard);
       pg.begin_peer_recover(shard, soid);
       spg_t target_pg(pg.get_info().pgid.pgid, shard.shard);
       auto msg = crimson::make_message<MOSDPGRecoveryDelete>(
 	  pg.get_pg_whoami(), target_pg, pg.get_osdmap_epoch(), min_epoch);
       msg->set_priority(pg.get_recovery_op_priority());
-      msg->objects.push_back(std::make_pair(soid, need));
+      msg->objects.push_back(std::make_pair(soid, std::max(need, item.need)));
       seastar::future<> push_future = get_recovering(soid).wait_for_pushes(shard);
       return interruptor::make_interruptible(
 	  shard_services.send_to_osd(shard.osd, std::move(msg),
@@ -1489,8 +1483,14 @@ RecoveryBackend::interruptible_future<>
 RecoveryBackend::handle_recovery_delete_reply(
   Ref<MOSDPGRecoveryDeleteReply> m)
 {
+  LOG_PREFIX(RecoveryBackend::handle_recovery_delete_reply);
   auto& p = m->objects.front();
   hobject_t soid = p.first;
+  if (!is_recovering(soid) || !get_recovering(soid).is_pushing(m->from)) {
+    DEBUGDPP("ignoring stale recovery delete reply for {} from {}",
+             pg, soid, m->from);
+    return seastar::now();
+  }
   ObjectRecoveryInfo recovery_info;
   recovery_info.version = p.second;
   pg.get_recovery_handler()->on_peer_recover(m->from, soid, recovery_info);
