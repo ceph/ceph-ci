@@ -5,6 +5,7 @@
 
 #include <boost/intrusive/list.hpp>
 #include <boost/intrusive_ptr.hpp>
+#include <seastar/core/condition-variable.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/shared_future.hh>
@@ -45,6 +46,8 @@ public:
 	    DoutPrefixProvider &dpp,
 	    ECListener &eclistener);
   seastar::future<> stop() final {
+    unlogged_local_tids.clear();
+    unlogged_local_cv.broken();
     return seastar::now();
   }
   void on_actingset_changed(bool same_primary) final;
@@ -137,6 +140,12 @@ private:
   // keeps the primary's own sub-writes, which can wait for
   // update_snap_map(), in order in the log
   seastar::semaphore local_log_order{1};
+  // tids of primary ops submitted to rmw_pipeline whose log entries have not
+  // yet been appended via pg.log_operation(); order_local_log() waits for
+  // this set to drain so submit_error_log() cannot append a higher version
+  // ahead of an EC op still waiting on RMW reads.
+  std::set<ceph_tid_t> unlogged_local_tids;
+  seastar::condition_variable unlogged_local_cv;
 
   // Tracks in-flight sub-writes per object until their store transaction
   // commits so subsequent ECSubReads on SeaStore cannot observe stale data
