@@ -9,6 +9,8 @@ overrides:
   ceph:
     log-ignorelist:
       - Error\(s\) ignored for
+      # a recovery read of the injected shard on the primary
+      - missing primary copy of
   thrashosds:
     disable_objectstore_tool_tests: true
 tasks:
