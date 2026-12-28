@@ -2338,6 +2338,49 @@ TEST_F(PGLogTest, split_into_preserves_may_include_deletes) {
   }
 }
 
+// A PG can write its whole log at once, and all PGs of an OSD can do so at the
+// same time. So the encoded entries must not take much more memory than their
+// data.
+TEST_F(PGLogTest, written_entries_do_not_waste_memory) {
+  clear();
+  constexpr unsigned num_entries = 100;
+  for (unsigned i = 1; i <= num_entries; ++i) {
+    auto e = mk_ple_mod(mk_obj(i), mk_evt(10, i), mk_evt(9, i));
+    e.reqid = osd_reqid_t(entity_name_t::CLIENT(777), 8, i);
+    // the old value of an attribute, kept for a rollback
+    std::map<std::string, std::optional<bufferlist>> old_attrs;
+    bufferlist value;
+    value.append(std::string(300, 'x'));
+    old_attrs["_"] = value;
+    e.mod_desc.setattrs(old_attrs);
+    log.log.push_back(e);
+  }
+  log.head = mk_evt(10, num_entries);
+  log.index();
+  mark_log_for_rewrite();
+
+  ObjectStore::Transaction t;
+  std::map<std::string, bufferlist> km;
+  write_log_and_missing(t, &km, coll_t(), ghobject_t(), false);
+
+  for (const auto& entry : log.log) {
+    auto found = km.find(entry.get_key_name());
+    ASSERT_NE(km.end(), found);
+    const bufferlist& bl = found->second;
+    EXPECT_EQ(1u, bl.get_num_buffers()) << entry;
+    EXPECT_LT(bl.get_wasted_space(), bl.length()) << entry;
+
+    pg_log_entry_t decoded;
+    auto p = bl.cbegin();
+    decoded.decode_with_checksum(p);
+    EXPECT_TRUE(p.end());
+    EXPECT_EQ(entry.version, decoded.version);
+    EXPECT_EQ(entry.soid, decoded.soid);
+    EXPECT_EQ(entry.reqid, decoded.reqid);
+    EXPECT_EQ(entry.mod_desc.can_rollback(), decoded.mod_desc.can_rollback());
+  }
+}
+
 class PGLogTestRebuildMissing : public PGLogTest, public StoreTestFixture {
 public:
   PGLogTestRebuildMissing() : PGLogTest(), StoreTestFixture("memstore") {}
