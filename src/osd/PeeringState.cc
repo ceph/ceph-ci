@@ -3180,6 +3180,12 @@ bool PeeringState::search_for_missing(
     tinfo.partial_writes_last_complete = info.partial_writes_last_complete;
     tinfo.partial_writes_last_complete_epoch = info.partial_writes_last_complete_epoch;
     if (info.partial_writes_last_complete.contains(from.shard)) {
+      // pwlc that peering has since rolled back may have advanced our view
+      // of this shard past our log head
+      if (tinfo.last_update > info.last_update) {
+        tinfo.last_update = info.last_update;
+        tinfo.last_complete = std::min(tinfo.last_complete, info.last_update);
+      }
       apply_pwlc(info.partial_writes_last_complete[from.shard], from, tinfo);
     }
     if (!tinfo.partial_writes_last_complete.empty()) {
