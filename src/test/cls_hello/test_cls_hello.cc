@@ -23,6 +23,7 @@
 #include "cls/hello/cls_hello_ops.h"
 #include "common/ceph_json.h"
 #include "common/json/OSDStructures.h"
+#include "crush/crush.h"
 #include "include/rados/librados.hpp"
 #include "include/encoding.h"
 #include "include/scope_guard.h"
@@ -297,19 +298,44 @@ static int get_min_size(Rados& rados, const std::string& pool)
   return min_size;
 }
 
-static std::string last_update(Rados& rados, const std::string& pgid)
+static bool osd_map(Rados& rados, const std::string& pool,
+                    const std::string& oid,
+                    ceph::messaging::osd::OSDMapReply* map)
+{
+  ceph::messaging::osd::OSDMapRequest request{pool, oid, ""};
+  JSONFormatter f;
+  encode_json("OSDMapRequest", request, &f);
+  std::ostringstream cmd;
+  f.flush(cmd);
+  bufferlist out;
+  JSONParser p;
+  if (rados.mon_command(cmd.str(), {}, &out, nullptr) != 0 ||
+      !p.parse(out.c_str(), out.length())) {
+    return false;
+  }
+  map->decode_json(&p);
+  return true;
+}
+
+// The PG's last_update and same_interval_since, or {"", 0}
+static std::pair<std::string, epoch_t> pg_info(Rados& rados,
+                                               const std::string& pgid)
 {
   bufferlist out;
   JSONParser p;
   if (rados.pg_command(pgid.c_str(), fmt::format(
         R"({{"prefix": "pg", "cmd": "query", "pgid": "{}"}})", pgid),
         {}, &out, nullptr) != 0 ||
-      !p.parse(out.c_str(), out.length()) || !p.find_obj("info")) {
-    return "";
+      !p.parse(out.c_str(), out.length()) || !p.find_obj("info") ||
+      !p.find_obj("info")->find_obj("history")) {
+    return {"", 0};
   }
   std::string lu;
+  epoch_t sis = 0;
   JSONDecoder::decode_json("last_update", lu, p.find_obj("info"));
-  return lu;
+  JSONDecoder::decode_json("same_interval_since", sis,
+                           p.find_obj("info")->find_obj("history"));
+  return {lu, sis};
 }
 
 // A new interval with the same primary requeues a write that is waiting for
@@ -325,83 +351,117 @@ TEST_P(TestClsHello, WriteReturnDataAfterRollback) {
   // fixture's namespace holds one
   IoCtx io;
   ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), io));
-  const std::string oid = "write_return_data_after_rollback";
-  // Large enough for every shard to get a sub write
-  const std::string content(256 * 1024, 'a');
-  bufferlist data;
-  data.append(content);
-  ASSERT_EQ(0, io.write_full(oid, data));
-
-  ceph::messaging::osd::OSDMapRequest map_request{pool_name, oid, ""};
-  JSONFormatter f;
-  encode_json("OSDMapRequest", map_request, &f);
-  std::ostringstream map_cmd;
-  f.flush(map_cmd);
-  bufferlist map_out;
-  ASSERT_EQ(0, rados.mon_command(map_cmd.str(), {}, &map_out, nullptr));
-  JSONParser map_json;
-  ASSERT_TRUE(map_json.parse(map_out.c_str(), map_out.length()));
-  ceph::messaging::osd::OSDMapReply map;
-  map.decode_json(&map_json);
-  const int primary = map.acting_primary;
   const int min_size = get_min_size(rados, pool_name);
   ASSERT_LT(0, min_size);
-  ASSERT_LT(min_size, (int)map.acting.size());
+  // Large enough for every shard to get a sub write
+  const std::string content(256 * 1024, 'a');
 
-  ASSERT_FALSE(osd_command(rados, primary,
-    R"({"prefix": "config set", "var": "bluestore_debug_inject_read_err", "val": ["true"]})")
-    .starts_with("error"));
-  auto restore = make_scope_guard([&] {
-    set_min_size(rados, pool_name, min_size);
+  // OSD thrashing can change the PG's interval before the min_size change
+  // does: then try again with another object
+  bool forced_rerun = false;
+  for (int attempt = 0; attempt < 5 && !forced_rerun; ++attempt) {
+    // A PG with a shard missing is no use: there the primary's own commit
+    // leaves one commit to come, which sets off the mark down of the
+    // primary (below) in the write's first run
+    std::string oid;
+    ceph::messaging::osd::OSDMapReply map;
+    for (int i = 0; i < 100 && oid.empty(); ++i) {
+      const std::string name =
+        fmt::format("write_return_data_after_rollback.{}.{}", attempt, i);
+      if (osd_map(rados, pool_name, name, &map) && map.acting_primary >= 0 &&
+          std::ranges::find(map.acting, CRUSH_ITEM_NONE) == map.acting.end()) {
+        oid = name;
+      }
+    }
+    if (oid.empty()) {
+      GTEST_SKIP() << "no PG of the pool has all its shards up";
+    }
+    const int primary = map.acting_primary;
+    ASSERT_LT(min_size, (int)map.acting.size());
+    bufferlist data;
+    data.append(content);
+    ASSERT_EQ(0, io.write_full(oid, data));
+
+    bufferlist out;
+    int rval = -1;
+    std::unique_ptr<AioCompletion> c{rados.aio_create_completion()};
+    auto restore = make_scope_guard([&] {
+      set_min_size(rados, pool_name, min_size);
+      for (int shard = 0; shard < (int)map.acting.size(); ++shard) {
+        clear_ec_write_error(rados, primary, pool_name, oid, shard, 1);
+      }
+      clear_ec_write_error(rados, primary, pool_name, oid, 0, 2);
+      osd_command(rados, primary,
+        R"({"prefix": "config unset", "var": "bluestore_debug_inject_read_err"})");
+      io.remove(oid);
+    });
+    // The commands fail when the primary has gone down
+    bool injected = !osd_command(rados, primary,
+      R"({"prefix": "config set", "var": "bluestore_debug_inject_read_err", "val": ["true"]})")
+      .starts_with("error");
+    for (int shard = 0; injected && shard < (int)map.acting.size(); ++shard) {
+      injected = map.acting[shard] == primary ||
+        inject_ec_write_error(rados, primary, pool_name, oid, shard, 1) ==
+          "ok - drop write to shard";
+    }
+    const std::string before = pg_info(rados, map.pgid).first;
+    if (!injected || before.empty()) {
+      std::cout << "attempt " << attempt << ": osd." << primary
+                << " did not answer" << std::endl;
+      continue;
+    }
+
+    bufferlist new_data, in;
+    new_data.append(content);
+    ObjectWriteOperation o;
+    o.write_full(new_data);
+    o.exec(method::write_return_data, in, &out, &rval);
+    ASSERT_EQ(0, io.aio_operate(oid, c.get(), &o, librados::OPERATION_RETURNVEC));
+
+    // The query waits for the PG lock, which the write holds until it has
+    // sent its sub writes: a new last_update means the write ran and they
+    // were dropped
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (std::string after = before;
+         (after.empty() || after == before) &&
+           std::chrono::steady_clock::now() < deadline;
+         after = pg_info(rados, map.pgid).first) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     for (int shard = 0; shard < (int)map.acting.size(); ++shard) {
       clear_ec_write_error(rados, primary, pool_name, oid, shard, 1);
     }
-    clear_ec_write_error(rados, primary, pool_name, oid, 0, 2);
-    osd_command(rados, primary,
-      R"({"prefix": "config unset", "var": "bluestore_debug_inject_read_err"})");
-    io.remove(oid);
-  });
-  for (int shard = 0; shard < (int)map.acting.size(); ++shard) {
-    if (map.acting[shard] != primary) {
-      ASSERT_EQ("ok - drop write to shard",
-                inject_ec_write_error(rados, primary, pool_name, oid, shard, 1));
+    // A dropped sub write also arms a mark down of the primary, which the
+    // commits of the write's second run would set off. It is not there when
+    // an interval change ran the write again first, or another OSD ran it.
+    forced_rerun = clear_ec_write_error(rados, primary, pool_name, oid, 0, 2) ==
+      "ok - 1 inject cleared";
+    if (!forced_rerun) {
+      std::cout << "attempt " << attempt << ": the PG changed before the "
+                << "min_size change did" << std::endl;
     }
-  }
 
-  const std::string before = last_update(rados, map.pgid);
-  ASSERT_NE("", before);
-  bufferlist new_data, in, out;
-  new_data.append(content);
-  int rval = -1;
-  ObjectWriteOperation o;
-  o.write_full(new_data);
-  o.exec(method::write_return_data, in, &out, &rval);
-  std::unique_ptr<AioCompletion> c{rados.aio_create_completion()};
-  ASSERT_EQ(0, io.aio_operate(oid, c.get(), &o, librados::OPERATION_RETURNVEC));
-
-  // The query waits for the PG lock, which the write holds until it has
-  // sent its sub writes: a new last_update means the write ran and they
-  // were dropped
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-  for (std::string after = before; after.empty() || after == before;
-       after = last_update(rados, map.pgid)) {
-    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // Thrashing can leave the PG without enough shards for min_size + 1:
+    // put min_size back once the PG has its new interval
+    const epoch_t sis = pg_info(rados, map.pgid).second;
+    bool raised = forced_rerun;
+    if (raised) {
+      ASSERT_EQ(0, set_min_size(rados, pool_name, min_size + 1));
+    }
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+    while (!c->is_complete()) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+      if (raised && pg_info(rados, map.pgid).second != sis) {
+        ASSERT_EQ(0, set_min_size(rados, pool_name, min_size));
+        raised = false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_EQ(42, c->get_return_value());
+    ASSERT_EQ(42, rval);
+    ASSERT_EQ("you might see this", out.to_str());
   }
-  // A dropped sub write also arms a mark down of the primary, which the
-  // commits of the write's second run would set off
-  ASSERT_EQ("ok - 1 inject cleared",
-            clear_ec_write_error(rados, primary, pool_name, oid, 0, 2));
-
-  ASSERT_EQ(0, set_min_size(rados, pool_name, min_size + 1));
-  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-  while (!c->is_complete()) {
-    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  ASSERT_EQ(42, c->get_return_value());
-  ASSERT_EQ(42, rval);
-  ASSERT_EQ("you might see this", out.to_str());
+  ASSERT_TRUE(forced_rerun) << "every attempt was disturbed";
 }
 
 TEST_P(TestClsHello, Loud) {
