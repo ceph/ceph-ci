@@ -1,0 +1,10 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      # the tests apply nfs specs whose cluster_qos_config can't be applied
+      # by cephadm
+      - CEPHADM_APPLY_SPEC_FAIL
+tasks:
+  - cephfs_test_runner:
+      modules:
+        - tasks.cephfs.test_nfs_qos
