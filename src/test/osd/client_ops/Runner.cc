@@ -928,11 +928,17 @@ Awaitable<> Runner::audit_locked(ObjectRef o)
     }
     again = false;
     bad = real.compare(world);
-    if (!bad.empty() && !o->open_burst.empty()) {
+    if (o->open_burst.empty()) {
+      break;
+    }
+    Checker checker(o->before_open, o->open_burst);
+    checker.clocks = clocks;
+    const string wrong_times = checker.learn_times(real);
+    if (!wrong_times.empty()) {
+      bad = ":" + wrong_times + (bad.empty() ? "" : "\n" + bad);
+    } else if (!bad.empty()) {
       // The replies left more than one state possible. The other one may have
       // clones that were not read yet.
-      Checker checker(o->before_open, o->open_burst);
-      checker.clocks = clocks;
       if (auto w = checker.check([&] (const World& w) { return real.compare(w); }); w) {
         ++chose_again;
         note_when_full(*o, checker, o->open_burst);
@@ -973,7 +979,8 @@ Awaitable<> Runner::audit_locked(ObjectRef o)
       Checker other(o->before_open, o->open_burst);
       other.skew = skew;
       other.patience = 5000;
-      return other.check([&] (const World& w) { return real.compare(w); }).has_value();
+      return other.learn_times(real).empty() &&
+        other.check([&] (const World& w) { return real.compare(w); }).has_value();
     });
     failure(ss.str());
     o->broken = true;

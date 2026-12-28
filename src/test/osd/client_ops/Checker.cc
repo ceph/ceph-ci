@@ -9,6 +9,7 @@
 #include <ranges>
 #include <sstream>
 
+#include "cls/lock/cls_lock_ops.h"
 #include "common/errno.h"
 #include "include/err.h"
 
@@ -27,16 +28,50 @@ string rc_name(int rc)
   return std::to_string(rc) + (rc < 0 ? " (" + cpp_strerror(rc) + ")" : "");
 }
 
+string show_time(utime_t t)
+{
+  return fmt::format("{:02}:{:02}:{:02}.{:03}", t.sec() / 3600 % 24, t.sec() / 60 % 60,
+                     t.sec() % 60, t.usec() / 1000);
+}
+
+using namespace rados::cls::lock;
+
+/// The locks in the xattrs of an object, without those that cannot be decoded
+std::map<string, lock_info_t> read_locks(const auto& xattrs, auto get)
+{
+  std::map<string, lock_info_t> locks;
+  const string prefix = "lock.";
+  for (auto& [name, value] : xattrs) {
+    if (name.starts_with(prefix)) {
+      try {
+        auto p = get(value).cbegin();
+        decode(locks[name.substr(prefix.size())], p);
+      } catch (const ceph::buffer::error&) {
+        locks.erase(name.substr(prefix.size()));
+      }
+    }
+  }
+  return locks;
+}
+
+/// A call of cls_lock that changes who holds a lock
+struct LockCall {
+  int record;
+  string method, lock;
+  locker_id_t holder;           ///< who gets it, or has it no longer
+  utime_t duration;
+
+  bool is_for(const string& name, const locker_id_t& id) const {
+    return lock == name && holder.locker == id.locker && holder.cookie == id.cookie;
+  }
+};
+
 } // anonymous namespace
 
 std::ostream& operator<<(std::ostream& out, const Record& r)
 {
-  auto time = [] (utime_t t) {
-    return fmt::format("{:02}:{:02}:{:02}.{:03}", t.sec() / 3600 % 24, t.sec() / 60 % 60,
-                       t.sec() % 60, t.usec() / 1000);
-  };
   out << "client " << r.client << " tid " << r.tid << " [" << r.start << "," << r.end << "] "
-      << time(utime_t(r.start_time)) << "-" << time(utime_t(r.end_time)) << " "
+      << show_time(utime_t(r.start_time)) << "-" << show_time(utime_t(r.end_time)) << " "
       << r.shape << " " << r.ops;
   if (r.may_write) {
     out << " snapc " << r.env.snapc;
@@ -277,6 +312,18 @@ vector<Checker::Time> Checker::times(int record, const World& state,
     std::swap(all[0], all[1]);
     std::reverse(all.begin() + 2, all.end());
   }
+  // The class looks at the clock twice: what is over when it stores its time may
+  // not have been when it looked for that. between() finds that moment.
+  auto try_at = [&] (size_t place, Time t) {
+    all.insert(all.begin() + place, {t, std::max(t, window.from) - skew});
+  };
+  if (auto t = told.find(record); t != told.end()) {
+    try_at(0, t->second);
+  }
+  // This one may be wrong, so it must not be the first in every pass
+  if (auto t = perhaps.find(record); t != perhaps.end()) {
+    try_at(latest_first ? 0 : 2, t->second);
+  }
   vector<Time> unique;
   for (auto t : all) {
     if (std::ranges::find(unique, t) == unique.end()) {
@@ -433,6 +480,239 @@ void Checker::fail(const T&... why)
     (ss << ... << why);
     best_reason = ss.str();
   }
+}
+
+string Checker::learn_times(const Audit& audit)
+{
+  vector<LockCall> calls;
+  bool may_vanish = false;              // a lock can go together with the object
+  for (size_t i = 0; i < records.size(); ++i) {
+    auto& r = records[i];
+    if (!r.may_write || r.refused || (!r.unknown && r.rc < 0)) {
+      continue;
+    }
+    may_vanish |= r.unknown;
+    if (r.copy) {
+      return {};
+    }
+    for (auto& op : r.ops) {
+      may_vanish |= op.op.op == CEPH_OSD_OP_DELETE;
+      if (op.op.op == CEPH_OSD_OP_ROLLBACK) {
+        return {};
+      }
+      if (op.op.op != CEPH_OSD_OP_CALL) {
+        continue;
+      }
+      string cls;
+      LockCall call{int(i)};
+      auto p = op.indata.cbegin();
+      p.copy(op.op.cls.class_len, cls);
+      p.copy(op.op.cls.method_len, call.method);
+      if (cls != "lock") {
+        may_vanish = true;
+        continue;
+      }
+      call.holder.locker = r.env.client.name;
+      if (call.method == "lock") {
+        cls_lock_lock_op l;
+        decode(l, p);
+        call.lock = l.name;
+        call.holder.cookie = l.cookie;
+        call.duration = l.duration;
+        may_vanish |= cls_lock_is_ephemeral(l.type);
+      } else if (call.method == "unlock") {
+        cls_lock_unlock_op u;
+        decode(u, p);
+        call.lock = u.name;
+        call.holder.cookie = u.cookie;
+      } else if (call.method == "break_lock") {
+        cls_lock_break_op b;
+        decode(b, p);
+        call.lock = b.name;
+        call.holder = {b.locker, b.cookie};
+      } else if (call.method == "set_cookie") {
+        return {};
+      } else {
+        continue;
+      }
+      // Nobody was told whether it failed, or it does not see what the call
+      // before it in the same op has done
+      if ((op.op.flags & CEPH_OSD_OP_FLAG_FAILOK) ||
+          std::ranges::any_of(calls, [&] (auto& c) {
+            return c.record == int(i) && c.lock == call.lock &&
+              (c.method == "lock" || call.method == "lock");
+          })) {
+        return {};
+      }
+      calls.push_back(std::move(call));
+    }
+  }
+  auto head = audit.content.find(CEPH_NOSNAP);
+  if (calls.empty() || head == audit.content.end() || head->second.rc < 0) {
+    return {};
+  }
+  const auto locks = read_locks(head->second.xattrs, [] (auto& bl) -> auto& { return bl; });
+  const auto old_locks = read_locks(*base.head.xattrs, [] (auto& v) -> auto& { return v->bl; });
+  may_vanish |= std::ranges::any_of(old_locks, [] (auto& l) {
+    return cls_lock_is_ephemeral(l.second.lock_type);
+  });
+
+  constexpr Time never = Time::max();
+  auto show = [&] (Time t) { return t == never ? "it is given back" : show_time(utime_t(t)); };
+  auto name_of = [] (const string& lock, const locker_id_t& id) {
+    return fmt::format("lock {} of {} '{}'", lock, fmt::streamed(id.locker), id.cookie);
+  };
+  auto version = [&] (const LockCall& c) { return records[c.record].version; };
+  std::ostringstream wrong;
+  auto what_is_wrong = [&] {
+    if (!wrong.str().empty()) {
+      wrong << "\nstored:";
+      for (auto& [name, lock] : locks) {
+        for (auto& [id, info] : lock.lockers) {
+          wrong << "\n  " << name_of(name, id) << " until "
+                << show(info.expiration.is_zero() ? never : info.expiration.to_real_time());
+        }
+      }
+    }
+    return wrong.str();
+  };
+
+  // The last call that gave each holder its lock says when it ran
+  struct Held { string who, lock; Time over; };
+  vector<Held> held;
+  for (auto& [name, lock] : locks) {
+    for (auto& [id, info] : lock.lockers) {
+      if (info.expiration.is_zero()) {
+        continue;
+      }
+      const LockCall *by = nullptr;
+      vector<const LockCall*> unknown;
+      for (auto& c : calls) {
+        if (c.method != "lock" || !c.is_for(name, id)) {
+          continue;
+        }
+        if (records[c.record].unknown) {
+          unknown.push_back(&c);
+        } else if (!by || version(c) > version(*by)) {
+          by = &c;
+        }
+      }
+      if (!unknown.empty()) {
+        // Any of them can have stored this
+        unknown.push_back(by);
+        for (auto *c : unknown) {
+          if (!c || c->duration.is_zero()) {
+            continue;
+          }
+          const auto& window = windows[c->record];
+          const Time time = (info.expiration - c->duration).to_real_time();
+          if (time >= window.from - skew && time <= window.to + skew) {
+            perhaps[c->record] = time;
+          }
+        }
+        continue;
+      }
+      held.push_back({name_of(name, id), name, info.expiration.to_real_time()});
+      if (!by || by->duration.is_zero()) {
+        continue;
+      }
+      const int i = by->record;
+      const Time time = (info.expiration - by->duration).to_real_time();
+      told[i] = time;
+      auto old = old_locks.find(name);
+      const bool same = old != old_locks.end() && old->second.lockers.count(id) &&
+        old->second.lockers.at(id).expiration == info.expiration;
+      if (same || time < windows[i].from - skew || time > windows[i].to + skew) {
+        wrong << "\n" << records[i] << "\n  took " << name_of(name, id) << " between "
+              << show(windows[i].from) << " and " << show(windows[i].to)
+              << ", but by what is stored that was at " << show(time)
+              << (same ? ", as before the burst" : "");
+      }
+    }
+  }
+
+  // The writes ran in this order. Clocks may differ by the skew.
+  for (auto& [i, time] : told) {
+    for (auto& [k, other] : told) {
+      if (records[k].version > records[i].version && other < time - skew) {
+        wrong << "\n" << records[i] << "\n  took a lock at " << show(time)
+              << " by what is stored, but this later one at " << show(other) << ":\n"
+              << records[k];
+      }
+    }
+  }
+  if (!wrong.str().empty()) {
+    return what_is_wrong();
+  }
+
+  // When a call looked for holders whose time was over, by the clock of its OSD.
+  // It looked at the clock again for the time that it stored, and an OSD that has
+  // much to do may have been a while about that.
+  auto earliest = [&] (const LockCall& c) {
+    Time t = windows[c.record].from;
+    for (auto& [i, time] : told) {
+      if (i == c.record || records[i].version < version(c)) {
+        t = std::max(t, time);
+      }
+    }
+    return t - skew;
+  };
+  auto latest = [&] (const LockCall& c) {
+    if (auto t = told.find(c.record); t != told.end()) {
+      return t->second;
+    }
+    Time t = windows[c.record].to;
+    for (auto& [i, time] : told) {
+      if (records[i].version > version(c)) {
+        t = std::min(t, time);
+      }
+    }
+    return t + skew;
+  };
+  for (auto& h : held) {
+    for (auto& c : calls) {
+      if (c.lock == h.lock && !records[c.record].unknown && h.over < earliest(c)) {
+        wrong << "\n" << records[c.record] << "\n  ran at " << show(earliest(c))
+              << " or later, but it left " << h.who << ", which was over at " << show(h.over);
+        break;
+      }
+    }
+  }
+  if (may_vanish) {
+    return what_is_wrong();
+  }
+  // Nobody has dropped a holder whose time was not over
+  auto must_be_there = [&] (const string& name, const locker_id_t& id, Time over,
+                            const LockCall *by) {
+    auto lock = locks.find(name);
+    if ((lock != locks.end() && lock->second.lockers.count(id)) ||
+        std::ranges::any_of(calls, [&] (auto& c) {
+          return c.lock == name && (!by || version(c) > version(*by)) &&
+            (c.is_for(name, id) || latest(c) > over);
+        })) {
+      return;
+    }
+    if (by) {
+      wrong << "\n" << records[by->record];
+    }
+    wrong << "\n  " << name_of(name, id) << (by ? "" : " from before the burst")
+          << " is not stored any more. It was to stay until " << show(over)
+          << (by && over != never ? " or later" : "")
+          << ", and nothing that ran after that has dropped it";
+  };
+  for (auto& [name, lock] : old_locks) {
+    for (auto& [id, info] : lock.lockers) {
+      must_be_there(name, id, info.expiration.is_zero() ? never : info.expiration.to_real_time(),
+                    nullptr);
+    }
+  }
+  for (auto& c : calls) {
+    if (c.method == "lock") {
+      must_be_there(c.lock, c.holder, c.duration.is_zero() ? never
+                    : (utime_t(earliest(c)) + c.duration).to_real_time(), &c);
+    }
+  }
+  return what_is_wrong();
 }
 
 std::optional<World> Checker::check(const Accept& a)

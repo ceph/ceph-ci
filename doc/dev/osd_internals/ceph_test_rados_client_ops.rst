@@ -117,6 +117,13 @@ When an op ran
   some in between: more of them if it waited for long. Time does not go back from
   one version to the next.
 
+  Who takes a lock for some time stores when that is over. If this is still there
+  when the object is read back, it tells when the op ran. The checker compares
+  that with when the op was sent and answered, with the ops before and after it,
+  and with who else is stored as a holder of the lock. The times may differ by as
+  much as the clocks of two hosts. A burst with a ``ROLLBACK``, a copy, a
+  ``set_cookie`` or a lock call whose error is ignored is not checked like this.
+
 Whether a write got in
   A client that is blocklisted does not learn what became of its last writes.
   Once the OSD has answered another client that knows of the blocklisting, it
@@ -341,7 +348,8 @@ Some other lines:
 ``FAILED: object ... in pool ...: ...``, and then ``since the last audit:``
   All replies were right, but the object was not when it was read back. The first
   line says what differs. The others are the ops since it was last read back and
-  was right.
+  was right. If it is about a lock, the time that is stored contradicts a reply
+  or another op, and ``stored:`` lists who holds the lock until when.
 
 ``The replies are right if the clocks of the hosts differ by up to 1 s``
   After a failure. Only times do not fit, so look at the clocks first.

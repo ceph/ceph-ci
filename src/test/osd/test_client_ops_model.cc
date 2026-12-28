@@ -154,6 +154,7 @@ protected:
   uint64_t pg_version = 0;      ///< of the last write
   uint64_t errors = 0;          ///< that were logged since, and used up versions
   uint64_t seed = 1ull << 40;
+  std::chrono::milliseconds osd_ahead{0};       ///< the clock of the primary
 
   /// Sent at one time, answered at another; the OSD ran it in between
   struct When { std::chrono::milliseconds sent, answered, ran; };
@@ -161,7 +162,7 @@ protected:
   OpResult run_on_osd(const vector<OSDOp>& ops, OpEnv env, std::chrono::milliseconds ran) {
     env.pool = &pool;
     env.oid = "o";
-    env.now = begin + ran;
+    env.now = begin + ran + osd_ahead;
     env.cls_version = pg_version;
     env.seed = ++seed;
     World next;
@@ -273,8 +274,12 @@ protected:
       return checker.explain();
     }
     auto bad = a.compare(*w);
+    Checker again(base, sent);
+    const string wrong_times = checker.open() ? again.learn_times(a) : "";
+    if (!wrong_times.empty()) {
+      return wrong_times + bad;
+    }
     if (!bad.empty() && checker.open()) {
-      Checker again(base, sent);
       if (auto other = again.check([&] (const World& w) { return a.compare(w); }); other) {
         w = other;
         bad.clear();
@@ -2763,7 +2768,7 @@ TEST_F(ClientOpsUnknowns, LockThatWaitedForSeconds)
   auto a = lock(ClsLockType::EXCLUSIVE, "a", 1), b = lock(ClsLockType::EXCLUSIVE, "b", 1);
   // answered long after it ran, or sent long before
   for (const When& first : {When{0ms, 8000ms, 6950ms}, {0ms, 8900ms, 8300ms},
-                            {0ms, 30000ms, 17100ms}}) {
+                            {0ms, 30000ms, 17100ms}, {0ms, 8910ms, 8300ms}}) {
     SCOPED_TRACE(first.ran.count());
     start_with({});
     const auto over = first.ran + 1000ms;
@@ -2873,36 +2878,385 @@ TEST_F(ClientOpsUnknowns, StepsForTheLastPass)
   }
 }
 
-/// Many take a lock that is over after a second, and some wait for a long time: the
-/// replies were lost, or the PG was busy. Whatever the OSD did must be possible.
-TEST_F(ClientOpsUnknowns, LocksThatExpireWhileManyOpsWait)
+/// Who holds a lock stores when that is over, so an audit tells when it took it
+class ClientOpsLockTimes : public ClientOpsUnknowns {
+protected:
+  using LockInfo = rados::cls::lock::lock_info_t;
+  WOp a = lock(ClsLockType::SHARED, "a", 1), b = lock(ClsLockType::SHARED, "b", 1);
+  WOp forever = lock(ClsLockType::SHARED, "f", 0), drop_a = unlock("a");
+  static WOp break_lock(const string& cookie, int client) {
+    cls_lock_break_op l;
+    l.name = "l";
+    l.locker = entity_name_t::CLIENT(100 + client);
+    l.cookie = cookie;
+    WOp op;
+    op.call("lock", "break_lock", l);
+    return op;
+  }
+
+  LockInfo stored() const {
+    LockInfo info;
+    auto bl = content().xattrs.at("lock.l");
+    auto p = bl.cbegin();
+    decode(info, p);
+    return info;
+  }
+  static auto find(LockInfo& info, const string& cookie) {
+    return std::ranges::find_if(info.lockers, [&] (auto& l) { return l.first.cookie == cookie; });
+  }
+  static testing::AssertionResult says(const string& why, const string& what) {
+    return (why.find(what) != string::npos ? testing::AssertionSuccess()
+                                           : testing::AssertionFailure()) << why;
+  }
+  /// What is wrong if this is stored
+  string found(const LockInfo& info) {
+    auto c = content();
+    auto& bl = c.xattrs["lock.l"];
+    bl.clear();
+    encode(info, bl, CEPH_FEATURES_ALL);
+    return wrong(c);
+  }
+};
+
+TEST_F(ClientOpsLockTimes, KeptForTooLong)
+{
+  start_with({});
+  run(a, {1000ms, 1010ms, 1005ms});
+  const auto only_a = stored();
+  // It was over when b came. The replies do not tell that: b may have run at 1900.
+  run(b, {1900ms, 4000ms, 3500ms}, 1);
+  auto now = stored();
+  EXPECT_EQ(1u, now.lockers.size());
+  EXPECT_EQ("", found(now));
+  now.lockers.insert(only_a.lockers.begin(), only_a.lockers.end());
+  EXPECT_TRUE(says(found(now), "but it left lock l of client.100 'a'"));
+
+  // Nobody knows whether another client changed something. That matters only if it
+  // can have taken this lock.
+  auto other = write_op(0, "aaaa");
+  fence(run(other, {1200ms, 1300ms, 1250ms}, 2));
+  EXPECT_TRUE(says(found(now), "but it left lock l of client.100 'a'"));
+  burst.pop_back();
+  fence(run(a, {1200ms, 1300ms, 1250ms}));
+  EXPECT_FALSE(says(found(now), "but it left"));
+
+  // From an earlier burst, or without a time of its own
+  start_with({});
+  run(a, {1000ms, 1010ms, 1005ms});
+  run(forever, {1011ms, 1020ms, 1015ms}, 2);
+  EXPECT_EQ("", wrong());
+  next_burst();
+  run(b, {2500ms, 2510ms, 2505ms}, 1);
+  now = stored();
+  EXPECT_EQ(2u, now.lockers.size());
+  EXPECT_EQ("", found(now));
+  now.lockers.insert(only_a.lockers.begin(), only_a.lockers.end());
+  EXPECT_TRUE(says(found(now), "but it left lock l of client.100 'a'"));
+
+  // With a clock that is behind, b cannot have been earlier than the allowance
+  // before it was sent, whatever it has stored
+  start_with({});
+  run(a, {790ms, 810ms, 800ms});
+  const auto before = stored();
+  EXPECT_EQ("", wrong());
+  next_burst();
+  osd_ahead = -250ms;
+  run(b, {2250ms, 2260ms, 2255ms}, 1);
+  osd_ahead = 0ms;
+  now = stored();
+  EXPECT_EQ(1u, now.lockers.size());
+  EXPECT_EQ("", found(now));
+  now.lockers.insert(before.lockers.begin(), before.lockers.end());
+  EXPECT_TRUE(says(found(now), "but it left lock l of client.100 'a'"));
+}
+
+TEST_F(ClientOpsLockTimes, DroppedTooEarly)
+{
+  start_with({});
+  run(a, {1000ms, 1010ms, 1005ms});
+  run(b, {1200ms, 3000ms, 1300ms}, 1);
+  auto now = stored();
+  EXPECT_EQ(2u, now.lockers.size());
+  EXPECT_EQ("", found(now));
+  now.lockers.erase(find(now, "a"));
+  EXPECT_TRUE(says(found(now), "nothing that ran after that has dropped it"));
+
+  // It was given back
+  start_with({});
+  run(a, {1000ms, 1010ms, 1005ms});
+  run(drop_a, {1100ms, 1110ms, 1105ms});
+  run(b, {1200ms, 3000ms, 1300ms}, 1);
+  EXPECT_EQ("", found(stored()));
+
+  // From an earlier burst: b was sent before a was over, and the replies would
+  // also be right if it had waited for that
+  auto alone = lock(ClsLockType::EXCLUSIVE, "a", 1), next = lock(ClsLockType::EXCLUSIVE, "b", 1);
+  start_with({});
+  run(alone, {1000ms, 1010ms, 1005ms});
+  EXPECT_EQ("", wrong());
+  next_burst();
+  EXPECT_EQ(0, run(next, {1100ms, 3000ms, 2100ms}, 1).rc);
+  now = stored();
+  EXPECT_EQ(1u, now.lockers.size());
+  EXPECT_EQ("", found(now));
+  now.lockers.begin()->second.expiration -= utime_t(0, 800000000);
+  EXPECT_TRUE(says(found(now), "lock l of client.100 'a' from before the burst is not stored"));
+
+  // One that has no end
+  start_with({});
+  run(forever, {1000ms, 1010ms, 1005ms}, 2);
+  EXPECT_EQ("", wrong());
+  next_burst();
+  run(b, {9000ms, 9010ms, 9005ms}, 1);
+  now = stored();
+  EXPECT_EQ("", found(now));
+  now.lockers.erase(find(now, "f"));
+  EXPECT_TRUE(says(found(now), "It was to stay until it is given back"));
+}
+
+/// A holder can also go in other ways, or stay without a time
+TEST_F(ClientOpsLockTimes, GoneForAnotherReason)
+{
+  auto broken = break_lock("a", 0);
+  auto alone = lock(ClsLockType::EXCLUSIVE_EPHEMERAL, "a", 1);
+  WOp remove, again = lock(ClsLockType::SHARED, "b", 1);
+  remove.remove();
+  for (bool earlier : {false, true}) {
+    for (auto& [name, take, drop, client] : {
+           std::tuple{"unlock", &a, &drop_a, 0}, {"break_lock", &a, &broken, 1},
+           {"ephemeral", &alone, &drop_a, 0}, {"delete", &a, &remove, 1},
+           {"unlock, no end", &forever, &drop_a, 0}}) {
+      for (bool answered : {true, false}) {
+        SCOPED_TRACE(fmt::format("{}{}{}", name, earlier ? " of an earlier burst" : "",
+                                 answered ? "" : " unknown"));
+        start_with({});
+        run(*take, {1000ms, 1010ms, 1005ms});
+        if (earlier) {
+          EXPECT_EQ("", wrong());
+          next_burst();
+        }
+        auto& r = run(*drop, {1020ms, 1030ms, 1025ms}, client);
+        EXPECT_EQ(take == &forever ? -ENOENT : 0, r.rc);
+        if (!answered) {
+          fence(r);
+        }
+        EXPECT_EQ(0, run(again, {1040ms, 1050ms, 1045ms}, 2).rc);
+        EXPECT_EQ(take == &forever ? 2u : 1u, stored().lockers.size());
+        EXPECT_EQ("", wrong());
+      }
+    }
+  }
+}
+
+TEST_F(ClientOpsLockTimes, LostRenewal)
+{
+  start_with({});
+  run(a, {1000ms, 1010ms, 1005ms});
+  run(b, {1490ms, 1510ms, 1500ms}, 1);
+  const auto before = stored();
+  run(a, {1100ms, 1700ms, 1600ms});
+  EXPECT_EQ("", wrong());
+  EXPECT_TRUE(says(found(before), "by what is stored that was at"));
+
+  // So soon after the last one that the clocks can differ that much
+  start_with({});
+  run(a, {1000ms, 1010ms, 1005ms});
+  const auto first = stored();
+  EXPECT_EQ("", wrong());
+  next_burst();
+  run(a, {1100ms, 1110ms, 1105ms});
+  EXPECT_EQ("", wrong());
+  EXPECT_TRUE(says(found(first), "as before the burst"));
+
+  // Nor can it be later than the reply
+  auto late = stored();
+  late.lockers.begin()->second.expiration += utime_t(2, 0);
+  EXPECT_TRUE(says(found(late), "by what is stored that was at"));
+}
+
+TEST_F(ClientOpsLockTimes, OutOfOrder)
+{
+  start_with({});
+  run(a, {1000ms, 9000ms, 1500ms});
+  run(b, {1010ms, 9000ms, 1700ms}, 1);
+  auto now = stored();
+  EXPECT_EQ("", found(now));
+  find(now, "b")->second.expiration -= utime_t(0, 400000000);   // the clock of another OSD
+  EXPECT_EQ("", found(now));
+  find(now, "b")->second.expiration -= utime_t(0, 200000000);
+  EXPECT_TRUE(says(found(now), "but this later one at"));
+}
+
+/// The class looks at the clock twice. A lock that is over in between stays.
+TEST_F(ClientOpsLockTimes, OverBetweenTwoLooksAtTheClock)
+{
+  for (int gap : {1, 12, 80, 280}) {
+    SCOPED_TRACE(gap);
+    start_with({});
+    run(a, {1000ms, 1010ms, 1005ms});
+    run(b, {1200ms, 3000ms, 2004ms}, 1);
+    auto now = stored();
+    EXPECT_EQ(2u, now.lockers.size());
+    find(now, "b")->second.expiration += utime_t(0, gap * 1000000);
+    EXPECT_EQ("", found(now));
+
+    // Nobody knows whether this one ran, so the search has to look at what is stored
+    const auto before = osd;
+    auto other = write_op(0, "aaaa");
+    fence(run(other, {2990ms, 3010ms, 3000ms}, 2));
+    EXPECT_EQ("", found(now));
+    osd = before;
+    EXPECT_EQ("", found(now));
+  }
+}
+
+/// If a client was blocklisted, its last call may have stored the time that is there,
+/// or the one before it. To take it for that of the wrong one must do no harm.
+TEST_F(ClientOpsLockTimes, StoredByOneOfTwo)
+{
+  auto hold = [&] (const char *name, const char *cookie, int seconds) {
+    auto take = lock(ClsLockType::SHARED, cookie, seconds, name);
+    EXPECT_EQ(0, run(take, {1000ms, 1002ms, 1001ms}).rc);
+  };
+  start_with({});
+  hold("one", "r", 0);
+  hold("one", "s", 3);
+  hold("one", "t", 5);
+  hold("two", "r", 0);
+  hold("two", "s", 2);
+  EXPECT_EQ("", wrong());
+  next_burst();
+  auto a1 = lock(ClsLockType::EXCLUSIVE, "a", 1), b1 = lock(ClsLockType::EXCLUSIVE, "b", 1);
+  auto drop_b = unlock("b"), first = unlock("r", "one"), second = unlock("r", "two");
+  EXPECT_EQ(0, run(a1, {1990ms, 3205ms, 2000ms}, 1).rc);        // this reply was lost
+  EXPECT_EQ(0, run(second, {2000ms, 9000ms, 2005ms}).rc);
+  EXPECT_EQ(0, run(b1, {3190ms, 3210ms, 3200ms}, 2).rc);
+  EXPECT_EQ(0, run(drop_b, {3212ms, 3218ms, 3215ms}, 2).rc);
+  auto& last = run(a1, {3206ms, 9000ms, 3250ms}, 1);
+  EXPECT_EQ(0, last.rc);
+  fence(last);
+  EXPECT_EQ(0, run(first, {2001ms, 9000ms, 5000ms}).rc);
+  EXPECT_EQ("", wrong());
+
+  // The first of two failed, and the second one took the lock
+  start_with({});
+  auto b2 = lock(ClsLockType::EXCLUSIVE, "b", 2);
+  run(b2, {1000ms, 1002ms, 1001ms});
+  EXPECT_EQ("", wrong());
+  next_burst();
+  auto one = lock(ClsLockType::EXCLUSIVE, "a", 10), two = lock(ClsLockType::EXCLUSIVE, "a", 10);
+  one.setxattr("x", bl("1"));
+  two.setxattr("y", bl("2"));
+  auto& failed = run(one, {2800ms, 4500ms, 2900ms}, 1);
+  EXPECT_EQ(-EBUSY, failed.rc);
+  fence(failed);
+  auto& took = run(two, {2801ms, 4500ms, 3100ms}, 1);
+  EXPECT_EQ(0, took.rc);
+  fence(took);
+  EXPECT_EQ("", wrong());
+}
+
+TEST_F(ClientOpsLockTimes, NextPrimaryHasAnEarlierClock)
+{
+  auto c = lock(ClsLockType::SHARED, "c", 1), a30 = lock(ClsLockType::SHARED, "a", 30);
+  start_with({});
+  osd_ahead = 200ms;
+  run(a30, {990ms, 1040ms, 1000ms});
+  osd_ahead = 0ms;
+  run(b, {1030ms, 1110ms, 1100ms}, 1);
+  run(c, {2130ms, 2150ms, 2140ms}, 2);
+  EXPECT_EQ(2u, stored().lockers.size());
+  EXPECT_EQ("", wrong());
+}
+
+/// What is stored tells a time of the clock of the OSD, and the replies one of the
+/// clients. The clock of this OSD is known to be ahead.
+TEST_F(ClientOpsLockTimes, TimesOfTwoClocks)
+{
+  auto lock_for = [] (const char *cookie, int seconds) {
+    return lock(ClsLockType::SHARED, cookie, seconds);
+  };
+  auto p = lock_for("p", 1), q = lock_for("q", 2), x = lock_for("x", 30), z = lock_for("z", 30);
+  auto drop_p = unlock("p"), other = write_op(0, "aaaa");
+  cls_lock_get_info_op g;
+  g.name = "l";
+  ROp info;
+  info.call("lock", "get_info", g);
+  start_with({});
+  osd_ahead = 250ms;
+  run(p, {1049ms, 1051ms, 1050ms});                     // until 2300 by its clock
+  run(q, {1499ms, 1501ms, 1500ms}, 1);                  // until 3750
+  run(info, {1502ms, 1504ms, 1503ms}, 1);
+  EXPECT_EQ("", wrong());
+  EXPECT_TRUE(after.ahead.known);
+  next_burst();
+  run(x, {2000ms, 2002ms, 2001ms}, 2);
+  run(other, {2003ms, 3000ms, 2004ms}, 3);              // has no time
+  EXPECT_EQ(0, run(drop_p, {2006ms, 3000ms, 2007ms}).rc);
+  run(z, {3001ms, 4000ms, 3900ms}, 4);
+  EXPECT_EQ(2u, stored().lockers.size());
+  EXPECT_EQ("", wrong());
+}
+
+/// Clients take and drop a lock that is over after a second or two. Whatever the OSD
+/// did must be possible.
+class ClientOpsLockHistories : public ClientOpsUnknowns {
+protected:
+  enum Style {
+    waits,              ///< many ops wait for a long time: replies were lost, or the PG was busy
+    polls,              ///< one waits, and the others try again and again
+    moves,              ///< and the PG moves between OSDs whose clocks differ
+    styles
+  };
+  /// Returns what the clients saw
+  string history(int seed, Style style, std::optional<ClsLockType> only = {});
+  /// The same, but this client was blocklisted before its last write was answered
+  bool fence_last_write(int client) {
+    auto last = std::find_if(burst.rbegin(), burst.rend(), [&] (auto& r) {
+      return r.client == client && r.may_write;
+    });
+    if (last == burst.rend()) {
+      return false;
+    }
+    fence(*last);
+    std::erase_if(burst, [client, start = last->start] (auto& r) {
+      return r.client == client && r.start > start;
+    });
+    return true;
+  }
+  string line(const char *what, const string& cookie, When when, const Record& r) {
+    return fmt::format("  [{},{}] at {}{} {} {} = {} v{}\n", when.sent.count(),
+                       when.answered.count(), when.ran.count(),
+                       osd_ahead == 0ms ? "" : fmt::format("{:+}", osd_ahead.count()), what,
+                       cookie, r.rc, r.version);
+  }
+  static int from_env(const char *name, int otherwise) {
+    const char *value = getenv(name);
+    return value ? atoi(value) : otherwise;
+  }
+};
+
+string ClientOpsLockHistories::history(int seed, Style style, std::optional<ClsLockType> only)
 {
   cls_lock_get_info_op g;
   g.name = "l";
   ROp info;
   info.call("lock", "get_info", g);
-  // More of them: CLIENT_OPS_HISTORIES=<first>,<how many>
-  int first = 0, histories = 60;
-  if (const char *env = getenv("CLIENT_OPS_HISTORIES")) {
-    ASSERT_EQ(2, sscanf(env, "%d,%d", &first, &histories));
-  }
-  std::vector<int> seeds(histories);
-  std::iota(seeds.begin(), seeds.end(), first);
-  seeds.push_back(3635);        // needs a time in the middle of a long wait
-  for (int seed : seeds) {
-    std::mt19937 rng(seed);
-    auto pick = [&] (int from, int to) {
-      return std::uniform_int_distribution(from, to)(rng);
-    };
-    auto pick_ms = [&] (int from, int to) { return std::chrono::milliseconds(pick(from, to)); };
-    start_with({});
+  std::mt19937 rng(seed);
+  auto pick = [&] (int from, int to) { return std::uniform_int_distribution(from, to)(rng); };
+  auto pick_ms = [&] (int from, int to) { return std::chrono::milliseconds(pick(from, to)); };
+  start_with({});
+  errors = 0;
+  osd_ahead = 0ms;
+  string all;
+  const auto type = only.value_or(seed % 4 > 1 ? ClsLockType::EXCLUSIVE : ClsLockType::SHARED);
+  std::chrono::milliseconds now = 1000ms;
+  std::map<int, std::chrono::milliseconds> last;        // a client's ops stay in order
+  if (style == waits) {
     const int writes = pick(3, 12);
     const bool stalls = seed % 2;
-    const auto type = seed % 4 > 1 ? ClsLockType::EXCLUSIVE : ClsLockType::SHARED;
-    std::chrono::milliseconds now = 1000ms, stalled = 0ms;
+    std::chrono::milliseconds stalled = 0ms;
     int waiting = 0;
-    std::map<int, std::chrono::milliseconds> last;     // a client's ops stay in order
-    std::ostringstream all;
     for (int i = 0; i < writes; ) {
       if (stalls && !waiting && !pick(0, 3)) {
         stalled = now;
@@ -2923,13 +3277,63 @@ TEST_F(ClientOpsUnknowns, LocksThatExpireWhileManyOpsWait)
       auto take = lock(type, cookie, 1);
       auto drop = unlock(cookie);
       auto& r = read ? run(info, when, client) : run(kind == 2 ? drop : take, when, client);
-      all << "  [" << sent.count() << "," << answered.count() << "] at " << now.count() << " "
-          << (read ? "info" : kind == 2 ? "unlock " : "lock ") << (read ? "" : cookie)
-          << " = " << r.rc << " v" << r.version << "\n";
+      all += line(read ? "info" : kind == 2 ? "unlock" : "lock", cookie, when, r);
       i += !read;
     }
-    EXPECT_EQ("", wrong()) << "history " << seed << (undecided ? " undecided" : "")
-                           << " after " << steps << " steps:\n" << all.str();
+    return all;
+  }
+  const std::chrono::milliseconds clocks[] = {
+    style == moves ? pick_ms(-150, 150) : 0ms, style == moves ? pick_ms(-150, 150) : 0ms};
+  const int ops = pick(4, 24);
+  for (int i = 0; i < ops; ++i) {
+    const int client = pick(0, 4);
+    const string cookie(1, 'a' + client);
+    auto sent = std::max(last[client] + 1ms, now - pick_ms(0, 20));
+    now = std::max(now, sent) + pick_ms(1, 5);
+    if (!i || !pick(0, 19)) {
+      now += pick_ms(1500, i ? 5000 : 20000);
+      if (pick(0, 1)) {
+        osd_ahead = clocks[pick(0, 1)];
+      }
+    }
+    // Many are answered at once, some a bit later
+    const When when{sent, now + pick_ms(1, pick(0, 3) ? 20 : 300), now};
+    last[client] = sent;
+    const int kind = pick(0, 9);
+    auto take = lock(type, cookie, pick(1, 2));
+    auto drop = unlock(cookie);
+    auto& r = kind < 2 ? run(info, when, client) : run(kind == 2 ? drop : take, when, client);
+    all += line(kind < 2 ? "info" : kind == 2 ? "unlock" : "lock", cookie, when, r);
+    now += pick_ms(5, 150);
+  }
+  return all;
+}
+
+TEST_F(ClientOpsLockHistories, AreAllPossible)
+{
+  // More of them: CLIENT_OPS_FIRST=<number> CLIENT_OPS_HISTORIES=<how many of each style>
+  const int first = from_env("CLIENT_OPS_FIRST", 0);
+  const int histories = from_env("CLIENT_OPS_HISTORIES", 40);
+  auto check = [&] (int seed, Style style) {
+    const auto all = history(seed, style);
+    for (bool fenced : {false, true}) {
+      if (fenced && !fence_last_write(seed % 3)) {
+        break;
+      }
+      EXPECT_EQ("", wrong()) << "history " << seed << " style " << style
+                             << (fenced ? " fenced" : "") << (undecided ? " undecided" : "")
+                             << " after " << steps << " steps:\n" << all;
+      EXPECT_FALSE(undecided);
+    }
+  };
+  for (int style = 0; style < styles; ++style) {
+    for (int seed = first; seed < first + histories; ++seed) {
+      check(seed, Style(style));
+    }
+  }
+  // These need a time in the middle of a long wait, or the times that are stored
+  for (int seed : {3076, 3635, 22760, 26993, 400896, 523948}) {
+    check(seed, waits);
   }
 }
 

@@ -87,6 +87,8 @@ std::ostream& operator<<(std::ostream& out, const Record& r);
 /// The clocks of the hosts have to be this close
 constexpr std::chrono::milliseconds clock_skew{300};
 
+struct Audit;
+
 class Checker {
 public:
   /// base is the state before the burst; records in the order they were sent
@@ -96,6 +98,12 @@ public:
   /// With accept, only a state for which it returns an empty string.
   using Accept = std::function<std::string(const World&)>;
   std::optional<World> check(const Accept& accept = {});
+  /// An audit tells when some of the writes ran: who takes a lock for some time
+  /// stores when that is over. Call this before check(), which tries those times
+  /// first. Returns what cannot be, whatever check() finds, or an empty string.
+  /// It cannot tell about a burst with a ROLLBACK, a copy, a set_cookie, or a call
+  /// for a lock whose error is ignored.
+  std::string learn_times(const Audit& audit);
 
   /// All states of the burst. [0] is the one before it
   const std::deque<World>& history() const { return states; }
@@ -145,6 +153,8 @@ private:
   Accept accept;
   struct Window { Time from, to; };
   std::vector<Window> windows;           ///< when each record can have run
+  std::map<int, Time> told;              ///< and when it did, if an audit tells
+  std::map<int, Time> perhaps;           ///< if it was this one that stored it
 
   std::deque<World> states;              ///< [0] is base; solve() keeps references
   std::vector<int> made_by;              ///< record that made states[i]; -1
