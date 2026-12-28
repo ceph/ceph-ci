@@ -262,12 +262,20 @@ vector<Checker::Time> Checker::times(int record, const World& state,
   // and what the primary has just stored may not have expired there.
   const auto first = state.asked.empty() || !records[record].may_write
     ? window.from - skew : std::max(window.from - skew, after);
-  vector<Time> all{from, to, from + span / 2, from + span / 4, from + span * 3 / 4,
-                   first, window.to + skew};
+  vector<Time> all{from, to};
+  // What the ops around this one say of its time leaves at least twice the skew,
+  // so one of these is in there, unless it waited for more than 38 seconds. What
+  // failed has no effect on others, and between() finds when it can fit.
+  const auto& r = records[record];
+  const bool closer = closer_times && r.may_write && (r.unknown || r.rc >= 0);
+  const int parts = std::clamp<int64_t>(span / (2 * skew) + 1, 4, closer ? 64 : 4);
+  for (int i = 1; i < parts; ++i) {
+    all.push_back(from + span * i / parts);
+  }
+  all.insert(all.end(), {first, window.to + skew});
   if (latest_first) {
     std::swap(all[0], all[1]);
-    std::swap(all[3], all[4]);
-    std::swap(all[5], all[6]);
+    std::reverse(all.begin() + 2, all.end());
   }
   vector<Time> unique;
   for (auto t : all) {
@@ -283,26 +291,32 @@ vector<Checker::Time> Checker::times(int record, const World& state,
 // result differs, find those where it changes, and return the times just before
 // and after each: the ops around this one may leave only a short time there.
 vector<Checker::Time> Checker::between(int record, const World& state, const Chance& chance,
-                                       uint64_t version, vector<Time> tried)
+                                       uint64_t version, vector<Time> tried,
+                                       const Learned& known, std::map<Time, Look> looks)
 {
   constexpr size_t enough = 32;
-  auto run = [&] (Time now) {
-    Learned learned;
-    Chance c = chance;
-    c.now = now;
-    return match(record, state, c, version, nullptr, learned);
+  auto look_at = [&] (Time now) {
+    auto [it, first] = looks.try_emplace(now);
+    if (first) {
+      Learned learned = known;
+      Chance c = chance;
+      c.now = now;
+      it->second = match(record, state, c, version, nullptr, learned);
+    }
+    return it->second;
   };
-  auto look = [&] (Time now) { return run(now).outline; };
+  auto look = [&] (Time now) { return look_at(now).outline; };
   std::ranges::sort(tried);
   vector<Time> found;
   // The later, the longer is a list of what has expired. So the length of the
   // reply tells where to look, however much expires in between.
-  if (const auto& r = records[record]; !r.may_write && !tried.empty()) {
-    const size_t length = length_of(r.outs);
+  const auto& r = records[record];
+  if (const size_t length = length_of(r.outs); !r.may_write && !tried.empty() &&
+      look_at(tried.front()).length <= length && length <= look_at(tried.back()).length) {
     constexpr std::chrono::nanoseconds resolution{100};
     for (Time from = tried.front(), to = tried.back(); to - from > resolution; ) {
       const Time middle = from + (to - from) / 2;
-      const size_t here = run(middle).length;
+      const size_t here = look_at(middle).length;
       if (here == length) {
         found.push_back(middle);
         break;
@@ -351,9 +365,11 @@ Checker::Match Checker::match_reader(int record, const World& state, Learned& le
     }
     const auto all = times(record, state, !records[record].may_write);
     bool more_times = false;
+    std::map<Time, Look> looks;
     auto fits = [&] (Time now) {
       Learned more = learned;
       auto m = match(record, state, {now, {}, trimmed}, version, nullptr, more);
+      looks[now] = m;
       const bool good = m.ok && !m.modified;
       if (good || !first) {
         first = m;
@@ -365,7 +381,8 @@ Checker::Match Checker::match_reader(int record, const World& state, Learned& le
       return good || !m.used_clock;
     };
     if (std::ranges::none_of(all, fits) && more_times) {
-      for (auto now : between(record, state, {{}, {}, trimmed}, version, all)) {
+      for (auto now : between(record, state, {{}, {}, trimmed}, version, all,
+                              learned, looks)) {
         if (fits(now)) {
           break;
         }
@@ -503,7 +520,8 @@ bool Checker::search(const vector<int>& writers, const vector<int>& unknown,
   }
   bool found = false;
   timed = false;
-  for (size_t n = 0; n < std::size(passes) * offsets.size(); ++n) {
+  const int tries = std::size(passes) * offsets.size();
+  for (int n = 0; n < tries; ++n) {
     auto& pass = passes[n / offsets.size()];
     states.assign(1, base);
     auto& start = states[0];
@@ -519,7 +537,10 @@ bool Checker::search(const vector<int>& writers, const vector<int>& unknown,
     seen.assign(1, {});
     latest_first = pass.latest_first;
     changes_left = pass.changes;
-    max_steps = std::min(steps + patience, limit);
+    closer_times = pass.changes < 2;    // or there are too many orders
+    // This one may also use what those after it cannot need
+    const int for_others = (tries - n - 1) * patience;
+    max_steps = std::max(std::min(steps + patience, limit), limit - for_others);
     found = solve(writers, unknown, copies);
     gave_up |= !found && steps >= max_steps;
     if (found || !timed || steps >= limit) {
@@ -764,7 +785,7 @@ bool Checker::solve(vector<int> writers, vector<int> unknown, vector<int> copies
       }
       if (m.used_clock) {
         const auto all = times(w, cur, latest_first);
-        for (auto& more : {between(w, cur, likely, version, all), all}) {
+        for (auto& more : {between(w, cur, likely, version, all, {}, {}), all}) {
           for (auto now : more) {
             if (std::ranges::none_of(chances, [&] (auto& c) { return c.now == now; })) {
               chances.push_back({now, {}});

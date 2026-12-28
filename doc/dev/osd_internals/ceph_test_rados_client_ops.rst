@@ -114,7 +114,8 @@ When an op ran
   A lock expires, a pending entry times out: what a class method does may depend
   on when it ran, and an op may wait a long time for its PG. The checker tries
   the start of the op, its end, the moment at which the reply would change, and
-  a few in between. Time does not go back from one version to the next.
+  some in between: more of them if it waited for long. Time does not go back from
+  one version to the next.
 
 Whether a write got in
   A client that is blocklisted does not learn what became of its last writes.

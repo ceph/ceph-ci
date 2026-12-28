@@ -7,6 +7,7 @@
  */
 
 #include <numeric>
+#include <random>
 
 #include <fmt/format.h>
 
@@ -266,6 +267,8 @@ protected:
     Checker checker(base, sent);
     auto w = checker.check();
     needs_audit = checker.open();
+    undecided = checker.undecided();
+    steps = checker.steps;
     if (!w) {
       return checker.explain();
     }
@@ -276,6 +279,8 @@ protected:
         w = other;
         bad.clear();
       }
+      undecided = again.undecided();
+      steps += again.steps;
     }
     if (bad.empty()) {
       a.adopt(*w);
@@ -290,6 +295,8 @@ protected:
   }
   string wrong() { return wrong(audit()); }
   bool needs_audit = false;     ///< said the checker the last time
+  bool undecided = false;       ///< and that there were too many orders
+  int steps = 0;                ///< how long it took
   bool no_mtime = false;        ///< for the next ops, as the MDS sends some
   World after;
   void next_burst() {
@@ -2748,6 +2755,182 @@ TEST_F(ClientOpsUnknowns, OpBetweenTwoExpiries)
   ASSERT_EQ(1u, holders());
   burst.pop_back();
   EXPECT_EQ("", wrong());
+}
+
+/// Only what the next ops see tells when a lock was taken that waited for seconds
+TEST_F(ClientOpsUnknowns, LockThatWaitedForSeconds)
+{
+  auto a = lock(ClsLockType::EXCLUSIVE, "a", 1), b = lock(ClsLockType::EXCLUSIVE, "b", 1);
+  // answered long after it ran, or sent long before
+  for (const When& first : {When{0ms, 8000ms, 6950ms}, {0ms, 8900ms, 8300ms},
+                            {0ms, 30000ms, 17100ms}}) {
+    SCOPED_TRACE(first.ran.count());
+    start_with({});
+    const auto over = first.ran + 1000ms;
+    EXPECT_EQ(0, run(a, first).rc);
+    EXPECT_EQ(-EBUSY, run(b, {over - 50ms, over - 20ms, over - 30ms}, 1).rc);
+    EXPECT_EQ(0, run(b, {over + 5ms, over + 20ms, over + 10ms}, 1).rc);
+    EXPECT_EQ("", wrong());
+    // Its client may have been blocklisted meanwhile
+    fence(burst[0]);
+    EXPECT_EQ("", wrong());
+  }
+  // This one was not over: it was sent too late for that
+  start_with({});
+  run(a, {5000ms, 9000ms, 8000ms});
+  EXPECT_EQ(0, run(b, {9100ms, 9110ms, 9105ms}, 1).rc);
+  burst[0].start_time = begin + 8800ms;
+  EXPECT_NE("", wrong());
+  EXPECT_FALSE(undecided);
+}
+
+/// Some ops waited for long, and a reply is wrong. The search has to come to an end.
+TEST_F(ClientOpsUnknowns, WrongReplyAfterALongWait)
+{
+  auto one = [&] (int locks, std::chrono::milliseconds waited, bool resent, int clocks) {
+    SCOPED_TRACE(fmt::format("{} locks, {} s, resent {}, {} clocks", locks,
+                             waited.count() / 1000, resent, clocks));
+    start_with({});
+    for (int i = 0; i < locks; ++i) {
+      auto take = lock(ClsLockType::SHARED, "c" + std::to_string(i), 100);
+      run(take, {1000ms + i * 5ms, 1000ms + waited, 940ms + waited + i * 5ms}, i);
+    }
+    if (resent) {
+      // so this one of the same client may have been first
+      auto other = lock(ClsLockType::EXCLUSIVE, "x", 1);
+      EXPECT_EQ(-EBUSY, run(other, {1040ms, 1000ms + waited, 990ms + waited}).rc);
+      burst[0].full_try = burst[0].passes_full = burst[0].ran_again = true;
+    }
+    cls_lock_get_info_op g;
+    g.name = "l";
+    ROp info;
+    info.call("lock", "get_info", g);
+    auto& r = run(info, {1050ms, 1200ms + waited, 1150ms + waited}, locks);
+    EXPECT_EQ("", wrong());
+    cls_lock_get_info_reply reply;
+    auto p = r.outs[0].cbegin();
+    decode(reply, p);
+    EXPECT_EQ(locks, int(reply.lockers.size()));
+    reply.lockers.erase(reply.lockers.begin());
+    r.outs[0].clear();
+    encode(reply, r.outs[0], 0);
+    Checker checker(base, burst);
+    for (int i = 0; i < clocks; ++i) {
+      checker.clocks.push_back({true, i * 120ms, i * 120ms + 1ms});
+    }
+    EXPECT_FALSE(checker.check());
+    EXPECT_FALSE(checker.undecided());
+    return checker.steps;
+  };
+  EXPECT_LE(one(2, 38s, false, 1), 60000);
+  EXPECT_LE(one(2, 30s, false, 2), 120000);
+  EXPECT_LE(one(2, 30s, true, 1), 120000);
+  EXPECT_LE(one(4, 30s, false, 1), 200000);
+}
+
+/// Many ops waited for long, and only the last pass can find what explains the
+/// replies: two of them ran in the middle. Those before it must leave it enough.
+TEST_F(ClientOpsUnknowns, StepsForTheLastPass)
+{
+  constexpr int writes = 8;
+  start_with({});
+  // What an unlock leaves tells when it ran: one is over by then, the other is not
+  for (const char *name : {"one", "two"}) {
+    const int seconds = name == string("one") ? 6 : 17;
+    for (int i = 0; i < 3; ++i) {
+      auto take = lock(ClsLockType::SHARED, string(1, 'r' + i), i ? seconds + i : 0, name);
+      run(take, {600ms, 602ms, 601ms});
+    }
+  }
+  EXPECT_EQ("", wrong());
+  next_burst();
+  auto first = unlock("r", "one"), second = unlock("r", "two");
+  EXPECT_EQ(0, run(first, {2000ms, 38000ms, 8100ms}).rc);
+  EXPECT_EQ(0, run(second, {2001ms, 38000ms, 19100ms}).rc);
+  for (int i = 2; i < writes; ++i) {
+    auto take = lock(ClsLockType::SHARED, "c" + std::to_string(i), 100);
+    run(take, {2000ms + i * 1ms, 38000ms, 19200ms + i * 1ms}, i);
+  }
+  ROp read;
+  read.getxattrs(nullptr, nullptr);
+  run(read, {37900ms, 38010ms, 38005ms}, writes);
+  for (int clocks : {1, 2}) {
+    for (bool resent : {false, true}) {
+      SCOPED_TRACE(fmt::format("resent {}, {} clocks", resent, clocks));
+      auto ops = burst;
+      if (resent) {
+        ops[0].full_try = ops[0].passes_full = ops[0].ran_again = true;
+        ops.back().client = 0;
+        ops.back().rwordered = ops.back().passes_full = true;
+      }
+      Checker checker(base, ops);
+      checker.patience = 5000;
+      for (int i = 0; i < clocks; ++i) {
+        checker.clocks.push_back({true, i * 120ms, i * 120ms + 1ms});
+      }
+      EXPECT_TRUE(checker.check()) << checker.undecided() << " " << checker.steps;
+    }
+  }
+}
+
+/// Many take a lock that is over after a second, and some wait for a long time: the
+/// replies were lost, or the PG was busy. Whatever the OSD did must be possible.
+TEST_F(ClientOpsUnknowns, LocksThatExpireWhileManyOpsWait)
+{
+  cls_lock_get_info_op g;
+  g.name = "l";
+  ROp info;
+  info.call("lock", "get_info", g);
+  // More of them: CLIENT_OPS_HISTORIES=<first>,<how many>
+  int first = 0, histories = 60;
+  if (const char *env = getenv("CLIENT_OPS_HISTORIES")) {
+    ASSERT_EQ(2, sscanf(env, "%d,%d", &first, &histories));
+  }
+  std::vector<int> seeds(histories);
+  std::iota(seeds.begin(), seeds.end(), first);
+  seeds.push_back(3635);        // needs a time in the middle of a long wait
+  for (int seed : seeds) {
+    std::mt19937 rng(seed);
+    auto pick = [&] (int from, int to) {
+      return std::uniform_int_distribution(from, to)(rng);
+    };
+    auto pick_ms = [&] (int from, int to) { return std::chrono::milliseconds(pick(from, to)); };
+    start_with({});
+    const int writes = pick(3, 12);
+    const bool stalls = seed % 2;
+    const auto type = seed % 4 > 1 ? ClsLockType::EXCLUSIVE : ClsLockType::SHARED;
+    std::chrono::milliseconds now = 1000ms, stalled = 0ms;
+    int waiting = 0;
+    std::map<int, std::chrono::milliseconds> last;     // a client's ops stay in order
+    std::ostringstream all;
+    for (int i = 0; i < writes; ) {
+      if (stalls && !waiting && !pick(0, 3)) {
+        stalled = now;
+        now += pick_ms(1000, 20000);
+        waiting = pick(1, 5);
+      }
+      now += waiting ? pick_ms(1, 50) : pick_ms(5, 300);
+      const int client = pick(0, 2);
+      const string cookie(1, 'a' + client * 2 + pick(0, 1));
+      const int kind = pick(0, 9);
+      const bool read = kind < 2;
+      const auto ago = pick_ms(0, waiting ? (now - stalled).count() : 600);
+      waiting -= !!waiting;
+      const auto sent = std::max(last[client] + 1ms, now - ago);
+      const auto answered = now + pick_ms(0, read ? 200 : 900);
+      last[client] = sent;
+      const When when{sent, answered, now};
+      auto take = lock(type, cookie, 1);
+      auto drop = unlock(cookie);
+      auto& r = read ? run(info, when, client) : run(kind == 2 ? drop : take, when, client);
+      all << "  [" << sent.count() << "," << answered.count() << "] at " << now.count() << " "
+          << (read ? "info" : kind == 2 ? "unlock " : "lock ") << (read ? "" : cookie)
+          << " = " << r.rc << " v" << r.version << "\n";
+      i += !read;
+    }
+    EXPECT_EQ("", wrong()) << "history " << seed << (undecided ? " undecided" : "")
+                           << " after " << steps << " steps:\n" << all.str();
+  }
 }
 
 TEST_F(ClientOpsUnknowns, DeleteBeforeItsLastCloneIsTrimmed)

@@ -107,8 +107,9 @@ public:
   /// It returned nothing because there are too many orders to try all of them:
   /// the replies may be right
   bool undecided() const { return gave_up; }
-  /// How many times it may run the model, or place an op, with one guess of the
-  /// clock. All of check() may take this many times as much.
+  /// How many times it may run the model, or place an op, in one pass with one
+  /// guess of the clock. A pass may also use what those after it cannot need.
+  /// All of check() may take this many times as much.
   int patience = 50000;
   static constexpr int max_patience = 5;
   /// To find out whether replies would be right with worse clocks
@@ -175,6 +176,7 @@ private:
   // chances that explains its own reply. This many may have had another one.
   bool latest_first = false;
   int changes_left = 0;
+  bool closer_times = true;              ///< if a write waited for long
 
   struct Match {
     bool ok = false;
@@ -188,6 +190,11 @@ private:
     size_t length = 0;          ///< and that of all the output
     std::string why;
   };
+  struct Look {                                 ///< what of it depends on the time
+    Look() = default;
+    Look(const Match& m) : outline(m.outline), length(m.length) {}
+    size_t outline = 0, length = 0;
+  };
   struct Seen {                                 ///< of each state, by record
     std::map<int, Match> by;
     std::map<int, bool> refused;                ///< if the pool was full
@@ -198,7 +205,8 @@ private:
   Match match_reader(int record, const World& state, Learned& learned);
   std::vector<Time> times(int record, const World& state, bool latest_first) const;
   std::vector<Time> between(int record, const World& state, const Chance& chance,
-                            uint64_t version, std::vector<Time> tried);
+                            uint64_t version, std::vector<Time> tried,
+                            const Learned& known, std::map<Time, Look> looks);
   bool apply(int record, uint64_t version, Chance chance, Match *match);
   void undo();
   int first_refusal(int record, int end);
