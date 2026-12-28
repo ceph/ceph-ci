@@ -822,7 +822,7 @@ void PGLog::_write_log_and_missing_wo_missing(
   for (auto p = log.log.begin();
        p != log.log.end() && p->version <= dirty_to;
        ++p) {
-    bufferlist bl(sizeof(*p) * 2);
+    bufferlist bl;
     p->encode_with_checksum(bl);
     (*km)[p->get_key_name()] = std::move(bl);
   }
@@ -832,7 +832,7 @@ void PGLog::_write_log_and_missing_wo_missing(
 	 (p->version >= dirty_from || p->version >= writeout_from) &&
 	 p->version >= dirty_to;
        ++p) {
-    bufferlist bl(sizeof(*p) * 2);
+    bufferlist bl;
     p->encode_with_checksum(bl);
     (*km)[p->get_key_name()] = std::move(bl);
   }
@@ -970,7 +970,7 @@ void PGLog::_write_log_and_missing(
   for (auto p = log.log.begin();
        p != log.log.end() && p->version <= dirty_to;
        ++p) {
-    bufferlist bl(sizeof(*p) * 2);
+    bufferlist bl;
     p->encode_with_checksum(bl);
     (*km)[p->get_key_name()] = std::move(bl);
   }
@@ -980,7 +980,7 @@ void PGLog::_write_log_and_missing(
 	 (p->version >= dirty_from || p->version >= writeout_from) &&
 	 p->version >= dirty_to;
        ++p) {
-    bufferlist bl(sizeof(*p) * 2);
+    bufferlist bl;
     p->encode_with_checksum(bl);
     (*km)[p->get_key_name()] = std::move(bl);
   }
