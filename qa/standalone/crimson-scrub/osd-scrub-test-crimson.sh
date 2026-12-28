@@ -744,6 +744,9 @@ function TEST_dump_scrub_schedule() {
 
     ceph osd set noscrub || return 1
     sleep 2
+    # The minimum counts more than the maximum. With its default of 50, the scrub
+    # has two chunks and may be over before we look for it in step 3.
+    ceph config set osd osd_shallow_scrub_chunk_min "3" || return 1
     ceph config set osd osd_shallow_scrub_chunk_max "3" || return 1
     ceph config set osd osd_scrub_sleep "2.0" || return 1
     sleep 8
