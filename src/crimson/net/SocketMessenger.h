@@ -178,7 +178,12 @@ public:
   }
 
   seastar::future<> mark_down_all_ports(const entity_addr_t& a) final;
+
+  seastar::future<> renew_nonce(uint32_t new_nonce) final;
 private:
+  static seastar::future<> mark_down_conns(
+    std::vector<SocketConnectionRef> conns);
+
   seastar::future<> accept(SocketFRef &&, const entity_addr_t &);
 
   listen_ertr::future<> do_listen(const entity_addrvec_t& addr);
@@ -190,7 +195,7 @@ private:
   const seastar::shard_id sid;
   // Distinguish messengers with meaningful names for debugging
   const std::string logic_name;
-  const uint32_t nonce;
+  uint32_t nonce;
   const bool dispatch_only_on_sid;
   // Bind only on this messenger's shard. Per-reactor messengers must not
   // listen on every shard: those binds take the same port and the scan
