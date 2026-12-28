@@ -5799,7 +5799,14 @@ void pg_log_entry_t::encode_with_checksum(ceph::buffer::list& bl) const
   ceph::buffer::list ebl(sizeof(*this)*2);
   this->encode(ebl);
   __u32 crc = ebl.crc32c(0);
-  encode(ebl, bl);
+  // Copy the entry instead of keeping a reference to ebl: a PG that writes its
+  // whole log holds thousands of these, and ebl is mostly empty.
+  __u32 len = ebl.length();
+  bl.reserve(sizeof(len) + len + sizeof(crc));
+  encode(len, bl);
+  for (const auto& buf : ebl.buffers()) {
+    bl.append(buf.c_str(), buf.length());
+  }
   encode(crc, bl);
 }
 
