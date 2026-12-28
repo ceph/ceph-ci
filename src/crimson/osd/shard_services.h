@@ -618,6 +618,7 @@ public:
   void stop_cluster_lane();
   seastar::future<> shutdown_cluster_lane();
   seastar::future<> mark_down_cluster_lane(entity_addr_t addr);
+  seastar::future<> renew_cluster_lane_nonce(uint32_t nonce);
 
   void client_op_started() {
     ++client_ops_in_flight;
