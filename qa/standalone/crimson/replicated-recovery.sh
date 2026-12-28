@@ -721,6 +721,100 @@ function TEST_backfill_with_deletes_and_creates() {
     no_osd_crashed $dir || return 1
 }
 
+# A rollback to a snapshot that is newer than the last write of the object
+# changes nothing, as the object is what the snapshot has. The request has the
+# lock of the object, and must not take it again: if the backfill waits for the
+# lock, the request would wait behind it for ever.
+function TEST_backfill_with_rollbacks_that_change_nothing() {
+    local dir=$1
+
+    # with a long log the PG would not need a backfill
+    local OSD_ARGS="$SHORT_PG_LOG"
+    setup_cluster $dir || return 1
+    # Each clone is copied with the lock of its head, so with many of them there
+    # is nearly always someone who waits for it.
+    timeout 300 python3 - $POOL $dir/snap <<'EOF' || return 1
+import sys
+import rados
+
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+with cluster.open_ioctx(sys.argv[1]) as ioctx:
+    snaps = []
+    for version in range(20):
+        for i in range(16):
+            ioctx.write_full('many%d' % i, bytes([version]) * 65536)
+        snaps.insert(0, ioctx.create_self_managed_snap())
+        ioctx.set_self_managed_snap_write(snaps)
+with open(sys.argv[2], 'w') as out:
+    print(snaps[0], file=out)
+cluster.shutdown()
+EOF
+    set_max_backfills 0 || return 1
+    local -a acting=($(get_osds $POOL obj))
+    echo "acting ${acting[*]}: moving a copy away from osd.${acting[1]}"
+    ceph osd out ${acting[1]} || return 1
+    wait_for_pg_state backfill_wait || return 1
+
+    touch $dir/go_on
+    timeout 300 python3 - $POOL $(cat $dir/snap) $dir/go_on <<'EOF' &
+import os
+import sys
+import threading
+import time
+import rados
+
+pool, snap, go_on = sys.argv[1:]
+cluster = rados.Rados(conffile='', conf={'rados_osd_op_timeout': '45'})
+cluster.conf_parse_env()
+cluster.connect()
+done = []
+failed = []
+
+def roll_back(oid):
+    with cluster.open_ioctx(pool) as ioctx:
+        ioctx.set_self_managed_snap_write([int(snap)])
+        try:
+            while os.path.exists(go_on) and not failed:
+                ioctx.rollback_self_managed_snap(oid, int(snap))
+                done.append(oid)
+            if ioctx.read(oid, 65537) != bytes([19]) * 65536:
+                failed.append('%s has not the right data' % oid)
+        except rados.Error as e:
+            failed.append('no answer for %s: %s' % (oid, e))
+
+threads = [threading.Thread(target=roll_back, args=('many%d' % i,))
+           for i in range(16)]
+for thread in threads:
+    thread.start()
+while len(done) < 200 and not failed:
+    time.sleep(0.01)
+open(go_on + '.begun', 'w').close()
+before = len(done)
+for thread in threads:
+    thread.join()
+print('%d rollbacks, %d of them before the backfill' % (len(done), before))
+for text in failed:
+    print('WRONG:', text)
+sys.exit(1 if failed else 0)
+EOF
+    local client=$!
+    local i
+    for i in $(seq 600); do
+        [ ! -e $dir/go_on.begun ] || break
+        sleep 0.1
+    done
+    [ -e $dir/go_on.begun ] || return 1
+    set_max_backfills 1 || return 1
+    local result=0
+    wait_for_clean || result=1
+    rm $dir/go_on
+    wait $client || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 # A write makes a clone while the push of the head is queued. The push of the
 # clone goes to the end of the queue, so for some time the target has the head
 # and not the clone. It cannot do a rollback to the clone then.
