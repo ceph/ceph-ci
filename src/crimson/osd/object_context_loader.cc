@@ -113,12 +113,15 @@ ObjectContextLoader::load_and_lock_clone(
      * this case is at present impossible.  Actual client requests cannot write
      * to a snapshot and will therefore always be RWREAD.  The pathways that
      * actually can mutate a clone do not set resolve_clone, so target will not
-     * become head here.
+     * become head here.  A rollback does not lock the head here, see below.
      */
     ceph_assert(manager.options.resolve_clone);
     ceph_assert(manager.target_state.is_empty());
     manager.set_state_obc(manager.target_state, manager.head_state.obc);
-    if (lock_type != manager.head_state.state) {
+    if (!lock_head) {
+      // The caller has the lock of the head. Asking again could wait for ever:
+      // whoever waits for the lock, such as a backfill, comes first.
+    } else if (lock_type != manager.head_state.state) {
       // This case isn't actually possible at the moment for the above reason.
       manager.head_state.release_lock();
       co_await manager.target_state.lock_to(lock_type);
