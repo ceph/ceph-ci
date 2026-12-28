@@ -213,7 +213,9 @@ std::string ceph::io_exerciser::ReadInjectSequence::get_name() const {
 }
 
 std::unique_ptr<IoOp> ReadInjectSequence::generate_inject() const {
-  constexpr uint64_t forever = std::numeric_limits<uint64_t>::max();
+  // The OSD reads this as an int64_t. A larger number is negative there, and
+  // the error ends after its first use.
+  constexpr uint64_t forever = std::numeric_limits<int64_t>::max();
   ceph_assert(shard_to_inject.has_value());
   switch (inject_op_type) {
     case InjectOpType::ReadEIO:

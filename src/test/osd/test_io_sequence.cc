@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <set>
@@ -17,6 +18,7 @@
 #include "common/io_exerciser/IoSequence.h"
 
 using ceph::io_exerciser::EcIoSequence;
+using ceph::io_exerciser::InjectReadErrorOp;
 using ceph::io_exerciser::InjectWriteErrorOp;
 using ceph::io_exerciser::IoOp;
 using ceph::io_exerciser::IoSequence;
@@ -135,6 +137,38 @@ TEST(IoSequence, NoReadErrorDuringConsistencyCheck) {
         }
       }
       EXPECT_GT(checks, 0) << seq << " seed " << seed;
+    }
+  }
+  EXPECT_GT(sequences, 0);
+}
+
+// A read error has to last until it is cleared. The OSD takes the duration as
+// an int64_t, and an error whose duration is not positive ends after one use.
+TEST(IoSequence, ReadErrorLastsUntilItIsCleared) {
+  int sequences = 0;
+  for (int s = static_cast<int>(Sequence::SEQUENCE_BEGIN);
+       s < static_cast<int>(Sequence::SEQUENCE_END); s++) {
+    const Sequence seq = static_cast<Sequence>(s);
+    // The seed decides on the type of the error
+    for (int seed = 1; seed <= 6; seed++) {
+      auto sequence = EcIoSequence::generate_sequence(
+          seq, {1, 32}, std::make_pair(2, 2), std::nullopt, seed, false,
+          true);
+      ASSERT_TRUE(sequence) << seq;
+      if (!dynamic_cast<ReadInjectSequence*>(sequence.get())) {
+        break;
+      }
+      sequences += seed == 1;
+      std::unique_ptr<IoOp> op;
+      do {
+        op = sequence->next();
+        ASSERT_NE(op->getOpType(), OpType::Done) << seq;
+      } while (op->getOpType() != OpType::InjectReadError);
+      const auto& duration = static_cast<InjectReadErrorOp&>(*op).duration;
+      ASSERT_TRUE(duration) << seq;
+      EXPECT_EQ(static_cast<int64_t>(*duration),
+                std::numeric_limits<int64_t>::max())
+          << seq << " seed " << seed;
     }
   }
   EXPECT_GT(sequences, 0);
