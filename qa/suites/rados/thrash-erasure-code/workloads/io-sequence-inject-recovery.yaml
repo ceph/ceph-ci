@@ -1,0 +1,28 @@
+# DNM (single delete round 9): the io_sequence error inject sequences, SEQ10 to SEQ19, with
+# --testrecovery: write error injects (SEQ10, SEQ19) and read error injects (SEQ11-18). They
+# exercise the io_exerciser inject fixes and the EC write-drop inject fix under thrashing.
+overrides:
+  ceph:
+    log-ignorelist:
+      - Error\(s\) ignored for
+  thrashosds:
+    disable_objectstore_tool_tests: true
+tasks:
+  - rados:
+      use-pool-config: true
+      clients: [client.0]
+      ec_pool: true
+      erasure_code_use_overwrites: true
+      num_zones: 1
+      min_size: 3
+      runs: 20
+      erasure_code_profile:
+        name: ioseqinj22profile
+        plugin: isa
+        technique: reed_sol_van
+        k: 2
+        m: 2
+        crush-failure-domain: osd
+      io_sequence:
+        args: [--sequence, '10,19', --parallel, '1', --testrecovery]
+  - print: "**** done io_sequence inject recovery"
