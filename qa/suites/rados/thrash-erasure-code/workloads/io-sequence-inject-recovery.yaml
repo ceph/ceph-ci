@@ -7,6 +7,9 @@ overrides:
       - Error\(s\) ignored for
   thrashosds:
     disable_objectstore_tool_tests: true
+    # the inject marks OSDs down by itself, so min_size thrashing can't
+    # assume killing m OSDs leaves every PG active or peered
+    chance_test_min_size: 0
 tasks:
   - rados:
       use-pool-config: true
