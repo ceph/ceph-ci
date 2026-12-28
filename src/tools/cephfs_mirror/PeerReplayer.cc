@@ -1750,16 +1750,65 @@ int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const st
     return r;
   }
 
-  struct timespec times[] = {{stx.stx_atime.tv_sec, stx.stx_atime.tv_nsec},
-                             {stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec}};
-  r = ceph_utimensat(m_remote, m_fh->r_fd_dir_root, epath.c_str(), times, AT_SYMLINK_NOFOLLOW);
-  if (r < 0) {
-    derr << ": failed to change [am]time on remote directory=" << epath << ": "
-         << cpp_strerror(r) << dendl;
-    return r;
+  return 0;
+}
+
+void PeerReplayer::SyncMechanism::defer_dir_times(const std::string &epath,
+                                                  const struct ceph_statx &stx) {
+  m_dir_times.push_back({epath, stx.stx_atime, stx.stx_mtime});
+}
+
+// A directory whose caps the remote mount no longer has costs a request to
+// the remote MDS, so they are not done one after the other.
+#define MAX_DIR_TIMES_THREADS 16
+
+int PeerReplayer::SyncMechanism::sync_dir_times() {
+  dout(10) << ": dir_root=" << m_dir_root << ", directories=" << m_dir_times.size()
+           << dendl;
+
+  std::atomic<size_t> next{0};
+  std::atomic<int> ret{0};
+  auto set_times = [this, &next, &ret]() {
+    while (ret == 0) {
+      size_t i = next++;
+      if (i >= m_dir_times.size()) {
+        break;
+      }
+
+      int r;
+      if (m_peer_replayer.should_backoff(m_dir_root, &r)) {
+        dout(0) << ": backing off r=" << r << dendl;
+      } else {
+        auto &dt = m_dir_times[i];
+        struct timespec times[] = {dt.atime, dt.mtime};
+        r = ceph_utimensat(m_remote, m_fh->r_fd_dir_root, dt.epath.c_str(), times,
+                           AT_SYMLINK_NOFOLLOW);
+        if (r < 0) {
+          derr << ": failed to change [am]time on remote directory=" << dt.epath << ": "
+               << cpp_strerror(r) << dendl;
+        }
+      }
+      if (r < 0) {
+        int none = 0;
+        ret.compare_exchange_strong(none, r);
+        break;
+      }
+    }
+  };
+
+  // this thread is one of them
+  std::vector<std::thread> threads;
+  size_t nr_threads = std::min<size_t>(m_dir_times.size(), MAX_DIR_TIMES_THREADS);
+  for (size_t i = 1; i < nr_threads; ++i) {
+    threads.emplace_back(make_named_thread("mirror_dirtimes", set_times));
+  }
+  set_times();
+  for (auto &t : threads) {
+    t.join();
   }
 
-  return 0;
+  m_dir_times.clear();
+  return ret;
 }
 
 // A file is copied 8M at a time. A larger chunk does not make the copy
@@ -2950,6 +2999,7 @@ int PeerReplayer::SnapDiffSync::get_entry(std::string *epath, struct ceph_statx 
                << dendl;
             return r;
           }
+          defer_dir_times(_epath, estx);
           //Fill epath to avoid caller treat this as failure and breaking the loop early.
           *epath = _epath;
           *stx = estx;
@@ -3205,6 +3255,7 @@ int PeerReplayer::RemoteSync::get_entry(std::string *epath, struct ceph_statx *s
             // requests to the remote MDS for every directory.
             m_sync_stack.top().set_remote_synced();
           }
+          defer_dir_times(_epath, cstx);
           //Fill epath to avoid caller treat this as failure and breaking the loop early.
           *epath = _epath;
           *stx = cstx;
@@ -3351,31 +3402,25 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   bool datasync_err = syncm->wait_for_sync();
 
   if (r == 0 && !datasync_err) {
-    // All good, fsync remote fs and take the snapshot
-    dout(20) << ": syncing remote filesystem, dir_root=" << dir_root << dendl;
-    bool failed_elsewhere = false;
-    {
-      // one at a time: the call and the count must not interleave with
-      // those of another directory, see m_remote_sync_fs_errors
-      std::scoped_lock locker(m_remote_sync_fs_lock);
-      r = ceph_sync_fs(m_remote_mount);
+    if (syncm->has_deferred_dir_times()) {
+      // Every create and removal of this snapshot has to be done on the
+      // remote MDS first. One that it gets to later would change the mtime
+      // of its directory again.
+      r = remote_sync_fs(dir_root, sync_fs_errors);
       if (r < 0) {
-        ++m_remote_sync_fs_errors;
-      } else if (m_remote_sync_fs_errors != sync_fs_errors) {
-        failed_elsewhere = true;
-        r = -EIO;
+        return r;
+      }
+      r = syncm->sync_dir_times();
+      if (r < 0) {
+        derr << ": failed to set directory times on remote, dir_root=" << dir_root
+             << ": " << cpp_strerror(r) << dendl;
+        return r;
       }
     }
-    if (failed_elsewhere) {
-      derr << ": the sync of the remote filesystem failed for another"
-           << " directory while this one was synced, the create or unlink"
-           << " that was lost may be of this directory. dir_root=" << dir_root
-           << dendl;
-      return r;
-    }
+
+    // All good, fsync remote fs and take the snapshot
+    r = remote_sync_fs(dir_root, sync_fs_errors);
     if (r < 0) {
-      derr << ": failed to sync remote filesystem, dir_root=" << dir_root
-           << ": " << cpp_strerror(r) << dendl;
       return r;
     }
     auto cur_snap_id_str{stringify(current.second)};
@@ -3394,6 +3439,38 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   } else {
     derr << ": Crawler thread failed, bailing out without taking snap. dir_root="
          << dir_root << ": " << cpp_strerror(r) << dendl;
+  }
+
+  return r;
+}
+
+int PeerReplayer::remote_sync_fs(const std::string &dir_root, uint64_t sync_fs_errors) {
+  dout(20) << ": syncing remote filesystem, dir_root=" << dir_root << dendl;
+
+  int r;
+  bool failed_elsewhere = false;
+  {
+    // one at a time: the call and the count must not interleave with
+    // those of another directory, see m_remote_sync_fs_errors
+    std::scoped_lock locker(m_remote_sync_fs_lock);
+    r = ceph_sync_fs(m_remote_mount);
+    if (r < 0) {
+      ++m_remote_sync_fs_errors;
+    } else if (m_remote_sync_fs_errors != sync_fs_errors) {
+      failed_elsewhere = true;
+      r = -EIO;
+    }
+  }
+  if (failed_elsewhere) {
+    derr << ": the sync of the remote filesystem failed for another"
+         << " directory while this one was synced, the create or unlink"
+         << " that was lost may be of this directory. dir_root=" << dir_root
+         << dendl;
+    return r;
+  }
+  if (r < 0) {
+    derr << ": failed to sync remote filesystem, dir_root=" << dir_root
+         << ": " << cpp_strerror(r) << dendl;
   }
 
   return r;

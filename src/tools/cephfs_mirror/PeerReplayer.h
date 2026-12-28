@@ -309,9 +309,21 @@ private:
     }
     bool wait_for_sync();
 
-    // *created tells if this call made the directory, it is empty then
+    // *created tells if this call made the directory, it is empty then.
+    // The times are left to defer_dir_times().
     int remote_mkdir(const std::string &epath, const struct ceph_statx &stx,
                      bool *created = nullptr);
+
+    // An entry that is created or removed changes the mtime of its
+    // directory, on the remote as well. So the times of a directory are
+    // set only when everything in it is synced: the crawler notes them
+    // here and sync_dir_times() sets them once the data sync threads are
+    // done.
+    void defer_dir_times(const std::string &epath, const struct ceph_statx &stx);
+    bool has_deferred_dir_times() const {
+      return !m_dir_times.empty();
+    }
+    int sync_dir_times();
   protected:
     PeerReplayer& m_peer_replayer;
     // It's not used in RemoteSync but required to be accessed in datasync threads
@@ -336,6 +348,14 @@ private:
     bool m_backoff = false;
     boost::optional<monotime> m_first_dataq_push_time;
     bool m_datasync_queue_wait_reported = false;
+
+    struct DirTimes {
+      std::string epath;
+      struct timespec atime;
+      struct timespec mtime;
+    };
+    // only the crawler adds to it, and it is used when the crawl is over
+    std::vector<DirTimes> m_dir_times;
   };
 
   class RemoteSync : public SyncMechanism {
@@ -835,6 +855,8 @@ private:
   int do_synchronize(const std::string &dir_root, const Snapshot &current) {
     return do_synchronize(dir_root, current, boost::none);
   }
+  // @sync_fs_errors: m_remote_sync_fs_errors when the sync of the snapshot began
+  int remote_sync_fs(const std::string &dir_root, uint64_t sync_fs_errors);
 
   int synchronize(const std::string &dir_root, const Snapshot &current,
                   boost::optional<Snapshot> prev);
