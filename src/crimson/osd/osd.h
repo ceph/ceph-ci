@@ -67,7 +67,8 @@ class OSD final : public crimson::net::Dispatcher,
 		  private crimson::mgr::WithStats,
 		  public md_config_obs_t {
   const int whoami;
-  const uint32_t nonce;
+  // of the cluster messengers; the public one keeps the first
+  uint32_t nonce;
   std::optional<bool> is_rotational;
   seastar::abort_source& abort_source;
   seastar::timer<seastar::lowres_clock> beacon_timer;

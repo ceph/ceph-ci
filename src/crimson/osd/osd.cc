@@ -2245,13 +2245,23 @@ OSD::handle_some_ec_messages(crimson::net::ConnectionRef conn, MessageRefT&& m)
 
 seastar::future<> OSD::restart()
 {
+  LOG_PREFIX(OSD::restart);
   beacon_timer.cancel();
   tick_timer.cancel();
   stats_timer.cancel();
   co_await pg_shard_manager.set_up_epoch(0);
   bind_epoch = osdmap->get_epoch();
   // TODO: promote to shutdown if being marked down for multiple times
-  // rebind messengers
+  //
+  // The other OSDs close their connections when they see this OSD down, and a
+  // message on one that we kept would be lost. With a new nonce, a peer that
+  // gets the map late does not close the new ones. As AsyncMessenger::rebind().
+  nonce += 1000000;
+  INFO("osd.{}: new nonce {} for the cluster messengers", whoami, nonce);
+  co_await cluster_msgr->renew_nonce(nonce);
+  co_await shard_services.invoke_on_all([nonce=nonce](auto &local_service) {
+    return local_service.renew_cluster_lane_nonce(nonce);
+  });
   co_await start_boot();
 }
 
