@@ -509,6 +509,13 @@ seastar::future<> ShardServices::mark_down_cluster_lane(entity_addr_t addr)
   }
 }
 
+seastar::future<> ShardServices::renew_cluster_lane_nonce(uint32_t nonce)
+{
+  if (cluster_lane_msgr) {
+    co_await cluster_lane_msgr->renew_nonce(nonce);
+  }
+}
+
 seastar::future<> OSDSingletonState::osdmap_subscribe(
   version_t epoch, bool force_request)
 {
