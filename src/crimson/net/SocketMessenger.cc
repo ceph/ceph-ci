@@ -283,7 +283,27 @@ seastar::future<> SocketMessenger::mark_down_all_ports(const entity_addr_t& a)
       found.push_back(conn);
     }
   }
-  return seastar::parallel_for_each(std::move(found), [](auto conn) {
+  return mark_down_conns(std::move(found));
+}
+
+seastar::future<> SocketMessenger::renew_nonce(uint32_t new_nonce)
+{
+  assert(seastar::this_shard_id() == sid);
+  logger().info("{} renew_nonce: {} -> {}", *this, nonce, new_nonce);
+  // first, so that peers cannot connect to the old address in the meantime
+  nonce = new_nonce;
+  set_myaddrs(entity_addrvec_t{my_addrs});
+  std::vector<SocketConnectionRef> all;
+  for (auto& [addr, conn] : connections) {
+    all.push_back(conn);
+  }
+  return mark_down_conns(std::move(all));
+}
+
+seastar::future<> SocketMessenger::mark_down_conns(
+  std::vector<SocketConnectionRef> conns)
+{
+  return seastar::parallel_for_each(std::move(conns), [](auto conn) {
     return seastar::smp::submit_to(conn->get_shard_id(), [c=conn.get()] {
       c->mark_down();
     }).then([conn] {});
