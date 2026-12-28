@@ -638,6 +638,10 @@ public:
       unsigned split_bits,
       const pg_merge_meta_t& last_pg_merge_meta);
 
+  /// Moves the children's snap mapper keys to their own snap mapper objects.
+  /// Call it with the new osdmap, but before split_colls(). Can be repeated.
+  seastar::future<> split_snap_mapper(const std::set<spg_t> &children);
+
   void clear_ready_to_merge() final {
     LOG_PREFIX(PG::clear_ready_to_merge);
     SUBDEBUGDPP(osd, "", *this);
@@ -967,16 +971,23 @@ public:
     peering_state.finish_split_stats(stats, t);
   }
 
-  /**
-   * Split the PG's collection: move the objects that belong to 'child'
-   * into the child's collection, together with their snap mapper keys.
-   */
-  seastar::future<> split_colls(
+  /// Adds to 't' the move of the child's objects, with its snap mapper object
+  void split_colls(
     spg_t child,
     int split_bits,
     int seed,
     const pg_pool_t *pool,
-    ObjectStore::Transaction &t);
+    ObjectStore::Transaction &t) {
+    coll_t target = coll_t(child);
+    create_pg_collection(t, child, split_bits);
+    coll_t parent_coll = coll_ref->get_cid();
+    t.split_collection(
+      parent_coll,
+      split_bits,
+      seed,
+      target);
+    init_pg_ondisk(t, child, pool);
+  }
 
   void split_into(pg_t child_pgid, Ref<PG> child, unsigned split_bits) {
     peering_state.split_into(child_pgid, &child->peering_state, split_bits);
@@ -1177,11 +1188,20 @@ public:
   /// the snaps that were purged (according to 'purged'), but still have
   /// clones mapped to them in this PG's snap-mapper. Sorted and unique.
   /// Mappings of clones that are not in this PG (left behind by a PG
-  /// split) are ignored.
+  /// split of an earlier version) are ignored.
   seastar::future<std::vector<snapid_t>> find_purged_strays(
     const ceph::osd::purged_snaps::index_t& purged);
 
 private:
+  using snap_mapper_entries_t = std::map<std::string, ceph::bufferlist>;
+  /// Calls 'f' with each chunk of a snap mapper object, maybe of another PG.
+  /// 'f' adds changes of this PG's collection to the transaction. A crash can
+  /// lose the last ones, as this does not wait for each commit.
+  seastar::future<> rewrite_snap_mapper(
+    crimson::os::BackendStore store,
+    crimson::os::CollectionRef coll,
+    ghobject_t oid,
+    std::function<void(snap_mapper_entries_t&, ceph::os::Transaction&)> f);
   interruptible_future<> repair_object(
     const hobject_t& oid,
     eversion_t& v);
