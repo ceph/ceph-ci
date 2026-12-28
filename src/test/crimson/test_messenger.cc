@@ -21,6 +21,8 @@
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <seastar/core/app-template.hh>
+#include <seastar/core/condition-variable.hh>
+#include <seastar/core/coroutine.hh>
 #include <seastar/core/do_with.hh>
 #include <seastar/core/future-util.hh>
 #include <seastar/core/gate.hh>
@@ -532,6 +534,97 @@ seastar::future<> test_preemptive_shutdown() {
     logger().error("test_preemptive_shutdown() failed: got exception {}", eptr);
     throw;
   });
+}
+
+// An OSD is marked down and comes up again without a restart: its peers have
+// closed their connections to it, it has not. What it sends next must arrive.
+seastar::future<> test_renew_nonce() {
+  class Peer final : public crimson::net::Dispatcher {
+    crimson::auth::DummyAuthClientServer dummy_auth;
+    unsigned received = 0;
+    seastar::condition_variable arrived;
+
+    std::optional<seastar::future<>> ms_dispatch(
+        crimson::net::ConnectionRef, MessageRef) override {
+      ++received;
+      arrived.broadcast();
+      return {seastar::now()};
+    }
+
+   public:
+    crimson::net::MessengerRef msgr;
+
+    seastar::future<> init(entity_name_t name, std::string lname,
+                           uint32_t nonce) {
+      auto addr = get_server_addr();
+      addr.set_type(entity_addr_t::TYPE_MSGR2);
+      addr.set_family(AF_INET);
+      msgr = crimson::net::Messenger::create(name, lname, nonce, true);
+      msgr->set_default_policy(crimson::net::SocketPolicy::lossless_peer(0));
+      msgr->set_auth_client(&dummy_auth);
+      msgr->set_auth_server(&dummy_auth);
+      co_await msgr->bind(entity_addrvec_t{addr}).handle_error(
+        crimson::net::Messenger::bind_ertr::assert_all_func(
+          [addr](const std::error_code& e) {
+        logger().error("test_renew_nonce(): cannot bind to {}: {}",
+                       addr, e.message());
+      }));
+      co_await msgr->start({this});
+    }
+    seastar::future<> ping(const entity_addr_t& addr) {
+      auto conn = msgr->connect(addr, entity_name_t::TYPE_OSD);
+      co_await conn->send(crimson::make_message<MPing>());
+    }
+    seastar::future<> wait_received(unsigned count) {
+      co_await arrived.wait(10s, [this, count] { return received >= count; });
+      ceph_assert(received == count);
+    }
+    seastar::future<> shutdown() {
+      msgr->stop();
+      co_await msgr->shutdown();
+    }
+  };
+
+  logger().info("test_renew_nonce():");
+  auto osd = seastar::make_shared<Peer>();
+  auto peer = seastar::make_shared<Peer>();
+  co_await osd->init(entity_name_t::OSD(8), "marked_down", 9);
+  co_await peer->init(entity_name_t::OSD(9), "peer", 10);
+  const auto old_addr = osd->msgr->get_myaddr();
+  const auto peer_addr = peer->msgr->get_myaddr();
+
+  co_await osd->ping(peer_addr);
+  co_await peer->wait_received(1);
+
+  // the peer gets the map first
+  co_await peer->msgr->mark_down_all_ports(old_addr);
+  co_await seastar::sleep(100ms);
+  co_await osd->msgr->renew_nonce(1000009);
+  const auto new_addr = osd->msgr->get_myaddr();
+  ceph_assert(new_addr.get_nonce() == 1000009);
+  ceph_assert(new_addr.get_port() == old_addr.get_port());
+  ceph_assert(new_addr.is_same_host(old_addr));
+  co_await osd->ping(peer_addr);
+  co_await peer->wait_received(2);
+  co_await peer->ping(new_addr);
+  co_await osd->wait_received(1);
+
+  // the peer gets the map last: the new connection stays
+  co_await osd->msgr->renew_nonce(2000009);
+  co_await osd->ping(peer_addr);
+  co_await peer->wait_received(3);
+  co_await peer->msgr->mark_down_all_ports(new_addr);
+  co_await osd->ping(peer_addr);
+  co_await peer->wait_received(4);
+
+  // nobody is at the old address any more
+  co_await peer->ping(old_addr);
+  co_await seastar::sleep(500ms);
+  co_await osd->wait_received(1);
+
+  co_await osd->shutdown();
+  co_await peer->shutdown();
+  logger().info("test_renew_nonce() done!\n");
 }
 
 using ceph::msgr::v2::Tag;
@@ -3934,6 +4027,8 @@ seastar::future<int> do_test(seastar::app_template& app)
     return test_echo(rounds, keepalive_ratio
     ).then([] {
       return test_preemptive_shutdown();
+    }).then([] {
+      return test_renew_nonce();
     }).then([test_addr, cmd_peer_addr, test_peer_addr, testpeer_islocal, peer_wins] {
       return test_v2_protocol(
           test_addr,

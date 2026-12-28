@@ -70,6 +70,9 @@ public:
   /// type, IP and nonce, any port
   virtual seastar::future<> mark_down_all_ports(const entity_addr_t &addr) = 0;
 
+  /// be a new process for the peers: set the nonce, mark down every connection
+  virtual seastar::future<> renew_nonce(uint32_t nonce) = 0;
+
   using bind_ertr = crimson::errorator<
     crimson::ct_error::address_in_use, // The address (range) is already bound
     crimson::ct_error::address_not_available
