@@ -1820,6 +1820,14 @@ bool PG::try_reserve_recovery_space(
   }
 }
 
+void PG::update_reserved_pg_bytes(int64_t new_bytes, int64_t prev_bytes) {
+  const int64_t primary = primary_num_bytes.load();
+  const auto remaining = [primary](int64_t local) {
+    return std::max<int64_t>(primary - local, 0);
+  };
+  osd->reserved_pg_bytes.fetch_add(remaining(new_bytes) - remaining(prev_bytes));
+}
+
 void PG::add_local_num_bytes(int64_t num_bytes) {
   if (num_bytes) {
     int64_t prev_bytes = local_num_bytes.load();
@@ -1829,14 +1837,7 @@ void PG::add_local_num_bytes(int64_t num_bytes) {
       if (new_bytes < 0)
         new_bytes = 0;
     } while(!local_num_bytes.compare_exchange_weak(prev_bytes, new_bytes));
-    // subtract the newly added local bytes from the OSD-scale reserved bytes
-    int64_t delta_bytes = new_bytes - prev_bytes;
-    prev_bytes = osd->reserved_pg_bytes.load();
-    do {
-      new_bytes = prev_bytes - delta_bytes;
-      if (new_bytes < 0)
-        break;
-    } while(!osd->reserved_pg_bytes.compare_exchange_weak(prev_bytes, new_bytes));
+    update_reserved_pg_bytes(new_bytes, prev_bytes);
   }
 }
 
@@ -1850,12 +1851,7 @@ void PG::sub_local_num_bytes(int64_t num_bytes) {
       if (new_bytes < 0)
         new_bytes = 0;
     } while(!local_num_bytes.compare_exchange_weak(prev_bytes, new_bytes));
-    // add the newly subtracted local bytes from the OSD-scale reserved bytes
-    int64_t delta_bytes = prev_bytes - new_bytes;
-    prev_bytes = osd->reserved_pg_bytes.load();
-    do {
-      new_bytes = prev_bytes + delta_bytes;
-    } while(!osd->reserved_pg_bytes.compare_exchange_weak(prev_bytes, new_bytes));
+    update_reserved_pg_bytes(new_bytes, prev_bytes);
   }
 }
 

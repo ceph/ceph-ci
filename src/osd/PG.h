@@ -943,6 +943,7 @@ public:
   // but we don't let local_num_bytes go negative.
   void add_local_num_bytes(int64_t num_bytes);
   void sub_local_num_bytes(int64_t num_bytes);
+  void update_reserved_pg_bytes(int64_t new_bytes, int64_t prev_bytes);
   // The value of num_bytes could be negative,
   // but we don't let info.stats.stats.sum.num_bytes go negative.
   void add_num_bytes(int64_t num_bytes) {
