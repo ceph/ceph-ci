@@ -177,6 +177,66 @@ function TEST_rados_get_with_eio() {
     delete_pool $poolname
 }
 
+# The source of a copy_from has a bad copy on the primary
+function TEST_rados_copy_with_eio() {
+    local dir=$1
+
+    setup_osds 4 || return 1
+
+    # one PG, so that the source and the target of a copy share it
+    local poolname=pool-rep
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    local objname=obj-copy-$$
+    local pgid=$(get_pg $poolname $objname)
+    local object_osds=($(get_osds $poolname $objname))
+    local primary=${object_osds[0]}
+    local replica=${object_osds[1]}
+
+    rados_put $dir $poolname $objname || return 1
+    # copy in more than one step
+    set_config osd $primary osd_copyfrom_max_chunk 1024 || return 1
+
+    # The object is repaired, and the copy goes on.  With recovery paused this
+    # only works if the op that finds the error starts the repair: nothing else
+    # does, and no other op may touch the object before the copy is done.
+    ceph osd set norecover || return 1
+    inject_eio rep data $poolname $objname $dir 0 || return 1
+    timeout 60 rados --pool $poolname cp $objname $objname-1 || return 1
+    ceph osd unset norecover || return 1
+    rados_get $dir $poolname $objname-1 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "1" || return 1
+
+    # A PG that is not clean cannot repair the object.  The copy must fail
+    # then: it must not wait, with its target locked, for the PG to be clean.
+    ceph osd set noout || return 1
+    kill_daemons $dir TERM osd.$replica || return 1
+    ceph osd down $replica || return 1
+    for i in $(seq 1 60) ; do
+        get_state $pgid | grep -q undersized && break
+        sleep 1
+    done
+    get_state $pgid | grep -q undersized || return 1
+    inject_eio rep data $poolname $objname $dir 0 || return 1
+    timeout 60 rados --pool $poolname cp $objname $objname-2 2> $dir/cp.err
+    test $? = 1 || return 1
+    grep -q "Input/output error" $dir/cp.err || return 1
+
+    activate_osd $dir $replica || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+    timeout 60 rados --pool $poolname cp $objname $objname-2 || return 1
+    rados_get $dir $poolname $objname-2 || return 1
+    wait_for_clean || return 1
+    COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
+    test "$COUNT" = "2" || return 1
+
+    delete_pool $poolname
+}
+
 function TEST_rados_repair_warning() {
     local dir=$1
     local OBJS=$(expr $warnings + 1)

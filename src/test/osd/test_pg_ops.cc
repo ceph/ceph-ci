@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -103,6 +104,10 @@ struct TestBackend : public ReplicatedBackend {
   list<function<void()>> held_log_entries;
   // Only a PG of an EC pool has these
   list<Read> held_reads;
+  // The PG of a replicated pool cannot read these
+  set<hobject_t> bad_objects;
+  // The PG asked another OSD for these. It never gets them from there.
+  vector<hobject_t> pulls;
 
   void submit_transaction(
     const hobject_t &oid,
@@ -151,6 +156,24 @@ struct TestBackend : public ReplicatedBackend {
     auto merge = std::move(held_log_entries.front());
     held_log_entries.pop_front();
     merge();
+  }
+
+  int objects_read_sync(
+    const hobject_t &oid, uint64_t offset, uint64_t length, uint32_t op_flags,
+    bufferlist *bl, uint64_t object_size,
+    optional<CoroHandles> coro) override {
+    if (bad_objects.contains(oid)) {
+      return -EIO;
+    }
+    return ReplicatedBackend::objects_read_sync(oid, offset, length, op_flags,
+                                                bl, object_size, coro);
+  }
+
+  int recover_object(const hobject_t &oid, eversion_t version,
+                     ObjectContextRef head, ObjectContextRef obc,
+                     RecoveryHandle *handle) override {
+    pulls.push_back(oid);
+    return 0;
   }
 
   void objects_read_async(
@@ -222,6 +245,7 @@ struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::close_op_ctx;
   using PrimaryLogPG::get_object_context;
   using PrimaryLogPG::projected_log;
+  using PrimaryLogPG::state_clear;
   using PrimaryLogPG::state_set;
   using PrimaryLogPG::waiting_for_ondisk;
 
@@ -251,7 +275,8 @@ struct TestPG : public PrimaryLogPG {
     auto obc = get_object_context(m->get_hobj(), op->may_write());
     ceph_assert(obc);
     auto *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
-    if (!get_rw_locks(op->rwordered(), ctx)) {
+    if (!m->has_flag(CEPH_OSD_FLAG_SKIPRWLOCKS) &&
+        !get_rw_locks(op->rwordered(), ctx)) {
       close_op_ctx(ctx);
       return;
     }
@@ -313,6 +338,19 @@ struct TestPG : public PrimaryLogPG {
     osd->objecter->op_cancel(tid, r);
     finisher->wait_for_empty();
     finisher->stop();
+  }
+
+  // Another OSD has good copies of all objects that are there now
+  void add_replica() {
+    const pg_shard_t replica(pg_whoami.osd + 1);
+    auto &infos = const_cast<map<pg_shard_t, pg_info_t>&>(
+      recovery_state.get_peer_info());
+    infos.insert_or_assign(replica, info);
+    auto &missing = const_cast<map<pg_shard_t, pg_missing_t>&>(
+      recovery_state.get_peer_missing());
+    missing[replica];
+    const_cast<set<pg_shard_t>&>(
+      recovery_state.get_acting_recovery_backfill()).insert(replica);
   }
 
   // The PG has to recover this version of the object, which the store does not
@@ -560,6 +598,16 @@ protected:
     encode(object_locator_t(pool_id), op.indata);
     encode(truncate_seq, op.indata);
     encode(truncate_size, op.indata);
+    return op;
+  }
+
+  // What the OSD of the target sends for a copy_from
+  static OSDOp copy_get() {
+    OSDOp op(CEPH_OSD_OP_COPY_GET);
+    const uint64_t max = 1024;
+    op.op.copy_get.max = max;
+    encode(object_copy_cursor_t(), op.indata);
+    encode(max, op.indata);
     return op;
   }
 
@@ -1307,4 +1355,55 @@ TEST_F(PGOpsTest, ReturnvecOverflow)
   wait_for_commits();
   ASSERT_EQ(1u, con->replies.size());
   EXPECT_EQ(-EOVERFLOW, con->replies[0]->get_result());
+}
+
+// The primary cannot read its copy of an object that is the source of a copy.
+// If it can, it gets the object back from another OSD before it answers, as it
+// does for a read. If not, the copy fails: it must not wait, as the target of
+// the copy is locked.
+TEST_F(PGOpsTest, CopyOfDamagedObject)
+{
+  const hobject_t foo = hoid("foo");
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {write(0, "data")}));
+  }
+  wait_for_commits();
+
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  const eversion_t version =
+    pg->get_object_context(foo, false)->obs.oi.version;
+  backend.bad_objects.insert(foo);
+  pg->state_set(PG_STATE_CLEAN);
+  // no other OSD has a copy
+  pg->run(request(2, "foo", {copy_get()}));
+  pg->add_replica();
+  // the copy of a cache flush
+  pg->run(request(3, "foo", {copy_get()}, CEPH_OSD_FLAG_SKIPRWLOCKS));
+  pg->state_clear(PG_STATE_CLEAN);
+  pg->run(request(4, "foo", {copy_get()}));
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3, 4}), con->tids());
+  for (int i : {1, 2, 3}) {
+    EXPECT_EQ(-EIO, con->replies[i]->get_result()) << i + 1;
+  }
+  EXPECT_FALSE(pg->is_missing_object(foo));
+  EXPECT_TRUE(backend.pulls.empty());
+
+  pg->state_set(PG_STATE_CLEAN);
+  pg->run(request(5, "foo", {copy_get()}));
+  ASSERT_EQ(4u, con->replies.size()) << "the copy failed";
+  EXPECT_TRUE(pg->is_missing_object(foo));
+  EXPECT_EQ((vector<hobject_t>{foo}), pg->waited_for());
+  EXPECT_EQ((vector<hobject_t>{foo}), backend.pulls);
+
+  backend.bad_objects.clear();
+  pg->recover_object(foo, version);
+  pg->run_requeued(*osd);
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2, 3, 4, 5}), con->tids());
+  ASSERT_EQ(0, con->replies[4]->get_result());
+  object_copy_data_t copied;
+  auto p = con->replies[4]->get_ops()[0].outdata.cbegin();
+  decode(copied, p);
+  EXPECT_EQ("data", copied.data.to_str());
 }

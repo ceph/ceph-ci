@@ -10154,6 +10154,17 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
  result = pgbackend->objects_read_sync(
    oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl,
    oi.size, ctx->op->coro_handles);
+	if (result == -EIO && is_primary() && is_clean() &&
+	    get_acting_recovery_backfill().size() > 1 &&
+	    ctx->lock_type != RWState::RWNONE &&
+	    !osd->check_failsafe_full(get_dpp())) {
+	  // As a read does: get the object back from another OSD, then run this
+	  // op again. But a read waits if that cannot be done (yet), and this op
+	  // must not. The target of the copy is locked until the copy ends, and
+	  // the PG may not get clean before that. The copy of a cache flush,
+	  // which takes no lock here, would wait for the flush.
+	  result = rep_repair_primary_object(soid, ctx);
+	}
 	if (result < 0)
 	  return result;
       }
@@ -18719,6 +18730,13 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
 	get_osdmap_epoch(),
 	get_osdmap_epoch(),
 	PeeringState::DoRecovery())));
+
+  // Start with this object now, as for any op that finds it missing. Recovery
+  // needs a reservation first, and what has that may wait for the target of a
+  // copy that waits for this object.
+  if (!osd->check_failsafe_full(get_dpp())) {
+    maybe_kick_recovery(soid);
+  }
 
   return -EAGAIN;
 }
