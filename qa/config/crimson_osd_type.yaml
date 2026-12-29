@@ -79,6 +79,8 @@ teuthology:
     - ec-scrub-repair
     # omap on EC pools
     - ec-omap
-    # ceph_test_rados_client_ops: copy-from and trimtrunc ("op not supported"),
-    # and its thrashers use the 'injectecreaderr' admin socket command
+    # the requests of RBD, CephFS and RGW in ceph_test_rados_client_ops and in
+    # new ops of the older tools: copy-from ("op not supported"), the version
+    # in the reply to an op that failed, and for some of them the
+    # 'injectecreaderr' admin socket command
     - client-ops
