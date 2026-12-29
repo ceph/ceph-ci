@@ -78,6 +78,15 @@ OPS = [
     "tier_flush",
     "set_chunk",
     "tier_evict",
+    "read_multi",
+    "write_multi",
+    "zero",
+    "truncate",
+    "replace",
+    "setattrs_omap_range",
+    "guard_write",
+    "guard_fail",
+    "cmpext_write",
 ]
 
 
@@ -146,7 +155,13 @@ def task(ctx, config):
                       The operations are in OPS above, and described in
                       doc/dev/osd_internals/ceph_test_rados.rst. An unknown one
                       is an error. Without a weight here, read and write have
-                      100, delete has 10, and all others are off.
+                      100, delete has 10, and all others are off. With
+                      erasure_code_use_overwrites false, ec_pool cannot do
+                      write, writesame, write_multi, zero and truncate: give
+                      write the weight 0.
+                      Several ops in one request: write_multi, zero, truncate,
+                      replace, setattrs_omap_range, guard_write, guard_fail
+                      (nothing may change), cmpext_write, read_multi.
           runs: <number of times to run> - the pool is remade between runs
           ec_pool: use an ec pool
           erasure_code_profile: profile to use with the erasure coded pool
@@ -239,6 +254,19 @@ def task(ctx, config):
               sequence: "0,19"
               parallel: 4
               allow_pool_scrubbing: true
+
+    Another one, which also needs a pool for the objects that have omap::
+
+        tasks:
+        - ceph:
+        - rados:
+            clients: [client.0]
+            ec_pool: true
+            erasure_code_use_overwrites: true
+            program: ceph_test_rados_client_ops
+            meta_pool: true
+            program_args:
+              runtime: 600
 
     Optionally, you can provide the pool name to run against:
 
