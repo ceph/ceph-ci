@@ -1055,9 +1055,10 @@ seastar::future<> OSD::stop()
     // As the classic OSD::shutdown(), which waits for the PGs' commits.
     co_await pg_shard_manager.stop_pgs();
     co_await std::move(gate_close_fut);
+    // Its periodic reports ask the store for the used space, see get_stats().
+    co_await mgrc->stop();
     co_await store.umount();
     co_await store.stop();
-    co_await mgrc->stop();
     co_await shard_services.invoke_on_all([](auto &local_service) {
       return local_service.shutdown_cluster_lane();
     });
