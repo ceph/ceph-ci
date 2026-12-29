@@ -280,6 +280,23 @@ add_executable(unittest_pg_transaction
 add_ceph_unittest(unittest_pg_transaction)
 target_link_libraries(unittest_pg_transaction osd global ${BLKID_LIBRARIES})
 
+# unittest_pg_ops: as for ceph-osd, the Object Class API is linked directly, so
+# that the object classes find it, and all else is static. With the shared
+# ceph-common there would be a second ClassHandler, and a class that this one
+# loads would register itself with the other.
+add_executable(unittest_pg_ops
+  test_pg_ops.cc
+  ${CMAKE_SOURCE_DIR}/src/osd/objclass.cc
+  ${CMAKE_SOURCE_DIR}/src/objclass/class_api.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_pg_ops)
+add_dependencies(unittest_pg_ops cls_hello cls_version)
+if(WITH_CEPHFS)
+  add_dependencies(unittest_pg_ops cls_cephfs)
+endif()
+target_link_libraries(unittest_pg_ops osd os global-static common ${BLKID_LIBRARIES})
+
 # unittest ECTransaction (Legacy)
 add_executable(unittest_ec_transaction_l
   test_ec_transaction_l.cc
@@ -333,6 +350,7 @@ set(OSD_UNITTESTS
   unittest_osdscrub
   unittest_object_tracker
   unittest_peeringstate
+  unittest_pg_ops
   unittest_pg_transaction
   unittest_pglog
   unittest_pg_requeue_order

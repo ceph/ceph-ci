@@ -6706,6 +6706,15 @@ public:
    * will be rejected without calling ::filter
    */
   virtual bool reject_empty_xattr() const { return true; }
+
+  /**
+   * If false, ::filter does not look at the xattr of this object, so it is
+   * not fetched.  It takes time, and for an object that is missing on the
+   * primary the list has to wait until that is recovered.
+   */
+  virtual bool needs_xattr(const hobject_t &obj) const {
+    return !get_xattr().empty();
+  }
 };
 
 class PGLSPlainFilter : public PGLSFilter {

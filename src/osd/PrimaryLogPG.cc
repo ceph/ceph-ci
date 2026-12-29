@@ -332,6 +332,7 @@ void PrimaryLogPG::OpContext::finish_read(PrimaryLogPG *pg)
     // Restart the op context now that all reads have been
     // completed. Read failures will be handled by the op finisher
     pg->execute_ctx(this);
+    pg->scrub_after_reads_of_write();
   }
 }
 
@@ -368,8 +369,11 @@ public:
       ctx->pg->execute_ctx(ctx);
     } else {
       if (r != -ECANCELED) { // on cancel just toss it out; client resends
-	if (ctx->op)
-	  ctx->pg->osd->reply_op_error(ctx->op, r);
+	if (ctx->op) {
+	  osd_op.rval = r; // was -EINPROGRESS
+	  // for dup detection: the source may be readable by the next time
+	  ctx->pg->reply_and_log_error(ctx, r);
+	}
       } else if (results->should_requeue) {
 	if (ctx->op)
 	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
@@ -1005,7 +1009,7 @@ bool PrimaryLogPG::pgls_filter(const PGLSFilter& filter, const hobject_t& sobj)
   bufferlist bl;
 
   // If filter has expressed an interest in an xattr, load it.
-  if (!filter.get_xattr().empty()) {
+  if (filter.needs_xattr(sobj)) {
     int ret = pgbackend->objects_get_attr(
       sobj,
       filter.get_xattr(),
@@ -1495,6 +1499,18 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
                candidate.get_namespace() != m->get_hobj().nspace)
 	    continue;
 
+	  if (filter && filter->needs_xattr(candidate) &&
+	      is_missing_object(candidate)) {
+	    // The filter needs an attr that this OSD does not have yet. Wait for
+	    // the object if the list starts with it, else end the list here.
+	    if (candidate == current) {
+	      wait_for_unreadable_object(candidate, op);
+	      return;
+	    }
+	    next = candidate;
+	    break;
+	  }
+
 	  if (filter && !pgls_filter(*filter, candidate))
 	    continue;
 
@@ -1638,6 +1654,18 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
 
 	  if (recovery_state.get_missing_loc().is_deleted(candidate))
 	    continue;
+
+	  if (filter && filter->needs_xattr(candidate) &&
+	      is_missing_object(candidate)) {
+	    // The filter needs an attr that this OSD does not have yet. Wait for
+	    // the object if the list starts with it, else end the list here.
+	    if (candidate == current) {
+	      wait_for_unreadable_object(candidate, op);
+	      return;
+	    }
+	    next = candidate;
+	    break;
+	  }
 
 	  if (filter && !pgls_filter(*filter, candidate))
 	    continue;
@@ -1874,8 +1902,12 @@ bool PrimaryLogPG::get_rw_locks(bool write_ordered, OpContext *ctx)
    * to get the second.
    */
   if (write_ordered && ctx->op->may_read()) {
-    // In EC, reads can overtake writes unless the RWEXCL lock is held
+    // In EC, reads can overtake writes unless the RWEXCL lock is held.
+    // An op that only reads, like a STAT or a class method on a replicated
+    // pool, is answered at once. It must not see a write that has not been
+    // committed yet: that could still be lost.
     if (ctx->op->may_read_data() ||
+        !(ctx->op->may_write() || ctx->op->may_cache()) ||
         (pool.info.is_erasure() && ctx->op->may_read_data_for_ec())) {
       ctx->lock_type = RWState::RWEXCL;
     } else {
@@ -3025,6 +3057,7 @@ void PrimaryLogPG::on_coroutine_complete()
     dout(20) << __func__ << ": requeuing " << waiting_for_coro_op.size() << " ops" << dendl;
     requeue_ops(waiting_for_coro_op, OpWaitingList::CORO);
   }
+  scrub_after_reads_of_write();
 }
 
 PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_manifest_detail(
@@ -3157,6 +3190,12 @@ void PrimaryLogPG::record_write_error(OpRequestRef op, const hobject_t &soid,
 				   reqid, utime_t(), r));
   if (ctx_for_op_returns) {
     entries.back().set_op_returns(*ctx_for_op_returns->ops);
+    if (!orig_reply && !ctx_for_op_returns->op->allows_returnvec()) {
+      // the reply that is made below has no output data either
+      for (auto& i : entries.back().op_returns) {
+	i.bl.clear();
+      }
+    }
     dout(20) << __func__ << " op_returns=" << entries.back().op_returns << dendl;
   }
 
@@ -3195,6 +3234,16 @@ void PrimaryLogPG::record_write_error(OpRequestRef op, const hobject_t &soid,
       OnComplete(this, op, orig_reply, r)),
     op,
     r);
+}
+
+void PrimaryLogPG::reply_and_log_error(OpContext *ctx, int r)
+{
+  if (ctx->op->may_write()) {
+    record_write_error(ctx->op, ctx->obc->obs.oi.soid, nullptr, r, ctx);
+  } else {
+    // SET_CHUNK, for example, only may_cache()
+    osd->reply_op_error(ctx->op, r);
+  }
 }
 
 PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_cache_detail(
@@ -4778,17 +4827,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       op->may_write() &&
       result >= 0) {
     // successful update
-    if (ctx->op->allows_returnvec()) {
-      // enforce reasonable bound on the return buffer sizes
-      for (auto& i : *ctx->ops) {
-	if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
-	  dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
-	  result = -EOVERFLOW;  // overall result is overflow
-	  i.rval = -EOVERFLOW;
-	  i.outdata.clear();
-	}
-      }
-    } else {
+    if (!ctx->op->allows_returnvec()) {
       // legacy behavior -- zero result and return data etc.
       ignore_out_data = true;
       result = 0;
@@ -4850,7 +4889,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
 
     if (result == -ENOENT) {
       reply->set_enoent_reply_versions(info.last_update,
-				       info.last_user_version);
+				       get_last_user_version());
     }
     reply->add_flags(CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK);
     // append to pg log for dup detection - don't save buffers for now
@@ -5460,6 +5499,9 @@ int PrimaryLogPG::add_trim_to_ctx(
     }
     head_obc->obs.exists = false;
     head_obc->obs.oi = object_info_t(head_oid);
+    // The next object of this name must not start with it, see finish_ctx()
+    head_obc->ssc->exists = false;
+    head_obc->ssc->snapset = SnapSet();
     t->remove(head_oid);
   } else {
     dout(10) << __func__ << " " << coid << " writing updated snapset on " << head_oid
@@ -6620,13 +6662,19 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
   dout(10) << "do_osd_op " << soid << " " << ops << dendl;
 
-  ctx->current_osd_subop_num = 0;
-  for (auto p = ops.begin(); p != ops.end(); ++p, ctx->current_osd_subop_num++, ctx->processed_subop_count++) {
+  // Class methods and some ops run ops of their own through here. Those are
+  // part of the client's op that is running: its number must not change, as
+  // op_finishers go by it, and none of these is for them.
+  const bool nested = &ops != ctx->ops;
+  if (!nested) {
+    ctx->current_osd_subop_num = 0;
+  }
+  for (auto p = ops.begin(); p != ops.end(); ++p, ctx->current_osd_subop_num += !nested, ctx->processed_subop_count++) {
     OSDOp& osd_op = *p;
     ceph_osd_op& op = osd_op.op;
 
     OpFinisher* op_finisher = nullptr;
-    {
+    if (!nested) {
       auto op_finisher_it = ctx->op_finishers.find(ctx->current_osd_subop_num);
       if (op_finisher_it != ctx->op_finishers.end()) {
         op_finisher = op_finisher_it->second.get();
@@ -7370,7 +7418,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 	}
 
-        if (seq && (seq > op.extent.truncate_seq) &&
+	// Objects that were copied by an OSD without the munge for COPY_FROM2
+	// below can have it in their object info that they were never truncated.
+	// No write is too old for these.
+	const bool never_truncated = seq == 1 && oi.truncate_size == (-1ULL);
+
+        if (seq && !never_truncated && (seq > op.extent.truncate_seq) &&
             (op.extent.offset + op.extent.length > oi.size)) {
 	  // old write, arrived after trimtrunc
 	  op.extent.length = (op.extent.offset > oi.size ? 0 : oi.size - op.extent.offset);
@@ -7420,7 +7473,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
 	if (op.extent.length == 0) {
 	  if (op.extent.offset > oi.size) {
-	    if (seq && (seq > op.extent.truncate_seq)) {
+	    if (seq && !never_truncated && (seq > op.extent.truncate_seq)) {
 	      //do nothing
 	      //write arrived after truncate, we should not truncate to offset
 	    } else {
@@ -8758,6 +8811,13 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    decode(truncate_seq, bp);
 	    decode(truncate_size, bp);
 	    have_truncate = true;
+	    // munge -1 truncate to 0 truncate, as for the extent ops: with
+	    // seq 1 in the object info, later writes that were munged would
+	    // look older than a truncate and be cut off
+	    if (truncate_seq == 1 && truncate_size == (-1ULL)) {
+	      truncate_seq = 0;
+	      truncate_size = 0;
+	    }
 	  }
 	}
 	catch (ceph::buffer::error& e) {
@@ -9638,6 +9698,30 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     return -EINVAL;
   }
 
+  // An op that had to wait for reads runs again from the start, and so does one
+  // that was not finished when the interval changed. Drop what the run before
+  // returned, except for the reads that have finished since. The run before
+  // has also cut the length of a read to the size of the object, which may be
+  // longer by now: start with the length that the client sent.
+  auto& sent_ops = ctx->op->sent_ops;
+  if (sent_ops.empty()) {
+    sent_ops.reserve(ctx->ops->size());
+    for (const auto& osd_op : *ctx->ops) {
+      sent_ops.push_back(osd_op.op);
+    }
+  }
+  for (unsigned i = 0; i < ctx->ops->size(); ++i) {
+    if (!ctx->op_finishers.contains(i)) {
+      auto& osd_op = (*ctx->ops)[i];
+      // not an update: the data of a WRITE is cut together with its length
+      if (!ceph_osd_op_mode_modify(osd_op.op.op)) {
+	osd_op.op = sent_ops[i];
+      }
+      osd_op.outdata.clear();
+      osd_op.rval = 0;
+    }
+  }
+
   // prepare the actual mutation
   int result = do_osd_ops(ctx, *ctx->ops);
   if (ctx->op->may_write() || ctx->op->may_cache()) {
@@ -9664,6 +9748,24 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
       ctx->update_log_only = true;
     }
     return result;
+  }
+
+  // enforce reasonable bound on the return buffer sizes, before anything of
+  // the update reaches the object context. The output of a READ or SPARSE_READ
+  // on an EC pool is not there yet.
+  if (ctx->op->may_write() && ctx->op->allows_returnvec()) {
+    for (auto& i : *ctx->ops) {
+      if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
+	dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
+	result = -EOVERFLOW;  // overall result is overflow
+	i.rval = -EOVERFLOW;
+	i.outdata.clear();
+      }
+    }
+    if (result == -EOVERFLOW) {
+      ctx->update_log_only = true;
+      return result;
+    }
   }
 
   // check for full
@@ -9733,7 +9835,8 @@ void PrimaryLogPG::finish_ctx(OpContext *ctx, int log_op_type, int result)
   // finish and log the op.
   if (ctx->user_modify) {
     // update the user_version for any modify ops, except for the watch op
-    ctx->user_at_version = std::max(info.last_user_version, ctx->new_obs.oi.user_version) + 1;
+    ctx->user_at_version = std::max<version_t>(
+      get_last_user_version(), ctx->new_obs.oi.user_version) + 1;
     /* In order for new clients and old clients to interoperate properly
      * when exchanging versions, we need to lower bound the user_version
      * (which our new clients pay proper attention to)
@@ -9882,7 +9985,7 @@ void PrimaryLogPG::complete_read_ctx(int result, OpContext *ctx)
     }
   } else if (result == -ENOENT) {
     // on ENOENT, set a floor for what the next user version will be.
-    reply->set_enoent_reply_versions(info.last_update, info.last_user_version);
+    reply->set_enoent_reply_versions(info.last_update, get_last_user_version());
   }
 
   reply->set_result(result);
@@ -12472,6 +12575,8 @@ void PrimaryLogPG::issue_repop(RepGather *repop, OpContext *ctx)
     projected_last_update = ctx->at_version;
   }
   for (auto &&entry: ctx->log) {
+    projected_last_user_version =
+      std::max(projected_last_user_version, entry.user_version);
     projected_log.add(entry);
   }
   m_scrubber->note_submitted_updates(ctx->log);
@@ -12612,13 +12717,30 @@ void PrimaryLogPG::submit_log_entries(
     on_complete = std::move(_on_complete);
   }
 
+  // On an EC pool the merge waits for earlier writes. Let an op that is sent
+  // again until then find its error. The other entries are for lost objects.
+  // They have no reqid, and what scans the logs for updates and deletes should
+  // not see them before the merge.
+  eversion_t last_error;
+  for (const auto& e : entries) {
+    if (e.is_error()) {
+      projected_log.add(e);
+      last_error = e.version;
+    }
+  }
+
   pgbackend->call_write_ordered(
-    [this, entries, repop, on_complete]() mutable {
+    [this, entries, repop, on_complete, last_error]() mutable {
       ObjectStore::Transaction t;
       eversion_t old_last_update = info.last_update;
       recovery_state.merge_new_log_entries(
 	entries, t, recovery_state.get_pg_trim_to(),
 	recovery_state.get_pg_committed_to());
+      if (last_error != eversion_t()) {
+	// as in log_operation(): the PG log has them now
+	projected_log.skip_can_rollback_to_to_head();
+	projected_log.trim(cct, last_error, nullptr, nullptr, nullptr);
+      }
 
       set<pg_shard_t> waiting_on;
       for (set<pg_shard_t>::const_iterator i = get_acting_recovery_backfill().begin();
@@ -18490,6 +18612,29 @@ bool PrimaryLogPG::_range_available_for_scrub(const hobject_t& begin,
   return true;
 }
 
+bool PrimaryLogPG::has_write_waiting_for_reads(const hobject_t& begin,
+					       const hobject_t& end) const
+{
+  auto in_range = [&](const OpContext *ctx) {
+    const hobject_t& soid = ctx->obc->obs.oi.soid;
+    return ctx->op->may_write() && soid >= begin && soid < end;
+  };
+  return (active_coro_ctx && in_range(active_coro_ctx)) ||
+    std::any_of(in_progress_async_reads.begin(), in_progress_async_reads.end(),
+		[&](const auto& p) { return in_range(p.second); });
+}
+
+// A scrub that waited for the write has to look again. If the write has
+// changed something, the scrub now waits until that is applied. If it has not,
+// nothing else would tell the scrub to go on.
+void PrimaryLogPG::scrub_after_reads_of_write()
+{
+  if (is_primary() && m_scrubber) {
+    m_scrubber->on_applied_when_primary(
+      recovery_state.get_last_update_applied());
+  }
+}
+
 
 int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ctx)
 {
@@ -18510,6 +18655,26 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
 
   if (!is_clean()) {
     block_for_clean(soid, op);
+    return -EAGAIN;
+  }
+
+  // on_local_recover() must get the read lock of the object when the data has
+  // been pulled. It does not while a write is waiting for its commit. That
+  // can be so here if this op shares the write lock, like a class method that
+  // reads and writes, or if it takes no lock (SKIPRWLOCKS). Then run the op
+  // again when nothing else has a lock on the object.
+  RWState &rwstate = ctx->obc->rwstate;
+  const int own_locks = ctx->lock_type == RWState::RWNONE ? 0 : 1;
+  if (rwstate.count > own_locks) {
+    dout(10) << __func__ << " " << soid << " is in use: " << rwstate << dendl;
+    if (own_locks) {
+      // the ops that wait already came after those that have a lock
+      ctx->obc->waiters.push_front(op);
+    } else {
+      ctx->obc->waiters.push_back(op);
+    }
+    rwstate.inc_waiters();
+    op->mark_delayed("waiting for rw locks");
     return -EAGAIN;
   }
 

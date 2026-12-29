@@ -230,8 +230,9 @@ public:
   const PGPool& get_pgpool() const final {
     return pool;
   }
+  /// The last user version given to a write, even if that is not logged yet
   uint64_t get_last_user_version() const {
-    return info.last_user_version;
+    return std::max(info.last_user_version, projected_last_user_version);
   }
   const pg_history_t& get_history() const {
     return info.history;
@@ -1296,6 +1297,14 @@ protected:
     const hobject_t &begin, const hobject_t &end) = 0;
 
   /**
+   * returns true if a write of an object in [begin, end) still waits for reads
+   * that it needs. Such a write has no version yet, and is in no log. The
+   * scrubber is told when it has got further.
+   */
+  virtual bool has_write_waiting_for_reads(
+    const hobject_t &begin, const hobject_t &end) const = 0;
+
+  /**
    * Initiate the process that will create our scrub map for the Primary.
    * (triggered by MSG_OSD_REP_SCRUB)
    */
@@ -1391,6 +1400,8 @@ protected:
     int *return_code,
     std::vector<pg_log_op_return_item_t> *op_returns) const;
   eversion_t projected_last_update;
+  /// As info.last_user_version, but with the writes that are not logged yet
+  version_t projected_last_user_version = 0;
   eversion_t get_next_version() const {
     eversion_t at_version(
       get_osdmap_epoch(),

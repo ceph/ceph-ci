@@ -884,6 +884,12 @@ void PgScrubber::on_operator_abort_scrub(ceph::Formatter* f)
 
 bool PgScrubber::has_pg_marked_new_updates() const
 {
+  if (m_pg->has_write_waiting_for_reads(m_start, m_end)) {
+    // it would change some shards before they are scrubbed, others later
+    dout(10) << __func__ << " a write waits for reads" << dendl;
+    return false;
+  }
+
   auto last_applied = m_pg->recovery_state.get_last_update_applied();
   dout(10) << __func__ << " recovery last: " << last_applied
 	   << " vs. scrub's: " << m_subset_last_update << dendl;

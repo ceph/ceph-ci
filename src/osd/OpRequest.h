@@ -111,6 +111,10 @@ public:
   epoch_t sent_epoch = 0;     ///< client's map epoch
   epoch_t min_epoch = 0;      ///< min epoch needed to handle this msg
 
+  /// The ops as the client sent them, set when they run for the first time. A
+  /// run cuts the length of a read to the size that the object has then.
+  std::vector<ceph_osd_op> sent_ops;
+
   bool hitset_inserted;
   jspan_ptr osd_parent_span;
 
