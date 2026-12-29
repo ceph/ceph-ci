@@ -4626,6 +4626,38 @@ TEST_P(TestECWriteDropInject, ReportsCutOffShard) {
   check_write_rolled_back(obj, object_size);
 }
 
+/**
+ * injectecreaderr on a pool without allow_ec_optimizations: the OSD used the
+ * entry of the object after it had freed it. The error must only make the
+ * primary read another shard.
+ */
+class TestECLegacyInjectedReadError : public TestECFailoverWithPeering {};
+
+TEST_P(TestECLegacyInjectedReadError, ReadsAnotherShard)
+{
+  const std::string obj = "obj";
+  create_and_write_verify(obj, std::string(stripe_unit * k, 'a'));
+
+  const ghobject_t shard1(make_test_object(obj), ghobject_t::NO_GEN,
+                          shard_id_t(1));
+  ScopedConfig inject("bluestore_debug_inject_read_err", "true");
+  ECInject::read_error(shard1, 0, 0, 1);
+  verify_object(obj);
+  EXPECT_EQ("no outstanding error injects", ECInject::clear_read_error(shard1, 0))
+    << "no read got the error";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECLegacyInjectedReadError,
+  ::testing::Values(
+    BackendConfig{PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 2, 2, 1, "EC_ISA_NonOpt_k2m2_su4k"},
+    BackendConfig{PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 4, 2, 1, "EC_Jerasure_NonOpt_k4m2_su4k"}),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
 // ---------------------------------------------------------------------------
 // Partial-page writes queued behind a rollback
 // ---------------------------------------------------------------------------
