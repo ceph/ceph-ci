@@ -1128,13 +1128,6 @@ bool MDSRank::_dispatch(const cref_t<Message> &m, bool new_msg)
   }
 
   // hack: thrash exports
-  static utime_t start;
-  utime_t now = ceph_clock_now();
-  if (start == utime_t())
-    start = now;
-  /*double el = now - start;
-  if (el > 30.0 &&
-    el < 60.0)*/
   for (int i=0; i<g_conf()->mds_thrash_exports; i++) {
     set<mds_rank_t> s;
     if (!is_active()) break;
@@ -1200,7 +1193,6 @@ bool MDSRank::_dispatch(const cref_t<Message> &m, bool new_msg)
   }
   */
 
-  update_mlogger();
   return true;
 }
 
@@ -1413,7 +1405,7 @@ void MDSRank::heartbeat_reset()
     ceph::timespan::zero());
 }
 
-bool MDSRank::is_stale_message(const cref_t<Message> &m) const
+bool MDSRank::is_stale_message(const cref_t<Message> &m)
 {
   // from bad mds?
   if (m->get_source().is_mds()) {
@@ -1421,6 +1413,7 @@ bool MDSRank::is_stale_message(const cref_t<Message> &m) const
     bool bad = false;
     if (mdsmap->is_down(from)) {
       bad = true;
+      peer_conns.erase(from);
     } else if (mdsmap->is_bootstrapping(from)) {
       // Do not connect_to() a bootstrapping rank here: the new daemon may
       // not have taken its rank name yet, and the connection would keep
@@ -1433,16 +1426,35 @@ bool MDSRank::is_stale_message(const cref_t<Message> &m) const
 		<< m->get_source_addrs() << dendl;
       }
     } else {
-      // FIXME: this is a convoluted check.  we should be maintaining a nice
-      // clean map of current ConnectionRefs for current mdses!!!
-      auto c = messenger->connect_to(CEPH_ENTITY_TYPE_MDS,
-				     mdsmap->get_addrs(from));
-      if (c != m->get_connection()) {
-	bad = true;
-	dout(5) << " mds." << from << " should be " << c << " "
-		<< c->get_peer_addrs() << " but this message is "
-		<< m->get_connection() << " " << m->get_source_addrs()
-		<< dendl;
+      const auto& con = m->get_connection();
+      auto it = peer_conns.find(from);
+      if (it != peer_conns.end() &&
+	  it->second.epoch == mdsmap->get_epoch() &&
+	  it->second.con == con && con->is_connected()) {
+	// same connection as the last good message in this epoch: skip
+	// the connection lookup, which takes the messenger lock.  This
+	// relies on the messenger only replacing a registered connection
+	// after stop(), which unregisters it and clears is_connected();
+	// the old lookup had the same window between connect_to() and a
+	// stop.  is_connected() reads a flag the messenger thread writes
+	// without our lock; a stale true is that same window, a stale
+	// false only takes the slow path.
+      } else {
+	auto c = messenger->connect_to(CEPH_ENTITY_TYPE_MDS,
+				       mdsmap->get_addrs(from));
+	if (c != con) {
+	  bad = true;
+	  // only forget the cached connection if it is this bad one; a
+	  // stale message must not evict the peer's good connection
+	  if (it != peer_conns.end() && it->second.con == con)
+	    peer_conns.erase(it);
+	  dout(5) << " mds." << from << " should be " << c << " "
+		  << c->get_peer_addrs() << " but this message is "
+		  << con << " " << m->get_source_addrs()
+		  << dendl;
+	} else {
+	  peer_conns[from] = {mdsmap->get_epoch(), std::move(c)};
+	}
       }
     }
     if (bad) {
@@ -2420,6 +2432,9 @@ void MDSRankDispatcher::handle_mds_map(
   // mdsmap and oldmap can be discontinuous. failover might happen in the missing mdsmap.
   // the 'restart' set tracks ranks that have restarted since the old mdsmap
   set<mds_rank_t> restart;
+  // drop the connections checked against the old map
+  peer_conns.clear();
+
   // replaying mds does not communicate with other ranks
   if (state >= MDSMap::STATE_RESOLVE) {
     // did someone fail?

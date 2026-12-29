@@ -217,6 +217,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   kill_dirfrag_at = static_cast<enum dirfrag_killpoint>(g_conf().get_val<int64_t>("mds_kill_dirfrag_at"));
 
   kill_shutdown_at = g_conf().get_val<uint64_t>("mds_kill_shutdown_at");
+  update_dir_prefetch_config();
   use_global_snaprealm_seq = g_conf().get_val<bool>("mds_use_global_snaprealm_seq_for_subvol");
 
   lru.lru_set_midpoint(g_conf().get_val<double>("mds_cache_mid"));
@@ -237,6 +238,16 @@ MDCache::~MDCache()
     upkeeper.join();
 }
 
+void MDCache::update_dir_prefetch_config()
+{
+  dir_prefetch = g_conf().get_val<bool>("mds_dir_prefetch");
+  dir_prefetch_backend = g_conf().get_val<bool>("mds_dir_prefetch_backend");
+  dir_prefetch_backend_hit_threshold =
+    g_conf().get_val<uint64_t>("mds_dir_prefetch_backend_hit_threshold");
+  dir_prefetch_backend_max =
+    g_conf().get_val<uint64_t>("mds_dir_prefetch_backend_max");
+}
+
 void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDSMap& mdsmap)
 {
   dout(20) << "config changes: " << changed << dendl;
@@ -249,6 +260,11 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
       g_conf().get_val<std::chrono::seconds>("mds_readdir_keep_complete_interval");
   if (changed.count("mds_null_dentry_lease_duration"))
     null_dentry_lease_duration = get_null_dentry_lease_duration();
+  if (changed.count("mds_dir_prefetch") ||
+      changed.count("mds_dir_prefetch_backend") ||
+      changed.count("mds_dir_prefetch_backend_hit_threshold") ||
+      changed.count("mds_dir_prefetch_backend_max"))
+    update_dir_prefetch_config();
 
   bool ephemeral_pin_config_changed = false;
   if (changed.count("mds_export_ephemeral_distributed")) {
@@ -6625,7 +6641,7 @@ bool MDCache::open_undef_inodes_dirfrags()
     ++it;
   }
 
-  if (g_conf().get_val<bool>("mds_dir_prefetch")) {
+  if (dir_prefetch) {
     for (auto& in : rejoin_undef_inodes) {
       ceph_assert(!in->is_base());
       ceph_assert(in->get_parent_dir());
@@ -8719,7 +8735,13 @@ void MDCache::trim_client_leases()
   }
 }
 
-void MDCache::check_memory_usage()
+/*
+ * Read the process memory usage from /proc.  This parses /proc/self/maps,
+ * which costs time proportional to the number of mappings and takes the
+ * kernel mmap lock, so it must be called without mds_lock held.  Only the
+ * upkeep thread touches upkeep_memory_stats.
+ */
+MemoryModel::mem_snap_t MDCache::sample_memory_usage()
 {
   MemoryModel::mem_snap_t memory_snap;
 
@@ -8730,6 +8752,12 @@ void MDCache::check_memory_usage()
     }
   }
   // else - no access to memory stats. The problem was already reported at thread's init.
+  return memory_snap;
+}
+
+void MDCache::check_memory_usage(const MemoryModel::mem_snap_t& memory_snap)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
 
   // check client caps
   ceph_assert(CInode::count() == inode_map.size() + snap_inode_map.size() + num_shadow_inodes);
@@ -15609,13 +15637,15 @@ void MDCache::upkeep_main(void)
     auto trim_interval = clock::duration(g_conf().get_val<std::chrono::seconds>("mds_cache_trim_interval"));
     if (since >= trim_interval*.90) {
       lock.unlock(); /* mds_lock -> upkeep_mutex */
+      /* sample /proc before taking mds_lock, see sample_memory_usage() */
+      auto memory_snap = sample_memory_usage();
       std::scoped_lock mds_lock(mds->mds_lock);
       lock.lock();
       if (upkeep_trim_shutdown.load())
         return;
       {
         MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_cache_memory);
-        check_memory_usage();
+        check_memory_usage(memory_snap);
       }
       if (mds->is_cache_trimmable()) {
         dout(20) << "upkeep thread trimming cache; last trim " << since << " ago" << dendl;
