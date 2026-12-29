@@ -4512,7 +4512,53 @@ TEST_P(TestECFailoverWithPeering, LogOnlyEntryCommitsBeforeLaterWrite) {
  * entry, peering found the shard up to date, and deep scrub later reported
  * the shard's old object info as inconsistent.
  */
-class TestECWriteDropInject : public TestECFailoverWithPeering {};
+class TestECWriteDropInject : public TestECFailoverWithPeering {
+public:
+  // Log an ERROR entry as PrimaryLogPG::submit_log_entries() does. The harness
+  // has no PrimaryLogPG, so these are copies of its steps, without the wait
+  // for the replies and without the trim.
+  void log_error(const std::string& obj)
+  {
+    mempool::osd_pglog::list<pg_log_entry_t> entries;
+    entries.emplace_back(pg_log_entry_t::ERROR, make_test_object(obj),
+                         get_next_version(), eversion_t(), 0, osd_reqid_t(),
+                         utime_t(), -ENOENT);
+    get_primary_backend()->call_write_ordered([this, entries] {
+      TestPG* primary = get_primary_test_pg();
+      const pg_shard_t whoami = primary->pg_whoami;
+      event_loop->run_in_pg(whoami.osd, primary, [&] {
+        PeeringState* ps = primary->get_peering_state();
+        const eversion_t committed_to = ps->get_pg_committed_to();
+        ObjectStore::Transaction t;
+        ps->merge_new_log_entries(entries, t, std::nullopt, committed_to);
+        bool cut_off = false;
+        for (const pg_shard_t& peer : ps->get_acting_recovery_backfill()) {
+          if (peer == whoami) {
+            continue;
+          }
+          if (get_primary_backend()->inject_cut_off(peer)) {
+            cut_off = true;
+            continue;
+          }
+          event_loop->schedule_osd_message(whoami.osd, peer.osd, [=, this] {
+            TestPG* pg = get_test_pg(peer);
+            event_loop->run_in_pg(peer.osd, pg, [&] {
+              ObjectStore::Transaction t;
+              pg->get_peering_state()->append_log_entries_update_missing(
+                entries, t, std::nullopt, committed_to);
+              pg->get_backend_listener()->queue_transaction(std::move(t));
+            });
+          });
+        }
+        primary->get_backend_listener()->queue_transaction(std::move(t));
+        if (!cut_off) {
+          primary->get_backend_listener()->op_applied(ps->get_info().last_update);
+        }
+      });
+    });
+    event_loop->run_until_idle();
+  }
+};
 
 TEST_P(TestECWriteDropInject, LeavesNoLogHole) {
   ASSERT_TRUE(all_shards_active()) << "Initial peering must complete";
@@ -4523,6 +4569,7 @@ TEST_P(TestECWriteDropInject, LeavesNoLogHole) {
 
   const hobject_t hoid = make_test_object(obj);
   const ghobject_t target(hoid, ghobject_t::NO_GEN, shard_id_t(dropped));
+  const eversion_t head = get_peering_state(dropped)->get_info().last_update;
   {
     ScopedConfig inject("bluestore_debug_inject_read_err", "true");
     ECInject::write_error(target, 1, 0, 1);
@@ -4534,6 +4581,9 @@ TEST_P(TestECWriteDropInject, LeavesNoLogHole) {
       << "the inject on shard " << dropped << " did not fire";
     ECInject::clear_write_error(target, 2);
   }
+  log_error("error_after_drop");
+  EXPECT_EQ(head, get_peering_state(dropped)->get_info().last_update)
+    << "a log entry sent after the dropped write reached shard " << dropped;
   // The monitor applies the mark-down the inject asked for.
   mark_osd_down(0);
   ASSERT_TRUE(all_shards_active());
@@ -4582,6 +4632,7 @@ TEST_P(TestECWriteDropInject, HoldsBackLastUpdateApplied) {
     ECInject::clear_write_error(target, 1);
     ECInject::clear_write_error(target, 2);
   }
+  log_error("error_after_drop");
   EXPECT_LT(applied, primary_ps->get_info().last_update);
   EXPECT_EQ(applied, primary_ps->get_last_update_applied())
     << "scrub would ask shard " << dropped << " for writes it never got";
