@@ -1042,6 +1042,7 @@ public:
   void renew_caps(MetaSession *session);
   void flush_cap_releases();
   void renew_and_flush_cap_releases();
+  void check_fs_removed();
   void tick();
   void start_tick_thread();
 
@@ -2518,6 +2519,8 @@ private:
   uint64_t fd_gen = 1;
 
   bool   mount_aborted = false;
+  // the file system we have mounted was removed from the cluster
+  bool   fs_removed = false;
   bool   blocklisted = false;
   bool   have_copy_from2 = true;
 
