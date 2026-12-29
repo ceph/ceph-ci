@@ -512,7 +512,7 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
     rmw_pipeline,
     &dpp);
   const auto tid = op->tid;
-  INFODPP("tid={} hoid={} starting", dpp, tid, op->hoid);
+  DEBUGDPP("tid={} hoid={} starting", dpp, tid, op->hoid);
   unlogged_local_tids.insert(tid);
   rmw_pipeline.start_rmw(std::move(op));
   DEBUGDPP("tid={} started ec op", dpp, tid);
@@ -533,7 +533,7 @@ ECBackend::handle_sub_write(
   std::optional<ceph::os::Transaction> &&snap_txn)
 {
   LOG_PREFIX(ECBackend::handle_sub_write);
-  INFODPP("tid={} hoid={} from={}", dpp, op.tid, op.soid, from);
+  DEBUGDPP("tid={} hoid={} from={}", dpp, op.tid, op.soid, from);
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
@@ -1081,7 +1081,8 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     }
     read_pipeline.complete_read_op(std::move(rop));
   } else {
-    INFODPP("readop={} not completed yet", dpp, rop);
+    DEBUGDPP("tid={} not completed yet, in_progress={}",
+             dpp, rop.tid, rop.in_progress.size());
   }
   return ll_read_ierrorator::now();
 }
