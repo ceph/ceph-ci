@@ -329,9 +329,9 @@ bool MDSReadPhase::serve(Item &it, MDSReadPhaseCtx &ctx)
     // as Locker::issue_client_lease(); the lists it puts the lease on are
     // shared, so that part is done after the phase
     const client_t client = session->get_client();
-    LeaseStat lstat;
+    LeaseStatView lstat;
     lstat.mask = 0;
-    lstat.alternate_name = std::string(it.dn->get_alternate_name());
+    lstat.alternate_name = it.dn->get_alternate_name();
     if (it.lease_ok &&
         !it.diri->is_stray() &&
         !it.diri->filelock.can_lease(client) &&
@@ -339,13 +339,12 @@ bool MDSReadPhase::serve(Item &it, MDSReadPhaseCtx &ctx)
           (CEPH_CAP_FILE_SHARED | CEPH_CAP_FILE_EXCL)) &&
         it.dn->lock.can_lease(client)) {
       ClientLease *l = it.dn->add_client_lease(session);
-      const int pool = 1;
       utime_t ttl = ceph_clock_now();
-      ttl += mds->mdcache->client_lease_durations[pool];
+      ttl += MDCache::dentry_lease_duration;
       ctx.leases.emplace_back(l, ttl);
       lstat.mask = CEPH_LEASE_VALID | CEPH_LEASE_PRIMARY_LINK;
       lstat.duration_ms =
-        (uint32_t)(1000 * mds->mdcache->client_lease_durations[pool]);
+        (uint32_t)(1000 * MDCache::dentry_lease_duration);
       lstat.seq = ++l->seq;
     }
     mds->locker->encode_lease(bl, session->info, lstat);
@@ -387,7 +386,7 @@ void MDSReadPhase::apply(MDSReadPhaseCtx &ctx)
     dn->get(CDentry::PIN_CLIENTLEASE);
   for (auto &[l, ttl] : ctx.leases) {
     l->session->touch_lease(l);
-    mds->mdcache->touch_client_lease(l, 1, ttl);
+    mds->mdcache->touch_client_lease(l, MDCache::LEASE_POOL_DENTRY, ttl);
   }
   ctx.clear();
 }
