@@ -397,6 +397,7 @@ void CDentry::push_projected_linkage(CInode *inode)
   if (dirty_rstat)
     inode->clear_dirty_rstat();
 
+  state_clear(STATE_NULLLEASED);
   _project_linkage()->inode = inode;
   inode->push_projected_parent(this);
 
