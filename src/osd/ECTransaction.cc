@@ -391,7 +391,7 @@ void ECTransaction::Generate::delete_first() {
         ghobject_t(oid, entry->version.version, shard));
     }
     if (osdmap->get_pg_pool(pgid.pool())->supports_omap()) {
-      ec_omap_journal.append_delete(plan.hoid, entry->version.version, false);
+      ec_omap_journal.clear(plan.hoid);
     }
   } else {
     for (auto &&[shard, t]: transactions) {
@@ -641,6 +641,15 @@ void ECTransaction::OmapCloneVisitor::ec_omap(
   }
 }
 
+void ECTransaction::OmapCloneVisitor::rmobject(version_t old_version) {
+  ldpp_dout(dpp, 20) << __func__ << ": src=" << source_oid
+          << " dest=" << dest_oid << " old_version=" << old_version << dendl;
+  has_clear_omap = false;
+  omap_header.reset();
+  omap_updates.clear();
+  removed_ranges.clear();
+}
+
 void ECTransaction::OmapCloneVisitor::apply_to_clone() {
   apply_omap_to_transactions(
     transactions,
@@ -768,7 +777,7 @@ ECTransaction::Generate::Generate(PGTransaction &t,
   if (op.is_fresh_object() && entry) {
     entry->mod_desc.create();
     if (osdmap->get_pg_pool(pgid.pool())->supports_omap()) {
-      ec_omap_journal.append_create(plan.hoid);
+      ec_omap_journal.clear(plan.hoid);
     }
   }
 
@@ -841,7 +850,7 @@ ECTransaction::Generate::Generate(PGTransaction &t,
   if (create_whiteout) {
     ldpp_dout(dpp, 10) << __func__ << " detecting whiteout creation for " << oid << dendl;
     if (osdmap->get_pg_pool(pgid.pool())->supports_omap()) {
-      ec_omap_journal.append_whiteout(plan.hoid);
+      ec_omap_journal.clear(plan.hoid);
     }
   }
 
@@ -1352,10 +1361,16 @@ std::vector<const pg_log_entry_t*> ECTransaction::Generate::get_incomplete_ec_om
   
   std::vector<const pg_log_entry_t*> result;
   
-  // Helper visitor to check if a log entry has EC omap updates
+  // Helper visitor to check if a log entry has EC omap updates, or removes
+  // the object that earlier ones updated
   struct OmapChecker : public ObjectModDesc::Visitor {
     bool has_omap = false;
-    
+    bool removes = false;
+
+    void rmobject(version_t old_version) override {
+      removes = true;
+      has_omap = false;
+    }
     void ec_omap(
       bool clear_omap,
       std::optional<ceph::buffer::list> header,
@@ -1374,6 +1389,9 @@ std::vector<const pg_log_entry_t*> ECTransaction::Generate::get_incomplete_ec_om
       // Check if this entry has EC omap updates
       OmapChecker checker;
       entry.mod_desc.visit(&checker);
+      if (checker.removes) {
+        result.clear();
+      }
       if (checker.has_omap) {
         result.push_back(&entry);
       }

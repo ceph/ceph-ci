@@ -2448,12 +2448,6 @@ const ECUtil::stripe_info_t &PG::PGLogEntryHandler::ec_get_sinfo() {
   return get_ec_backend(*pg).ec_get_sinfo();
 }
 
-std::pair<gen_t, bool> PG::PGLogEntryHandler::omap_get_generation(
-  const hobject_t &hoid)
-{
-  return get_ec_backend(*pg).omap_get_generation(hoid);
-}
-
 bool PG::PGLogEntryHandler::remove_ec_omap_journal_entry(
   const hobject_t &hoid,
   const ECOmapJournalEntry &entry)
@@ -2468,16 +2462,9 @@ bool PG::PGLogEntryHandler::remove_ec_omap_journal_entry(
   return true;
 }
 
-void PG::PGLogEntryHandler::omap_trim_delete_from_journal(
-  const hobject_t &hoid,
-  const version_t version)
-{
-  get_ec_backend(*pg).omap_trim_delete_from_journal(hoid, version);
-}
-
 bool PG::PGLogEntryHandler::object_exists(const ghobject_t &oid) {
-  // The trimmer asks this only for an object of a lost delete in the
-  // ECOmapJournal. Crimson does not implement mark_unfound_lost (see
+  // The trimmer asks this only for an object of a lost delete in the log.
+  // Crimson does not implement mark_unfound_lost (see
   // PG::mark_unfound_lost()), so it never makes a lost delete. The
   // handler is synchronous and cannot stat the store: when crimson
   // supports lost deletes, it must find out first if the object exists.
