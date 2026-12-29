@@ -38,7 +38,6 @@
 #include "osd/PrimaryLogPG.h"
 #include "osd/ReplicatedBackend.h"
 #include "osd/scrubber/PrimaryLogScrub.h"
-#include "osd/scrubber/scrub_backend.h"
 #include "osdc/Objecter.h"
 #include "test/osd/MockConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
@@ -204,46 +203,6 @@ struct TestScrubber : public PrimaryLogScrub {
     set_subset_last_update(search_log_for_updates());
     return has_pg_marked_new_updates();
   }
-
-  // A repair has compared the copies of an object that this OSD and another one
-  // have. The copy on one of them cannot be read. As there is no other OSD, its
-  // scrub map is made here. Returns the number of damaged objects.
-  int find_bad_copy(const hobject_t &oid, pg_shard_t bad, pg_shard_t other) {
-    ObjectStore *store = m_osds->store;
-    ScrubMap::object copy;
-    struct stat st;
-    ceph_assert(0 == store->stat(m_pg->ch, ghobject_t(oid), &st));
-    copy.size = st.st_size;
-    ceph_assert(0 <= store->getattrs(m_pg->ch, ghobject_t(oid), copy.attrs));
-
-    m_active_target.emplace(m_pg_id, scrub_level_t::deep);
-    m_active = true;
-    m_be = make_unique<ScrubBackend>(*this, *m_pg, m_pg_whoami, true,
-                                     scrub_level_t::deep,
-                                     set<pg_shard_t>{m_pg_whoami, other});
-    m_be->new_chunk();
-    copy.read_error = (bad == m_pg_whoami);
-    m_be->get_primary_scrubmap().objects[oid] = copy;
-    copy.read_error = (bad == other);
-    ScrubMap others;
-    others.objects[oid] = copy;
-    auto reply = ceph::make_message<MOSDRepScrubMap>(m_pg_id,
-                                                     get_osdmap_epoch(), other);
-    ::encode(others, reply->get_data());
-    m_be->decode_received_map(other, *reply);
-    m_be->scrub_compare_maps(true, get_snap_mapper_accessor());
-    // no writes wait for this chunk any more
-    m_start = m_end = hobject_t::get_max();
-    return m_be->authoritative_peers_count();
-  }
-
-  // The end of the repair, when all chunks are done
-  void repair_bad_copies() {
-    m_be->scrub_process_inconsistent();
-    m_active = false;
-    m_active_target.reset();
-    m_be.reset();
-  }
 };
 
 struct TestPG : public PrimaryLogPG {
@@ -378,68 +337,6 @@ struct TestPG : public PrimaryLogPG {
       oids.push_back(oid);
     }
     return oids;
-  }
-
-  // Another OSD that has all objects of the PG, as far as the PG knows
-  void add_peer(pg_shard_t peer) {
-    const_cast<map<pg_shard_t, pg_info_t>&>(
-      recovery_state.get_peer_info())[peer] = info;
-  }
-
-  // As PgScrubber::scrub_finish(): _scrub_finish() drops the object contexts
-  // that are not in use, and then the bad copies are marked as missing
-  void end_repair() {
-    object_contexts.clear();
-    scrubber->repair_bad_copies();
-  }
-
-  bool has_context(const hobject_t &oid) {
-    return object_contexts.lookup(oid) != nullptr;
-  }
-
-  // The version of the object that this OSD has to recover, if any
-  eversion_t needed_version(pg_shard_t shard, const hobject_t &oid) const {
-    const auto *missing = maybe_get_shard_missing(shard);
-    pg_missing_item item;
-    if (missing && missing->is_missing(oid, &item)) {
-      return item.need;
-    }
-    return eversion_t();
-  }
-
-  // What recover_replicas() does for an object that another OSD misses
-  void recover_on_replica(const hobject_t &oid, eversion_t need) {
-    auto *h = pgbackend->open_recovery_op();
-    bool work_started = false;
-    prep_object_replica_pushes(oid, need, h, &work_started);
-    pgbackend->run_recovery_op(h, CEPH_MSG_PRIO_DEFAULT);
-  }
-
-  // The log gets a delete of the object that this OSD has not done yet.
-  // Returns the version of the delete.
-  eversion_t miss_delete(const hobject_t &oid, eversion_t prior_version) {
-    mempool::osd_pglog::list<pg_log_entry_t> entries;
-    entries.emplace_back(pg_log_entry_t::DELETE, oid, get_next_version(),
-                         prior_version, info.last_user_version + 1,
-                         osd_reqid_t(), utime_t(), 0);
-    ObjectStore::Transaction t;
-    recovery_state.merge_new_log_entries(entries, t, nullopt, nullopt);
-    write_if_dirty(t);
-    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
-    return entries.back().version;
-  }
-
-  // Writes the log and the missing set and loads them again. This is what
-  // read_state() does if osd_debug_verify_missing_on_start is set.
-  void check_stored_missing() {
-    ObjectStore::Transaction t;
-    write_if_dirty(t);
-    ceph_assert(0 == osd->store->queue_transaction(ch, std::move(t)));
-    PGLog loaded(cct);
-    ostringstream errors;
-    loaded.read_log_and_missing(osd->store, ch, pgmeta_oid, info, errors, false,
-                                pool.info.allows_ecoptimizations(), true,
-                                &pool.info);
   }
 
   struct Dup {
