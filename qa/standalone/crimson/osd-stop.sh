@@ -31,7 +31,8 @@ function TEST_osd_stop() {
 
     run_mon $dir a --osd_pool_default_size=2 --osd_pool_default_min_size=1 \
         --osd_pool_default_crimson=true || return 1
-    run_mgr $dir x || return 1
+    # The OSDs report to it often, also while they stop
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     run_crimson_osd $dir 0 --crimson-reactor-backend=epoll || return 1
     run_crimson_osd $dir 1 --crimson-reactor-backend=epoll || return 1
     create_pool test 1 1 || return 1
@@ -150,7 +151,8 @@ function stop_under_load_test() {
     fi
     run_mon $dir a --osd_pool_default_crimson=true \
         --osd_pool_default_pg_autoscale_mode=off || return 1
-    run_mgr $dir x || return 1
+    # The OSDs report to it often, also while they stop
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     local id
     for id in 0 1 2; do
         run_crimson_osd $dir $id "${store_args[@]}" \
