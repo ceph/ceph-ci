@@ -2366,7 +2366,7 @@ void CDir::go_bad_dentry(snapid_t last, std::string_view dname)
   }
 }
 
-void CDir::go_bad(bool complete)
+void CDir::go_bad(bool full_fetch)
 {
   dout(10) << __func__ << " " << frag << dendl;
   const bool fatal = mdcache->mds->damage_table.notify_dirfrag(
@@ -2376,22 +2376,26 @@ void CDir::go_bad(bool complete)
     ceph_abort();  // unreachable, damaged() respawns us
   }
 
-  if (complete) {
-    if (get_version() == 0) {
-      auto _fnode = allocate_fnode();
-      _fnode->version = 1;
-      set_fresh_fnode(std::move(_fnode));
-    }
-    
-    state_set(STATE_BADFRAG);
-    mark_complete();
+  /*
+   * A missing object or a bad header spoils the whole dirfrag, even
+   * when only some keys were asked for.  Mark it complete in either
+   * case, so that the waiters woken below find nothing left to fetch
+   * instead of reading the same object again.
+   */
+  if (get_version() == 0) {
+    auto _fnode = allocate_fnode();
+    _fnode->version = 1;
+    set_fresh_fnode(std::move(_fnode));
   }
+
+  state_set(STATE_BADFRAG);
+  mark_complete();
 
   // Only a failed full fetch owns STATE_FETCHING.  A keyed fetch may fail
   // while a background full fetch is still in flight; clearing the state
   // then would let a second full fetch start on this dir and release the
   // backend throttle slot early.
-  if (complete) {
+  if (full_fetch) {
     state_clear(STATE_FETCHING);
 
     // The fetch may have been a background prefetch; release its throttle
