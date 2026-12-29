@@ -2,6 +2,13 @@ teuthology:
   requires:
     # for the copy-from of sequence 15, and injectecreaderr
     - client-ops
+    # a write that is cut short takes an OSD down
+    - ec-rollback
+    - ec-interval-change
+    - ec-recovery
+    - ec-pwlc
+    # one of the two runs is without them
+    - ec-without-optimizations
 roles:
 - - mon.a
   - mgr.x
