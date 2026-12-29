@@ -724,7 +724,11 @@ std::optional<hobject_t> consider_updating_migration_watermark(
 
   ceph_tid_t get_tid() override;
 
+  /// Number of errors for the cluster log
+  int clog_errors = 0;
+
   OstreamTemp clog_error() override {
+    ++clog_errors;
     return OstreamTemp(CLOG_ERROR, nullptr);
   }
 
