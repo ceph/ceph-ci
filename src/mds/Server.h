@@ -411,6 +411,8 @@ private:
   friend class MDSContinuation;
   std::set<metareqid_t> inject_replay_delayed; // mds_inject_clientreplay_delay
   std::set<const Message*> inject_delayed_session_msgs; // mds_inject_session_renewcaps_delay
+  std::set<metareqid_t> inject_rename_freeze_held; // mds_inject_rename_peer_freeze_hold
+  std::set<metareqid_t> inject_rename_logged_delayed; // mds_inject_rename_peer_logged_delay
   friend class ServerContext;
   friend class ServerLogContext;
   friend class Batch_Getattr_Lookup;
