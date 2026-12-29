@@ -12620,6 +12620,7 @@ void PrimaryLogPG::submit_log_entries(
 	recovery_state.get_pg_committed_to());
 
       set<pg_shard_t> waiting_on;
+      bool cut_off = false;
       for (set<pg_shard_t>::const_iterator i = get_acting_recovery_backfill().begin();
 	   i != get_acting_recovery_backfill().end();
 	   ++i) {
@@ -12629,6 +12630,15 @@ void PrimaryLogPG::submit_log_entries(
 	ceph_assert(recovery_state.has_peer_info(peer));
 	if (get_osdmap()->require_osd_release >= ceph_release_t::jewel) {
 	  ceph_assert(repop);
+	  if (pgbackend->inject_cut_off(peer)) {
+	    // The shard lost a write. With a later entry its log would have a
+	    // hole that peering misses.
+	    dout(0) << " Error inject - Dropping log entries to shard "
+		    << peer.shard << dendl;
+	    waiting_on.insert(peer);
+	    cut_off = true;
+	    continue;
+	  }
 	  MOSDPGUpdateLogMissing *m = new MOSDPGUpdateLogMissing(
 	    entries,
 	    spg_t(info.pgid.pgid, i->shard),
@@ -12688,7 +12698,11 @@ void PrimaryLogPG::submit_log_entries(
 	new OnComplete{this, rep_tid, get_osdmap_epoch()});
       int r = osd->store->queue_transaction(ch, std::move(t), NULL);
       ceph_assert(r == 0);
-      op_applied(info.last_update);
+      // Scrub takes last_update_applied to mean every shard has the writes up
+      // to there.
+      if (!cut_off) {
+	op_applied(info.last_update);
+      }
     });
 
   recovery_state.update_trim_to();
