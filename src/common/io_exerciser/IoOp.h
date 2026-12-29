@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -410,6 +411,10 @@ class FailedCmpExtWriteOp : public TestOp<OpType::FailedCmpExtWrite> {
   uint64_t length;
   uint64_t mismatch;
 };
+
+// The OSD reads an inject's duration as an int64_t
+inline constexpr uint64_t inject_until_cleared =
+    std::numeric_limits<int64_t>::max();
 
 template <ceph::io_exerciser::OpType opType>
 class InjectErrorOp : public TestOp<opType> {
