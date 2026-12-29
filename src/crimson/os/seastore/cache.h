@@ -2335,6 +2335,10 @@ void stage_visibility_handoff(Transaction& t,
     auto new_length = extent->get_loaded_length();
     bool extent_fully_loaded = extent->is_fully_loaded();
     assert(new_length > old_length);
+    if (extent_fully_loaded &&
+        extent->get_type() == extent_types_t::OBJECT_DATA_BLOCK) {
+      extent->get_bptr().invalidate_crc();
+    }
     pinboard->increase_cached_size(*extent, new_length - old_length, p_src);
     return seastar::do_with(to_read.ranges, [extent, this, FNAME](auto &read_ranges) {
       return ExtentPlacementManager::read_ertr::parallel_for_each(
@@ -2494,6 +2498,12 @@ void stage_visibility_handoff(Transaction& t,
         auto range_len = r.range.ptr.length();
         r.range.ptr = ceph::bufferptr(
           r.extent->get_bptr(), r.range.offset, range_len);
+      }
+    }
+    for (auto &ext : extents_read) {
+      if (ext.extent->is_fully_loaded() &&
+          ext.extent->get_type() == extent_types_t::OBJECT_DATA_BLOCK) {
+        ext.extent->get_bptr().invalidate_crc();
       }
     }
     paddr_t off = P_ADDR_NULL;
