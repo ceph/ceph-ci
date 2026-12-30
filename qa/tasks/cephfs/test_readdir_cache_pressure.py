@@ -33,7 +33,15 @@ class TestReaddirCachePressure(CephFSTestCase):
                'mds_max_caps_per_client',
                'mds_session_cap_acquisition_throttle')
 
+    def setUp(self):
+        super().setUp()
+        # The qa suites split at 100 entries: keep a directory in a single
+        # dirfrag, so that a walk is partway through it when it pauses. They
+        # do so in ceph.conf, which "ceph config set" does not override.
+        self.fs.rank_asok(['config', 'set', 'mds_bal_split_size', '100000'])
+
     def tearDown(self):
+        self.fs.rank_asok(['config', 'unset', 'mds_bal_split_size'])
         for key in self.CONFIGS:
             self.config_rm('mds', key)
         self.config_rm('client', 'client_cache_size')
@@ -44,7 +52,7 @@ class TestReaddirCachePressure(CephFSTestCase):
 
     def _is_complete(self, path):
         dirs = self.fs.rank_tell(['dump', 'dir', path])
-        return 'complete' in dirs[0]['states']
+        return all('complete' in d['states'] for d in dirs)
 
     def _cache_bytes(self):
         return self.fs.rank_tell(['cache', 'status'])['pool']['bytes']
@@ -119,6 +127,36 @@ seq 1 {count} | sed 's/^/f/' | xargs -r touch
         self.assertTrue(self._is_complete("big"))
 
         p = self._start_walk("big")
+        spared = self._mds_perf('mds', 'dir_trim_spared')
+        refetched = self._mds_perf('mds', 'dir_readdir_refetch')
+
+        self._squeeze_cache()
+        self.wait_until_true(
+            lambda: self._mds_perf('mds', 'dir_trim_spared') > spared,
+            timeout=30)
+        self.assertTrue(self._is_complete("big"),
+                        "big lost its complete state to trimming")
+        self._release_cache()
+
+        self._finish_walk(p)
+        self.assertEqual(self._mds_perf('mds', 'dir_readdir_refetch'),
+                         refetched,
+                         "the walk fetched big again")
+
+    def test_walk_keeps_split_dir_complete(self):
+        """
+        That the dirfrags of a directory split while a readdir is partway
+        through it are left alone by trimming like the one they came from.
+        """
+        self.config_set('mds', 'mds_readdir_keep_complete_interval', '60')
+        self._populate("big", self.WALK_FILES)
+        self.assertTrue(self._is_complete("big"))
+
+        p = self._start_walk("big")
+        self.fs.rank_asok(["dirfrag", "split", "/big", "0/0", "1"])
+        self.wait_until_true(
+            lambda: len(self.fs.rank_tell(['dump', 'dir', 'big'])) == 2,
+            timeout=30)
         spared = self._mds_perf('mds', 'dir_trim_spared')
         refetched = self._mds_perf('mds', 'dir_readdir_refetch')
 
