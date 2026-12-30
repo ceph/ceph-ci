@@ -1303,10 +1303,6 @@ private:
     pending_mutations.insert(table_name);
   }
 
-  // tier_label (optional) receives the tier that was executed, e.g. "INSERT_APPEND" or
-  // "INSERT_APPEND+COMPACT"; it stays empty when the run is skipped before a tier is
-  // chosen. It is per call (not per table) so concurrent calls for the same table
-  // (e.g. a RESULT_ALREADY_BUILDING one) cannot clobber each other.
   // Config inputs for the maintenance decision, read once per process_table() call and
   // shared by both evaluate_maintenance() calls (the lock-free pre-check and the
   // authoritative under-lock re-evaluation) so the two never diverge.
@@ -1346,7 +1342,10 @@ private:
   // freshness: process_table() calls it once lock-free as a cheap gate (to avoid taking
   // the distributed lock when nothing is due) and again AFTER the lock + checkout_latest
   // as the authoritative decision on the latest committed version. Returns:
-  //   unexpected(errno) - a genuine stats read failure (transient; caller retries)
+  //   unexpected(errno) - a genuine stats read failure (transient). The table is
+  //                       re-queued here (restore_pending) so it is retried; the retry
+  //                       rate is bounded by rgw_s3vector_index_rebuild_cooldown, because
+  //                       the caller stamps last_rebuild_epoch for every error result.
   //   nullopt           - no maintenance due (reason already logged)
   //   plan              - the tier to run and the stats it was decided from
   // The memory-ceiling operator alert is emitted here and rate-limited per table, so the
@@ -1362,11 +1361,16 @@ private:
     if (!stats_result) {
       ldpp_dout(this, 1) << "ERROR: failed to get index stats for "
           << bucket_name << "." << index_name << dendl;
+      // The pending mutation was consumed by the scan loop; re-queue it so the table is
+      // retried instead of being dropped until the next put/delete. No tight loop: the
+      // scan loop stamps last_rebuild_epoch for this (rc < 0) result, so the per-table
+      // rgw_s3vector_index_rebuild_cooldown gates the retry.
+      restore_pending(table_name);
       return tl::make_unexpected(-EIO);
     }
     const auto& vector_index_status = *stats_result;
 
-    ldpp_dout(this, 1) << "INFO: index stats for " << bucket_name << "." << index_name
+    ldpp_dout(this, 20) << "INFO: index stats for " << bucket_name << "." << index_name
         << ": indexed=" << vector_index_status.num_indexed_rows
         << " unindexed=" << vector_index_status.num_unindexed_rows
         << " num_indices=" << vector_index_status.num_indices << dendl;
@@ -1622,6 +1626,10 @@ private:
     return std::optional<maintenance_plan_t>{plan};
   }
 
+  // tier_label (optional) receives the tier that was executed, e.g. "INSERT_APPEND" or
+  // "INSERT_APPEND+COMPACT"; it stays empty when the run is skipped before a tier is
+  // chosen. It is per call (not per table) so concurrent calls for the same table
+  // (e.g. a RESULT_ALREADY_BUILDING one) cannot clobber each other.
   int process_table(const table_name_t& table_name,
                     boost::asio::yield_context yield,
                     std::string* tier_label = nullptr) {
@@ -2376,18 +2384,18 @@ private:
             const auto build_start = ceph::coarse_real_clock::now();
             std::string finished_tier;
             const int rc = process_table(table_name, yield, &finished_tier);
-            // Update the last-evaluation epoch for every outcome that does NOT
-            // put the table back into pending_mutations:
+            // Update the last-evaluation epoch for every outcome except
+            // RESULT_ALREADY_BUILDING (this instance is already building it):
             //   rc == 0  (RESULT_SUCCESS):         successful rebuild
             //   rc == 1  (RESULT_SKIPPED):         below threshold / lock gone
             //   rc == 3  (RESULT_REBUILD_DISABLED): thresholds disabled
-            // Excluded (restore_pending was already called, table will retry):
-            //   rc == 2  (RESULT_ALREADY_BUILDING): this instance building it
-            //   rc <  0  (error):                   transient failure
-            // Without this, a RESULT_SKIPPED evaluation (below threshold) does
-            // not advance the epoch → cooldown never fires → table is
-            // re-selected on every scan tick that has a pending mutation.
-            if (rc >= 0 && rc != RESULT_ALREADY_BUILDING) {
+            //   rc <  0  (error):                  transient failure; process_table()
+            //                                      / evaluate_maintenance() already
+            //                                      called restore_pending, table retries
+            // Without this, a RESULT_SKIPPED evaluation or a re-queued error would
+            // not advance the epoch → cooldown never fires → table is re-selected
+            // (a tight retry loop) on every scan tick.
+            if (rc != RESULT_ALREADY_BUILDING) {
               // No mutex needed: the map entry was created under pending_mutex
               // by notify_index_mutation, and at most one coroutine reaches
               // this point per table at a time (distributed lock).
@@ -2397,7 +2405,8 @@ private:
                     ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now()),
                     std::memory_order_relaxed);
               }
-            } else if (rc < 0) {
+            }
+            if (rc < 0) {
               ldpp_dout(this, 1) << "ERROR: failed to process table: " << table_name.bucket
                   << "." << table_name.index << " with error code: " << rc << dendl;
             }
