@@ -246,7 +246,10 @@ struct TestPG : public PrimaryLogPG {
   using PrimaryLogPG::already_complete;
   using PrimaryLogPG::close_op_ctx;
   using PrimaryLogPG::get_object_context;
+  using PrimaryLogPG::object_contexts;
   using PrimaryLogPG::projected_log;
+  using PrimaryLogPG::simple_opc_submit;
+  using PrimaryLogPG::snapset_contexts;
   using PrimaryLogPG::state_clear;
   using PrimaryLogPG::state_set;
   using PrimaryLogPG::waiting_for_ondisk;
@@ -677,7 +680,8 @@ protected:
 
   // The tids of different ops must rise, one with the same tid is a resend
   OpRequestRef request(ceph_tid_t tid, const string &name,
-                       const vector<OSDOp> &ops, int flags = 0) {
+                       const vector<OSDOp> &ops, int flags = 0,
+                       const SnapContext &snapc = SnapContext()) {
     for (auto &op : ops) {
       flags |= ceph_osd_op_mode_modify(op.op.op) ? CEPH_OSD_FLAG_WRITE :
         CEPH_OSD_FLAG_READ;
@@ -688,6 +692,8 @@ protected:
     m->set_src(entity_name_t::CLIENT(4795));
     m->set_connection(con);
     m->ops = ops;
+    m->set_snap_seq(snapc.seq);
+    m->set_snaps(snapc.snaps);
     auto op = tracker->create_request<OpRequest, Message*>(m);
     ceph_assert(op->maybe_init_op_info(*osdmap) == 0);
     return op;
@@ -1106,6 +1112,60 @@ TEST_F(PGOpsCallTest, ReadsAroundCall)
                             alone[1], string(30, 'x')}),
             outputs({read(0, 100), OSDOp(CEPH_OSD_OP_STAT), read(200, 50),
                      version_read(), read(1000, 30)}));
+}
+
+// The name of a clone that was trimmed can come again while the PG still has the
+// context of the old one. A reference that is lost then keeps the PG and the
+// snapset of the object in memory.
+TEST_F(PGOpsTest, CloneNameUsedAgain)
+{
+  const snapid_t older = 3, newer = 5;
+  const hobject_t head = hoid("foo"), clone = hoid("foo", newer);
+  object_info_t head_oi(head);
+  head_oi.size = 10;
+  head_oi.version = eversion_t(1, 1);
+  SnapSet snapset;
+  snapset.seq = older;
+  put_object(head_oi, snapset);
+  const int refs = pg->get_num_ref();
+
+  ceph_tid_t tid = 0;
+  auto run = [&](const OSDOp &op, const SnapContext &snapc) {
+    {
+      scoped_lock l{*pg};
+      pg->run(request(++tid, "foo", {op}, 0, snapc));
+    }
+    wait_for_commits();
+    ASSERT_EQ(tid, con->replies.size());
+    ASSERT_EQ(0, con->replies.back()->get_result());
+  };
+  auto clone_exists = [&] {
+    return store->exists(pg->ch, ghobject_t(clone));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run(write(0, "one"), {newer, {newer, older}}));
+  ASSERT_TRUE(clone_exists());
+  {
+    scoped_lock l{*pg};
+    PrimaryLogPG::OpContextUPtr ctx;
+    ASSERT_EQ(0, pg->trim_object(true, clone, newer, &ctx));
+    pg->simple_opc_submit(std::move(ctx));
+  }
+  wait_for_commits();
+  ASSERT_FALSE(clone_exists());
+
+  // the seq of the snap context stays when the newest snap is removed
+  const SnapContext after_removal(newer, {older});
+  ASSERT_NO_FATAL_FAILURE(run(OSDOp(CEPH_OSD_OP_DELETE), after_removal));
+  // by a client that does not know of the snaps yet
+  ASSERT_NO_FATAL_FAILURE(run(write(0, "two"), SnapContext()));
+  ASSERT_NO_FATAL_FAILURE(run(write(0, "three"), after_removal));
+  ASSERT_TRUE(clone_exists());
+
+  scoped_lock l{*pg};
+  pg->object_contexts.clear();
+  EXPECT_TRUE(pg->snapset_contexts.empty());
+  EXPECT_EQ(refs, pg->get_num_ref());
 }
 
 // What CephFS clients send for a file that was never truncated
