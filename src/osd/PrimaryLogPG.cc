@@ -18722,7 +18722,7 @@ int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ct
     dout(10) << __func__ << " " << soid << " is in use: " << rwstate << dendl;
     if (own_locks) {
       // the ops that wait already came after those that have a lock
-      ctx->obc->waiters.push_front(op);
+      ctx->obc->waiters.insert(ctx->obc->waiters.begin(), op);
     } else {
       ctx->obc->waiters.push_back(op);
     }
