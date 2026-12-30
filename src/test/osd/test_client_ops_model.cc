@@ -2417,10 +2417,31 @@ TEST_F(ClientOpsUnknowns, WhatACheckMayCost)
     return checker.steps;
   };
   for (bool full : {false, true}) {
-    EXPECT_GE(cost(50, full), 250);
-    EXPECT_LE(cost(50, full), 300);
+    EXPECT_GE(cost(50, full), 50 * (Checker::max_patience - 1));
+    EXPECT_LE(cost(50, full), 50 * (Checker::max_patience + 1));
   }
   EXPECT_EQ(cost(50000, false), cost(50000, true));
+}
+
+/// Nothing waited for long, so many ops that ask for the time do not keep the
+/// checker from saying that a read is wrong
+TEST_F(ClientOpsUnknowns, WrongReadAmongManyLocks)
+{
+  auto make = write_op(0, "aaaa");
+  run(make, {0ms, 1ms, 1ms});
+  ASSERT_EQ("", wrong());
+  next_burst();
+  for (int i = 0; i < 40; ++i) {
+    auto take = lock(ClsLockType::SHARED, "c" + std::to_string(i), 100);
+    run(take, {10ms, 100ms, 20ms + i * 1ms}, i % 3);
+  }
+  ROp read;
+  read.read(0, 0, nullptr, nullptr);
+  run(read, {15ms, 100ms, 70ms}, 4).outs[0] = bl("bbbb");
+  Checker checker(base, burst);
+  checker.clocks.push_back({true, 40ms, 41ms});
+  EXPECT_FALSE(checker.check());
+  EXPECT_FALSE(checker.undecided()) << checker.steps << " steps";
 }
 
 /// If no reply tells when an op ran, any time that explains the results may be
@@ -2791,6 +2812,50 @@ TEST_F(ClientOpsUnknowns, LockThatWaitedForSeconds)
   EXPECT_FALSE(undecided);
 }
 
+/// The PG was peering two or three times. A lock was taken after each of them, when
+/// the one before was over, and no lock is left to tell when that was. Seen in the
+/// rados:thrash-stretch suite, with two.
+class ClientOpsStalls : public ClientOpsUnknowns,
+                        public ::testing::WithParamInterface<int> {};
+
+TEST_P(ClientOpsStalls, LocksThatWaitedForSeconds)
+{
+  auto take = [&] (const string& cookie, When when, int client) {
+    auto op = lock(ClsLockType::EXCLUSIVE, cookie, 1);
+    return run(op, when, client).rc;
+  };
+  int others = 0;
+  auto other = [&] (When when, int client) {
+    auto op = lock(ClsLockType::SHARED, std::to_string(others++), 100, "other");
+    ASSERT_EQ(0, run(op, when, client).rc);
+  };
+  for (int i = 0; i < 5; ++i) {
+    other({std::chrono::milliseconds(i), 2170ms, 17ms}, 1 + i % 2);
+  }
+  ASSERT_EQ(0, take("a", {5ms, 2249ms, 18ms}, 3));
+  ASSERT_EQ(0, take("b", {3ms, 2192ms, 2163ms}, 0));
+  auto held = assert_locked("b");
+  ASSERT_EQ(0, run(held, {2192ms, 2201ms, 2195ms}, 0).rc);
+  other({2212ms, 2249ms, 2230ms}, 1);
+  ASSERT_EQ(-EBUSY, take("d", {2213ms, 2252ms, 2231ms}, 2));
+  ASSERT_EQ(-EBUSY, run(held, {2229ms, 5150ms, 5149ms}, 0).rc);
+  ASSERT_EQ(0, take("c", {2234ms, 5165ms, 5154ms}, 4));
+  other({2246ms, 5179ms, 5160ms}, 1);
+  ASSERT_EQ(-EBUSY, take("b", {5151ms, 5187ms, 5171ms}, 0));
+  When last{2252ms, 5195ms, 5175ms};
+  if (GetParam() == 3) {
+    ASSERT_EQ(0, take("e", {5175ms, 8165ms, 8154ms}, 3));
+    other({5180ms, 8179ms, 8160ms}, 1);
+    ASSERT_EQ(-EBUSY, take("b", {8151ms, 8187ms, 8171ms}, 0));
+    last = {2252ms, 8195ms, 8175ms};
+  }
+  WOp del;
+  del.remove();
+  ASSERT_EQ(0, run(del, last, 2).rc);
+  EXPECT_EQ("", wrong());
+}
+INSTANTIATE_TEST_SUITE_P(Stalls, ClientOpsStalls, ::testing::Values(2, 3));
+
 /// Some ops waited for long, and a reply is wrong. The search has to come to an end.
 TEST_F(ClientOpsUnknowns, WrongReplyAfterALongWait)
 {
@@ -2835,9 +2900,9 @@ TEST_F(ClientOpsUnknowns, WrongReplyAfterALongWait)
   EXPECT_LE(one(4, 30s, false, 1), 200000);
 }
 
-/// Many ops waited for long, and only the last pass can find what explains the
+/// Many ops waited for long, and only a late pass can find what explains the
 /// replies: two of them ran in the middle. Those before it must leave it enough.
-TEST_F(ClientOpsUnknowns, StepsForTheLastPass)
+TEST_F(ClientOpsUnknowns, StepsForALatePass)
 {
   constexpr int writes = 8;
   start_with({});
@@ -3208,6 +3273,7 @@ protected:
     waits,              ///< many ops wait for a long time: replies were lost, or the PG was busy
     polls,              ///< one waits, and the others try again and again
     moves,              ///< and the PG moves between OSDs whose clocks differ
+    vanishes,           ///< many wait, and the object is deleted: no lock is left to tell a time
     styles
   };
   /// Returns what the clients saw
@@ -3254,7 +3320,7 @@ string ClientOpsLockHistories::history(int seed, Style style, std::optional<ClsL
   const auto type = only.value_or(seed % 4 > 1 ? ClsLockType::EXCLUSIVE : ClsLockType::SHARED);
   std::chrono::milliseconds now = 1000ms;
   std::map<int, std::chrono::milliseconds> last;        // a client's ops stay in order
-  if (style == waits) {
+  if (style == waits || style == vanishes) {
     const int writes = pick(3, 12);
     const bool stalls = seed % 2;
     std::chrono::milliseconds stalled = 0ms;
@@ -3281,6 +3347,20 @@ string ClientOpsLockHistories::history(int seed, Style style, std::optional<ClsL
       auto& r = read ? run(info, when, client) : run(kind == 2 ? drop : take, when, client);
       all += line(read ? "info" : kind == 2 ? "unlock" : "lock", cookie, when, r);
       i += !read;
+      if (style == vanishes && pick(0, 1)) {
+        // The time of this one is as unknown, but it does not matter
+        const int other = pick(3, 4);
+        const When then{std::max(last[other] + 1ms, sent), answered, now};
+        auto any = lock(ClsLockType::SHARED, string(1, 'a' + other), 100, "other");
+        all += line("other", "", then, run(any, then, other));
+        last[other] = then.sent;
+      }
+    }
+    if (style == vanishes) {
+      WOp del;
+      del.remove();
+      const When then{now, now + 1000ms, now + 1ms};
+      all += line("delete", "", then, run(del, then, 5));
     }
     return all;
   }
@@ -3336,6 +3416,10 @@ TEST_F(ClientOpsLockHistories, AreAllPossible)
   // These need a time in the middle of a long wait, or the times that are stored
   for (int seed : {3076, 3635, 22760, 26993, 400896, 523948}) {
     check(seed, waits);
+  }
+  // and these need several late locks among early ones
+  for (int seed : {17821, 45525, 50149, 58861}) {
+    check(seed, vanishes);
   }
 }
 

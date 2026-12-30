@@ -119,7 +119,7 @@ public:
   /// guess of the clock. A pass may also use what those after it cannot need.
   /// All of check() may take this many times as much.
   int patience = 50000;
-  static constexpr int max_patience = 5;
+  static constexpr int max_patience = 7;
   /// To find out whether replies would be right with worse clocks
   std::chrono::milliseconds skew = clock_skew;
   /// Of the OSDs that have told their time. One may have the PG now.

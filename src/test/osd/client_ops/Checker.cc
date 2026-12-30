@@ -787,8 +787,13 @@ bool Checker::search(const vector<int>& writers, const vector<int>& unknown,
   // An op that waited for a PG most likely ran just before it was answered. If
   // the reply was lost, long before.
   static const struct { bool latest_first; int changes; } passes[] = {
-    {false, 0}, {true, 0}, {true, 1}, {false, 1}, {true, 2},
+    {false, 0}, {true, 0}, {true, 1}, {false, 1}, {true, 2}, {false, 2}, {false, 3},
   };
+  // The last two are for a PG that did nothing for seconds, more than once. They
+  // cost much, and no other burst needs them.
+  const bool stalled = std::ranges::any_of(windows, [] (const Window& w) {
+    return w.to - w.from > std::chrono::seconds(1);
+  });
   vector<ClockOffset> offsets;
   if (base.ahead.known || clocks.empty()) {
     offsets.push_back(base.ahead);
@@ -800,7 +805,7 @@ bool Checker::search(const vector<int>& writers, const vector<int>& unknown,
   }
   bool found = false;
   timed = false;
-  const int tries = std::size(passes) * offsets.size();
+  const int tries = (std::size(passes) - (stalled ? 0 : 2)) * offsets.size();
   for (int n = 0; n < tries; ++n) {
     auto& pass = passes[n / offsets.size()];
     states.assign(1, base);
