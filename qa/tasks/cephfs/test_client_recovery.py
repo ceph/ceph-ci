@@ -941,6 +941,9 @@ class TestClientRemovedFS(CephFSTestCase):
         self.assertFalse(sent.finished)
         self.assertFalse(waiting.finished)
 
+        # tearDown only removes the pools of the file systems that are left
+        self.addCleanup(self.fs.remove_pools,
+                        self.fs.get_data_pool_names(refresh=True))
         self.fs.rm()
         try:
             self.wait_until_true(lambda: sent.finished and waiting.finished,
