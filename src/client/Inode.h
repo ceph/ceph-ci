@@ -276,6 +276,9 @@ struct Inode : RefCountedObject {
   uint64_t append_hold_gen = 0;
   // when a revoke of the Fx kept for the hold was first seen
   utime_t append_hold_revoked;
+  // copies by the OSDs in flight that read, and that write, our objects
+  int copies_from = 0;
+  int copies_to = 0;
 
   ObjectCacher::ObjectSet oset; // ORDER DEPENDENCY: ino
 

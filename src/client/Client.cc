@@ -20968,23 +20968,34 @@ bool Client::_can_copy_objects(Inode *src_in, Inode *dst_in)
 }
 
 /*
- * Get Fr on the source and Fw on the destination.
+ * Get Fr and Fc on the source and Fw on the destination.
  *
  * Waiting for one of them with a reference on the other held can deadlock
  * against a client that copies the other way round, so only ever wait
  * without holding any.  Returns -EAGAIN if they can't be had together.
+ *
+ * An OSD blocks the destination object of a copy-from until it has read the
+ * source object.  Two objects that are copied to each other at the same time
+ * thus block each other for good.  While we hold a reference on Fc, the MDS
+ * gives Fw to no other client, so that none can copy to our source.  There
+ * is no Fc when another client has the source open for writing: -EAGAIN too.
  */
 int Client::_get_copy_caps(Fh *src_fh, Fh *dst_fh, int64_t dst_end)
 {
   Inode *src_in = src_fh->inode.get();
   Inode *dst_in = dst_fh->inode.get();
+  const int src_caps = CEPH_CAP_FILE_RD | CEPH_CAP_FILE_CACHE;
 
   for (int i = 0; i < 3; i++) {
     int have;
-    int r = get_caps(src_fh, CEPH_CAP_FILE_RD, 0, &have, -1);
+    int r = get_caps(src_fh, CEPH_CAP_FILE_RD, CEPH_CAP_FILE_CACHE, &have, -1);
     if (r < 0)
       return r;
     put_cap_ref(src_in, CEPH_CAP_FILE_RD);
+    if (!(have & CEPH_CAP_FILE_CACHE)) {
+      ldout(cct, 10) << __func__ << " no Fc on " << *src_in << dendl;
+      return -EAGAIN;
+    }
 
     r = get_caps(dst_fh, CEPH_CAP_FILE_WR | CEPH_CAP_AUTH_SHARED, 0, &have,
 		 dst_end);
@@ -20997,11 +21008,11 @@ int Client::_get_copy_caps(Fh *src_fh, Fh *dst_fh, int64_t dst_end)
       return r;
     }
 
-    if (src_in->caps_issued() & CEPH_CAP_FILE_RD) {
-      src_in->get_cap_ref(CEPH_CAP_FILE_RD);
+    if (src_in->caps_issued_mask(src_caps)) {
+      get_cap_ref(src_in, src_caps);
       return 0;
     }
-    ldout(cct, 10) << __func__ << " lost Fr on " << *src_in << dendl;
+    ldout(cct, 10) << __func__ << " lost Frc on " << *src_in << dendl;
     put_cap_ref(dst_in, CEPH_CAP_FILE_WR);
   }
   return -EAGAIN;
@@ -21063,7 +21074,7 @@ int64_t Client::_copy_objects(Fh *src_fh, int64_t src_off,
   if (r < 0)
     return r == -EAGAIN ? -EOPNOTSUPP : r;
   auto put_caps = make_scope_guard([this, src_in, dst_in] {
-    put_cap_ref(src_in, CEPH_CAP_FILE_RD);
+    put_cap_ref(src_in, CEPH_CAP_FILE_RD | CEPH_CAP_FILE_CACHE);
     put_cap_ref(dst_in, CEPH_CAP_FILE_WR);
   });
 
@@ -21082,6 +21093,22 @@ int64_t Client::_copy_objects(Fh *src_fh, int64_t src_off,
   // with Fr held, no new truncate of the source can start
   if (!_can_copy_objects(src_in, dst_in) || !cut_to_valid())
     return -EOPNOTSUPP;
+
+  /*
+   * The caps keep other clients from copying to our source.  Do the same for
+   * the other threads of this one, see _get_copy_caps().
+   */
+  if (src_in->copies_to > 0 || dst_in->copies_from > 0) {
+    ldout(cct, 10) << __func__ << " " << *src_in << " is copied to, or "
+		   << *dst_in << " is copied from" << dendl;
+    return -EOPNOTSUPP;
+  }
+  src_in->copies_from++;
+  dst_in->copies_to++;
+  auto end_copy = make_scope_guard([src_in, dst_in] {
+    src_in->copies_from--;
+    dst_in->copies_to--;
+  });
 
   struct Batch {
     ceph::mutex lock = ceph::make_mutex("Client::_copy_objects");

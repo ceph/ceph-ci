@@ -449,6 +449,20 @@ protected:
     return s;
   }
 
+  // Crimson has no copy-from: the client reads and writes everything there.
+  static bool osds_can_copy() {
+    librados::Rados rados;
+    bufferlist outbl;
+    if (rados.init(nullptr) || rados.conf_read_file(nullptr) ||
+        rados.conf_parse_env(nullptr) || rados.connect() ||
+        rados.mon_command(R"({"prefix": "osd metadata", "format": "json"})",
+                          {}, &outbl, nullptr)) {
+      ADD_FAILURE() << "no osd metadata";
+      return true;
+    }
+    return outbl.to_str().find("\"osd_type\":\"crimson\"") == std::string::npos;
+  }
+
   // the bytes the OSDs copied for this mount
   int64_t offloaded() {
     char *dump = nullptr;
@@ -496,14 +510,16 @@ TEST_F(CopyFileRange, Offload) {
   // not flushed: the copy has to do that
   ASSERT_EQ(0, write_all(s, data));
   ASSERT_EQ((int64_t)data.size(), copy(s, 0, d, 0, data.size()));
-  ASSERT_EQ(199 * OBJ, offloaded());
+  if (osds_can_copy())
+    ASSERT_EQ(199 * OBJ, offloaded());
   ASSERT_EQ((int64_t)data.size(), size_of("dst"));
   ASSERT_TRUE(data == read_other("dst"));
 
   // offsets that are not aligned, but in the same way
   int64_t before = offloaded();
   ASSERT_EQ(10 * OBJ, copy(s, 2 * OBJ + 100, d, 7 * OBJ + 100, 10 * OBJ));
-  ASSERT_EQ(before + 9 * OBJ, offloaded());
+  if (osds_can_copy())
+    ASSERT_EQ(before + 9 * OBJ, offloaded());
   data.replace(7 * OBJ + 100, 10 * OBJ, data.substr(2 * OBJ + 100, 10 * OBJ));
   ASSERT_TRUE(data == read_other("dst"));
 
@@ -598,7 +614,8 @@ TEST_F(CopyFileRange, Holes) {
   ASSERT_EQ(0, ceph_ftruncate(cmount, s, data.size()));
   ASSERT_EQ(0, write_all(d, pattern(15 * OBJ, 99)));
   ASSERT_EQ((int64_t)data.size(), copy(s, 0, d, 0, data.size()));
-  ASSERT_EQ(19 * OBJ, offloaded());
+  if (osds_can_copy())
+    ASSERT_EQ(19 * OBJ, offloaded());
   ASSERT_EQ((int64_t)data.size(), size_of("dst"));
   ASSERT_TRUE(data == read_all(cmount, dir + "/dst"));
   ASSERT_TRUE(data == read_other("dst"));
@@ -688,7 +705,8 @@ TEST_F(CopyFileRange, ReadInFlight) {
     ASSERT_EQ(n * OBJ, ceph_read(cmount, d, buf.data(), buf.size(), 0));
     ASSERT_TRUE(buf == data) << "round " << i;
   }
-  ASSERT_LT(0, offloaded());
+  if (osds_can_copy())
+    ASSERT_LT(0, offloaded());
   ASSERT_EQ(0, ceph_close(cmount, s));
   ASSERT_EQ(0, ceph_close(cmount, d));
 }
@@ -743,7 +761,8 @@ TEST_F(CopyFileRange, TruncatedSource) {
   ASSERT_EQ(6 * OBJ, copy(s, 0, d, 0, 6 * OBJ));
   ASSERT_TRUE(data == read_other("dst"));
   // what is left of the truncated file is still copied by the OSDs
-  ASSERT_LT(0, offloaded());
+  if (osds_can_copy())
+    ASSERT_LT(0, offloaded());
   ASSERT_EQ(0, ceph_close(cmount, s));
   ASSERT_EQ(0, ceph_close(cmount, d));
 }
@@ -795,7 +814,8 @@ TEST_F(CopyFileRange, Backtrace) {
     ASSERT_TRUE(before.contents_equal(after));
     ASSERT_TRUE(data.substr(soff, 3 * OBJ) == read_other("dst"));
   }
-  ASSERT_LT(0, offloaded());
+  if (osds_can_copy())
+    ASSERT_LT(0, offloaded());
   ASSERT_EQ(0, ceph_close(cmount, s));
   ASSERT_EQ(0, ceph_close(cmount, d));
 }
@@ -885,38 +905,45 @@ TEST_F(CopyFileRange, ConcurrentClose) {
   }
 }
 
-// two clients that copy between the same two files, the other way round
+// two clients, or two threads of one, that copy between the same two files,
+// the other way round
 TEST_F(CopyFileRange, CrossCopy) {
   auto cm2 = new_mount();
   ASSERT_NE(nullptr, cm2);
-  int x = open_small("x", O_RDWR | O_CREAT);
-  ASSERT_LE(0, x);
-  int y = open_small("y", O_RDWR | O_CREAT);
-  ASSERT_LE(0, y);
   auto data = pattern(16 * OBJ, 12);
-  ASSERT_EQ(0, write_all(x, data));
-  ASSERT_EQ(0, write_all(y, data));
-  ASSERT_EQ(0, ceph_fsync(cmount, x, 0));
-  ASSERT_EQ(0, ceph_fsync(cmount, y, 0));
-  int x2 = open_small("x", O_RDWR, cm2), y2 = open_small("y", O_RDWR, cm2);
-  ASSERT_LE(0, x2);
-  ASSERT_LE(0, y2);
-  alarm(300);  // a deadlock
-  std::thread t([&] {
+  for (auto cm : {cm2, cmount}) {
+    int x = open_small("x", O_RDWR | O_CREAT);
+    ASSERT_LE(0, x);
+    int y = open_small("y", O_RDWR | O_CREAT);
+    ASSERT_LE(0, y);
+    ASSERT_EQ(0, write_all(x, data));
+    ASSERT_EQ(0, write_all(y, data));
+    ASSERT_EQ(0, ceph_fsync(cmount, x, 0));
+    ASSERT_EQ(0, ceph_fsync(cmount, y, 0));
+    int x2 = open_small("x", O_RDWR, cm), y2 = open_small("y", O_RDWR, cm);
+    ASSERT_LE(0, x2);
+    ASSERT_LE(0, y2);
+    // The OSDs block two objects that are copied to each other for good, but
+    // a change of the osdmap may free them: take a pause for a deadlock too.
+    auto t0 = std::chrono::steady_clock::now();
+    alarm(300);
+    std::thread t([&] {
+      for (int i = 0; i < 50; i++)
+        EXPECT_EQ(16 * OBJ, copy(y2, 0, x2, 0, 16 * OBJ, cm));
+    });
     for (int i = 0; i < 50; i++)
-      EXPECT_EQ(16 * OBJ, copy(y2, 0, x2, 0, 16 * OBJ, cm2));
-  });
-  for (int i = 0; i < 50; i++)
-    EXPECT_EQ(16 * OBJ, copy(x, 0, y, 0, 16 * OBJ));
-  t.join();
-  alarm(0);
-  for (int fd : {x, y})
-    ASSERT_EQ(0, ceph_close(cmount, fd));
-  for (int fd : {x2, y2})
-    ASSERT_EQ(0, ceph_close(cm2, fd));
+      EXPECT_EQ(16 * OBJ, copy(x, 0, y, 0, 16 * OBJ));
+    t.join();
+    alarm(0);
+    EXPECT_GT(std::chrono::seconds(30), std::chrono::steady_clock::now() - t0);
+    for (int fd : {x, y})
+      ASSERT_EQ(0, ceph_close(cmount, fd));
+    for (int fd : {x2, y2})
+      ASSERT_EQ(0, ceph_close(cm, fd));
+    ASSERT_TRUE(data == read_other("x"));
+    ASSERT_TRUE(data == read_other("y"));
+  }
   ceph_shutdown(cm2);
-  ASSERT_TRUE(data == read_other("x"));
-  ASSERT_TRUE(data == read_other("y"));
 }
 
 /*
