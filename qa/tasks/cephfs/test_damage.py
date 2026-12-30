@@ -974,6 +974,10 @@ class TestDamageRejoin(CephFSTestCase):
         self._assert_dirfrag_damaged(d_ino)
 
         self.mount_a.kill_background(p)
+        # The MDS drops a flush of the lost file's caps, and the kernel client
+        # waits for the ack of it on a normal umount.
+        if not isinstance(self.mount_a, FuseMount):
+            self.mount_a.umount_wait(force=True)
 
     def test_open_file_missing_dirfrag(self):
         self._open_file_missing_dirfrag("true")
