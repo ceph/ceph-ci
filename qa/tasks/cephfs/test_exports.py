@@ -1974,6 +1974,9 @@ class TestExportCancelFlushingSessions(CephFSTestCase):
 
         rank0 = self.fs.get_rank(rank=0, status=self.status)
         rank1 = self.fs.get_rank(rank=1, status=self.status)
+        # the kernel client looks its id up in the mount, which hangs once
+        # the network is down
+        client_id = self.mount_a.get_global_id()
 
         # Pause the importer, so that the export waits in DISCOVERING. The
         # client still answers the cap revokes of the export's locks, but
@@ -2004,7 +2007,7 @@ class TestExportCancelFlushingSessions(CephFSTestCase):
             self.assertEqual(len(states), 1, f'unexpected export states: {states}')
             self.assertEqual(states[0]['state'], 'warning')
             self.assertIn(-1, states[0]['warning_ack_waiting'])
-            self.assertIn(self.mount_a.get_global_id(), states[0]['flushed_clients'])
+            self.assertIn(client_id, states[0]['flushed_clients'])
 
             # cancel the export
             self.fs.rank_fail(rank=1)
@@ -2022,13 +2025,19 @@ class TestExportCancelFlushingSessions(CephFSTestCase):
                     return info['gid'] != rank0['gid'] or 'laggy_since' in info
                 self.wait_until_true(lost, timeout=self.fs.beacon_timeout)
                 self.fail(f"mds.{rank0['name']} crashed splitting the dirfrag")
+            # the split may have to wait for caps of the client, which are
+            # only taken away once its session is stale
+            timeout = int(self.fs.get_var('session_timeout')) + 30
             self.wait_until_equal(lambda: len(self._dirfrags('/test/export', 0)), 2,
-                                  timeout=30)
+                                  timeout=timeout)
         finally:
             self.mount_a.resume_netns()
 
         info = self.fs.get_rank(rank=0)
         self.assertEqual(info['gid'], rank0['gid'], f"mds.{rank0['name']} crashed")
+        # the client may have been evicted while it was cut off
+        self.mount_a.umount_wait(force=True)
+        self.mount_a.mount_wait()
         self.assertEqual(len(self.mount_a.ls('test/export')), 10)
 
 
