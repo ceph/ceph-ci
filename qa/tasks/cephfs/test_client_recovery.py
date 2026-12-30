@@ -1359,7 +1359,15 @@ class TestClientReplay(CephFSTestCase):
             self.fs.wait_for_state('up:active', rank=0, timeout=delay + 60)
         finally:
             self.mount_a.resume_netns()
-        p.wait()
+
+        # The MDS evicts the stale client if it has to revoke a cap from it,
+        # so look at the result of the request from a new mount.
+        self.mount_a.umount_wait(force=True)
+        try:
+            p.wait()
+        except CommandFailedError:
+            pass
+        self.mount_a.mount_wait()
         self.assertIn("f", self.mount_a.ls("d"))
 
 
