@@ -3,6 +3,7 @@ import logging
 import random
 import signal
 import time
+from textwrap import dedent
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.exceptions import CommandFailedError
@@ -303,9 +304,20 @@ class TestImportAbortCapsWanted(CephFSTestCase):
         # issue, so rank 2 asks rank 0 for it.  Don't touch a/ from now on.
         self.fs.set_var("balance_automate", "false")
         self.mount_a.umount_wait()
-        self.mount_a.mount_wait(mntargs=['--client_force_lazyio=true'])
-        self.mount_a.run_shell(["stat", "c/l"])
-        reader = self.mount_a.open_background("c/l", write=False)
+        if isinstance(self.mount_a, FuseMount):
+            self.mount_a.mount_wait(mntargs=['--client_force_lazyio=true'])
+            self.mount_a.run_shell(["stat", "c/l"])
+            reader = self.mount_a.open_background("c/l", write=False)
+        else:
+            self.mount_a.mount_wait()
+            self.mount_a.run_shell(["stat", "c/l"])
+            reader = self.mount_a._run_python(dedent(f"""
+                import fcntl, os, time
+                fd = os.open("{self.mount_a.hostfs_mntpt}/c/l", os.O_RDONLY)
+                fcntl.ioctl(fd, 0x9704)  # CEPH_IOC_LAZYIO
+                time.sleep(600)
+                """))
+            self.mount_a.background_procs.append(reader)
 
         def rank2_wants():
             inode = self.fs.rank_tell(['dump', 'inode', str(ino)], rank=0)
@@ -324,6 +336,7 @@ class TestImportAbortCapsWanted(CephFSTestCase):
         self.wait_until_true(lambda: self.fs.status().hadfailover(status),
                              timeout=self.fs.beacon_timeout)
         self.delete_mds_coredump(rank0['name'])
+        self.fs.mds_restart(rank0['name'])
         status = self.fs.wait_for_daemons()
 
         # "dump inode" prints {} for an inode that is not cached
