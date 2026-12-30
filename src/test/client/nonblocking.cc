@@ -182,7 +182,7 @@ TEST_F(TestClient, LlreadvLlwritevAppendFsync) {
 				     round++, async, dataonly);
       struct iovec iov = {data.data(), data.size()};
       C_SaferCond onfinish("test-append-fsync");
-      int64_t rc = client->ll_preadv_pwritev(fh, &iov, 1, 0, true,
+      int64_t rc = client->ll_preadv_pwritev(fh, &iov, 1, -1, true,
 					     async ? &onfinish : nullptr,
 					     nullptr, true, dataonly);
       if (async) {
