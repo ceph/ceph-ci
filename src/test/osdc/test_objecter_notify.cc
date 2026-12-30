@@ -14,11 +14,13 @@
  */
 
 /**
- * Which notify_complete message ends a notify.
+ * Which notify_complete message ends a notify, and which reply to the op of a
+ * watch or a notify gives the user the version of the object.
  *
  * The Objecter is initialised with a session for the only OSD, whose
  * connection keeps the tids of the ops sent on it. The replies of the OSD
- * and its notify_complete messages are delivered through ms_fast_dispatch2().
+ * and its notify_complete messages are delivered through ms_fast_dispatch2(),
+ * new OSD maps through handle_osd_map().
  */
 
 #include <optional>
@@ -30,6 +32,7 @@
 
 #include "global/global_context.h"
 #include "include/rados.h"
+#include "messages/MOSDMap.h"
 #include "messages/MOSDOpReply.h"
 #include "messages/MWatchNotify.h"
 #include "mon/MonClient.h"
@@ -79,6 +82,24 @@ protected:
   std::optional<End> end;
   boost::intrusive_ptr<Objecter::LingerOp> linger;
 
+  /// The user's variable for the version of the object. That of a synchronous
+  /// call is on its stack, so when the user has been told that the op is done,
+  /// something else may be there
+  version_t objver;
+  static constexpr version_t something_else = 0xdeadbeef;
+  /// the version when the user was told
+  std::optional<version_t> told;
+
+  Context *tell_user()
+  {
+    objver = something_else;
+    told.reset();
+    return new LambdaContext([this](int) {
+      ASSERT_FALSE(told);
+      told = std::exchange(objver, something_else);
+    });
+  }
+
   void SetUp() override
   {
     start_objecter();
@@ -112,16 +133,34 @@ protected:
     objecter->osd_sessions[osd] = s;
   }
 
-  /// send a notify op, and forget the last one
-  void notify()
+  /// forget the last watch or notify, and begin a new one
+  void new_linger()
   {
     if (linger) {
       objecter->linger_cancel(linger.get());
       linger.reset();
     }
     end.reset();
-    const auto sent = con->tids.size();
     linger = objecter->linger_register(object_t("obj"), object_locator_t(pool_id), 0);
+  }
+
+  void watch()
+  {
+    new_linger();
+    const auto sent = con->tids.size();
+    ObjectOperation op;
+    op.watch(linger->get_cookie(), CEPH_OSD_WATCH_OP_WATCH, 30);
+    ceph::buffer::list inbl;
+    objecter->linger_watch(linger.get(), op, SnapContext(), ceph::real_clock::now(),
+                           inbl, tell_user(), &objver);
+    poll();
+    ASSERT_EQ(sent + 1, con->tids.size());
+  }
+
+  void notify()
+  {
+    new_linger();
+    const auto sent = con->tids.size();
     linger->on_notify_finish = boost::asio::bind_executor(
       ioc.get_executor(),
       [this](boost::system::error_code ec, ceph::buffer::list bl) {
@@ -132,7 +171,7 @@ protected:
     ceph::buffer::list payload, inbl;
     op.notify(linger->get_cookie(), 1, 30, payload, &inbl);
     objecter->linger_notify(linger.get(), op, CEPH_NOSNAP, inbl, nullptr,
-                            new LambdaContext([](int) {}), nullptr);
+                            tell_user(), &objver);
     poll();
     ASSERT_EQ(sent + 1, con->tids.size());
   }
@@ -151,19 +190,50 @@ protected:
     ioc.poll();
   }
 
-  /// the reply to the last notify op: it has this notify_id
-  void reply(uint64_t notify_id)
+  /// The reply to the last op, with the version of the object, and the
+  /// notify_id for a notify. The Objecter does the rest of its work in poll()
+  void deliver_reply(version_t version, uint64_t notify_id = 0, int result = 0)
   {
     ceph::buffer::list bl;
-    encode(notify_id, bl);
+    if (!linger->is_watch) {
+      encode(notify_id, bl);
+    }
     auto r = ceph::make_message<MOSDOpReply>();
     r->set_tid(con->tids.back());
+    r->set_result(result);
     r->set_op_returns(std::vector<pg_log_op_return_item_t>(1));
+    r->set_reply_versions(eversion_t(), version);
     r->set_data(bl);
     r->set_connection(con);
     objecter->ms_fast_dispatch2(r);
+  }
+
+  /// the reply to the last notify op: it has this notify_id
+  void reply(uint64_t notify_id)
+  {
+    deliver_reply(1, notify_id);
     poll();
     ASSERT_EQ(notify_id, linger->notify_id);
+  }
+
+  /// A new map makes the Objecter send the op again, as it also does when the
+  /// connection breaks
+  void send_again()
+  {
+    const auto sent = con->tids.size();
+    const auto [epoch, fsid, old_pool] = objecter->with_osdmap([](const OSDMap& o) {
+      return std::make_tuple(o.get_epoch(), o.get_fsid(), *o.get_pg_pool(pool_id));
+    });
+    OSDMap::Incremental inc(epoch + 1);
+    inc.fsid = fsid;
+    inc.new_pools[pool_id] = old_pool;
+    inc.new_pools[pool_id].set_last_force_op_resend(epoch + 1);
+    auto m = ceph::make_message<MOSDMap>(monc.get_fsid(),
+                                         CEPH_FEATURES_SUPPORTED_DEFAULT);
+    inc.encode(m->incremental_maps[inc.epoch],
+               CEPH_FEATURES_SUPPORTED_DEFAULT | CEPH_FEATURE_RESERVED);
+    objecter->handle_osd_map(m.get());
+    ASSERT_EQ(sent + 1, con->tids.size());
   }
 
   /// the OSD has the answers of all watchers, or has given up
@@ -244,4 +314,79 @@ TEST_F(TestObjecterNotify, CookieIsNotThatOfAnotherClient)
     SetUp();
     EXPECT_TRUE(cookies.insert(linger->get_cookie()).second);
   }
+}
+
+TEST_F(TestObjecterNotify, Version)
+{
+  deliver_reply(7, 12);
+  poll();
+  EXPECT_EQ(7u, told);
+
+  watch();
+  deliver_reply(8);
+  poll();
+  EXPECT_EQ(8u, told);
+}
+
+// The OSD sets the version for an object that does not exist, too
+TEST_F(TestObjecterNotify, VersionInErrorReply)
+{
+  watch();
+  deliver_reply(7, 0, -ENOENT);
+  poll();
+  EXPECT_EQ(7u, told);
+}
+
+// For example after rados_osd_op_timeout
+TEST_F(TestObjecterNotify, VersionWithoutAReply)
+{
+  objecter->op_cancel(con->tids.back(), -ETIMEDOUT);
+  poll();
+  EXPECT_EQ(0u, told);
+
+  watch();
+  objecter->op_cancel(con->tids.back(), -ETIMEDOUT);
+  poll();
+  EXPECT_EQ(0u, told);
+}
+
+// Nobody has answered the first op, so the version comes from the second one
+TEST_F(TestObjecterNotify, VersionWhenSentAgain)
+{
+  send_again();
+  poll();
+  EXPECT_FALSE(told);
+  deliver_reply(7, 12);
+  poll();
+  EXPECT_EQ(7u, told);
+
+  watch();
+  send_again();
+  poll();
+  EXPECT_FALSE(told);
+  deliver_reply(8);
+  poll();
+  EXPECT_EQ(8u, told);
+}
+
+// The Objecter does not finish its work on a reply at once. When the op is
+// sent again before that, there is a second reply, after the user was told
+TEST_F(TestObjecterNotify, NoVersionAfterTheUserWasTold)
+{
+  deliver_reply(7, 12);
+  send_again();
+  poll();
+  EXPECT_EQ(7u, told);
+  deliver_reply(9, 13);
+  poll();
+  EXPECT_EQ(something_else, objver);
+
+  watch();
+  deliver_reply(8);
+  send_again();
+  poll();
+  EXPECT_EQ(8u, told);
+  deliver_reply(9);
+  poll();
+  EXPECT_EQ(something_else, objver);
 }
