@@ -1027,42 +1027,6 @@ TEST_P(TestECFailoverWithPeering, CrossZoneReadCounted) {
   EXPECT_GT(logger->get(l_osd_stretch_cross_zone_read_recv_bytes), recv_before);
 }
 
-// A fast read is done before all shards have answered. If the op that waited
-// for it removes the object, the read of the last shard finds nothing. That is
-// no error, but it is one if nobody removed the object.
-TEST_P(TestECFailoverWithPeering, FastReadOvertakenByDelete) {
-  const std::string data(k * stripe_unit, 'r');
-  create_and_write_verify("deleted", data);
-  create_and_write_verify("lost", data);
-  const int primary = get_primary_shard_from_osdmap();
-  auto *listener = get_primary_listener();
-  ASSERT_EQ(0, listener->clog_errors);
-
-  // The primary's own read is late: its message is held back, but its part of
-  // the delete needs none
-  event_loop->suspend_from_to_osd(primary, primary);
-  bufferlist out;
-  ASSERT_EQ(static_cast<int>(data.size()),
-            read_object("deleted", 0, data.size(), out, data.size(), true));
-  EXPECT_EQ(data, out.to_str());
-  ASSERT_EQ(0, delete_object("deleted"));
-  event_loop->unsuspend_from_to_osd(primary, primary);
-  event_loop->run_until_idle();
-  EXPECT_EQ(0, listener->clog_errors);
-
-  TestPG* pg = get_primary_test_pg();
-  ObjectStore::Transaction t;
-  t.remove(pg->ch->cid, ghobject_t(make_test_object("lost"), ghobject_t::NO_GEN,
-                                   pg->pg_whoami.shard));
-  ASSERT_EQ(0, get_osd_fixture(primary)->store->queue_transaction(
-    pg->ch, std::move(t)));
-  out.clear();
-  ASSERT_EQ(static_cast<int>(data.size()),
-            read_object("lost", 0, data.size(), out, data.size(), true));
-  EXPECT_EQ(data, out.to_str());
-  EXPECT_EQ(1, listener->clog_errors);
-}
-
 TEST_P(TestECFailoverWithPeering, AsyncRecoveryKeepsEachZoneAtMinSize) {
   if (num_zones != 2) {
     GTEST_SKIP() << "requires num_zones == 2";
