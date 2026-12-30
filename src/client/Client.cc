@@ -13488,6 +13488,13 @@ bool Client::C_Write_Finisher::try_complete()
                        << " fsync_finished " << fsync_finished
                        << dendl;
 
+  if (onuninlinefinished && iofinished && append) {
+    // The write itself is done: end its reservation before the fsync, which
+    // waits for the Fb refs to go away and would wait for ours forever.
+    append = false;
+    clnt->_append_done(in, append_extra_refs);
+  }
+
   if (onuninlinefinished && iofinished && !fsync_finished && iofinished_r >= 0) {
     // Done with I/O AND uninline, but we want to do fsync
     CWF_fsync_finish *fsync_f = new CWF_fsync_finish(this);
@@ -13498,10 +13505,6 @@ bool Client::C_Write_Finisher::try_complete()
     state->advance();
   } else if (onuninlinefinished && iofinished) {
     // Now we are REALLY done...
-    if (append) {
-      append = false;
-      clnt->_append_done(in, append_extra_refs);
-    }
     clnt->put_cap_ref(in, CEPH_CAP_FILE_WR);
 
     if (fsync_r < 0) {
@@ -13921,9 +13924,14 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     Client *client = nullptr;
     Inode *in = nullptr;
     int refs = 0;
-    ~AppendGuard() {
-      if (in)
+    void done() {
+      if (in) {
 	client->_append_done(in, refs);
+	in = nullptr;
+      }
+    }
+    ~AppendGuard() {
+      done();
     }
   } append_guard;
   int r;
@@ -14188,6 +14196,8 @@ success:
 
   if (r >= 0 && do_fsync) {
     int64_t r1;
+    // the fsync may wait for the Fb refs to go away, ours included
+    append_guard.done();
     client_lock.unlock();
     r1 = _fsync(f, false);
     if (r1 < 0)
