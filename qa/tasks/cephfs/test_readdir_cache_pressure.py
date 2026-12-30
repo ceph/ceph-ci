@@ -64,9 +64,11 @@ mkdir -p {path}
 cd {path}
 seq 1 {count} | sed 's/^/f/' | xargs -r touch
 """)
-        self.fs.rank_asok(['flush', 'journal'])
-        # Leave the dentries in the MDS cache with no client caps on them.
+        # Leave the dentries in the MDS cache with nothing that pins them: no
+        # client caps, and not dirty. The unmount flushes the caps, which
+        # makes them dirty again, so flush the journal after it.
         self.mount_a.umount_wait()
+        self.fs.rank_asok(['flush', 'journal'])
         self.mount_a.mount_wait()
 
     def _start_walk(self, path):
