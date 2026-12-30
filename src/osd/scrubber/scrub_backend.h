@@ -544,7 +544,8 @@ class ScrubBackend {
       const hobject_t& soid,
       const ScrubMap::object& ok_object_smap);
 
-  void repair_object(
+  /// @returns false if the object cannot be repaired now
+  bool repair_object(
       const hobject_t& soid,
       pg_shard_t ok_shard,
       eversion_t version,

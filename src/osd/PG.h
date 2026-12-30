@@ -1481,14 +1481,6 @@ public:
 
  OSDService* get_pg_osd(ScrubberPasskey) const { return osd; }
 
- void force_object_missing(ScrubberPasskey,
-                           const std::set<pg_shard_t>& peer,
-                           const hobject_t& oid,
-                           eversion_t version) final
- {
-   recovery_state.force_object_missing(peer, oid, version);
- }
-
  uint64_t logical_to_ondisk_size(uint64_t logical_size,
                                  shard_id_t shard_id,
                                  bool object_is_legacy_ec) const final {

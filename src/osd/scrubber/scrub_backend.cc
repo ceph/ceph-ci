@@ -379,20 +379,19 @@ int ScrubBackend::scrub_process_inconsistent()
       continue;
     }
 
-    auto missing_entry = m_missing.find(hobj);
-
-    if (missing_entry != m_missing.end()) {
-      repair_object(
-          hobj, auth_peer.second, *version,
-          missing_entry->second);
-      fixed_cnt += missing_entry->second.size();
+    // all or none: no bad copy may be left that recovery could take for a good
+    // one
+    std::set<pg_shard_t> bad_peers;
+    if (const auto it = m_missing.find(hobj); it != m_missing.end()) {
+      bad_peers = it->second;
+    }
+    if (const auto it = m_inconsistent.find(hobj); it != m_inconsistent.end()) {
+      bad_peers.insert(it->second.begin(), it->second.end());
     }
 
-    if (m_inconsistent.contains(hobj)) {
-      repair_object(
-          hobj, auth_peer.second, *version,
-	  m_inconsistent[hobj]);
-      fixed_cnt += m_inconsistent[hobj].size();
+    if (!bad_peers.empty() &&
+        repair_object(hobj, auth_peer.second, *version, bad_peers)) {
+      fixed_cnt += bad_peers.size();
     }
   }
   return fixed_cnt;
@@ -475,7 +474,7 @@ std::optional<eversion_t> ScrubBackend::version_to_recover(
 }
 
 
-void ScrubBackend::repair_object(
+bool ScrubBackend::repair_object(
     const hobject_t& soid,
     pg_shard_t ok_peer,
     eversion_t version,
@@ -491,11 +490,12 @@ void ScrubBackend::repair_object(
   if (bad_peers.contains(m_pg_whoami)) {
     // We should only be scrubbing if the PG is clean.
     ceph_assert(!m_pg.is_waiting_for_unreadable_object());
-    dout(10) << fmt::format("{}: note: primary marked as missing", __func__)
+    dout(10) << fmt::format("{}: note: primary has a bad copy", __func__)
              << dendl;
   }
 
-  m_pg.force_object_missing(ScrubberPasskey{}, bad_peers, soid, version);
+  return m_pg.force_object_missing(
+      ScrubberPasskey{}, bad_peers, soid, version);
 }
 
 

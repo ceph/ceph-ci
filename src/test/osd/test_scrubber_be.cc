@@ -103,12 +103,13 @@ class TestPg : public PgScrubBeListener {
 
   const PGPool& get_pgpool() const final { return *(m_pool.get()); }
   pg_shard_t get_primary() const final { return m_pshard; }
-  void force_object_missing(ScrubberPasskey,
+  bool force_object_missing(ScrubberPasskey,
 			    const std::set<pg_shard_t>& peer,
 			    const hobject_t& oid,
 			    eversion_t version) final
   {
     m_marked_missing[oid] = {peer, version};
+    return true;
   }
 
   /// the copies marked as missing by the scrubber, and the versions to recover

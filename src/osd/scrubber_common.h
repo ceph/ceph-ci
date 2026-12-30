@@ -264,7 +264,10 @@ struct PgScrubBeListener {
 
   virtual const PGPool& get_pgpool() const = 0;
   virtual pg_shard_t get_primary() const = 0;
-  virtual void force_object_missing(ScrubberPasskey,
+  /// Marks the copies of the object on these shards as missing, so that
+  /// recovery replaces them.
+  /// @returns false if that is not possible now. Then no copy is marked.
+  virtual bool force_object_missing(ScrubberPasskey,
                                     const std::set<pg_shard_t>& peer,
                                     const hobject_t& oid,
                                     eversion_t version) = 0;

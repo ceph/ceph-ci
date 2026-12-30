@@ -18688,6 +18688,31 @@ void PrimaryLogPG::scrub_after_reads_of_write()
   }
 }
 
+// A repair marks the bad copies that it found as missing when it ends. If one
+// of them is on the primary, no write may have the lock of the object:
+// - on_local_recover() must get the read lock, and a write keeps its lock until
+//   it is committed.
+// - A write in an EC pool may still wait for its reads. It has seen that the
+//   object is not missing, and does not look again.
+// Then leave the object out, also its bad copies on other OSDs, as recovery
+// would take the one of the primary for a good copy.
+bool PrimaryLogPG::force_object_missing(
+  ScrubberPasskey,
+  const set<pg_shard_t>& peers,
+  const hobject_t& soid,
+  eversion_t version)
+{
+  if (peers.contains(pg_whoami)) {
+    ObjectContextRef obc = object_contexts.lookup(soid);
+    if (obc && !obc->rwstate.can_get_read_lock()) {
+      dout(5) << __func__ << " " << soid << " is in use, not repaired: "
+	      << obc->rwstate << dendl;
+      return false;
+    }
+  }
+  recovery_state.force_object_missing(peers, soid, version);
+  return true;
+}
 
 int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ctx)
 {

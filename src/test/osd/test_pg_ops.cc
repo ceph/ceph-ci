@@ -41,6 +41,7 @@
 #include "osd/PrimaryLogPG.h"
 #include "osd/ReplicatedBackend.h"
 #include "osd/scrubber/PrimaryLogScrub.h"
+#include "osd/scrubber/scrub_backend.h"
 #include "osdc/Objecter.h"
 #include "test/osd/MockConnection.h"
 #include "test/osd/OSDMapTestHelpers.h"
@@ -171,6 +172,11 @@ struct TestBackend : public ReplicatedBackend {
                                                 bl, object_size, coro);
   }
 
+  // Scrub asks this for an EC pool. Not all plugins can do it.
+  bool get_ec_supports_crc_encode_decode() const override {
+    return false;
+  }
+
   int recover_object(const hobject_t &oid, eversion_t version,
                      ObjectContextRef head, ObjectContextRef obc,
                      RecoveryHandle *handle) override {
@@ -227,6 +233,46 @@ struct TestScrubber : public PrimaryLogScrub {
     m_end = end;
     set_subset_last_update(search_log_for_updates());
     return has_pg_marked_new_updates();
+  }
+
+  // Ends a repair of an object. This OSD and the replica have the same copy,
+  // but the bad one cannot be read. One more OSD can have none. Returns how many
+  // copies are to be replaced by recovery.
+  int repair(const hobject_t &oid, pg_shard_t replica, pg_shard_t bad,
+             std::optional<pg_shard_t> without = std::nullopt) {
+    set<pg_shard_t> acting{m_pg_whoami, replica};
+    if (without) {
+      acting.insert(*without);
+    }
+    ScrubBackend repair(*this, *m_pg, m_pg_whoami, true, scrub_level_t::deep,
+                        acting);
+    ObjectStore *store = m_osds->store;
+    const ghobject_t goid(oid);
+    ScrubMap::object copy;
+    struct stat st;
+    ceph_assert(0 == store->stat(m_pg->ch, goid, &st));
+    copy.size = st.st_size;
+    ceph_assert(0 <= store->getattrs(m_pg->ch, goid, copy.attrs));
+
+    repair.new_chunk();
+    auto receive = [&](pg_shard_t from, const ScrubMap &objects) {
+      auto reply = ceph::make_message<MOSDRepScrubMap>(
+        m_pg_id, get_osdmap_epoch(), from);
+      encode(objects, reply->get_data());
+      repair.decode_received_map(from, *reply);
+    };
+    copy.read_error = (bad == replica);
+    ScrubMap objects;
+    objects.objects[oid] = copy;
+    receive(replica, objects);
+    if (without) {
+      receive(*without, ScrubMap());
+    }
+    copy.read_error = (bad == m_pg_whoami);
+    repair.get_primary_scrubmap().objects[oid] = copy;
+    repair.scrub_compare_maps(true, get_snap_mapper_accessor());
+    ceph_assert(1 == repair.authoritative_peers_count());
+    return repair.scrub_process_inconsistent();
   }
 };
 
@@ -346,8 +392,9 @@ struct TestPG : public PrimaryLogPG {
   }
 
   // Another OSD has good copies of all objects that are there now
-  void add_replica() {
-    const pg_shard_t replica(pg_whoami.osd + 1);
+  pg_shard_t add_replica() {
+    const pg_shard_t replica(
+      pg_whoami.osd + 1 + recovery_state.get_peer_missing().size());
     auto &infos = const_cast<map<pg_shard_t, pg_info_t>&>(
       recovery_state.get_peer_info());
     infos.insert_or_assign(replica, info);
@@ -356,6 +403,15 @@ struct TestPG : public PrimaryLogPG {
     missing[replica];
     const_cast<set<pg_shard_t>&>(
       recovery_state.get_acting_recovery_backfill()).insert(replica);
+    return replica;
+  }
+
+  // The version of the object that this shard misses. 0'0 if it has the object.
+  eversion_t needed_version(pg_shard_t shard, const hobject_t &oid) const {
+    pg_missing_item item;
+    const auto *missing = maybe_get_shard_missing(shard);
+    return missing && missing->is_missing(oid, &item) ? item.need
+                                                      : eversion_t();
   }
 
   // This OSD gets the objects of the PG by backfill, and has these already. It
@@ -1473,6 +1529,72 @@ TEST_F(PGOpsTest, ReturnvecOverflow)
   wait_for_commits();
   ASSERT_EQ(1u, con->replies.size());
   EXPECT_EQ(-EOVERFLOW, con->replies[0]->get_result());
+}
+
+// A repair ends that found a bad copy on the primary. It must not mark the
+// object as missing while a write has the lock of the object. The write may
+// still have to read, and would then change an object that is missing. An OSD
+// without a copy has to wait, too: recovery would read the one of the primary.
+TEST_F(PGOpsTest, RepairLeavesOutObjectInUse)
+{
+  const hobject_t foo = hoid("foo");
+  const pg_shard_t primary = pg->get_primary();
+  pg->make_pool_erasure();
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {write(0, "data")}));
+  }
+  wait_for_commits();
+
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  const pg_shard_t replica = pg->add_replica();
+  const pg_shard_t empty = pg->add_replica();
+  pg->run(request(2, "foo", {cmpext(0, "data"), write(0, "more")}));
+  ASSERT_EQ(1u, backend.held_reads.size());
+  EXPECT_EQ(0, pg->scrubber->repair(foo, replica, primary, empty));
+  EXPECT_FALSE(pg->is_missing_object(foo)) << "the write reads";
+  EXPECT_EQ(eversion_t(), pg->needed_version(empty, foo));
+
+  backend.hold_commits = true;
+  backend.finish_read();
+  ASSERT_EQ(1u, backend.held_commits.size());
+  const eversion_t version = backend.held_commits.begin()->first;
+  EXPECT_EQ(0, pg->scrubber->repair(foo, replica, primary, empty));
+  EXPECT_FALSE(pg->is_missing_object(foo)) << "the write is not committed";
+  EXPECT_EQ(eversion_t(), pg->needed_version(empty, foo));
+
+  backend.commit(version);
+  ASSERT_EQ((vector<ceph_tid_t>{1, 2}), con->tids());
+  EXPECT_EQ(0, con->replies[1]->get_result());
+  EXPECT_EQ(2, pg->scrubber->repair(foo, replica, primary, empty));
+  EXPECT_EQ(version, pg->needed_version(primary, foo));
+  EXPECT_EQ(version, pg->needed_version(empty, foo));
+  EXPECT_EQ(eversion_t(), pg->needed_version(replica, foo));
+}
+
+// If only another OSD has a bad copy, the lock does not matter: the primary
+// waits for it before it reads the object for that OSD
+TEST_F(PGOpsTest, RepairOfReplicaWhileInUse)
+{
+  const hobject_t foo = hoid("foo");
+  pg->make_pool_erasure();
+  {
+    scoped_lock l{*pg};
+    pg->run(request(1, "foo", {write(0, "data")}));
+  }
+  wait_for_commits();
+
+  scoped_lock l{*pg};
+  auto &backend = *pg->backend;
+  const eversion_t version =
+    pg->get_object_context(foo, false)->obs.oi.version;
+  const pg_shard_t replica = pg->add_replica();
+  pg->run(request(2, "foo", {cmpext(0, "data"), write(0, "more")}));
+  ASSERT_EQ(1u, backend.held_reads.size());
+  EXPECT_EQ(1, pg->scrubber->repair(foo, replica, replica));
+  EXPECT_EQ(version, pg->needed_version(replica, foo));
+  EXPECT_FALSE(pg->is_missing_object(foo));
 }
 
 // The primary cannot read its copy of an object that is the source of a copy.
