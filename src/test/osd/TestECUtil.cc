@@ -2335,4 +2335,70 @@ TEST(ECUtil, ro_range_deinterleave_and_get_ro_buffer_roundtrip)
   EXPECT_EQ(pat1 + pat2, sem.get_ro_buffer(0, 98304).to_str());
   // Zero-length read returns empty bufferlist
   EXPECT_EQ(0u, sem.get_ro_buffer(0, 0).length());
+
+  // Exercise single-buffer full-stripe fast paths (k=2, k=4, k=3, k=6) and
+  // irregular multi-buffer inputs (including 0-byte and 1-byte ptrs) against
+  // exact byte-for-byte round-trip verification.
+  struct FastCase {
+    int k;
+    int m;
+    uint64_t chunk_size;
+    std::vector<shard_id_t> mapping;
+    uint64_t off;
+    uint64_t len;
+  };
+  std::vector<FastCase> fast_cases = {
+    {2, 1, 4096, {}, 0, 128 * 1024},
+    {2, 1, 4096, {shard_id_t(2), shard_id_t(0), shard_id_t(1)}, 0, 64 * 1024},
+    {4, 2, 4096, {}, 0, 256 * 1024},
+    {4, 2, 4096, {shard_id_t(3), shard_id_t(1), shard_id_t(5), shard_id_t(0),
+                  shard_id_t(2), shard_id_t(4)}, 0, 128 * 1024},
+    {4, 2, 4096, {}, 9000, 100000}, // k=4 with start_shard != 0 -> Phase 1 -> unrolled Phase 2
+    {4, 2, 4096, {}, 123, 100000},
+    {4, 2, 4096, {}, 4095, 3 * 4096 + 2}, // min deinterleave: chunk_count == k + 1, 1B head & tail
+    {3, 2, 4096, {}, 0, 96 * 1024},
+    {6, 2, 4096, {}, 0, 192 * 1024},
+    {2, 1, 4096, {}, 4095, 4096 * 17 + 5},
+    {6, 2, 4096, {}, 9000, 77777},
+    {1, 1, 4096, {}, 0, 32768},           // k=1 multi-chunk (non-deinterleave shallow path)
+    {34, 2, 4096, {}, 5000, 34 * 4096 * 3 + 1234}, // k > INLINE_SHARDS (heap_targets)
+  };
+  for (const auto &fc : fast_cases) {
+    stripe_info_t fsinfo(fc.k, fc.m, fc.k * fc.chunk_size, fc.mapping);
+    std::string expected = make_pattern(fc.len, seed++);
+
+    // 1) Single contiguous bufferptr
+    bufferlist single_in;
+    bufferptr bp = buffer::create(fc.len);
+    std::memcpy(bp.c_str(), expected.data(), fc.len);
+    single_in.push_back(std::move(bp));
+    ASSERT_EQ(1u, single_in.get_num_buffers());
+
+    shard_extent_map_t sem_single(&fsinfo);
+    fsinfo.ro_range_to_shard_extent_map(fc.off, fc.len, single_in, sem_single);
+    EXPECT_EQ(expected, sem_single.get_ro_buffer(fc.off, fc.len).to_str());
+
+    // 2) Irregular multi-buffer input with empty ptrs, 1-byte ptrs, and spans
+    //    both smaller and larger than stripe_width
+    bufferlist frag_in;
+    size_t pos = 0;
+    const size_t steps[] = {0, 1, 3, 4095, 4096, 4097, 0, 17, 32768, 65536};
+    size_t si = 0;
+    while (pos < expected.size()) {
+      size_t step = steps[si++ % std::size(steps)];
+      if (step == 0) {
+        frag_in.push_back(buffer::create(0));
+        continue;
+      }
+      size_t n = std::min(step, expected.size() - pos);
+      bufferptr fbp = buffer::create(n);
+      std::memcpy(fbp.c_str(), expected.data() + pos, n);
+      frag_in.push_back(std::move(fbp));
+      pos += n;
+    }
+
+    shard_extent_map_t sem_frag(&fsinfo);
+    fsinfo.ro_range_to_shard_extent_map(fc.off, fc.len, frag_in, sem_frag);
+    EXPECT_EQ(expected, sem_frag.get_ro_buffer(fc.off, fc.len).to_str());
+  }
 }
