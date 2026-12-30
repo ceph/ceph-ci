@@ -35,13 +35,14 @@ class TestReaddirCachePressure(CephFSTestCase):
 
     def setUp(self):
         super().setUp()
-        # The qa suites split at 100 entries: keep a directory in a single
-        # dirfrag, so that a walk is partway through it when it pauses. They
-        # do so in ceph.conf, which "ceph config set" does not override.
-        self.fs.rank_asok(['config', 'set', 'mds_bal_split_size', '100000'])
+        # Keep a directory in a single dirfrag, so that a walk is partway
+        # through it when it pauses. The MDS splits by size, at 100 entries
+        # in the qa suites, and by the rate of the creates, so turn off all
+        # automatic splits.
+        self.fs.rank_asok(['config', 'set', 'mds_bal_fragment_dirs', 'false'])
 
     def tearDown(self):
-        self.fs.rank_asok(['config', 'unset', 'mds_bal_split_size'])
+        self.fs.rank_asok(['config', 'unset', 'mds_bal_fragment_dirs'])
         for key in self.CONFIGS:
             self.config_rm('mds', key)
         self.config_rm('client', 'client_cache_size')
