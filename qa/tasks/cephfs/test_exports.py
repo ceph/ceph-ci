@@ -1157,6 +1157,17 @@ done
         for s in self._get_subtrees(rank="all", path="/tree"):
             self.assertIn(s['export_pin_target'], (-1, 0, 1))
 
+        # once rank 2 gets in it has to get its share of the dirfrags
+        for name in standby:
+            self.fs.mds_restart(name)
+        self.status = self.fs.wait_for_daemons()
+
+        def rank2_pinned():
+            subtrees = self._get_subtrees(rank=2, path="/tree")
+            return any(s['distributed_ephemeral_pin'] and s['auth_first'] == 2
+                       and s['dir']['path'] == '/tree' for s in subtrees)
+        self.wait_until_true(rank2_pinned, timeout=120)
+
     def test_ephemeral_pin_shrink_mds(self):
         """
         That consistent hashing works to reduce the number of migrations.
