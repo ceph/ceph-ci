@@ -1,3 +1,4 @@
+from io import BytesIO
 import time
 import json
 import logging
@@ -274,6 +275,36 @@ class TestSessionMap(CephFSTestCase):
         self.mount_a.kill_cleanup()
         self.mount_a.mount_wait()
 
+    def _read_sessionmap(self):
+        """
+        Return the omap header and the omap values of mds0_sessionmap.
+        """
+        def read(*args):
+            return self.fs.radosmo(list(args), stdout=BytesIO())
+        header = read("getomapheader", "mds0_sessionmap", "-")
+        keys = read("listomapkeys", "mds0_sessionmap").decode().splitlines()
+        return header, {k: read("getomapval", "mds0_sessionmap", k, "-")
+                        for k in keys}
+
+    def _write_sessionmap(self, header, vals):
+        """
+        Replace mds0_sessionmap. Not with "rados cp" of a saved object, which
+        needs the copy-from op that crimson OSDs do not have.
+        """
+        self.fs.radosm(["rm", "mds0_sessionmap"])
+        remote = self.fs.mon_manager.controller
+        path = remote.sh("mktemp").strip()
+        try:
+            remote.write_file(path, BytesIO(header))
+            self.fs.radosm(["setomapheader", "mds0_sessionmap",
+                            "--input-file", path])
+            for key, val in vals.items():
+                remote.write_file(path, BytesIO(val))
+                self.fs.radosm(["setomapval", "mds0_sessionmap", key,
+                                "--input-file", path])
+        finally:
+            remote.run(args=["rm", "-f", path])
+
     def test_replay_with_old_sessionmap(self):
         """
         That an MDS replays its journal when the sessionmap object is
@@ -294,7 +325,7 @@ class TestSessionMap(CephFSTestCase):
         self.mount_a.run_shell(["mkdir", "d"])
         self.mount_a.create_n_files("d/a", 5, sync=True)
         self.fs.rank_asok(["flush", "journal"], status=status)
-        self.fs.radosm(["cp", "mds0_sessionmap", "mds0_sessionmap.old"])
+        old_sessionmap = self._read_sessionmap()
 
         # use up the preallocated inodes, and refill them, so that the
         # journal has inodes the old sessionmap does not know about
@@ -307,9 +338,8 @@ class TestSessionMap(CephFSTestCase):
         self.fs.mds_stop()
         self.fs.mds_fail()
 
-        self.fs.radosm(["rm", "mds0_sessionmap"])
-        self.fs.radosm(["cp", "mds0_sessionmap.old", "mds0_sessionmap"])
-        self.fs.radosm(["rm", "mds0_sessionmap.old"])
+        self._write_sessionmap(*old_sessionmap)
+        self.assertEqual(self._read_sessionmap(), old_sessionmap)
         self.config_set('mds', 'mds_wipe_sessions', True)
         self.addCleanup(self.cluster_cmd, "config rm mds mds_wipe_sessions")
 
