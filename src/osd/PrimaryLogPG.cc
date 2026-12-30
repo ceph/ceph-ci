@@ -15902,8 +15902,28 @@ void PrimaryLogPG::update_range(
     dout(10) << "scanning pg log first" << dendl;
     recovery_state.get_pg_log().get_log().scan_log_after(bi->version, func);
     dout(10) << "scanning projected log" << dendl;
-    projected_log.scan_log_after(bi->version, func);
-    bi->version = projected_last_update;
+    // The shards do not have these ops yet, as an EC pool may have to read
+    // first. A delete must not hide a write before it: backfill would pass the
+    // object, and then send that write to a target that does not have it. So
+    // keep the object while there is such a write. Backfill cannot pass it, as
+    // the delete, at least, holds its lock. Look at these entries again next
+    // time.
+    std::set<hobject_t> writes_in_flight;
+    bool kept_deleted = false;
+    for (const pg_log_entry_t &e : projected_log.log) {
+      if (e.is_update()) {
+	writes_in_flight.insert(e.soid);
+      } else if (e.is_delete() && writes_in_flight.contains(e.soid)) {
+	dout(10) << __func__ << ": " << e.soid << " will be removed by "
+		 << e.version << dendl;
+	kept_deleted = true;
+	continue;
+      }
+      if (e.version > bi->version) {
+	func(e);
+      }
+    }
+    bi->version = kept_deleted ? info.last_update : projected_last_update;
   } else {
     ceph_abort_msg("scan_range_primary should have raised bi->version past log_tail");
   }

@@ -27,6 +27,8 @@
 #include "cls/version/cls_version_types.h"
 #include "common/Cond.h"
 #include "common/Finisher.h"
+#include "common/HeartbeatMap.h"
+#include "common/WorkQueue.h"
 #include "global/global_context.h"
 #include "include/Context.h"
 #include "messages/MOSDOp.h"
@@ -353,6 +355,61 @@ struct TestPG : public PrimaryLogPG {
       recovery_state.get_acting_recovery_backfill()).insert(replica);
   }
 
+  // This OSD gets the objects of the PG by backfill, and has these already. It
+  // is down in the map, so that no message is sent.
+  void start_backfill(pg_shard_t target,
+                      const map<hobject_t, eversion_t> &objects) {
+    const_cast<set<pg_shard_t>&>(get_backfill_targets()).insert(target);
+    auto &infos = const_cast<map<pg_shard_t, pg_info_t>&>(
+      recovery_state.get_peer_info());
+    infos[target].last_backfill = hobject_t();
+    last_backfill_started = recovery_state.earliest_backfill();
+    new_backfill = true;
+    state_set(PG_STATE_ACTIVE);
+    // asks the OSD for its objects
+    backfill();
+    ceph_assert(waiting_on_backfill.contains(target));
+    // the answer
+    auto &interval = peer_backfill_info.at(target);
+    interval.end = hobject_t::get_max();
+    interval.objects = objects;
+    waiting_on_backfill.clear();
+    finish_recovery_op(hobject_t::get_max());
+  }
+
+  // Goes on with backfill until it has to wait, or has started to copy so many
+  // objects. With 0 it only looks at the ops that came since the last time.
+  void backfill(uint64_t max = 100) {
+    unqueue_recovery();
+    auto *heartbeats = cct->get_heartbeat_map();
+    auto *worker = heartbeats->add_worker("backfill", pthread_self());
+    ThreadPool::TPHandle handle(cct, worker, ceph::make_timespan(60),
+                                ceph::make_timespan(0));
+    bool work_started = false;
+    const bool was_done = is_backfilled(*get_backfill_targets().begin());
+    recover_backfill(max, handle, &work_started);
+    heartbeats->remove_worker(worker);
+    if (!was_done && is_backfilled(*get_backfill_targets().begin())) {
+      // the target acknowledges that it is done
+      finish_recovery_op(hobject_t::get_max());
+      unqueue_recovery();
+    }
+  }
+  // The OSD does no recovery by itself, and must not keep the PG for it
+  void unqueue_recovery() {
+    if (recovery_queued) {
+      recovery_queued = false;
+      osd->clear_queued_recovery(this);
+    }
+  }
+  // Something has woken up backfill, or recovery
+  bool is_recovery_queued() const {
+    return recovery_queued;
+  }
+  bool is_backfilled(pg_shard_t target) const {
+    return recovery_state.get_peer_info(target).last_backfill.is_max();
+  }
+
   // The PG has to recover this version of the object, which the store does not
   // have. Each object needs a version of its own.
   void miss_object(const hobject_t &oid, eversion_t version) {
@@ -456,6 +513,7 @@ protected:
     osdmap->require_osd_release = ceph_release_t(CEPH_RELEASE);
     // comes with the release: a missing set can have deletes
     osdmap->set_flag(CEPH_OSDMAP_RECOVERY_DELETES);
+    osd->get_service().pre_publish_map(osdmap);
     osd->get_service().publish_map(osdmap);
 
     spg_t pgid(pg_t(0, pool_id));
@@ -1406,4 +1464,64 @@ TEST_F(PGOpsTest, CopyOfDamagedObject)
   auto p = con->replies[4]->get_ops()[0].outdata.cbegin();
   decode(copied, p);
   EXPECT_EQ("data", copied.data.to_str());
+}
+
+// A write of an object and then its delete are in flight. In an EC pool the
+// write may have to read first, and the delete waits behind it. Backfill must
+// not pass the object as if it was deleted already. The write would then go to
+// the new OSD, which does not have the object, and aborts.
+TEST_F(PGOpsTest, BackfillWaitsForWriteBeforeDelete)
+{
+  const hobject_t foo = hoid("foo");
+  const pg_shard_t target(1);
+  auto &backend = *pg->backend;
+  ceph_tid_t tid = 0;
+  auto run = [&] (bool target_has_object, bool write_seen) {
+    SCOPED_TRACE(testing::Message() << "target has object "
+                 << target_has_object << ", write seen " << write_seen);
+    {
+      scoped_lock l{*pg};
+      pg->run(request(++tid, "foo", {write(0, "data")}));
+    }
+    wait_for_commits();
+    {
+      scoped_lock l{*pg};
+      map<hobject_t, eversion_t> objects;
+      if (target_has_object) {
+        objects[foo] = pg->get_object_context(foo, false)->obs.oi.version;
+      }
+      pg->start_backfill(target, objects);
+
+      backend.hold_writes = true;
+      pg->run(request(++tid, "foo", {write(4, "more")}));
+      if (write_seen) {
+        pg->backfill(0);
+      }
+      pg->run(request(++tid, "foo", {OSDOp(CEPH_OSD_OP_DELETE)}));
+      ASSERT_EQ(2u, backend.held_writes.size());
+      pg->backfill();
+      EXPECT_FALSE(pg->should_send_op(target, foo))
+        << "the write goes to an OSD that does not have the object";
+      EXPECT_FALSE(pg->is_backfilled(target));
+      EXPECT_FALSE(pg->is_recovery_queued());
+
+      backend.hold_writes = false;
+      backend.submit_next();
+      backend.submit_next();
+    }
+    wait_for_commits();
+    scoped_lock l{*pg};
+    EXPECT_TRUE(pg->is_recovery_queued());
+    pg->backfill();
+    EXPECT_TRUE(pg->is_backfilled(target));
+  };
+  for (bool target_has_object : {false, true}) {
+    for (bool write_seen : {false, true}) {
+      run(target_has_object, write_seen);
+    }
+  }
+  ASSERT_EQ(tid, con->replies.size());
+  for (auto &reply : con->replies) {
+    EXPECT_EQ(0, reply->get_result());
+  }
 }
