@@ -3495,6 +3495,9 @@ void PeeringState::activate(
 	pi.partial_writes_last_complete_epoch = info.partial_writes_last_complete_epoch;
 	pi.last_update = info.last_update;
 	pi.last_complete = info.last_update;
+	// the log and the objects do not tell the peer: the object that had this
+	// version may be deleted, and the log entry trimmed
+	pi.last_user_version = info.last_user_version;
 	pi.set_last_backfill(hobject_t());
 	pi.last_epoch_started = info.last_epoch_started;
 	pi.last_interval_started = info.last_interval_started;

@@ -828,12 +828,15 @@ protected:
   // osds - if provided then only append the log entry to the specified OSDs
   // update_only - if true then only update the log, do not complete it
   // do_trim - if true then trim earlier log entries (usefull for testing backfill)
+  // user_version - if not 0 then the user version of the entry, else that is the
+  //                version of the entry
   // returns eversion of the new log entry
   eversion_t test_append_log_entry(
     shard_id_set written = shard_id_set(),
     shard_id_set osds = shard_id_set(),
     bool update_only = false,
-    bool do_trim = false)
+    bool do_trim = false,
+    version_t user_version = 0)
   {
     if (osds.empty()) {
       int shard = 0;
@@ -867,7 +870,7 @@ protected:
       pv.epoch = 0;
       pv.version = 0;
     }
-    uv = v.version;
+    uv = user_version ? user_version : v.version;
     pg_log_entry_t entry(pg_log_entry_t::MODIFY, soid, v, pv, uv, reqid, utime_t(), 0);
     entry.written_shards = written;
 
@@ -2082,6 +2085,41 @@ TEST_F(PeeringStateTest, Backfill) {
   test_peering();
   // Verify that we got to active+clean and that log entries were kept
   verify_all_active_clean(expected, expected_tail);
+}
+
+// An OSD that gets the PG by backfill has to learn the last user version of the
+// PG. If it does not and becomes the primary, an object that is deleted and
+// written again can get a user version that it had before.
+TEST_F(PeeringStateTest, BackfillKeepsLastUserVersion) {
+  dout(0) << "== BackfillKeepsLastUserVersion ==" << dendl;
+  const version_t last_user_version = 5000;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  // A write with a user version that is ahead of the log, as after a COPY_FROM.
+  // The other entries are older for the user, and the log is trimmed so that
+  // backfill occurs later on
+  test_append_log_entry(shard_id_set(), shard_id_set(), false, false,
+			last_user_version);
+  eversion_t expected_tail = test_append_log_entry();
+  eversion_t expected = test_append_log_entry(shard_id_set(), shard_id_set(), false, true);
+  // Full peering cycle
+  test_peering();
+  verify_all_active_clean(expected, expected_tail);
+  for (auto osd : acting) {
+    ASSERT_EQ(get_ps(osd)->get_info().last_user_version, last_user_version);
+  }
+  // Swap out OSD 1 for OSD 9, which has nothing of the PG
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  // Full peering cycle
+  test_peering();
+  // Verify that we got to active+backfill
+  verify_all_active_backfilling(expected, expected_tail);
+  EXPECT_EQ(get_ps(9)->get_info().last_user_version, last_user_version);
 }
 
 // Multi-OSD test of peering with pool migration all the way to active+clean
