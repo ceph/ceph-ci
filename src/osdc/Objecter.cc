@@ -57,6 +57,7 @@
 #include "common/config.h"
 #include "common/perf_counters.h"
 #include "common/scrub_types.h"
+#include "include/random.h"
 #include "include/str_list.h"
 #include "common/errno.h"
 #include "common/EventTrace.h"
@@ -752,7 +753,6 @@ void Objecter::shutdown()
       _session_linger_op_remove(homeless_session, lop);
     }
     linger_ops.erase(lop->linger_id);
-    linger_ops_set.erase(lop);
     lop->put();
   }
 
@@ -1155,8 +1155,6 @@ void Objecter::_linger_cancel(LingerOp *info)
     sl.unlock();
 
     linger_ops.erase(info->linger_id);
-    linger_ops_set.erase(info);
-    ceph_assert(linger_ops.size() == linger_ops_set.size());
 
     info->canceled = true;
     info->put();
@@ -1175,11 +1173,11 @@ auto Objecter::linger_by_cookie(uint64_t cookie)
 auto Objecter::_linger_by_cookie(uint64_t cookie)
   -> boost::intrusive_ptr<LingerOp>
 {
-  auto info = reinterpret_cast<LingerOp*>(cookie);
-  if (!linger_ops_set.contains(info)) {
+  auto i = linger_ops.find(cookie);
+  if (i == linger_ops.end()) {
     return nullptr; // invalid or canceled op
   }
-  return info;
+  return i->second;
 }
 
 auto Objecter::linger_register(const object_t& oid,
@@ -1204,8 +1202,6 @@ auto Objecter::linger_register(const object_t& oid,
 		 << " cookie " << info->get_cookie()
 		 << dendl;
   linger_ops[info->linger_id] = info;
-  linger_ops_set.insert(info);
-  ceph_assert(linger_ops.size() == linger_ops_set.size());
 
   return info;
 }
@@ -7110,6 +7106,13 @@ Objecter::Objecter(CephContext *cct,
   homeless_session(new OSDSession(cct, -1, service.get_executor())),
   splitop_session(new OSDSession(cct, -2, service.get_executor())) // -2 to differentiate from homeless
 {
+  // The linger_ids are the cookies of the watches and notifies. Do not begin
+  // with 1: librbd, for one, finds its own watcher in the list of an object by
+  // the cookie alone, so two clients should not have the same. (Those of the
+  // kernel client begin at 0xffff000000000000.)
+  max_linger_id = ceph::util::generate_random_number<uint64_t>(
+    uint64_t{1} << 32, uint64_t{1} << 48);
+
   mon_timeout = cct->_conf.get_val<std::chrono::seconds>("rados_mon_op_timeout");
   osd_timeout = cct->_conf.get_val<std::chrono::seconds>("rados_osd_op_timeout");
   dispatch_to_session_strand = cct->_conf.get_val<bool>("objecter_dispatch_to_session_strand");

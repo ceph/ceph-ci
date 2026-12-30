@@ -43,6 +43,14 @@ add_executable(unittest_objecter_direct_reads
 add_ceph_unittest(unittest_objecter_direct_reads)
 target_link_libraries(unittest_objecter_direct_reads osdc global ${BLKID_LIBRARIES})
 
+# unittest_objecter_notify
+add_executable(unittest_objecter_notify
+  test_objecter_notify.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_objecter_notify)
+target_link_libraries(unittest_objecter_notify osdc global ${BLKID_LIBRARIES})
+
 # unittest_objecter_core_routes
 add_executable(unittest_objecter_core_routes
   test_objecter_core_routes.cc

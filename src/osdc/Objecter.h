@@ -1781,7 +1781,7 @@ private:
   std::atomic<uint64_t> last_subsystem{0};
   std::atomic<unsigned> inflight_ops{0};
   std::atomic<int> client_inc{-1};
-  uint64_t max_linger_id{0};
+  uint64_t max_linger_id; // starts at a random number, see the constructor
   std::atomic<unsigned> num_in_flight{0};
   std::atomic<int> global_op_flags{0}; // flags which are applied to each IO op
   bool keep_balanced_budget = false;
@@ -2553,8 +2553,10 @@ public:
     const LingerOp& operator=(const LingerOp& r) = delete;
     LingerOp(const LingerOp& o) = delete;
 
-    uint64_t get_cookie() {
-      return reinterpret_cast<uint64_t>(this);
+    /// Names it to the OSD and the user. Not its address: a message for one
+    /// that is gone must not reach another that got the same memory.
+    uint64_t get_cookie() const {
+      return linger_id;
     }
   };
 
@@ -2703,8 +2705,6 @@ public:
   void update_pool_full_map(std::map<int64_t, bool>& pool_full_map);
 
   std::map<uint64_t, LingerOp*> linger_ops;
-  // we use this just to confirm a cookie is valid before dereferencing the ptr
-  std::unordered_set<LingerOp*> linger_ops_set;
 
   std::map<ceph_tid_t,PoolStatOp*> poolstat_ops;
   std::map<ceph_tid_t,StatfsOp*> statfs_ops;
