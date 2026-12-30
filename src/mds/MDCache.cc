@@ -275,12 +275,12 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
   }
   if (changed.count("mds_export_ephemeral_distributed_balanced")) {
     export_ephemeral_distributed_balanced = g_conf().get_val<bool>("mds_export_ephemeral_distributed_balanced");
-    update_ephemeral_dist_frag_bits(mdsmap.get_max_mds(), false);
+    update_ephemeral_dist_frag_bits(mdsmap, false);
     dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
     ephemeral_pin_config_changed = true;
   }
   if (changed.count("mds_export_ephemeral_distributed_factor")) {
-    update_ephemeral_dist_frag_bits(mdsmap.get_max_mds(), false);
+    update_ephemeral_dist_frag_bits(mdsmap, false);
     dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
     ephemeral_pin_config_changed = true;
   }
@@ -15541,8 +15541,9 @@ void MDCache::dump_dir(Formatter *f, CDir *dir, bool dentry_dump) {
   f->close_section();
 }
 
-void MDCache::update_ephemeral_dist_frag_bits(mds_rank_t max_mds, bool max_mds_changed)
+void MDCache::update_ephemeral_dist_frag_bits(const MDSMap &mdsmap, bool ranks_changed)
 {
+  const mds_rank_t max_mds = mdsmap.get_max_mds();
   unsigned n = 0;
   if (max_mds > 1) {
     double want = g_conf().get_val<double>("mds_export_ephemeral_distributed_factor");
@@ -15558,18 +15559,29 @@ void MDCache::update_ephemeral_dist_frag_bits(mds_rank_t max_mds, bool max_mds_c
   export_ephemeral_dist_frag_bits = n;
   if (n == 0) {
     export_ephemeral_dist_table.clear();
-  } else if (export_ephemeral_dist_table.size() != (1U << n) || max_mds_changed) {
-    export_ephemeral_dist_table = build_ephemeral_dist_table(1U << n, max_mds);
+  } else if (export_ephemeral_dist_table.size() != (1U << n) || ranks_changed) {
+    // only the ranks that are in, like hash_into_rank_bucket()
+    const auto ranks = std::min<int>(max_mds, mdsmap.get_num_in_mds());
+    export_ephemeral_dist_table =
+      build_ephemeral_dist_table(1U << n, std::max(ranks, 1));
   }
 }
 
 void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
   const mds_rank_t max_mds = mdsmap.get_max_mds();
 
+  // a rank usually gets in only after max_mds was raised, see
+  // hash_into_rank_bucket()
+  const auto num_ranks = std::min<int>(max_mds, mdsmap.get_num_in_mds());
+  const auto old_num_ranks = std::min<int>(oldmap.get_max_mds(),
+					   oldmap.get_num_in_mds());
+  const bool ranks_changed = max_mds != oldmap.get_max_mds() ||
+			     num_ranks != old_num_ranks;
+
   // update the ephemeral distributed pin split floor before (re)queueing any
   // export pins below, since queue_export_pin() consults it to decide whether
   // a directory needs to be split further
-  update_ephemeral_dist_frag_bits(max_mds, max_mds != oldmap.get_max_mds());
+  update_ephemeral_dist_frag_bits(mdsmap, ranks_changed);
 
   // process export_pin_delayed_queue whenever a new MDSMap received
   auto &q = export_pin_delayed_queue;
@@ -15588,12 +15600,7 @@ void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
     in->queue_export_pin(export_pin);
   }
 
-  // a rank usually gets in only after max_mds was raised, see
-  // hash_into_rank_bucket()
-  const auto num_ranks = std::min<int>(max_mds, mdsmap.get_num_in_mds());
-  const auto old_num_ranks = std::min<int>(oldmap.get_max_mds(),
-					   oldmap.get_num_in_mds());
-  if (max_mds != oldmap.get_max_mds() || num_ranks != old_num_ranks) {
+  if (ranks_changed) {
     dout(10) << "Checking ephemerally pinned directories for redistribute due to max_mds"
 	     << " or in ranks change." << dendl;
     /* copy to vector to avoid removals during iteration */
