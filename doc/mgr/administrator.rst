@@ -404,6 +404,39 @@ To list only the commands that start with a given prefix, put the prefix
 before ``-h``, for example ``ceph orch -h``.
 
 
+Running modules in their own processes
+--------------------------------------
+
+By default every manager module runs inside the ``ceph-mgr`` process and
+shares its Python interpreter lock. A module listed in
+:confval:`mgr_process_modules` runs in its own ``python3`` process instead,
+behind a small proxy in ``ceph-mgr``:
+
+- A crash or an out-of-memory kill of that process leaves ``ceph-mgr``
+  running, and only that module restarts. While it restarts, its commands
+  fail with ``EAGAIN``, and the cluster reports ``MGR_MODULE_RESTARTED``
+  until the new process has stayed up for five minutes. A module whose
+  process dies five times in ten minutes is marked failed
+  (``MGR_MODULE_ERROR``), as a module that fails in ``ceph-mgr`` is.
+- The module's own Python code runs under its own interpreter lock, so it
+  does not hold up the other modules. Its calls into the manager, for
+  example to read cluster maps, still take the manager's lock briefly.
+- The ``cpu_usage`` and ``mem_rss_current`` performance counters of the
+  module describe its process, and the manager restarts a module process
+  whose memory grows past :confval:`mgr_process_module_rss_limit`.
+
+Each such module costs a Python interpreter of its own, and a copy of each
+cluster map it reads. The setting is read when the manager starts, so fail
+the active manager to apply it, for example:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr_process_modules prometheus
+   ceph mgr fail
+
+The module process runs as the same user as ``ceph-mgr``: it isolates
+faults, not privileges.
+
 Configuration
 -------------
 
@@ -411,6 +444,8 @@ Configuration
 .. confval:: mgr_initial_modules
 .. confval:: mgr_disabled_modules
 .. confval:: mgr_standby_modules
+.. confval:: mgr_process_modules
+.. confval:: mgr_process_module_rss_limit
 .. confval:: mgr_data
 .. confval:: mgr_tick_period
 .. confval:: mon_mgr_beacon_grace

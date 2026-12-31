@@ -358,7 +358,7 @@ options:
   - startup
 - name: mgr_process_modules
   type: str
-  level: dev
+  level: advanced
   desc: List of manager modules to run in their own processes
   long_desc: A comma delimited list of module names. This list is read by manager
     when it starts. Each module in this list runs in its own python3 process, behind

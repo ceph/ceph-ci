@@ -736,6 +736,17 @@ If the modules are still failing to initialize, please file a bug
 report under the `"mgr" project <https://tracker.ceph.com/projects/mgr>`_
 for further assistance.
 
+MGR_MODULE_RESTARTED
+____________________
+
+The process of a Manager module that runs in its own process (see
+:confval:`mgr_process_modules`) died, and the Manager restarted the module.
+The detail names the process and how it exited: for example, killed by a
+signal after an out-of-memory kill or after its memory grew past
+:confval:`mgr_process_module_rss_limit`. The warning clears once the new
+process has stayed up for five minutes. If the process keeps dying, the
+module is marked failed and ``MGR_MODULE_ERROR`` is raised instead.
+
 OSDs
 ----
 
