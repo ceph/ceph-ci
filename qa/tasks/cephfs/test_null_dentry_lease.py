@@ -17,7 +17,6 @@ missing, gets the long lease.
 import contextlib
 import logging
 import os
-import threading
 import time
 
 from teuthology.exceptions import CommandFailedError
@@ -104,7 +103,7 @@ print(enoent)
         # mount_b no lease on a null dentry, which the tests would count
         started = "writer-started"
         flag = os.path.join(self.mount_b.mountpoint, started)
-        t = threading.Thread(target=self.mount_b.run_python, daemon=True, args=(f"""
+        writer = self.mount_b._run_python(f"""
 import os, time
 end = time.monotonic() + {secs} + {RETRIES * 2 * (DEFAULT_LEASE + 15)}
 k = 0
@@ -115,8 +114,7 @@ while time.monotonic() < end and os.path.exists("{flag}"):
     os.unlink(p)
     k += 1
     time.sleep(0.2)
-""",))
-        t.start()
+""")
         try:
             # starting the writer can take a while (e.g. in a netns); its
             # first creates must have taken Fs away from mount_a
@@ -126,7 +124,9 @@ while time.monotonic() < end and os.path.exists("{flag}"):
             yield
         finally:
             self.mount_b.run_shell(["rm", "-f", started])
-            t.join()
+            # only now: vstart_runner closes stdin in wait(), and stdin-killer
+            # kills the writer 5 s after that
+            writer.wait()
 
     def _num_leases(self, mount):
         gid = int(mount.get_global_id())
