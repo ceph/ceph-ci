@@ -15,6 +15,10 @@
 // Include this first to get python headers earlier
 #include "Gil.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+#include <atomic>
+
 #include "ActivePyModules.h"
 
 #include <rocksdb/version.h>
@@ -77,6 +81,23 @@ ActivePyModules::ActivePyModules(
   have_local_config_map = mon_provides_kv_sub;
   _refresh_config_map();
   cmd_finisher.start();
+
+  gen_page_keys = api_cache.keys();
+  gen_page_fd = memfd_create("ceph-mgr-generations", MFD_CLOEXEC);
+  const size_t len = gen_page_keys.size() * sizeof(*gen_page);
+  if (gen_page_fd >= 0 && ftruncate(gen_page_fd, len) == 0) {
+    void *p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, gen_page_fd, 0);
+    if (p != MAP_FAILED) {
+      gen_page = static_cast<uint64_t*>(p);
+    }
+  }
+  if (!gen_page) {
+    derr << "no generation page for module processes: " << cpp_strerror(errno) << dendl;
+    if (gen_page_fd >= 0) {
+      ::close(gen_page_fd);
+      gen_page_fd = -1;
+    }
+  }
 }
 
 ActivePyModules::~ActivePyModules()
@@ -90,6 +111,11 @@ ActivePyModules::~ActivePyModules()
 
   // Stop the finisher thread
   cmd_finisher.stop();
+
+  if (gen_page) {
+    munmap(gen_page, gen_page_keys.size() * sizeof(*gen_page));
+    ::close(gen_page_fd);
+  }
 }
 
 void ActivePyModules::dump_server(const std::string &hostname,
@@ -579,6 +605,49 @@ bool ActivePyModules::dump_data(std::string_view what, Formatter &f, bool python
   return true;
 }
 
+std::shared_ptr<const std::string> ActivePyModules::get_json(
+  std::string_view what, uint64_t known_gen, uint64_t *gen)
+{
+  const bool cacheable = api_cache.is_cacheable(what);
+  *gen = cacheable ? api_cache.generation(what) : 0;
+  if (cacheable && *gen == known_gen) {
+    return nullptr;
+  }
+  const bool use_cache = cacheable && api_cache.is_enabled();
+  if (use_cache) {
+    std::lock_guard l(json_cache_lock);
+    if (auto i = json_cache.find(what);
+        i != json_cache.end() && i->second.first == *gen) {
+      return i->second.second;
+    }
+  }
+  PyJSONFormatter f;
+  f.open_object_section("");
+  const bool known = dump_data(what, f, false);
+  f.close_section();
+  if (!known) {
+    derr << "Python module requested unknown data '" << what << "'" << dendl;
+  }
+  std::ostringstream ss;
+  f.flush(ss);
+  auto json = std::make_shared<const std::string>(known ? ss.str() : "null");
+  if (use_cache) {
+    std::lock_guard l(json_cache_lock);
+    // a generation bumped meanwhile only makes the next call dump again
+    json_cache.insert_or_assign(std::string(what), std::pair{*gen, json});
+  }
+  return json;
+}
+
+void ActivePyModules::publish_generation(std::string_view key)
+{
+  auto i = std::find(gen_page_keys.begin(), gen_page_keys.end(), key);
+  if (gen_page && i != gen_page_keys.end()) {
+    std::atomic_ref(gen_page[i - gen_page_keys.begin()]).store(
+      api_cache.generation(key), std::memory_order_release);
+  }
+}
+
 void ActivePyModules::start_one(PyModuleRef py_module)
 {
   std::lock_guard l(lock);
@@ -634,6 +703,7 @@ void ActivePyModules::notify_all(const std::string &notify_type,
   
   // invalidate api cache for this notify type
   api_cache.invalidate(notify_type);
+  publish_generation(notify_type);
 
   dout(10) << __func__ << ": notify_all " << notify_type << dendl;
   for (auto& [name, module] : modules) {
@@ -1608,6 +1678,7 @@ void ActivePyModules::config_notify()
 {
   std::lock_guard l(lock);
   api_cache.invalidate("config");
+  publish_generation("config");
   for (auto& [name, module] : modules) {
     // Send all python calls down a Finisher to avoid blocking
     // C++ code, and avoid any potential lock cycles.

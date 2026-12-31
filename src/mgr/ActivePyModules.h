@@ -35,6 +35,7 @@
 #include "OSDPerfMetricTypes.h"
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -69,12 +70,30 @@ class ActivePyModules
   Finisher &finisher;
   ThreadMonitor* m_thread_monitor = nullptr;
   MgrMapCache api_cache;
+  // JSON of the cacheable keys for module processes, with the api_cache
+  // generation each was dumped at
+  ceph::mutex json_cache_lock = ceph::make_mutex("ActivePyModules::json_cache_lock");
+  std::map<std::string, std::pair<uint64_t, std::shared_ptr<const std::string>>,
+           std::less<>> json_cache;
+  // the api_cache generation of each cacheable key, in a memfd that module
+  // processes map read-only, so that an unchanged get() asks nothing
+  std::vector<std::string> gen_page_keys;
+  int gen_page_fd = -1;
+  uint64_t *gen_page = nullptr;
+  void publish_generation(std::string_view key);
   // Fill f with `what`; take the GIL to format only if `python`.
   bool dump_data(std::string_view what, ceph::Formatter &f, bool python);
   // Internal C API producer; its new reference is immediately adopted by the
   // owning cacheable_get_python() interface.
   PyObject* get_python(std::string_view what, bool use_cache);
 public:
+  // JSON of `what` for a module process, built without the GIL.  nullptr if
+  // known_gen is current; *gen is 0 for a key with no generation.
+  std::shared_ptr<const std::string> get_json(std::string_view what,
+                                              uint64_t known_gen, uint64_t *gen);
+  std::pair<int, std::vector<std::string>> get_generation_page() const {
+    return {gen_page_fd, gen_page_keys};
+  }
   Finisher cmd_finisher;
 private:
   DaemonServer &server;
