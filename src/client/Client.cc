@@ -17874,6 +17874,11 @@ retry:
 
   if (should_check_perms()) {
     if (int rc = may_delete(wdr, perm); rc < 0) {
+      if (!in) {
+        // ENOENT comes first if the name does not exist
+        skip_lookup = false;
+        goto retry;
+      }
       return rc;
     }
     if (!in && perm.uid() != 0 && (wdr.diri->mode & S_ISVTX) &&

@@ -1295,6 +1295,35 @@ class TestSkipLookup(CephFSTestCase):
         self.assertLess(lookups, count // 10)
         self.assertEqual(unlinks, count)
 
+    def test_unlink_missing_without_permission(self):
+        """
+        That unlinking a missing name in a directory that the caller cannot
+        write to fails with ENOENT, with and without the lookup, and an
+        existing name with EACCES.
+        """
+        self.mount_a.run_shell(["mkdir", "-m", "755", "ro"])
+        self.mount_a.run_shell(["touch", "ro/file"])
+        path = os.path.join(self.mount_a.cephfs_mntpt or "/", "ro")
+        out = json.loads(self.mount_a.run_python(dedent(f"""
+            import cephfs, json
+            res = []
+            for skip in ("false", "true"):
+                fs = cephfs.LibCephFS(conffile='')
+                fs.conf_set('client_unlink_skip_lookup', skip)
+                fs.conf_set('client_mount_uid', '1000')
+                fs.conf_set('client_mount_gid', '1000')
+                fs.mount(filesystem_name='{self.fs.name}'.encode())
+                for name in ("missing", "file"):
+                    try:
+                        fs.unlink('{path}/' + name)
+                        res.append(None)
+                    except cephfs.Error as e:
+                        res.append(type(e).__name__)
+                fs.shutdown()
+            print(json.dumps(res))
+            """)))
+        self.assertEqual(out, ["ObjectNotFound", "PermissionDenied"] * 2)
+
     def test_unlink_without_lookup_cases(self):
         """
         That an unlink gives the same result with and without the lookup,
