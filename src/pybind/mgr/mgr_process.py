@@ -26,6 +26,7 @@ import pickle
 import queue
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -33,7 +34,7 @@ import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.connection import Connection
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
 # how long shutdown() waits for the module process before killing it
@@ -213,6 +214,8 @@ def _proxy_base() -> type:
             self._child: Optional[subprocess.Popen] = None
             self._stopping = False
             self._failure = ''
+            # (name, addrs) of the clients the child registered
+            self._clients: Set[Tuple[str, str]] = set()
 
         def serve(self) -> None:
             with self._lock:
@@ -232,6 +235,11 @@ def _proxy_base() -> type:
             self.log.info('module process %d started', self._child.pid)
             self._ep.run()
             rc = self._child.wait()
+            # a dead process needs no fencing at failover
+            with self._lock:
+                clients, self._clients = self._clients, set()
+            for client in clients:
+                self._ceph_unregister_client(*client)
             if not self._stopping:
                 raise ModuleProcessDied('module process {} {}{}'.format(
                     self._child.pid, _exit_reason(rc),
@@ -283,12 +291,30 @@ def _proxy_base() -> type:
                 if name == '_ceph_get':
                     # cached results are mappingproxy, which does not pickle
                     a = (a[0], True)
+                elif name in ('_ceph_register_client', '_ceph_unregister_client'):
+                    a = self._track_client(name == '_ceph_register_client', *a)
                 return getattr(self, name)(*a, **kw)
             if kind == 'send_command':
                 rid, a, kw = args
                 self._ceph_send_command(_ResultRelay(self._ep, rid), *a, **kw)
                 return None
             raise ValueError('unknown call {}'.format(kind))
+
+        def _track_client(self, register: bool, client: Optional[str], addrs: str,
+                          replace: bool = False) -> Tuple[Any, ...]:
+            # ceph-mgr registers its own libcephsqlite client under that name,
+            # and replace would drop it
+            if client == 'libcephsqlite':
+                client = self.module_name + '.libcephsqlite'
+            client = client or self.module_name
+            with self._lock:
+                if not register:
+                    self._clients.discard((client, addrs))
+                    return client, addrs
+                if replace:
+                    self._clients = {c for c in self._clients if c[0] != client}
+                self._clients.add((client, addrs))
+            return client, addrs, replace
 
         def _on_post(self, kind: str, args: Tuple[Any, ...]) -> None:
             if kind == 'log':
@@ -402,6 +428,51 @@ class _Child:
         setattr(m, 'mgr_log', lambda level, record: child.ep.post('mgr_log', level, record))
         return m
 
+    def setup_clients(self) -> None:
+        """
+        librados, cephfs and libcephsqlite of the module's own, as the
+        mgr.<id> that ceph-mgr runs as: ceph-mgr's clients cannot cross into
+        this process.
+        """
+        def get(binding: str, *args: Any) -> Any:
+            return self.ep.call('ceph', binding, args, {})
+        name = 'mgr.' + get('_ceph_get_mgr_id')
+        keyring = str(get('_ceph_get_option', 'keyring'))
+        conf = get('_ceph_get_ceph_conf_path')
+        # ceph-mgr may have the mons from its command line, not ceph.conf
+        options = {'keyring': keyring}
+        mon_host = str(get('_ceph_get_option', 'mon_host') or '')
+        if mon_host:
+            options['mon_host'] = mon_host
+        # libcephsqlite reads its identity from the environment
+        os.environ['CEPH_ARGS'] = ' '.join(filter(None, (
+            os.environ.get('CEPH_ARGS'), '--name', name,
+            *('--{} {}'.format(k.replace('_', '-'), v) for k, v in options.items()))))
+        if conf:
+            os.environ['CEPH_CONF'] = conf
+        try:
+            db = sqlite3.connect(':memory:')
+            db.enable_load_extension(True)
+            # registers the ceph VFS, which stays after close
+            db.load_extension('libcephsqlite.so')
+            db.close()
+        except (AttributeError, sqlite3.Error) as e:
+            self.log(1, 'no libcephsqlite, so no db: {}'.format(e))
+
+        import mgr_module
+        import rados
+
+        def own_rados(module: Any) -> rados.Rados:
+            if module._rados:
+                return module._rados
+            r = rados.Rados(name=name, conffile=conf, conf=options)
+            r.connect()
+            module._ceph_register_client(None, r.get_addrs(), False)
+            module._rados = r
+            return r
+        # in place of MgrModule.rados, which wraps ceph-mgr's CephContext
+        setattr(mgr_module.MgrModule, 'rados', property(own_rados))
+
     def _on_call(self, kind: str, args: Tuple[Any, ...]) -> Any:
         if kind == 'command':
             return tuple(self.module._handle_command(*args))
@@ -457,6 +528,7 @@ class _Child:
         threading.Thread(target=self._read, daemon=True, name='reader').start()
         try:
             from mgr_module import MgrModule
+            self.setup_clients()
             mod = importlib.import_module(self.name)
             # the first MgrModule subclass, as PyModule::load_subclass_of() picks
             cls = next(v for v in vars(mod).values()
