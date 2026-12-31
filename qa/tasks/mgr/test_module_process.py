@@ -51,9 +51,37 @@ class TestModuleProcess(MgrTestCase):
         self.mgr_cluster.mon_manager.raw_cluster_cmd(
             'mgr', 'self-test', 'module', 'orchestrator')
 
-    def test_kill(self):
+    def _kill_child(self):
+        old = self._child_pid()
+        self._remote().run(args=['sudo', 'kill', '-9', old])
+        return old
+
+    def test_restart(self):
         gid = self.mgr_cluster.get_mgr_map()['active_gid']
-        self._remote().run(args=['sudo', 'kill', '-9', self._child_pid()])
+        old = self._kill_child()
+        self.wait_for_health('MGR_MODULE_RESTARTED', 30)
+        self.wait_until_true(lambda: self._child_pid() not in ('', old), timeout=30)
+        self.assertEqual(self.mgr_cluster.get_mgr_map()['active_gid'], gid)
+        self.wait_until_true(lambda: self._python_version_ok(), timeout=30)
+
+    def _python_version_ok(self):
+        try:
+            self.mgr_cluster.mon_manager.raw_cluster_cmd(
+                'mgr', 'self-test', 'python-version')
+            return True
+        except CommandFailedError as e:
+            # EAGAIN until the new process is ready
+            self.assertEqual(e.exitstatus, errno.EAGAIN)
+            return False
+
+    def test_crash_loop(self):
+        gid = self.mgr_cluster.get_mgr_map()['active_gid']
+        # the fifth death in ten minutes fails the module
+        for _ in range(4):
+            old = self._kill_child()
+            self.wait_until_true(lambda: self._child_pid() not in ('', old),
+                                 timeout=60)
+        self._kill_child()
         self.wait_for_health('MGR_MODULE_ERROR', 30)
         self.assertEqual(self.mgr_cluster.get_mgr_map()['active_gid'], gid)
         with self.assertRaises(CommandFailedError) as e:
