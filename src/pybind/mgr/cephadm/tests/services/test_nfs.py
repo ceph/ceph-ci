@@ -245,6 +245,7 @@ class TestNFS:
                 ceph_conf = nfs_generated_conf['config']
                 assert '[client]' in ceph_conf
                 assert 'objecter_dispatch_to_session_strand = true' in ceph_conf
+                assert 'client_sync_metadata = true' in ceph_conf
 
             nfs_spec = NFSServiceSpec(
                 service_id="bar",

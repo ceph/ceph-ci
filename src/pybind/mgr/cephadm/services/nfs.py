@@ -305,6 +305,8 @@ class NFSService(CephService):
         conf_lines = [
             '[client]',
             f'\tobjecter_dispatch_to_session_strand = {str(strand).lower()}',
+            # an NFS server must not reply before a change is on stable storage
+            '\tclient_sync_metadata = true',
         ]
 
         if spec.enable_cephfs_client_log:
