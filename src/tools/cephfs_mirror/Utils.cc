@@ -70,6 +70,19 @@ int connect(std::string_view client_name, std::string_view cluster_name,
     }
   }
 
+  // The daemon serves this path already.  Binding it a second time pings the
+  // daemon, and if its admin socket thread waits for our caller's lock, the ping
+  // times out and the socket is replaced, then removed with this context.
+  if (cct->_conf.get_val<std::string>("admin_socket") ==
+      g_ceph_context->_conf.get_val<std::string>("admin_socket")) {
+    r = cct->_conf.set_val("admin_socket", "");
+    if (r < 0) {
+      derr << ": could not clear admin_socket: " << cpp_strerror(r) << dendl;
+      cct->put();
+      return r;
+    }
+  }
+
   dout(10) << ": using mon addr=" << cct->_conf.get_val<std::string>("mon_host") << dendl;
 
   cluster->reset(new librados::Rados());
