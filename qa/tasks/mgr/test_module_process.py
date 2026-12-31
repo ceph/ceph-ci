@@ -2,6 +2,8 @@ import errno
 import json
 import logging
 
+import requests
+
 from teuthology.exceptions import CommandFailedError
 
 from .mgr_test_case import MgrTestCase
@@ -151,3 +153,39 @@ class TestModuleProcess(MgrTestCase):
                              timeout=30)
         ps = self._remote().sh('ps -o stat= -p {} || true'.format(old)).strip()
         self.assertEqual(ps, '')
+
+
+class TestPrometheusProcess(MgrTestCase):
+    """
+    That prometheus serves the same metrics in its own process as in
+    ceph-mgr.
+    """
+    MGRS_REQUIRED = 1
+
+    def setUp(self):
+        super().setUp()
+        self.setup_mgrs()
+
+    def tearDown(self):
+        self.config_rm('mgr', 'mgr_process_modules')
+        super().tearDown()
+
+    def _families(self):
+        text = requests.get(self._get_uri('prometheus') + 'metrics').text
+        return sorted(line.split()[2] for line in text.splitlines()
+                      if line.startswith('# TYPE '))
+
+    def test_metrics(self):
+        self._assign_ports('prometheus', 'server_port')
+        self._load_module('prometheus')
+        in_mgr = self._families()
+        self.assertNotEqual(in_mgr, [])
+
+        self.config_set('mgr', 'mgr_process_modules', 'prometheus')
+        self.setup_mgrs()
+        self._assign_ports('prometheus', 'server_port')
+        self._load_module('prometheus')
+        remote = self.mgr_cluster.mgr_daemons[self.mgr_cluster.get_active_id()].remote
+        self.assertNotEqual(
+            remote.sh('pgrep -f "mgr_process [p]rometheus" || true').strip(), '')
+        self.assertEqual(self._families(), in_mgr)
