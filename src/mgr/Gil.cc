@@ -258,7 +258,7 @@ gil_wait timed_restore_thread(const char *caller, PyThreadState *ts)
 
 } // anonymous namespace
 
-static void assert_gil()
+void assert_gil()
 {
   /* Using PyGILState_Check() isn't appropriate:
    *

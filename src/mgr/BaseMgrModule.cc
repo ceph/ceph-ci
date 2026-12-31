@@ -913,11 +913,10 @@ ceph_clear_all_progress_events(BaseMgrModule *self, PyObject *args)
 
 
 
-// Call another module with pickled arguments and return its pickled
-// result.  Takes the GIL as held; on failure a Python error is set.
+// Call a module with pickled arguments and return its pickled result.
+// Takes the GIL as held; on failure a Python error is set.
 static std::optional<std::vector<std::byte>>
-dispatch_remote_pickled(BaseMgrModule *self,
-                        const char *other_module,
+dispatch_remote_pickled(ActivePyModule &target,
                         const char *method,
                         std::span<std::byte const> pickled_args,
                         std::span<std::byte const> pickled_kwargs)
@@ -926,7 +925,7 @@ dispatch_remote_pickled(BaseMgrModule *self,
   // both for checking for method existence and for executing method.
   without_gil_t no_gil;
 
-  if (!self->py_modules->method_exists(other_module, method)) {
+  if (!target.method_exists(method)) {
     no_gil.acquire_gil();
     PyErr_SetString(PyExc_NameError, "Method not found");
     return std::nullopt;
@@ -935,8 +934,7 @@ dispatch_remote_pickled(BaseMgrModule *self,
   std::string err;
   bool crash_dump = true;
   std::optional<std::vector<std::byte>> maybe_pickled_ret =
-    self->py_modules->dispatch_remote(
-      other_module,
+    target.dispatch_remote(
       method,
       pickled_args,
       pickled_kwargs,
@@ -946,17 +944,7 @@ dispatch_remote_pickled(BaseMgrModule *self,
   no_gil.acquire_gil();
 
   if (!maybe_pickled_ret) {
-    std::stringstream ss;
-    ss << "Remote method threw exception: " << err;
-    PyErr_SetString(PyExc_RuntimeError, ss.str().c_str());
-    // NotImplementedError is the documented way for a module to signal
-    // that it doesn't implement an optional method (see dispatch_remote()
-    // in ActivePyModule.cc); it isn't a fault, so don't log it as one.
-    if (crash_dump) {
-      derr << ss.str() << dendl;
-    } else {
-      dout(10) << ss.str() << dendl;
-    }
+    set_wrapped_remote_exception("Remote method threw exception: "s + err, crash_dump);
   }
   return maybe_pickled_ret;
 }
@@ -976,33 +964,44 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
 
   // Early error handling, because if the module doesn't exist then we
   // won't be able to use its thread state to set python error state
-  // inside dispatch_remote().
-  if (!self->py_modules->module_exists(other_module)) {
+  // inside dispatch_remote(). Resolved once and reused below instead of
+  // looking the module up by name again for each subsequent decision.
+  auto target = self->py_modules->get_module(other_module);
+  if (!target) {
     derr << "no module '" << other_module << "'" << dendl;
     PyErr_SetString(PyExc_ImportError, "Module not found");
     return nullptr;
   }
-  if (!self->py_modules->module_available(other_module)) {
+  if (!target->is_available()) {
     PyErr_SetString(PyExc_ImportError, "Module process restarting");
     return nullptr;
+  }
+
+  // If the caller shares an interpreter with the target module, skip
+  // pickling entirely and call the method directly under the GIL we
+  // already hold. Not for a module in its own process: its proxy relays
+  // the pickled bytes, and a direct call would run in ceph-mgr instead.
+  if (!target->py_module->use_process &&
+      self->this_module->py_module->shares_interpreter(*target->py_module)) {
+    return target->dispatch_remote_direct(method, remote_args, remote_kwargs);
   }
 
   auto pmodule = self->this_module->py_module->pPickleModule;
   auto pickled_args = PyObject_CallMethod(pmodule, "dumps", "(O)", remote_args);
   if (pickled_args == nullptr) {
-    std::string caller = "ceph_dispatch_remote "s + " " + method;
-    std::string err = handle_pyerror(true, other_module, caller);
-    PyErr_SetString(PyExc_RuntimeError, err.c_str());
-    derr << err << dendl;
+    std::string caller = "ceph_dispatch_remote "s + method;
+    std::string msg = "Failed to serialize remote() arguments: "s
+      + handle_pyerror(true, other_module, caller);
+    set_wrapped_remote_exception(msg, true);
     return nullptr;
   }
 
   auto pickled_kwargs = PyObject_CallMethod(pmodule, "dumps", "(O)", remote_kwargs);
   if (pickled_kwargs == nullptr) {
-    std::string caller = "ceph_dispatch_remote "s + " " + method;
-    std::string err = handle_pyerror(true, other_module, caller);
-    PyErr_SetString(PyExc_RuntimeError, err.c_str());
-    derr << err << dendl;
+    std::string caller = "ceph_dispatch_remote "s + method;
+    std::string msg = "Failed to serialize remote() keyword arguments: "s
+      + handle_pyerror(true, other_module, caller);
+    set_wrapped_remote_exception(msg, true);
 
     Py_DECREF(pickled_args);
     return nullptr;
@@ -1011,7 +1010,7 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
   // we retain these references across the dispatch_remote call so that
   // we can pass string_view and avoid the copy
   auto maybe_pickled_ret = dispatch_remote_pickled(
-    self, other_module, method,
+    *target, method,
     py_bytes_as_span(pickled_args), py_bytes_as_span(pickled_kwargs));
   Py_DECREF(pickled_kwargs);
   Py_DECREF(pickled_args);
@@ -1022,10 +1021,10 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
   auto pickled_ret_bytes = py_bytes_from_vec(*maybe_pickled_ret);
   auto ret = PyObject_CallMethod(pmodule, "loads", "(O)", pickled_ret_bytes);
   if (ret == nullptr) {
-    std::string caller = "ceph_dispatch_remote "s + " " + method;
-    std::string err = handle_pyerror(true, other_module, caller);
-    PyErr_SetString(PyExc_RuntimeError, err.c_str());
-    derr << err << dendl;
+    std::string caller = "ceph_dispatch_remote "s + method;
+    std::string msg = "Failed to deserialize remote() return value: "s
+      + handle_pyerror(true, other_module, caller);
+    set_wrapped_remote_exception(msg, true);
   }
   Py_XDECREF(pickled_ret_bytes);
   return ret;
@@ -1044,17 +1043,18 @@ ceph_dispatch_remote_pickled(BaseMgrModule *self, PyObject *args)
         &other_module, &method, &pickled_args, &pickled_kwargs)) {
     return nullptr;
   }
-  if (!self->py_modules->module_exists(other_module)) {
+  auto target = self->py_modules->get_module(other_module);
+  if (!target) {
     derr << "no module '" << other_module << "'" << dendl;
     PyErr_SetString(PyExc_ImportError, "Module not found");
     return nullptr;
   }
-  if (!self->py_modules->module_available(other_module)) {
+  if (!target->is_available()) {
     PyErr_SetString(PyExc_ImportError, "Module process restarting");
     return nullptr;
   }
   auto maybe_pickled_ret = dispatch_remote_pickled(
-    self, other_module, method,
+    *target, method,
     py_bytes_as_span(pickled_args), py_bytes_as_span(pickled_kwargs));
   if (!maybe_pickled_ret) {
     return nullptr;
