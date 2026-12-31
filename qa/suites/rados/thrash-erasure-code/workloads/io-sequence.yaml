@@ -9,8 +9,8 @@ overrides:
     disable_objectstore_tool_tests: true
     # The number of I/Os is fixed, so a slow cluster needs more time for them. In
     # that time some thrashers add PGs without end, until the OSDs do little else
-    # than peering.
-    max_pgs_per_pool_osd: 20
+    # than peering. With k=8 m=6, 10 PGs per OSD are 140 shards per OSD.
+    max_pgs_per_pool_osd: 10
   ceph:
     log-ignorelist:
       - \(POOL_APP_NOT_ENABLED\)
