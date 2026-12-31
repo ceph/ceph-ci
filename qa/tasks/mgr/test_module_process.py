@@ -42,7 +42,7 @@ class TestModuleProcess(MgrTestCase):
 
     def test_calls(self):
         self.assertNotEqual(self._child_pid(), '')
-        for part in ('config', 'store', 'misc', 'perf_counters'):
+        for part in ('osdmap', 'config', 'store', 'misc', 'perf_counters'):
             self._eval('mgr._self_test_{}()'.format(part))
         # get_context() needs the module process's own RADOS client (84082)
         self._eval('mgr.get_context = lambda: None; mgr._self_test_getters()')
