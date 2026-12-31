@@ -132,6 +132,16 @@ bool ActivePyModule::method_exists(const std::string &method) const
 {
   Gil gil(py_module->pMyThreadState, true);
 
+  if (py_module->use_process) {
+    // the proxy inherits MgrModule names; ask about the module's own class
+    auto r = PyObject_CallMethod(pClassInstance,
+      "_mgr_process_has_method", "(s)", method.c_str());
+    const bool exists = r == Py_True;
+    Py_XDECREF(r);
+    PyErr_Clear();
+    return exists;
+  }
+
   auto boundMethod = PyObject_GetAttrString(pClassInstance, method.c_str());
   if (boundMethod == nullptr) {
     return false;
@@ -156,6 +166,26 @@ std::optional<std::vector<std::byte>> ActivePyModule::dispatch_remote(
   // deserialize arguments.
 
   Gil gil(py_module->pMyThreadState, true);
+
+  if (py_module->use_process) {
+    // the proxy relays the pickled bytes; the child unpickles them
+    auto pickled_ret = PyObject_CallMethod(pClassInstance,
+      "_mgr_process_remote", "(sNN)", method.c_str(),
+      py_bytes_from_span(pickled_args), py_bytes_from_span(pickled_kwargs));
+    if (pickled_ret == nullptr) {
+      // NotImplementedError is not a fault, as below
+      const bool do_crash_dump = !PyErr_ExceptionMatches(PyExc_NotImplementedError);
+      std::string caller = "ActivePyModule::dispatch_remote "s + method;
+      *err = handle_pyerror(do_crash_dump, get_name(), caller);
+      if (crash_dump != nullptr) {
+        *crash_dump = do_crash_dump;
+      }
+      return std::nullopt;
+    }
+    std::vector<std::byte> ret = py_bytes_as_vec(pickled_ret);
+    Py_DECREF(pickled_ret);
+    return ret;
+  }
 
   auto pmodule = py_module->pPickleModule;
   auto pickled_args_bytes = py_bytes_from_span(pickled_args);

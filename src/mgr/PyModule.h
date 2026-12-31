@@ -118,6 +118,10 @@ public:
   // true unless module in mgr_subinterpreter_modules
   bool use_main_interpreter = true;
 
+  // true if module in mgr_process_modules: pClass is then a proxy that
+  // runs the module's class in a child process (mgr_process.py)
+  bool use_process = false;
+
   explicit PyModule(const std::string &module_name_);
 
   ~PyModule();
