@@ -1,4 +1,5 @@
 import errno
+import json
 import logging
 
 from teuthology.exceptions import CommandFailedError
@@ -75,15 +76,71 @@ class TestModuleProcess(MgrTestCase):
             return all(addr in blocklist for addr in old)
         self.wait_until_true(fenced, timeout=30)
 
-    def test_kill(self):
+    def _kill_child(self):
+        old = self._child_pid()
+        self._remote().run(args=['sudo', 'kill', '-9', old])
+        return old
+
+    def test_restart(self):
         gid = self.mgr_cluster.get_mgr_map()['active_gid']
-        self._remote().run(args=['sudo', 'kill', '-9', self._child_pid()])
+        old = self._kill_child()
+        self.wait_for_health('MGR_MODULE_RESTARTED', 30)
+        self.wait_until_true(lambda: self._child_pid() not in ('', old), timeout=30)
+        self.assertEqual(self.mgr_cluster.get_mgr_map()['active_gid'], gid)
+        self.wait_until_true(lambda: self._python_version_ok(), timeout=30)
+
+    def _python_version_ok(self):
+        try:
+            self.mgr_cluster.mon_manager.raw_cluster_cmd(
+                'mgr', 'self-test', 'python-version')
+            return True
+        except CommandFailedError as e:
+            # EAGAIN until the new process is ready
+            self.assertEqual(e.exitstatus, errno.EAGAIN)
+            return False
+
+    def test_crash_loop(self):
+        gid = self.mgr_cluster.get_mgr_map()['active_gid']
+        # the fifth death in ten minutes fails the module
+        for _ in range(4):
+            old = self._kill_child()
+            self.wait_until_true(lambda: self._child_pid() not in ('', old),
+                                 timeout=60)
+        self._kill_child()
         self.wait_for_health('MGR_MODULE_ERROR', 30)
         self.assertEqual(self.mgr_cluster.get_mgr_map()['active_gid'], gid)
         with self.assertRaises(CommandFailedError) as e:
             self.mgr_cluster.mon_manager.raw_cluster_cmd(
                 'mgr', 'self-test', 'python-version')
         self.assertEqual(e.exception.exitstatus, errno.EIO)
+
+    def _rss_counter(self):
+        perf = json.loads(self.mgr_cluster.mon_manager.raw_cluster_cmd(
+            'tell', 'mgr', 'perf', 'dump'))
+        return perf['mgr_module_selftest']['mem_rss_current']
+
+    def test_rss(self):
+        # the module's memory counter describes its own process
+        pid = self._child_pid()
+        rss = int(self._remote().sh('ps -o rss= -p {}'.format(pid))) * 1024
+        self.wait_until_true(lambda: abs(self._rss_counter() - rss) < rss / 4,
+                             timeout=30)
+
+        # and a process over the limit restarts, in the same active mgr
+        gid = self.mgr_cluster.get_mgr_map()['active_gid']
+        self.config_set('mgr', 'mgr_process_module_rss_limit', '400M')
+        try:
+            # the reply may lose the race with the kill
+            self.mgr_cluster.mon_manager.run_cluster_cmd(
+                args=['mgr', 'self-test', 'eval',
+                      "mgr.ballast = b'x' * (500 * 1024 * 1024)"],
+                check_status=False)
+            self.wait_until_true(lambda: self._child_pid() not in ('', pid),
+                                 timeout=60)
+            self.wait_for_health('MGR_MODULE_RESTARTED', 30)
+            self.assertEqual(self.mgr_cluster.get_mgr_map()['active_gid'], gid)
+        finally:
+            self.config_rm('mgr', 'mgr_process_module_rss_limit')
 
     def test_respawn(self):
         # enabling a module respawns the mgr in place; the old module

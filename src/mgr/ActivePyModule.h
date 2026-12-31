@@ -31,6 +31,7 @@
 
 #include <fmt/core.h>
 
+#include <atomic>
 #include <vector>
 #include <string>
 
@@ -50,8 +51,14 @@ private:
 
   std::string m_command_perms;
   const MgrSession* m_session = nullptr;
+
+  // false while a module process (mgr_process_modules) restarts
+  std::atomic<bool> available = true;
 public:
   Finisher finisher; // per active module finisher to execute commands
+
+  bool is_available() const { return available; }
+  void set_available(bool a) { available = a; }
 
 public:
   ActivePyModule(const PyModuleRef &py_module_,

@@ -62,6 +62,8 @@ private:
     long long utime = 0;
     long long stime = 0;
     long long rss_pages = 0;
+    // the module process utime and stime come from, 0 for this thread
+    pid_t process_pid = 0;
     ceph::mono_clock::time_point timestamp;
   };
 
@@ -88,6 +90,7 @@ private:
     bool main_ok = false;
     bool serve_ok = false;
     long long new_utime = 0, new_stime = 0;
+    pid_t new_process_pid = 0;
     ceph::mono_clock::time_point new_ts;
     double cpu_pct = 0;
     long long new_serve_utime = 0, new_serve_stime = 0;
@@ -106,7 +109,9 @@ private:
 
   void monitoring_loop();
   bool read_thread_stat(pid_t tid, long long& utime, long long& stime);
-  bool read_process_statm(long long& rss_pages);
+  bool read_stat(const std::string& stat_path, long long& utime, long long& stime);
+  bool read_process_statm(long long& rss_pages,
+                          const std::string& statm_path = "/proc/self/statm");
   long get_clock_ticks_per_sec() const;
   long get_page_size() const;
   double calculate_cpu_percentage(long long utime_diff, long long stime_diff, double elapsed_seconds);

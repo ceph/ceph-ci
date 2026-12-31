@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -121,6 +122,9 @@ public:
   // true if module in mgr_process_modules: pClass is then a proxy that
   // runs the module's class in a child process (mgr_process.py)
   bool use_process = false;
+
+  // pid of that child process while it runs, else 0
+  std::atomic<pid_t> process_pid = 0;
 
   explicit PyModule(const std::string &module_name_);
 
