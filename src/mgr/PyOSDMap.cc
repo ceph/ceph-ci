@@ -203,7 +203,7 @@ static PyObject *osdmap_map_pool_pgs_up(BasePyOSDMap* self, PyObject *args)
   }
   auto pi = self->osdmap->get_pg_pool(poolid);
   if (!pi)
-    return nullptr;
+    return PyDict_New();
   map<pg_t,vector<int>> pm;
   for (unsigned ps = 0; ps < pi->get_pg_num(); ++ps) {
     pg_t pgid(ps, poolid);
