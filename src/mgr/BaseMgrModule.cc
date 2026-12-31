@@ -397,6 +397,44 @@ ceph_state_get(BaseMgrModule *self, PyObject *args)
   return self->py_modules->cacheable_get_python(what, (bool)get_mutable).into_python();
 }
 
+// get() for a module process (mgr_process.py): (generation, JSON bytes),
+// or (generation, None) if known_generation is still current
+static PyObject*
+ceph_get_json(BaseMgrModule *self, PyObject *args)
+{
+  char *what = nullptr;
+  unsigned long long known_gen = UINT64_MAX;
+  if (!PyArg_ParseTuple(args, "s|K:ceph_get_json", &what, &known_gen)) {
+    return nullptr;
+  }
+  uint64_t gen = 0;
+  std::shared_ptr<const std::string> json;
+  {
+    without_gil_t no_gil;
+    json = self->py_modules->get_json(what, known_gen, &gen);
+  }
+  if (!json) {
+    return Py_BuildValue("(KO)", (unsigned long long)gen, Py_None);
+  }
+  return Py_BuildValue("(Ky#)", (unsigned long long)gen,
+                       json->data(), (Py_ssize_t)json->size());
+}
+
+// (fd, keys): the keys get() caches, and a memfd that holds the
+// generation of each at offset 8 * index, or -1
+static PyObject*
+ceph_get_generation_page(BaseMgrModule *self, PyObject *args)
+{
+  auto [fd, keys] = self->py_modules->get_generation_page();
+  PyObject *py_keys = PyList_New(0);
+  for (const auto& key : keys) {
+    PyObject *k = PyUnicode_FromString(key.c_str());
+    PyList_Append(py_keys, k);
+    Py_DECREF(k);
+  }
+  return Py_BuildValue("(iN)", fd, py_keys);
+}
+
 static PyObject*
 ceph_cache_map_erase(BaseMgrModule *self, PyObject *args)
 {
@@ -1754,6 +1792,12 @@ PyMethodDef BaseMgrModule_methods[] = {
 
   {"_ceph_dispatch_remote_pickled", (PyCFunction)ceph_dispatch_remote_pickled,
     METH_VARARGS, "Dispatch a call with pickled arguments to another module"},
+
+  {"_ceph_get_json", (PyCFunction)ceph_get_json, METH_VARARGS,
+   "Get a cluster object as JSON, for a module process"},
+
+  {"_ceph_get_generation_page", (PyCFunction)ceph_get_generation_page, METH_NOARGS,
+   "Get the memfd of cache generations, for module processes"},
 
   {"_ceph_add_osd_perf_query", (PyCFunction)ceph_add_osd_perf_query,
     METH_VARARGS, "Add an osd perf query"},

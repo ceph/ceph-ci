@@ -15,6 +15,10 @@
 // Include this first to get python headers earlier
 #include "Gil.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+#include <atomic>
+
 #include "ActivePyModules.h"
 
 #include <rocksdb/version.h>
@@ -77,6 +81,23 @@ ActivePyModules::ActivePyModules(
   have_local_config_map = mon_provides_kv_sub;
   _refresh_config_map();
   cmd_finisher.start();
+
+  gen_page_keys = api_cache.keys();
+  gen_page_fd = memfd_create("ceph-mgr-generations", MFD_CLOEXEC);
+  const size_t len = gen_page_keys.size() * sizeof(*gen_page);
+  if (gen_page_fd >= 0 && ftruncate(gen_page_fd, len) == 0) {
+    void *p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, gen_page_fd, 0);
+    if (p != MAP_FAILED) {
+      gen_page = static_cast<uint64_t*>(p);
+    }
+  }
+  if (!gen_page) {
+    derr << "no generation page for module processes: " << cpp_strerror(errno) << dendl;
+    if (gen_page_fd >= 0) {
+      ::close(gen_page_fd);
+      gen_page_fd = -1;
+    }
+  }
 }
 
 ActivePyModules::~ActivePyModules()
@@ -90,6 +111,11 @@ ActivePyModules::~ActivePyModules()
 
   // Stop the finisher thread
   cmd_finisher.stop();
+
+  if (gen_page) {
+    munmap(gen_page, gen_page_keys.size() * sizeof(*gen_page));
+    ::close(gen_page_fd);
+  }
 }
 
 namespace {
@@ -268,17 +294,7 @@ PyObjectRef ActivePyModules::cacheable_get_python(std::string_view what, bool ge
 
 PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
 {
-  PyFormatter py_formatter;
-  PyFormatterRO py_formatter_ro;
-  PyFormatter &f = use_cache ? (PyFormatter&)py_formatter_ro :
-                               py_formatter;
-  if (what == "fs_map") {
-    without_gil_t no_gil;
-    cluster_state.with_fsmap([&](const FSMap &fsmap) {
-      no_gil.acquire_gil();
-      fsmap.dump(&f);
-    });
-  } else if (what == "osdmap_crush_map_text") {
+  if (what == "osdmap_crush_map_text") {
     without_gil_t no_gil;
     bufferlist rdata;
     cluster_state.with_osdmap([&](const OSDMap &osd_map){
@@ -299,8 +315,32 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     });
     return pools_f.get();
+  }
+
+  PyFormatter py_formatter;
+  PyFormatterRO py_formatter_ro;
+  PyFormatter &f = use_cache ? (PyFormatter&)py_formatter_ro :
+                               py_formatter;
+  if (!dump_data(what, f, true)) {
+    derr << "Python module requested unknown data '" << what << "'" << dendl;
+    Py_RETURN_NONE;
+  }
+  return f.get();
+}
+
+bool ActivePyModules::dump_data(std::string_view what, Formatter &f, bool python)
+{
+  if (what == "osdmap_crush_map_text" || what == "osd_map_pools") {
+    // only get_python() builds these
+    return false;
+  } else if (what == "fs_map") {
+    without_gil_t no_gil{python};
+    cluster_state.with_fsmap([&](const FSMap &fsmap) {
+      no_gil.acquire_gil();
+      fsmap.dump(&f);
+    });
   } else if (what.substr(0, 7) == "osd_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_osdmap([&](const OSDMap &osd_map){
       no_gil.acquire_gil();
       if (what == "osd_map") {
@@ -314,7 +354,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     });
   } else if (what == "modified_config_options") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     auto all_daemons = daemon_state.get_all();
     std::set<string> names;
     for (auto& [key, daemon] : all_daemons) {
@@ -342,13 +382,13 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       config.show_config(&f);
     }
   } else if (what == "mon_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_monmap([&](const MonMap &monmap) {
       no_gil.acquire_gil();
       monmap.dump(&f);
     });
   } else if (what == "service_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_servicemap([&](const ServiceMap &service_map) {
       no_gil.acquire_gil();
       service_map.dump(&f);
@@ -357,7 +397,8 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
     // copy without the GIL, then take it once rather than once per daemon
     std::vector<std::tuple<std::string, std::string,
                            std::map<std::string, std::string>>> copies;
-    without_gil([&] {
+    {
+      without_gil_t no_gil{python};
       const auto dmc = daemon_state.get_by_service(
         what == "osd_metadata" ? "osd" : "mds");
       copies.reserve(dmc.size());
@@ -365,7 +406,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
         std::lock_guard l(state->lock);
         copies.emplace_back(key.name, state->hostname, state->metadata);
       }
-    });
+    }
     for (const auto &[name, hostname, metadata] : copies) {
       f.open_object_section(name.c_str());
       f.dump_string("hostname", hostname);
@@ -375,7 +416,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       f.close_section();
     }
   } else if (what == "pg_summary") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
         [&f, &no_gil](const PGMap &pg_map) {
           std::map<std::string, std::map<std::string, uint32_t> > osds;
@@ -421,7 +462,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
         }
     );
   } else if (what == "pg_status") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
         [&](const PGMap &pg_map) {
 	  no_gil.acquire_gil();
@@ -429,7 +470,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
         }
     );
   } else if (what == "pg_dump") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
       [&](const PGMap &pg_map) {
 	no_gil.acquire_gil();
@@ -437,7 +478,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     );
   } else if (what == "devices") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     daemon_state.with_devices2(
       [&] {
         with_gil(no_gil, [&] { f.open_array_section("devices"); });
@@ -450,7 +491,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
     });
   } else if (what.size() > 7 &&
 	     what.substr(0, 7) == "device ") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     string devid(what.substr(7));
     if (!daemon_state.with_device(devid,
       [&] (const DeviceState& dev) {
@@ -460,7 +501,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       // device not found
     }
   } else if (what == "io_rate") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
       [&](const PGMap &pg_map) {
         no_gil.acquire_gil();
@@ -468,7 +509,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     );
   } else if (what == "df") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_osdmap_and_pgmap(
       [&](
 	const OSDMap& osd_map,
@@ -478,13 +519,13 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
         pg_map.dump_pool_stats_full(osd_map, nullptr, &f, true);
       });
   } else if (what == "pg_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_pg_stats(&f, false);
     });
   } else if (what == "pool_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_pool_stats(&f);
@@ -492,26 +533,26 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
   } else if (what == "pg_ready") {
     server.dump_pg_ready(&f);
   } else if (what == "pg_progress") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_pg_progress(&f);
       server.dump_pg_ready(&f);
     });
   } else if (what == "osd_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_osd_stats(&f, false);
     });
   } else if (what == "osd_ping_times") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_osd_ping_times(&f);
     });
   } else if (what == "osd_pool_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     int64_t poolid = -ENOENT;
     cluster_state.with_osdmap_and_pgmap([&](const OSDMap& osdmap,
 					    const PGMap& pg_map) {
@@ -524,20 +565,20 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       f.close_section();
     });
   } else if (what == "health") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_health([&](const ceph::bufferlist &health_json) {
       no_gil.acquire_gil();
       f.dump_string("json", health_json.to_str());
     });
   } else if (what == "mon_status") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_mon_status(
         [&](const ceph::bufferlist &mon_status_json) {
       no_gil.acquire_gil();
       f.dump_string("json", mon_status_json.to_str());
     });
   } else if (what == "mgr_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_mgrmap([&](const MgrMap &mgr_map) {
       no_gil.acquire_gil();
       mgr_map.dump(&f);
@@ -556,7 +597,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
   } else if (what == "have_local_config_map") {
     f.dump_bool("have_local_config_map", have_local_config_map);
   } else if (what == "active_clean_pgs"){
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
         [&](const PGMap &pg_map) {
       no_gil.acquire_gil();
@@ -579,11 +620,52 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       f.dump_unsigned("total_num_pgs", num_pg);
     });
   } else {
-    derr << "Python module requested unknown data '" << what << "'" << dendl;
-    Py_RETURN_NONE;
+    return false;
   }
+  return true;
+}
 
-  return f.get();
+std::shared_ptr<const std::string> ActivePyModules::get_json(
+  std::string_view what, uint64_t known_gen, uint64_t *gen)
+{
+  const bool cacheable = api_cache.is_cacheable(what);
+  *gen = cacheable ? api_cache.generation(what) : 0;
+  if (cacheable && *gen == known_gen) {
+    return nullptr;
+  }
+  const bool use_cache = cacheable && api_cache.is_enabled();
+  if (use_cache) {
+    std::lock_guard l(json_cache_lock);
+    if (auto i = json_cache.find(what);
+        i != json_cache.end() && i->second.first == *gen) {
+      return i->second.second;
+    }
+  }
+  PyJSONFormatter f;
+  f.open_object_section("");
+  const bool known = dump_data(what, f, false);
+  f.close_section();
+  if (!known) {
+    derr << "Python module requested unknown data '" << what << "'" << dendl;
+  }
+  std::ostringstream ss;
+  f.flush(ss);
+  auto json = std::make_shared<const std::string>(known ? ss.str() : "null");
+  if (use_cache) {
+    std::lock_guard l(json_cache_lock);
+    // a generation bumped meanwhile only makes the next call dump again
+    json_cache.insert_or_assign(std::string(what), std::pair{*gen, json});
+  }
+  return json;
+}
+
+void ActivePyModules::publish_generation(std::string_view key)
+{
+  auto i = std::find(gen_page_keys.begin(), gen_page_keys.end(), key);
+  if (gen_page && i != gen_page_keys.end()) {
+    std::atomic_ref(gen_page[i - gen_page_keys.begin()]).store(
+      api_cache.generation(key), std::memory_order_release);
+  }
 }
 
 void ActivePyModules::start_one(PyModuleRef py_module)
@@ -641,6 +723,7 @@ void ActivePyModules::notify_all(const std::string &notify_type,
   
   // invalidate api cache for this notify type
   api_cache.invalidate(notify_type);
+  publish_generation(notify_type);
 
   dout(10) << __func__ << ": notify_all " << notify_type << dendl;
   for (auto& [name, module] : modules) {
@@ -1615,6 +1698,7 @@ void ActivePyModules::config_notify()
 {
   std::lock_guard l(lock);
   api_cache.invalidate("config");
+  publish_generation("config");
   for (auto& [name, module] : modules) {
     // Send all python calls down a Finisher to avoid blocking
     // C++ code, and avoid any potential lock cycles.

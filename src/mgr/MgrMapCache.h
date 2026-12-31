@@ -112,6 +112,10 @@ public:
     return allowed_keys.find(key) != allowed_keys.end();
   }
 
+  std::vector<std::string> keys() const {
+    return {allowed_keys.begin(), allowed_keys.end()};
+  }
+
   bool can_write_cache(std::string_view key) const noexcept {
     return is_enabled() && is_cacheable(key);
   }
@@ -216,6 +220,7 @@ public:
   void set_enabled(bool enabled);
   bool is_enabled() const noexcept { return cache.is_enabled(); }
   bool is_cacheable(std::string_view key) const noexcept { return cache.is_cacheable(key); }
+  std::vector<std::string> keys() const { return cache.keys(); }
   bool exists(std::string_view key) const noexcept { return cache.exists(key); }
   size_t size() const { return cache.size(); }
   uint64_t get_hits() const noexcept { return cache.get_hits(); }

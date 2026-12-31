@@ -2,6 +2,7 @@
 from mgr_module import MgrModule, CommandResult, HandleCommandResult, Option
 import enum
 import json
+import math
 import random
 import sys
 import threading
@@ -19,6 +20,41 @@ class Workload(enum.Enum):
     COMMAND_SPAM = 'command_spam'
     THROW_EXCEPTION = 'throw_exception'
     SHUTDOWN = 'shutdown'
+
+
+GET_KEYS = [
+    "fs_map",
+    "osdmap_crush_map_text",
+    "osd_map",
+    "config",
+    "mon_map",
+    "service_map",
+    "osd_metadata",
+    "pg_summary",
+    "pg_status",
+    "pg_dump",
+    "pg_ready",
+    "df",
+    "pg_stats",
+    "pool_stats",
+    "osd_stats",
+    "osd_ping_times",
+    "health",
+    "mon_status",
+    "mgr_map"
+]
+
+
+def _same(a: Any, b: Any) -> bool:
+    if isinstance(a, float) and isinstance(b, float):
+        return a == b or (math.isnan(a) and math.isnan(b))
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(_same, a, b))
+    return a == b
 
 
 class Module(MgrModule):
@@ -218,6 +254,7 @@ class Module(MgrModule):
         self._self_test_store()
         self._self_test_misc()
         self._self_test_perf_counters()
+        self._self_test_get_json()
 
     def _self_test_getters(self) -> None:
         self.version
@@ -228,28 +265,7 @@ class Module(MgrModule):
         # state, i.e. if a server/service appears in one call, it will
         # not have gone by the time we call another function referring to it
 
-        objects = [
-            "fs_map",
-            "osdmap_crush_map_text",
-            "osd_map",
-            "config",
-            "mon_map",
-            "service_map",
-            "osd_metadata",
-            "pg_summary",
-            "pg_status",
-            "pg_dump",
-            "pg_ready",
-            "df",
-            "pg_stats",
-            "pool_stats",
-            "osd_stats",
-            "osd_ping_times",
-            "health",
-            "mon_status",
-            "mgr_map"
-        ]
-        for obj in objects:
+        for obj in GET_KEYS:
             assert self.get(obj) is not None
 
         assert self.get("__OBJ_DNE__") is None
@@ -264,6 +280,21 @@ class Module(MgrModule):
             self.get_metadata("osd", str(osd_id))
 
         self.get_daemon_status("osd", "0")
+
+    def _self_test_get_json(self) -> None:
+        # module processes (mgr_process_modules) read get() as JSON, which
+        # must decode to what get() builds, down to float vs int
+        for key in GET_KEYS:
+            if key == 'osdmap_crush_map_text':
+                continue  # only get() builds it
+            # the data may change between the two reads
+            for _ in range(3):
+                _, data = self._ceph_get_json(key)
+                assert data is not None
+                if _same(json.loads(data), self.get(key, mutable=True)):
+                    break
+            else:
+                raise RuntimeError('get_json({}) differs from get()'.format(key))
 
     def _self_test_config(self) -> None:
         # This is not a strong test (can't tell if values really

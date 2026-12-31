@@ -92,11 +92,14 @@ private:
 // Py_END_ALLOW_THREADS.
 struct without_gil_t {
   without_gil_t();
+  // does nothing unless has_gil, for code that runs either way
+  explicit without_gil_t(bool has_gil);
   ~without_gil_t();
   void release_gil();
   void acquire_gil();
 private:
   PyThreadState *save = nullptr;
+  bool active = true;
   friend struct with_gil_t;
 };
 

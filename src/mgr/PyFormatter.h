@@ -267,5 +267,18 @@ private:
   }
 };
 
+// JSON that json.loads() turns into what PyFormatter builds: floats stay
+// floats (1.0, NaN, Infinity), formatted values are strings cut at
+// LARGE_SIZE, and strings that are not UTF-8 are dropped.  Needs no GIL.
+class PyJSONFormatter : public ceph::JSONFormatter {
+  bool raw = false;
+public:
+  void dump_float(std::string_view name, double d) override;
+  void dump_bool(std::string_view name, bool b) override;
+  void dump_string(std::string_view name, std::string_view s) override;
+  void dump_format_va(std::string_view name, const char *ns, bool quoted,
+                      const char *fmt, va_list ap) override;
+};
+
 #endif
 

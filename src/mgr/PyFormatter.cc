@@ -17,8 +17,12 @@
 
 
 #include "PyFormatter.h"
+#include <charconv>
+#include <cmath>
 #include <fstream>
+#include <utility>
 #include "common/debug.h"
+#include "common/utf8.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
@@ -145,4 +149,53 @@ void PyFormatter::finish_pending_streams()
   }
 
   pending_streams.clear();
+}
+
+void PyJSONFormatter::dump_float(std::string_view name, double d)
+{
+  // Python's json reads NaN and Infinity, and a number without a point
+  // or an exponent as an int
+  char buf[32];
+  std::string_view s;
+  if (std::isnan(d)) {
+    s = "NaN";
+  } else if (std::isinf(d)) {
+    s = d > 0 ? "Infinity" : "-Infinity";
+  } else {
+    auto end = std::to_chars(buf, buf + sizeof(buf) - 2, d).ptr;
+    if (std::string_view(buf, end - buf).find_first_of(".e") == std::string_view::npos) {
+      *end++ = '.';
+      *end++ = '0';
+    }
+    s = {buf, size_t(end - buf)};
+  }
+  raw = true;
+  dump_format_unquoted(name, "%.*s", int(s.size()), s.data());
+}
+
+void PyJSONFormatter::dump_bool(std::string_view name, bool b)
+{
+  raw = true;
+  dump_format_unquoted(name, "%s", b ? "true" : "false");
+}
+
+void PyJSONFormatter::dump_string(std::string_view name, std::string_view s)
+{
+  // PyFormatter drops a string it cannot decode
+  if (check_utf8(s.data(), s.size()) == 0) {
+    JSONFormatter::dump_string(name, s);
+  }
+}
+
+void PyJSONFormatter::dump_format_va(std::string_view name, const char *ns,
+                                     bool quoted, const char *fmt, va_list ap)
+{
+  if (std::exchange(raw, false)) {
+    JSONFormatter::dump_format_va(name, ns, false, fmt, ap);
+    return;
+  }
+  // PyFormatter makes every formatted value a string
+  char buf[LARGE_SIZE];
+  vsnprintf(buf, LARGE_SIZE, fmt, ap);
+  dump_string(name, buf);
 }
