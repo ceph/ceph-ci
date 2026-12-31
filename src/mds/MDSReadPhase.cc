@@ -200,7 +200,10 @@ bool MDSReadPhase::resolve(Item &it)
   if (!dir || !dir->is_auth())
     return false;
   CDentry *dn = dir->lookup(name);
-  if (!dn || dn->is_projected())
+  if (!dn || dn->is_projected() || dn->state_test(CDentry::STATE_PURGING))
+    return false;
+  if (mds->damage_table.is_dirfrag_damaged(dir) ||
+      mds->damage_table.is_dentry_damaged(dir, name, CEPH_NOSNAP))
     return false;
   CDentry::linkage_t *dnl = dn->get_linkage();
   if (!dnl->is_primary())
@@ -236,6 +239,7 @@ bool MDSReadPhase::can_read(Item &it)
   if (!in->is_auth() || in->is_ambiguous_auth() ||
       in->is_frozen() || in->is_freezing() ||
       in->state_test(CInode::STATE_EXPORTINGCAPS) ||
+      in->state_test(CInode::STATE_PURGING) ||
       in->last != CEPH_NOSNAP || in->is_under_quarantine() ||
       in->quiescelock.is_xlocked())
     return false;
@@ -243,8 +247,13 @@ bool MDSReadPhase::can_read(Item &it)
     return false;
 
   int issued = 0;
-  if (Capability *cap = in->get_client_cap(client))
+  if (Capability *cap = in->get_client_cap(client)) {
+    // Issuing the revoked bits again would end the revoke and take the cap
+    // off lists that the workers share.
+    if (cap->revoking())
+      return false;
     issued = cap->issued();
+  }
   const int mask = it.req->head.args.getattr.mask;
   if ((mask & CEPH_CAP_LINK_SHARED) && !(issued & CEPH_CAP_LINK_EXCL) &&
       !readable(in->linklock, client))
