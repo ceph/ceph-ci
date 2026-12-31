@@ -68,6 +68,7 @@ Client Config Reference
 .. confval:: client_reconnect_stale_interval
 .. confval:: client_respect_subvolume_snapshot_visibility
 .. confval:: client_snapdir
+.. confval:: client_sync_metadata
 .. confval:: client_tick_interval
 .. confval:: client_unlink_skip_lookup
 .. confval:: client_use_random_mds
