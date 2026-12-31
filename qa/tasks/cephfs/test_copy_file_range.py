@@ -1,3 +1,4 @@
+import json
 import logging
 from textwrap import dedent
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
@@ -84,9 +85,14 @@ class TestCopyFileRange(CephFSTestCase):
 
     def _copied_by_osds(self, mount):
         """
-        The bytes that the OSDs copied for a FUSE mount, None for a kclient.
+        The bytes that the OSDs copied for a FUSE mount, None for a kclient
+        and for crimson OSDs, which have no copy-from.
         """
         if not isinstance(mount, FuseMountBase):
+            return None
+        osds = json.loads(self.get_ceph_cmd_stdout(
+            "osd", "metadata", "--format=json"))
+        if any(o.get("osd_type") == "crimson" for o in osds):
             return None
         perf = mount.admin_socket(["perf", "dump", "client"])
         return perf["client"]["copy_from_bytes"]
