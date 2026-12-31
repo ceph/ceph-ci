@@ -4616,6 +4616,9 @@ int Client::get_append_caps(Fh *fh, uint64_t size, int want, int *phave,
       continue;
     }
 
+    // A read-only MDS grants neither Fx nor more max_size.
+    const bool readonly = in->auth_cap && in->auth_cap->session->readonly;
+
     int implemented;
     int issued = in->caps_issued(&implemented);
     int have = issued | (implemented & allow);
@@ -4664,6 +4667,10 @@ int Client::get_append_caps(Fh *fh, uint64_t size, int want, int *phave,
 	break;
       }
       if (end > in->max_size) {
+	if (readonly) {
+	  r = -EROFS;
+	  break;
+	}
 	// as the loner we are granted more max_size without a gather
 	ldout(cct, 10) << __func__ << " eof " << eof << " end " << end
 		       << " > max_size " << in->max_size << " on " << *in
@@ -4686,6 +4693,9 @@ int Client::get_append_caps(Fh *fh, uint64_t size, int want, int *phave,
       wait_on_context_list(in->waitfor_caps);
       in->append_waiting++;
       continue;
+    } else if (readonly) {
+      r = -EROFS;
+      break;
     } else if (have & CEPH_CAP_FILE_EXCL) {
       // Fx but not yet Fw/As: same as above, do not block the MDS
       in->append_waiting--;
