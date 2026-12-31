@@ -21,11 +21,14 @@ import errno
 import functools
 import importlib
 import itertools
+import json
+import mmap
 import os
 import pickle
 import queue
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -41,6 +44,12 @@ SHUTDOWN_TIMEOUT = 10
 
 # worker threads per side for requests from the other side
 WORKERS = 8
+
+# get() keys that only exist as Python objects, not as JSON
+_PICKLED_KEYS = ('osdmap_crush_map_text', 'osd_map_pools')
+
+# a generation no key has, for get_json()
+_NO_GENERATION = 2 ** 64 - 1
 
 
 class ModuleProcessDied(RuntimeError):
@@ -219,11 +228,13 @@ def _proxy_base() -> type:
                 if self._stopping:
                     return
                 fd = self._child_sock.fileno()
+                page_fd, keys = self._ceph_get_generation_page()
                 # cwd: `-m` puts it first on sys.path; the child returns to ours
                 self._child = subprocess.Popen(
                     [sys.executable, '-m', 'mgr_process',
-                     self.module_name, str(fd), os.getcwd()],
-                    pass_fds=[fd],
+                     self.module_name, str(fd), os.getcwd(),
+                     str(page_fd), ','.join(keys)],
+                    pass_fds=[fd] + ([page_fd] if page_fd >= 0 else []),
                     cwd=os.path.dirname(os.path.abspath(__file__)),
                     stdin=subprocess.DEVNULL,
                     env=dict(os.environ,
@@ -328,8 +339,17 @@ class _LogWriter:
 
 
 class _Child:
-    def __init__(self, module_name: str, conn: Connection) -> None:
+    def __init__(self, module_name: str, conn: Connection,
+                 page_fd: int = -1, keys: Tuple[str, ...] = ()) -> None:
         self.name = module_name
+        # get() keeps (generation, object) of each key ceph-mgr caches, and
+        # reads the current generation from the page ceph-mgr shares
+        self.slots = {k: i for i, k in enumerate(keys)}
+        self.page: Optional[mmap.mmap] = None
+        if page_fd >= 0:
+            self.page = mmap.mmap(page_fd, len(keys) * 8, prot=mmap.PROT_READ)
+            os.close(page_fd)
+        self.cache: Dict[str, Tuple[int, Any]] = {}
         # notifies and commands run in order here, as on the module
         # finisher in ceph-mgr
         self.finisher: 'queue.Queue[Callable[[], None]]' = queue.Queue()
@@ -361,6 +381,9 @@ class _Child:
 
             def _ceph_log(self, record: str) -> None:
                 child.ep.post('log', record)
+
+            def _ceph_get(self, data_name: str, mutable: bool = False) -> Any:
+                return child.get(data_name, mutable)
 
             def _ceph_get_osdmap(self) -> Any:
                 raise NotImplementedError(
@@ -401,6 +424,26 @@ class _Child:
             setattr(m, name, type(name, (Unavailable,), {}))
         setattr(m, 'mgr_log', lambda level, record: child.ep.post('mgr_log', level, record))
         return m
+
+    def get(self, what: str, mutable: bool) -> Any:
+        if what in _PICKLED_KEYS:
+            return self.ep.call('ceph', '_ceph_get', (what, mutable), {})
+        cacheable = not mutable and what in self.slots
+        hit = self.cache.get(what) if cacheable else None
+        if hit is not None and self.page is not None:
+            gen = struct.unpack_from('=Q', self.page, self.slots[what] * 8)[0]
+            if gen == hit[0]:
+                return hit[1]
+        gen, data = self.ep.call('ceph', '_ceph_get_json',
+                                 (what, hit[0] if hit else _NO_GENERATION), {})
+        if data is None:
+            assert hit is not None
+            return hit[1]
+        # dicts read-only as in ceph-mgr's own cache; lists stay lists
+        obj = json.loads(data, object_hook=None if mutable else types.MappingProxyType)
+        if cacheable:
+            self.cache[what] = (gen, obj)
+        return obj
 
     def _on_call(self, kind: str, args: Tuple[Any, ...]) -> Any:
         if kind == 'command':
@@ -479,7 +522,7 @@ class _Child:
                 self.log(0, traceback.format_exc())
 
 
-def _child_main(module_name: str, fd: int, cwd: str) -> None:
+def _child_main(module_name: str, fd: int, cwd: str, page_fd: int, keys: str) -> None:
     os.chdir(cwd)
     try:
         # let the OOM killer pick this process before ceph-mgr
@@ -487,8 +530,10 @@ def _child_main(module_name: str, fd: int, cwd: str) -> None:
             f.write('1000')
     except OSError:
         pass
-    _Child(module_name, Connection(fd)).main()
+    _Child(module_name, Connection(fd), page_fd,
+           tuple(keys.split(',')) if keys else ()).main()
 
 
 if __name__ == '__main__':
-    _child_main(sys.argv[1], int(sys.argv[2]), sys.argv[3])
+    _child_main(sys.argv[1], int(sys.argv[2]), sys.argv[3],
+                int(sys.argv[4]), sys.argv[5])
