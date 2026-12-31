@@ -509,31 +509,18 @@ class Module(MgrModule):
         affected_pgs = []
         for pool in old_dump['pools']:
             pool_id = pool['pool']  # type: str
-            for ps in range(0, pool['pg_num']):
-
-                # Was this pg affected by the OSD coming in/out?
-                # Compare old and new OSDs using
-                # data from the old/new acting and up sets.
-                old_up_acting = old_map.pg_to_up_acting_osds(pool['pool'], ps)
-                old_acting_osds = old_up_acting['acting']
-                old_up_set_osds = old_up_acting['up']
-                new_up_acting = new_map.pg_to_up_acting_osds(pool['pool'], ps)
-                new_acting_osds = new_up_acting['acting']
-                new_up_set_osds = new_up_acting['up']
+            old_pgs = old_map.map_pool_pgs_up(pool['pool'])
+            new_pgs = new_map.map_pool_pgs_up(pool['pool'])
+            for pg, old_up_set_osds in old_pgs.items():
+                new_up_set_osds = new_pgs.get(pg, [])
 
                 # Check if this PG involves the OSD that was marked in/out
                 osd_affected = osd_id in old_up_set_osds or osd_id in new_up_set_osds
-                if not osd_affected:
-                    continue
-                
-                up_set_changed = old_up_set_osds != new_up_set_osds
-
-                if osd_affected and up_set_changed:
-                    self.log.debug("PG %s.%x: acting %s->%s up %s->%s (relocated=%s)",
-                            pool_id, ps, old_acting_osds, new_acting_osds, old_up_set_osds,
-                            new_up_set_osds, up_set_changed)
+                if osd_affected and old_up_set_osds != new_up_set_osds:
+                    self.log.debug("PG %s: up %s->%s", pg, old_up_set_osds,
+                                   new_up_set_osds)
                     # This PG is now in motion, track its progress
-                    affected_pgs.append(PgId(pool_id, ps))
+                    affected_pgs.append(PgId(pool_id, int(pg.split('.')[1], 16)))
 
         # In the case of the osd coming back in, we might need to cancel
         # previous recovery event for that osd

@@ -81,17 +81,9 @@ class OSDMap:
         self._dump = dump
         self._pg_stats = pg_stats
         
-    def _pg_to_up_acting_osds(self, pool_id, ps):
-        pg_id = str(pool_id) + "." + str(ps)
-        for pg in self._pg_stats["pg_stats"]:
-            if pg["pg_id"] == pg_id:
-                ret = {
-                        "up_primary": pg["up_primary"],
-                        "acting_primary": pg["acting_primary"],
-                        "up": pg["up"],
-                        "acting": pg["acting"]
-                        }
-                return ret
+    def map_pool_pgs_up(self, poolid):
+        return {pg["pg_id"]: pg["up"] for pg in self._pg_stats["pg_stats"]
+                if pg["pg_id"].split(".")[0] == str(poolid)}
 
     def dump(self):
         return self._dump
@@ -103,9 +95,6 @@ class OSDMap:
     def get_pools_by_name(self):
         d = self._dump()
         return dict([(p['pool_name'], p) for p in d['pools']])
-
-    def pg_to_up_acting_osds(self, pool_id, ps):
-        return self._pg_to_up_acting_osds(pool_id, ps)
 
 
 class TestModule(object):
@@ -193,3 +182,12 @@ class TestModule(object):
         assert self.test_module._complete.call_count == 1
         # check if a PgRecovery Event was created and pg_update gets triggered
         assert module.PgRecoveryEvent.pg_update.call_count == 2
+
+    def test_osd_out_pool_deleted(self):
+        old_pg_stats = {"pg_stats": [{"pg_id": "1.a", "up": [3, 0]}]}
+        old_dump = {"pools": [{"pool": 1, "pg_num": 11}]}
+        old_map = OSDMap(old_dump, old_pg_stats)
+        new_map = OSDMap({"pools": []}, {"pg_stats": []})
+        self.test_module._osd_in_out(old_map, old_dump, new_map, 3, "out")
+        ev, = self.test_module._events.values()
+        assert [(p.pool_id, p.ps) for p in ev._pgs] == [(1, 10)]
