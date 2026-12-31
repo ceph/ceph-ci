@@ -1,0 +1,18 @@
+# prometheus in its own process (mgr_process_modules). Its Python code runs
+# under its own GIL, so the GIL waits in ceph-mgr should drop against
+# main-interpreter, with the same /metrics.
+overrides:
+  ceph:
+    conf:
+      mgr:
+        mgr_process_modules: "prometheus"
+tasks:
+  - mgr_perf:
+      interval: 30
+      warmup: 120
+  - radosbench:
+      clients: [client.0]
+      pool: mgrperf
+      create_pool: false
+      time: 900
+      size: 4096
