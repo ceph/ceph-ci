@@ -11,6 +11,12 @@ overrides:
   ceph:
     log-ignorelist:
       - \(POOL_APP_NOT_ENABLED\)
+    conf:
+      osd:
+        # These requests leave many clones for each snap. With the pause of 2 s
+        # that some thrashers set, their trimming can take longer than the ten
+        # minutes that the rados task waits for it.
+        osd snap trim sleep: .5
 tasks:
 - rados:
     clients: [client.0]
