@@ -13,6 +13,9 @@
  */
 
 #include <Python.h>
+#include <filesystem>
+#include <fstream>
+#include <sys/wait.h>
 #include <boost/algorithm/string/replace.hpp>
 
 #include "common/debug.h"
@@ -396,6 +399,23 @@ void MgrStandby::tick()
   ));
 }
 
+// execv keeps our pid, so children (mgr_process_modules) would turn into
+// zombies of the new image
+static void kill_children()
+{
+  std::error_code ec;
+  for (const auto& task :
+       std::filesystem::directory_iterator("/proc/self/task", ec)) {
+    std::ifstream children(task.path() / "children");
+    pid_t pid;
+    while (children >> pid) {
+      dout(1) << " killing child " << pid << dendl;
+      ::kill(pid, SIGKILL);
+      ::waitpid(pid, nullptr, 0);
+    }
+  }
+}
+
 void MgrStandby::respawn()
 {
   // --- WARNING TO FUTURE COPY/PASTERS ---
@@ -431,6 +451,7 @@ void MgrStandby::respawn()
 
   dout(1) << " exe_path " << exe_path << dendl;
 
+  kill_children();
   unblock_all_signals(NULL);
   execv(exe_path, new_argv);
 
