@@ -1,0 +1,16 @@
+# Every mgr module, prometheus included, in the main interpreter.
+overrides:
+  ceph:
+    conf:
+      mgr:
+        mgr_subinterpreter_modules: ""
+tasks:
+  - mgr_perf:
+      interval: 30
+      warmup: 120
+  - radosbench:
+      clients: [client.0]
+      pool: mgrperf
+      create_pool: false
+      time: 900
+      size: 4096
