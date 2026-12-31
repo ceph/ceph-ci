@@ -341,3 +341,90 @@ while time.monotonic() < end and os.path.exists("{flag}"):
                 self.mount_a.resume_netns()
         log.info("create waited %.1f s for the cut off lease holder", waited)
         self.assertLess(waited, session_timeout * 2)
+
+
+class TestClosedSessionLease(CephFSTestCase):
+    CLIENTS_REQUIRED = 1
+    MDSS_REQUIRED = 1
+
+    def test_lease_of_closed_session(self):
+        """
+        That a libcephfs client does not use a lease on a null dentry that
+        it got with an earlier session: the MDS forgot the lease with that
+        session, and does not revoke it when the name is created.
+        """
+        # let the client open a new session after the eviction
+        self.config_set("mds", "mds_session_blocklist_on_evict", False)
+        top = os.path.join(self.mount_a.cephfs_mntpt or "/", "leases")
+        proc = self.mount_a._run_python(f"""
+import cephfs, os, threading, time
+
+def mount():
+    fs = cephfs.LibCephFS(conffile='')
+    fs.conf_set('client_reconnect_stale', 'true')
+    fs.mount(filesystem_name='{self.fs.name}'.encode())
+    return fs
+
+def create(fs, name):
+    fs.close(fs.open('{top}/' + name, 'w', 0o644))
+
+def missing(fs):
+    n = 0
+    for i in range(200):
+        try:
+            fs.stat('{top}/x%d' % i)
+        except cephfs.ObjectNotFound:
+            n += 1
+    return n
+
+a = mount()
+writers = [mount() for _ in range(3)]
+writers[0].mkdir('{top}', 0o755)
+
+# the MDS gives leases while the others keep the client from getting Fs
+stop = False
+def churn(fs, who):
+    k = 0
+    while not stop:
+        create(fs, '%d.%d' % (who, k))
+        k += 1
+threads = [threading.Thread(target=churn, args=(fs, i))
+           for i, fs in enumerate(writers)]
+for t in threads:
+    t.start()
+time.sleep(1)
+assert missing(a) == 200
+stop = True
+for t in threads:
+    t.join()
+
+writers[0].mkdir('{top}/id.%d' % a.get_instance_id(), 0o755)
+while True:
+    try:
+        writers[0].stat('{top}/evicted')
+        break
+    except cephfs.ObjectNotFound:
+        time.sleep(0.5)
+for _ in range(10):
+    try:
+        a.mkdir('{top}/new_session', 0o755)
+        break
+    except cephfs.Error:
+        time.sleep(0.5)
+for i in range(200):
+    create(writers[0], 'x%d' % i)
+print(missing(a), flush=True)
+os._exit(0)
+""", timeout=120)
+        out = self.mount_a.run_shell(
+            ["sh", "-c", "until ls -d leases/id.*; do sleep 1; done"],
+            timeout=60)
+        client = int(out.stdout.getvalue().strip().rpartition(".")[2])
+        session, = [s for s in self.fs.rank_tell(["session", "ls"])
+                    if s["id"] == client]
+        self.assertGreater(session["num_leases"], 0)
+        self.fs.rank_tell(["client", "evict", f"id={client}"])
+        self.mount_a.run_shell(["mkdir", "leases/evicted"])
+        proc.wait()
+        self.assertEqual(int(proc.stdout.getvalue().strip()), 0,
+                         "names answered from the lease of the closed session")
