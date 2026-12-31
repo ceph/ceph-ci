@@ -966,7 +966,7 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
   // won't be able to use its thread state to set python error state
   // inside dispatch_remote(). Resolved once and reused below instead of
   // looking the module up by name again for each subsequent decision.
-  auto target = self->py_modules->get_module(other_module);
+  auto target = self->py_modules->find_module(other_module);
   if (!target) {
     derr << "no module '" << other_module << "'" << dendl;
     PyErr_SetString(PyExc_ImportError, "Module not found");
@@ -1043,7 +1043,7 @@ ceph_dispatch_remote_pickled(BaseMgrModule *self, PyObject *args)
         &other_module, &method, &pickled_args, &pickled_kwargs)) {
     return nullptr;
   }
-  auto target = self->py_modules->get_module(other_module);
+  auto target = self->py_modules->find_module(other_module);
   if (!target) {
     derr << "no module '" << other_module << "'" << dendl;
     PyErr_SetString(PyExc_ImportError, "Module not found");

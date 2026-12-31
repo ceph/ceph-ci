@@ -217,6 +217,8 @@ public:
     l_pym_serve_cpu_usage,
     l_pym_remote_direct,
     l_pym_remote_pickled,
+    l_pym_cmd_in_flight,
+    l_pym_cmd_eagain,
     l_pym_last
   };
 

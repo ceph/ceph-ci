@@ -250,6 +250,15 @@ public:
     return modules.at(name)->finisher;
   }
 
+  std::shared_ptr<ActivePyModule> get_module(const std::string &name) const {
+    std::lock_guard l(lock);
+    auto it = modules.find(name);
+    if (it == modules.end()) {
+      return nullptr;
+    }
+    return it->second;
+  }
+
   bool is_pending(std::string_view name) const {
     return pending_modules.count(name) > 0;
   }
@@ -266,7 +275,8 @@ public:
   // Resolve a module by name once, for callers (like ceph_dispatch_remote)
   // that need to make several decisions about the same target module
   // without repeating the lookup for each one. nullptr if not found.
-  std::shared_ptr<ActivePyModule> get_module(const std::string &name) const
+  // Takes no lock, as it is called with the GIL held, like module_exists().
+  std::shared_ptr<ActivePyModule> find_module(const std::string &name) const
   {
     auto it = modules.find(name);
     return it == modules.end() ? nullptr : it->second;

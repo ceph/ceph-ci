@@ -869,6 +869,8 @@ int PyModule::perf_counter_build(CephContext *cct) {
                       "remote() calls served without pickling (same interpreter)");
   pcb.add_u64_counter(l_pym_remote_pickled, "remote_pickled",
                       "remote() calls served via pickle (cross interpreter)");
+  pcb.add_u64(l_pym_cmd_in_flight, "cmd_in_flight", "Commands queued or running in the module", "cmdq", PerfCountersBuilder::PRIO_USEFUL);
+  pcb.add_u64_counter(l_pym_cmd_eagain, "cmd_eagain", "Commands rejected with EAGAIN by max_command_queue_length", "cmde", PerfCountersBuilder::PRIO_USEFUL);
   perfcounter = std::unique_ptr<PerfCounters>(pcb.create_perf_counters());
   cct->get_perfcounters_collection()->add(perfcounter.get());
 
