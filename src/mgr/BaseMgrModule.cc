@@ -851,6 +851,54 @@ ceph_clear_all_progress_events(BaseMgrModule *self, PyObject *args)
 
 
 
+// Call another module with pickled arguments and return its pickled
+// result.  Takes the GIL as held; on failure a Python error is set.
+static std::optional<std::vector<std::byte>>
+dispatch_remote_pickled(BaseMgrModule *self,
+                        const char *other_module,
+                        const char *method,
+                        std::span<std::byte const> pickled_args,
+                        std::span<std::byte const> pickled_kwargs)
+{
+  // Drop GIL from calling python thread state, it will be taken
+  // both for checking for method existence and for executing method.
+  without_gil_t no_gil;
+
+  if (!self->py_modules->method_exists(other_module, method)) {
+    no_gil.acquire_gil();
+    PyErr_SetString(PyExc_NameError, "Method not found");
+    return std::nullopt;
+  }
+
+  std::string err;
+  bool crash_dump = true;
+  std::optional<std::vector<std::byte>> maybe_pickled_ret =
+    self->py_modules->dispatch_remote(
+      other_module,
+      method,
+      pickled_args,
+      pickled_kwargs,
+      &err,
+      &crash_dump);
+
+  no_gil.acquire_gil();
+
+  if (!maybe_pickled_ret) {
+    std::stringstream ss;
+    ss << "Remote method threw exception: " << err;
+    PyErr_SetString(PyExc_RuntimeError, ss.str().c_str());
+    // NotImplementedError is the documented way for a module to signal
+    // that it doesn't implement an optional method (see dispatch_remote()
+    // in ActivePyModule.cc); it isn't a fault, so don't log it as one.
+    if (crash_dump) {
+      derr << ss.str() << dendl;
+    } else {
+      dout(10) << ss.str() << dendl;
+    }
+  }
+  return maybe_pickled_ret;
+}
+
 static PyObject *
 ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
 {
@@ -882,7 +930,6 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
     derr << err << dendl;
     return nullptr;
   }
-  std::span<std::byte const> pickled_args_span = py_bytes_as_span(pickled_args);
 
   auto pickled_kwargs = PyObject_CallMethod(pmodule, "dumps", "(O)", remote_kwargs);
   if (pickled_kwargs == nullptr) {
@@ -894,52 +941,15 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
     Py_DECREF(pickled_args);
     return nullptr;
   }
-  std::span<std::byte const> pickled_kwargs_span =
-    py_bytes_as_span(pickled_kwargs);
-
-  // Drop GIL from calling python thread state, it will be taken
-  // both for checking for method existence and for executing method.
-  without_gil_t no_gil;
-
-  if (!self->py_modules->method_exists(other_module, method)) {
-    no_gil.acquire_gil();
-    PyErr_SetString(PyExc_NameError, "Method not found");
-
-    Py_DECREF(pickled_args);
-    Py_DECREF(pickled_kwargs);
-    return nullptr;
-  }
-
-  std::string err;
-  bool crash_dump = true;
-  std::optional<std::vector<std::byte>> maybe_pickled_ret =
-    self->py_modules->dispatch_remote(
-      other_module,
-      method,
-      pickled_args_span,
-      pickled_kwargs_span,
-      &err,
-      &crash_dump);
-
-  no_gil.acquire_gil();
 
   // we retain these references across the dispatch_remote call so that
   // we can pass string_view and avoid the copy
-  Py_XDECREF(pickled_kwargs);
-  Py_XDECREF(pickled_args);
-
+  auto maybe_pickled_ret = dispatch_remote_pickled(
+    self, other_module, method,
+    py_bytes_as_span(pickled_args), py_bytes_as_span(pickled_kwargs));
+  Py_DECREF(pickled_kwargs);
+  Py_DECREF(pickled_args);
   if (!maybe_pickled_ret) {
-    std::stringstream ss;
-    ss << "Remote method threw exception: " << err;
-    PyErr_SetString(PyExc_RuntimeError, ss.str().c_str());
-    // NotImplementedError is the documented way for a module to signal
-    // that it doesn't implement an optional method (see dispatch_remote()
-    // in ActivePyModule.cc); it isn't a fault, so don't log it as one.
-    if (crash_dump) {
-      derr << ss.str() << dendl;
-    } else {
-      dout(10) << ss.str() << dendl;
-    }
     return nullptr;
   }
 
@@ -953,6 +963,33 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
   }
   Py_XDECREF(pickled_ret_bytes);
   return ret;
+}
+
+// remote() from a module in a child process (mgr_process.py): the bytes
+// pass through unpickled, so classes need not import in ceph-mgr
+static PyObject *
+ceph_dispatch_remote_pickled(BaseMgrModule *self, PyObject *args)
+{
+  char *other_module = nullptr;
+  char *method = nullptr;
+  PyObject *pickled_args = nullptr;
+  PyObject *pickled_kwargs = nullptr;
+  if (!PyArg_ParseTuple(args, "ssSS:ceph_dispatch_remote_pickled",
+        &other_module, &method, &pickled_args, &pickled_kwargs)) {
+    return nullptr;
+  }
+  if (!self->py_modules->module_exists(other_module)) {
+    derr << "no module '" << other_module << "'" << dendl;
+    PyErr_SetString(PyExc_ImportError, "Module not found");
+    return nullptr;
+  }
+  auto maybe_pickled_ret = dispatch_remote_pickled(
+    self, other_module, method,
+    py_bytes_as_span(pickled_args), py_bytes_as_span(pickled_kwargs));
+  if (!maybe_pickled_ret) {
+    return nullptr;
+  }
+  return py_bytes_from_vec(*maybe_pickled_ret);
 }
 
 static PyObject*
@@ -1714,6 +1751,9 @@ PyMethodDef BaseMgrModule_methods[] = {
 
   {"_ceph_dispatch_remote", (PyCFunction)ceph_dispatch_remote,
     METH_VARARGS, "Dispatch a call to another module"},
+
+  {"_ceph_dispatch_remote_pickled", (PyCFunction)ceph_dispatch_remote_pickled,
+    METH_VARARGS, "Dispatch a call with pickled arguments to another module"},
 
   {"_ceph_add_osd_perf_query", (PyCFunction)ceph_add_osd_perf_query,
     METH_VARARGS, "Add an osd perf query"},

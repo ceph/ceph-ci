@@ -12,6 +12,9 @@ ExecStart=@CMAKE_INSTALL_PREFIX@/bin/ceph-mgr -f --id %i --setuser ceph --setgro
 LimitNOFILE=1048576
 LimitNPROC=1048576
 LockPersonality=true
+# an OOM kill of a module process (mgr_process_modules) must not stop
+# the whole unit
+OOMPolicy=continue
 NoNewPrivileges=true
 PrivateDevices=yes
 PrivateTmp=true

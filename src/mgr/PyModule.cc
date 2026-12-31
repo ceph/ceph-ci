@@ -430,6 +430,27 @@ int PyModule::load(PyThreadState *pMainThreadState)
 
     load_notify_types();
 
+    // swap in the proxy only now, so the metadata above comes from the
+    // module's own class
+    const auto process_modules_opt = g_conf().get_val<std::string>(
+      "mgr_process_modules");
+    auto process_modules = ceph::split(process_modules_opt);
+    use_process = std::count(
+      process_modules.begin(), process_modules.end(), module_name) > 0;
+    if (use_process) {
+      derr << "Loading module " << module_name << " in its own process" << dendl;
+      PyObject *mgr_process = PyImport_ImportModule("mgr_process");
+      PyObject *proxy = mgr_process ? PyObject_CallMethod(
+        mgr_process, "make_proxy", "(Os)", pClass, module_name.c_str()) : nullptr;
+      Py_XDECREF(mgr_process);
+      if (!proxy) {
+        error_string = peek_pyerror();
+        derr << handle_pyerror(true, module_name, "PyModule::load") << dendl;
+        return -EINVAL;
+      }
+      pClass = proxy;
+    }
+
     // We've imported the module and found a MgrModule subclass, at this
     // point the module is considered loaded.  It might still not be
     // runnable though, can_run populated later...
