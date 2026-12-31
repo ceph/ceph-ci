@@ -1,0 +1,72 @@
+import errno
+import logging
+
+from teuthology.exceptions import CommandFailedError
+
+from .mgr_test_case import MgrTestCase
+
+
+log = logging.getLogger(__name__)
+
+
+class TestModuleProcess(MgrTestCase):
+    """
+    That a module in mgr_process_modules runs in its own process, and that
+    the death of that process leaves ceph-mgr running.
+    """
+    MGRS_REQUIRED = 1
+
+    def setUp(self):
+        super().setUp()
+        self.config_set('mgr', 'mgr_process_modules', 'selftest')
+        # a startup option: restart the mgrs to pick it up
+        self.setup_mgrs()
+        self._load_module('selftest')
+
+    def tearDown(self):
+        self.config_rm('mgr', 'mgr_process_modules')
+        super().tearDown()
+
+    def _remote(self):
+        return self.mgr_cluster.mgr_daemons[self.mgr_cluster.get_active_id()].remote
+
+    def _child_pid(self):
+        # [s] keeps the pattern from matching the shell that runs pgrep
+        return self._remote().sh('pgrep -f "mgr_process [s]elftest" || true').strip()
+
+    def _eval(self, source):
+        # eval reports exceptions on stderr with status 0, so check stdout
+        out = self.mgr_cluster.mon_manager.raw_cluster_cmd(
+            'mgr', 'self-test', 'eval', source + "; print('ok')")
+        self.assertEqual(out.strip(), 'ok')
+
+    def test_calls(self):
+        self.assertNotEqual(self._child_pid(), '')
+        for part in ('config', 'store', 'misc', 'perf_counters'):
+            self._eval('mgr._self_test_{}()'.format(part))
+        # get_context() needs the module process's own RADOS client (84082)
+        self._eval('mgr.get_context = lambda: None; mgr._self_test_getters()')
+        # orchestrator's self_test calls remote() back into selftest while
+        # selftest still waits in its own remote() call
+        self.mgr_cluster.mon_manager.raw_cluster_cmd(
+            'mgr', 'self-test', 'module', 'orchestrator')
+
+    def test_kill(self):
+        gid = self.mgr_cluster.get_mgr_map()['active_gid']
+        self._remote().run(args=['sudo', 'kill', '-9', self._child_pid()])
+        self.wait_for_health('MGR_MODULE_ERROR', 30)
+        self.assertEqual(self.mgr_cluster.get_mgr_map()['active_gid'], gid)
+        with self.assertRaises(CommandFailedError) as e:
+            self.mgr_cluster.mon_manager.raw_cluster_cmd(
+                'mgr', 'self-test', 'python-version')
+        self.assertEqual(e.exception.exitstatus, errno.EIO)
+
+    def test_respawn(self):
+        # enabling a module respawns the mgr in place; the old module
+        # process must not outlive it
+        old = self._child_pid()
+        self._load_module('hello')
+        self.wait_until_true(lambda: self._child_pid() not in ('', old),
+                             timeout=30)
+        ps = self._remote().sh('ps -o stat= -p {} || true'.format(old)).strip()
+        self.assertEqual(ps, '')
