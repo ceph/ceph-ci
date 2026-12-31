@@ -387,9 +387,7 @@ class TestCacheRejoin(CephFSTestCase):
             self.fs.rank_fail(rank=R_RANK)
             # Without the fix R aborts, and so does every standby that
             # takes over the rank after it.
-            self.wait_until_true(
-                lambda: self.fs.get_rank(rank=R_RANK)['state'] == 'up:active',
-                timeout=180)
+            self.fs.wait_for_state('up:active', rank=R_RANK, timeout=180)
             self.assertGreater(self._mds_log_count(R_RANK, "leaving loaded"),
                                0, "the injection did not fire")
             self.assertGreater(
