@@ -44,12 +44,36 @@ class TestModuleProcess(MgrTestCase):
         self.assertNotEqual(self._child_pid(), '')
         for part in ('config', 'store', 'misc', 'perf_counters'):
             self._eval('mgr._self_test_{}()'.format(part))
-        # get_context() needs the module process's own RADOS client (84082)
+        # a module process has no CephContext of ceph-mgr's to give
         self._eval('mgr.get_context = lambda: None; mgr._self_test_getters()')
         # orchestrator's self_test calls remote() back into selftest while
         # selftest still waits in its own remote() call
         self.mgr_cluster.mon_manager.raw_cluster_cmd(
             'mgr', 'self-test', 'module', 'orchestrator')
+
+    def test_clients(self):
+        # the module process opens its own RADOS and SQLite clients, which
+        # ceph-mgr registers so that a failover fences them
+        self._eval("schema = ['CREATE TABLE IF NOT EXISTS t (x INTEGER)']; "
+                   "type(mgr).SCHEMA = schema; type(mgr).SCHEMA_VERSIONED = [schema]; "
+                   "assert mgr.db_ready(); fsid = mgr.rados.get_fsid()")
+
+        def clients():
+            return {c['name']: c['addrvec'][0]
+                    for c in self.mgr_cluster.get_mgr_map()['active_clients']
+                    if c['name'].startswith('selftest')}
+        self.wait_until_true(
+            lambda: set(clients()) == {'selftest', 'selftest.libcephsqlite'},
+            timeout=30)
+        old = ['{}/{}'.format(a['addr'], a['nonce']) for a in clients().values()]
+
+        self.mgr_cluster.mgr_fail()
+
+        def fenced():
+            blocklist = self.mgr_cluster.mon_manager.raw_cluster_cmd(
+                'osd', 'blocklist', 'ls')
+            return all(addr in blocklist for addr in old)
+        self.wait_until_true(fenced, timeout=30)
 
     def test_kill(self):
         gid = self.mgr_cluster.get_mgr_map()['active_gid']
