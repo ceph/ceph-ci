@@ -256,7 +256,7 @@ class OSDMap(ceph_module.BasePyOSDMap):
                           inc: 'OSDMapIncremental') -> int:
         return self._balance_primaries(pool_id, inc)
 
-    def map_pool_pgs_up(self, poolid: int) -> List[int]:
+    def map_pool_pgs_up(self, poolid: int) -> Dict[str, List[int]]:
         return self._map_pool_pgs_up(poolid)
 
     def pg_to_up_acting_osds(self, pool_id: int, ps: int) -> Dict[str, Any]:
