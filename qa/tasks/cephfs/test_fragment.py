@@ -177,6 +177,23 @@ class TestFragmentation(CephFSTestCase):
             lambda: len(self.get_dir_ino("/hotdir")['dirfrags']) == 1,
             timeout=30)
 
+    def test_hot_dir_merged_without_access(self):
+        """
+        That a split directory whose files are removed quickly is merged
+        once it cools down, without another access to it.
+        """
+        self._configure(mds_bal_split_size=100, mds_bal_merge_size=50,
+                        mds_bal_split_bits=2, mds_bal_split_wr=100,
+                        mds_bal_fragment_interval=1)
+        self.mount_a.create_n_files("splitdir/file", 300)
+        self.wait_until_true(
+            lambda: len(self.get_dir_ino("/splitdir")['dirfrags']) > 1,
+            timeout=30)
+        self.mount_a.run_shell(["find", "splitdir", "-type", "f", "-delete"])
+        self.wait_until_true(
+            lambda: len(self.get_dir_ino("/splitdir")['dirfrags']) == 1,
+            timeout=120)
+
     def test_rapid_creation(self):
         """
         That the fast-splitting limit of 1.5x normal limit is

@@ -894,6 +894,12 @@ void MDBalancer::queue_merge(CDir *dir)
       return;
     }
 
+    if (dir->should_merge() && is_hot_frag(dir)) {
+      dout(10) << "delay merge on " << *dir << " because it is hot" << dendl;
+      queue_merge(dir);
+      return;
+    }
+
     dout(10) << "merging " << *dir << dendl;
 
     CInode *diri = dir->get_inode();
@@ -1549,9 +1555,9 @@ void MDBalancer::maybe_fragment(CDir *dir, bool hot)
       }
     }
 
-    // merge?
-    if (dir->should_merge() && merge_pending.count(dir->dirfrag()) == 0 &&
-	!is_hot_frag(dir)) {
+    // merge?  A hot frag is queued too, and merged once it cooled down:
+    // there may be no later access to queue it then.
+    if (dir->should_merge() && merge_pending.count(dir->dirfrag()) == 0) {
       queue_merge(dir);
     }
   }
