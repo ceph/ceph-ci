@@ -766,6 +766,50 @@ class TestClientRecovery(CephFSTestCase):
         time.sleep(session_timeout * 1.5)  # Long enough for MDS to consider session stale
         self.assert_session_state(gid, "stale")
 
+    def test_sync_metadata(self):
+        """
+        That with client_sync_metadata no metadata change that a client saw
+        complete is lost when both the client and the MDS die right after it.
+        """
+        self.mount_b.umount_wait()
+        self.mount_a.run_shell(["mkdir", "sync_md"])
+        self.mount_a.run_shell_payload(
+            "cd sync_md && mkdir rmdir && touch $(seq -f unlink%g 20) rename "
+            "chmod link setxattr")
+        path = os.path.join(self.mount_a.cephfs_mntpt or "/", "sync_md")
+
+        # os._exit() leaves without an unmount, as a killed client does
+        self.mount_a.run_python(dedent(f"""
+            import os
+            import cephfs as libcephfs
+            fs = libcephfs.LibCephFS(conffile='')
+            fs.conf_set('client_sync_metadata', 'true')
+            fs.mount(filesystem_name='{self.fs.name}'.encode())
+            fs.chdir('{path}')
+            fs.chmod('chmod', 0o600)
+            fs.setxattr('setxattr', 'user.a', b'b', 0)
+            fs.link('link', 'link2')
+            fs.rename('rename', 'renamed')
+            fs.symlink('link', 'symlink')
+            fs.mkdir('mkdir', 0o755)
+            fs.close(fs.open('create', 'w', 0o644))
+            fs.rmdir('rmdir')
+            for i in range(1, 21):
+                fs.unlink(f'unlink{{i}}')
+            os._exit(0)
+            """))
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+
+        self.assertEqual(sorted(self.mount_a.ls("sync_md")),
+                         ["chmod", "create", "link", "link2", "mkdir",
+                          "renamed", "setxattr", "symlink"])
+        self.assertEqual(self.mount_a.run_shell(
+            ["stat", "-c", "%a", "sync_md/chmod"]).stdout.getvalue().strip(),
+            "600")
+        self.assertEqual(self.mount_a.getfattr("sync_md/setxattr", "user.a"),
+                         "b")
+
     def test_dont_mark_unresponsive_client_stale(self):
         """
         Test that an unresponsive client holding caps is not marked stale or
