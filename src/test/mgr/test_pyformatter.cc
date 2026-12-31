@@ -3,6 +3,10 @@
 
 #include <Python.h>
 
+#include <cmath>
+#include <functional>
+#include <sstream>
+
 #include "global/global_init.h"
 #include "gtest/gtest.h"
 #include "mgr/PyFormatter.h"
@@ -673,4 +677,41 @@ main(int argc, char* argv[])
   ::testing::AddGlobalTestEnvironment(new PythonEnv);
 
   return RUN_ALL_TESTS();
+}
+static std::string json_of(std::function<void(ceph::Formatter&)> dump)
+{
+  PyJSONFormatter f;
+  f.open_object_section("");
+  dump(f);
+  f.close_section();
+  std::ostringstream ss;
+  f.flush(ss);
+  return ss.str();
+}
+
+TEST(PyJSONFormatter, FloatsStayFloats)
+{
+  // json.loads() reads these back as floats, as PyFormatter makes them
+  EXPECT_EQ(json_of([](auto& f) {
+    f.dump_float("one", 1.0);
+    f.dump_float("tenth", 0.1);
+    f.dump_float("big", 1e22);
+    f.dump_float("nan", NAN);
+    f.dump_float("inf", INFINITY);
+    f.dump_float("ninf", -INFINITY);
+  }), R"({"one":1.0,"tenth":0.1,"big":1e+22,"nan":NaN,"inf":Infinity,"ninf":-Infinity})");
+}
+
+TEST(PyJSONFormatter, LikePyFormatter)
+{
+  EXPECT_EQ(json_of([](auto& f) {
+    f.dump_bool("yes", true);
+    f.dump_bool("no", false);
+    f.dump_int("i", -3);
+    f.dump_unsigned("u", 18446744073709551615ull);
+    // PyFormatter makes formatted values strings, and drops bad UTF-8
+    f.dump_format_unquoted("formatted", "%d", 5);
+    f.dump_string("bad", "\xff\xfe");
+    f.dump_string("good", "ok");
+  }), R"({"yes":true,"no":false,"i":-3,"u":18446744073709551615,"formatted":"5","good":"ok"})");
 }
