@@ -12,6 +12,10 @@ The two sides talk over a socketpair with multiprocessing's Connection
 worker threads, so that a handler can call the other side in turn; the
 reader thread only reads.
 
+OSDMap, OSDMapIncremental and CRUSHMap objects wrap C++ objects, so they
+stay in ceph-mgr: the child holds a handle, and each method call on it runs
+on the object in ceph-mgr.
+
 This file runs in the child before ceph_module exists, so it imports
 mgr_module only inside functions, and the child never logs through
 logging: the root handler would send each record straight back here.
@@ -41,6 +45,13 @@ SHUTDOWN_TIMEOUT = 10
 
 # worker threads per side for requests from the other side
 WORKERS = 8
+
+# OSDMap, Incremental and CRUSH objects one child may keep in ceph-mgr
+MAX_HANDLES = 32
+
+# marks an object kept in ceph-mgr: (_HANDLE, class name, id)
+_HANDLE = '__mgr_process_handle__'
+_HANDLE_CLASSES = ('OSDMap', 'OSDMapIncremental', 'CRUSHMap')
 
 
 class ModuleProcessDied(RuntimeError):
@@ -213,6 +224,9 @@ def _proxy_base() -> type:
             self._child: Optional[subprocess.Popen] = None
             self._stopping = False
             self._failure = ''
+            # id -> OSDMap, OSDMapIncremental or CRUSHMap the child holds
+            self._handles: Dict[int, Any] = {}
+            self._handle_ids = itertools.count(1)
 
         def serve(self) -> None:
             with self._lock:
@@ -232,6 +246,8 @@ def _proxy_base() -> type:
             self.log.info('module process %d started', self._child.pid)
             self._ep.run()
             rc = self._child.wait()
+            with self._lock:
+                self._handles.clear()
             if not self._stopping:
                 raise ModuleProcessDied('module process {} {}{}'.format(
                     self._child.pid, _exit_reason(rc),
@@ -283,18 +299,59 @@ def _proxy_base() -> type:
                 if name == '_ceph_get':
                     # cached results are mappingproxy, which does not pickle
                     a = (a[0], True)
-                return getattr(self, name)(*a, **kw)
+                return self._export(getattr(self, name)(*a, **kw))
+            if kind == 'handle':
+                return self._call_handle(*args)
             if kind == 'send_command':
                 rid, a, kw = args
                 self._ceph_send_command(_ResultRelay(self._ep, rid), *a, **kw)
                 return None
             raise ValueError('unknown call {}'.format(kind))
 
+        def _export(self, value: Any) -> Any:
+            if not isinstance(value, (ceph_module.BasePyOSDMap,
+                                      ceph_module.BasePyOSDMapIncremental,
+                                      ceph_module.BasePyCRUSH)):
+                return value
+            with self._lock:
+                if len(self._handles) >= MAX_HANDLES:
+                    raise RuntimeError('module process holds {} OSDMap, Incremental '
+                                       'and CRUSH objects already'.format(MAX_HANDLES))
+                hid = next(self._handle_ids)
+                self._handles[hid] = value
+            return (_HANDLE, type(value).__name__, hid)
+
+        def _resolve(self, value: Any) -> Any:
+            if isinstance(value, tuple) and len(value) == 3 and value[0] == _HANDLE:
+                with self._lock:
+                    return self._handles[value[2]]
+            return value
+
+        def _call_handle(self, ref: Any, name: str, a: Tuple[Any, ...],
+                         kw: Dict[str, Any]) -> Any:
+            # the C++ methods behind OSDMap and friends are all _private
+            if not name.startswith('_') or name.startswith('__'):
+                raise NameError(name)
+            if isinstance(ref, int):
+                with self._lock:
+                    target = self._handles[ref]
+            elif ref in _HANDLE_CLASSES:
+                import mgr_module
+                target = getattr(mgr_module, ref)
+            else:
+                raise NameError(ref)
+            a = tuple(self._resolve(v) for v in a)
+            kw = {k: self._resolve(v) for k, v in kw.items()}
+            return self._export(getattr(target, name)(*a, **kw))
+
         def _on_post(self, kind: str, args: Tuple[Any, ...]) -> None:
             if kind == 'log':
                 self._ceph_log(*args)
             elif kind == 'mgr_log':
                 ceph_module.mgr_log(*args)
+            elif kind == 'free':
+                with self._lock:
+                    self._handles.pop(args[0], None)
             elif kind == 'failed':
                 self._failure = args[0]
                 self._ceph_log('module process failed: {}'.format(args[0]))
@@ -356,15 +413,11 @@ class _Child:
                     raise AttributeError(name)
 
                 def forward(*args: Any, **kwargs: Any) -> Any:
-                    return child.ep.call('ceph', name, args, kwargs)
+                    return child.wrap(child.ep.call('ceph', name, args, kwargs))
                 return forward
 
             def _ceph_log(self, record: str) -> None:
                 child.ep.post('log', record)
-
-            def _ceph_get_osdmap(self) -> Any:
-                raise NotImplementedError(
-                    'get_osdmap() is not available in a module process yet')
 
             def _ceph_get_context(self) -> Any:
                 raise NotImplementedError(
@@ -394,13 +447,53 @@ class _Child:
                 raise NotImplementedError(
                     '{} is not available in a module process yet'.format(type(self).__name__))
 
+        def private(name: str) -> bool:
+            return name.startswith('_') and not name.startswith('__')
+
+        class HandleType(type):
+            # class methods, such as OSDMap.build_simple()
+            def __getattr__(cls, name: str) -> Any:
+                if not private(name):
+                    raise AttributeError(name)
+                return functools.partial(child.call_handle, cls.__name__, name)
+
+        class Handle(metaclass=HandleType):
+            """An OSDMap, OSDMapIncremental or CRUSHMap kept in ceph-mgr."""
+            def __getattr__(self, name: str) -> Any:
+                if not private(name) or name == '_mgr_process_ref':
+                    raise AttributeError(name)
+                return functools.partial(child.call_handle, self._mgr_process_ref, name)
+
+            def __del__(self) -> None:
+                ref = self.__dict__.get('_mgr_process_ref')
+                if ref is not None:
+                    child.ep.post('free', ref)
+
         m = types.ModuleType('ceph_module')
         setattr(m, 'BaseMgrModule', BaseMgrModule)
-        for name in ('BaseMgrStandbyModule', 'BasePyOSDMap',
-                     'BasePyOSDMapIncremental', 'BasePyCRUSH'):
-            setattr(m, name, type(name, (Unavailable,), {}))
+        setattr(m, 'BaseMgrStandbyModule', type('BaseMgrStandbyModule', (Unavailable,), {}))
+        for name in ('BasePyOSDMap', 'BasePyOSDMapIncremental', 'BasePyCRUSH'):
+            setattr(m, name, type(name, (Handle,), {}))
         setattr(m, 'mgr_log', lambda level, record: child.ep.post('mgr_log', level, record))
         return m
+
+    def wrap(self, value: Any) -> Any:
+        if (isinstance(value, tuple) and len(value) == 3 and value[0] == _HANDLE
+                and value[1] in _HANDLE_CLASSES):
+            import mgr_module
+            cls = getattr(mgr_module, value[1])
+            obj = cls.__new__(cls)
+            obj.__dict__['_mgr_process_ref'] = value[2]
+            return obj
+        return value
+
+    def call_handle(self, ref: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+        def unwrap(v: Any) -> Any:
+            ref = getattr(v, '__dict__', {}).get('_mgr_process_ref')
+            return v if ref is None else (_HANDLE, type(v).__name__, ref)
+        return self.wrap(self.ep.call(
+            'handle', ref, name, tuple(map(unwrap, args)),
+            {k: unwrap(v) for k, v in kwargs.items()}))
 
     def _on_call(self, kind: str, args: Tuple[Any, ...]) -> Any:
         if kind == 'command':

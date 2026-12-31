@@ -363,8 +363,7 @@ options:
   long_desc: A comma delimited list of module names. This list is read by manager
     when it starts. Each module in this list runs in its own python3 process, behind
     a proxy in the manager, so that a crash or an OOM kill of that process leaves the
-    manager running. Such a module cannot yet use get_osdmap() or the manager's RADOS
-    client.
+    manager running. Such a module cannot yet use the manager's RADOS client.
   services:
   - mgr
   see_also:
