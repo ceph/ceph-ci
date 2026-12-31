@@ -286,6 +286,21 @@ options:
   services:
   - mds_client
   with_legacy: true
+- name: client_sync_metadata
+  type: bool
+  level: advanced
+  desc: Return from a metadata change only once the MDS has committed it
+  long_desc: The MDS answers most metadata changes before they are in its
+    journal, and the client replays them if the MDS fails.  A change is lost if
+    the client dies as well before it is committed.  A server that has told its
+    own clients that the change is done, such as an NFS server, must not lose
+    it.  When this is set, create, unlink, rename, setattr and the like wait for
+    the commit, which makes each of them slower.
+  default: false
+  services:
+  - mds_client
+  flags:
+  - startup
 - name: client_debug_force_sync_read
   type: bool
   level: dev

@@ -447,6 +447,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
   fscrypt_as = cct->_conf.get_val<bool>(
     "client_fscrypt_as");
 
+  sync_metadata = cct->_conf.get_val<bool>("client_sync_metadata");
+
   if (cct->_conf->client_acl_type == "posix_acl")
     acl_type = POSIX_ACL;
 
@@ -2609,6 +2611,11 @@ int Client::make_request(MetaRequest *request,
   if (pdirbl)
     *pdirbl = reply->get_extra_bl();
 
+  if (r >= 0 && sync_metadata) {
+    if (int err = wait_request_safe(request); err < 0)
+      r = err;
+  }
+
   // -- log times --
   utime_t lat = mono_clock_now();
   lat -= request->sent_stamp;
@@ -3931,6 +3938,36 @@ void Client::resend_unsafe_requests(MetaSession *session)
   }
 }
 
+/*
+ * Wait until the MDS has committed the change of a request that got only an
+ * unsafe reply so far.  If the MDS fails meanwhile, the request is replayed and
+ * the wait goes on; if the session is closed, the change may be lost.
+ */
+int Client::wait_request_safe(MetaRequest *request)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  if (!request->unsafe_item.is_on_list())
+    return 0;
+
+  ldout(cct, 15) << __func__ << " tid " << request->get_tid() << dendl;
+  if (auto it = mds_sessions.find(request->mds); it != mds_sessions.end())
+    flush_mdlog(it->second.get());
+  while (request->unsafe_item.is_on_list())
+    wait_on_context_list(request->waitfor_safe);
+  return request->unsafe_dropped ? -EIO : 0;
+}
+
+/*
+ * Wait until the MDS has committed the attributes that a setattr changed under
+ * the caps of the client.
+ */
+void Client::wait_dirty_caps_safe(Inode *in)
+{
+  if (ceph_tid_t flush_tid = flush_caps_for_fsync(in); flush_tid > 0)
+    wait_sync_caps(in, flush_tid);
+}
+
 void Client::wait_unsafe_requests()
 {
   list<MetaRequest*> last_unsafe_reqs;
@@ -3968,6 +4005,7 @@ void Client::kick_requests_closed(MetaSession *session)
       req->item.remove_myself();
       if (req->got_unsafe) {
 	lderr(cct) << __func__ << " removing unsafe request " << req->get_tid() << dendl;
+	req->unsafe_dropped = true;
 	req->unsafe_item.remove_myself();
 	if (is_dir_operation(req)) {
 	  Inode *dir = req->inode();
@@ -9785,6 +9823,8 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
         refresh_snapdir_attrs(it->second, in);
       }
     }
+    if (sync_metadata)
+      wait_dirty_caps_safe(in);
     return 0;
   }
 
@@ -9809,6 +9849,9 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   req->regetattr_mask = mask;
 
   res = make_request(req, perms, inp);
+  // some of the attributes may have been changed under our caps
+  if (res >= 0 && sync_metadata)
+    wait_dirty_caps_safe(in);
 
 out:
   ldout(cct, 10) << "_setattr result=" << res << dendl;

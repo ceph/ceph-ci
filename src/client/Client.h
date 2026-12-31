@@ -1245,6 +1245,8 @@ protected:
   void send_reconnect(MetaSession *s);
   void resend_unsafe_requests(MetaSession *s);
   void wait_unsafe_requests();
+  int wait_request_safe(MetaRequest *request);
+  void wait_dirty_caps_safe(Inode *in);
 
   void dump_mds_requests(Formatter *f);
   void dump_mds_sessions(Formatter *f, bool cap_dump=false);
@@ -2603,6 +2605,7 @@ private:
   bool alternate_name_visible;
   bool fuse_default_permissions;
   bool respect_subvolume_snapshot_visibility;
+  bool sync_metadata;
 
   std::locale m_locale;
 

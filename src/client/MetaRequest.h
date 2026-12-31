@@ -68,6 +68,7 @@ public:
 
   //possible responses
   bool got_unsafe = false;
+  bool unsafe_dropped = false;  // the session closed before the safe reply
 
   xlist<MetaRequest*>::item item;
   xlist<MetaRequest*>::item unsafe_item;
