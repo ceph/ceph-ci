@@ -367,8 +367,40 @@ class Module(MgrModule):
     def _self_test_perf_counters(self) -> None:
         self.get_unlabeled_perf_schema("osd", "0")
         self.get_unlabeled_counter("osd", "0", "osd.op")
+        self._self_test_unlabeled_perf_counters()
         # get_counter
         # get_all_perf_coutners
+
+    def _self_test_unlabeled_perf_counters(self) -> None:
+        # get_unlabeled_perf_counters() reads every counter in one call; it
+        # must return what a call per counter returns.  Values move between
+        # the two reads, so compare the daemons, paths, fields and types.
+        services = ('mds', 'mon', 'osd', 'rbd-mirror', 'cephfs-mirror', 'rgw',
+                    'tcmu-runner')
+        expected: Dict[str, Dict[str, Any]] = {}
+        for server in self.list_servers():
+            for service in server['services']:  # type: ignore
+                if service['type'] not in services:
+                    continue
+                name = '{}.{}'.format(service['type'], service['id'])
+                schema = self.get_unlabeled_perf_schema(
+                    service['type'], service['id']).get(name, {})
+                for path, info in schema.items():
+                    if info['priority'] < self.PRIO_USEFUL:
+                        continue
+                    info = dict(info, value=0)
+                    if info['type'] & self.PERFCOUNTER_LONGRUNAVG:
+                        info['count'] = 0
+                    expected.setdefault(name, {})[path] = info
+
+        def shape(counters: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+            return {d: {p: {k: type(v) for k, v in info.items()}
+                        for p, info in paths.items()}
+                    for d, paths in counters.items()}
+        got = self.get_unlabeled_perf_counters()
+        if shape(got) != shape(expected):
+            raise RuntimeError('get_unlabeled_perf_counters() differs from the '
+                               'counters read one by one')
 
     def _self_test_misc(self) -> None:
         self.set_uri("http://this.is.a.test.com")

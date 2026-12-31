@@ -741,6 +741,33 @@ get_unlabeled_perf_schema(BaseMgrModule *self, PyObject *args)
   return self->py_modules->get_unlabeled_perf_schema_python(type_str, svc_id);
 }
 
+// the schema and latest value of every unlabeled counter, in one call
+static PyObject*
+ceph_get_unlabeled_perf_counters(BaseMgrModule *self, PyObject *args)
+{
+  int prio_limit = 0;
+  PyObject *services_seq = nullptr;
+  if (!PyArg_ParseTuple(args, "iO:ceph_get_unlabeled_perf_counters",
+                        &prio_limit, &services_seq)) {
+    return nullptr;
+  }
+  PyObject *fast = PySequence_Fast(services_seq, "services must be a sequence");
+  if (!fast) {
+    return nullptr;
+  }
+  std::set<std::string, std::less<>> services;
+  for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(fast); ++i) {
+    const char *s = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(fast, i));
+    if (!s) {
+      Py_DECREF(fast);
+      return nullptr;
+    }
+    services.emplace(s);
+  }
+  Py_DECREF(fast);
+  return self->py_modules->get_unlabeled_perf_counters_python(prio_limit, services);
+}
+
 static PyObject* get_perf_schema(BaseMgrModule *self, PyObject *args)
 {
   char *type_str = nullptr;
@@ -1665,6 +1692,9 @@ PyMethodDef BaseMgrModule_methods[] = {
 
   {"_ceph_get_unlabeled_perf_schema", (PyCFunction)get_unlabeled_perf_schema, METH_VARARGS,
    "Get the unlabeled performance counter schema"},
+
+  {"_ceph_get_unlabeled_perf_counters", (PyCFunction)ceph_get_unlabeled_perf_counters,
+   METH_VARARGS, "Get the schema and latest value of all unlabeled counters"},
 
   {"_ceph_get_perf_schema", (PyCFunction)get_perf_schema, METH_VARARGS,
    "Get the performance counter schema"},
