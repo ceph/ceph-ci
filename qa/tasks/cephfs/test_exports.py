@@ -208,6 +208,9 @@ class TestRenamePeerFailover(CephFSTestCase):
         p, rank1 = self._rename_and_fail_leader(
             'mds_inject_rename_peer_freeze_hold', 30)
         self.assertEqual(rank1['gid'], self.fs.get_rank(rank=1)['gid'])
+        # a running mv keeps a kernel mount busy
+        self.wait_until_true(lambda: p.finished, timeout=120)
+        p.wait()
 
     def test_leader_fails_peer_freezing_unfreeze(self):
         """
