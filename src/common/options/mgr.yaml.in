@@ -629,6 +629,21 @@ options:
     each enabled module. If set to 0, collection of these stats will be disabled.
   default: 5
   min: 0
+- name: mgr_process_module_rss_limit
+  type: size
+  level: advanced
+  desc: RSS limit of a module process
+  long_desc: The manager kills the process of a module in mgr_process_modules whose
+    RSS grows past this, and the module restarts. 0 means no limit. Checked every
+    mgr_module_monitor_interval seconds.
+  default: 0
+  services:
+  - mgr
+  see_also:
+  - mgr_process_modules
+  - mgr_module_monitor_interval
+  flags:
+  - runtime
 - name: mgr_tick_period
   type: secs
   level: advanced

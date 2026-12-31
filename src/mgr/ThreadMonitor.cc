@@ -13,6 +13,7 @@
 
 #include "ThreadMonitor.h"
 
+#include <csignal>
 #include <fstream>
 #include <iomanip> // for std::setprecision()
 
@@ -97,14 +98,26 @@ void ThreadMonitor::monitoring_loop() {
 
     std::vector<ThreadEntry> entries;
     {
+      const auto rss_limit = m_cct->_conf.get_val<Option::size_t>(
+        "mgr_process_module_rss_limit");
       std::lock_guard<std::mutex> lock(monitored_threads_mutex);
       for (auto& [tid, info] : monitored_threads) {
         if (info.py_module && info.py_module->perfcounter) {
-          long long rss_bytes = process_rss_pages * m_page_size;
+          long long rss_pages = process_rss_pages;
+          // a module in its own process (mgr_process_modules): that process
+          if (const pid_t pid = info.py_module->process_pid; pid &&
+              read_process_statm(rss_pages, "/proc/" + std::to_string(pid) + "/statm") &&
+              rss_limit && uint64_t(rss_pages * m_page_size) > rss_limit) {
+            derr << "Module '" << info.name << "' process " << pid << " RSS "
+                 << rss_pages * m_page_size << " is over mgr_process_module_rss_limit "
+                 << rss_limit << ", killing it" << dendl;
+            ::kill(pid, SIGKILL);
+          }
+          long long rss_bytes = rss_pages * m_page_size;
           long long rss_change = rss_bytes - info.last_snapshot.rss_pages * m_page_size;
           info.py_module->perfcounter->set(info.py_module->l_pym_mem_rss_current, rss_bytes);
           info.py_module->perfcounter->set(info.py_module->l_pym_mem_rss_change, rss_change);
-          info.last_snapshot.rss_pages = process_rss_pages;
+          info.last_snapshot.rss_pages = rss_pages;
           dout(20) << "Module '" << info.name << "' (TID: " << tid << "): "
                    << "Memory RSS: " << rss_bytes << " bytes"
                    << ", Change: " << rss_change << " bytes" << dendl;
@@ -137,6 +150,7 @@ void ThreadMonitor::monitoring_loop() {
         }
         info.last_snapshot.utime = r.new_utime;
         info.last_snapshot.stime = r.new_stime;
+        info.last_snapshot.process_pid = r.new_process_pid;
         info.last_snapshot.timestamp = r.new_ts;
         if (info.py_module && info.py_module->perfcounter) {
           info.py_module->perfcounter->set(info.py_module->l_pym_cpu_usage,
@@ -172,10 +186,18 @@ ThreadMonitor::ThreadResult ThreadMonitor::process_thread_stats(const ThreadEntr
     dout(20) << "Thread '" << e.name << "' (TID: " << e.tid << ") may have exited." << dendl;
     return r;
   }
+  // a module in its own process (mgr_process_modules): that process
+  if (const pid_t pid = e.py_module ? e.py_module->process_pid.load() : 0;
+      pid && read_stat("/proc/" + std::to_string(pid) + "/stat", utime, stime)) {
+    r.new_process_pid = pid;
+  }
   double elapsed = std::chrono::duration_cast<std::chrono::duration<double>>(
                      r.new_ts - e.last_snapshot.timestamp).count();
-  r.cpu_pct = calculate_cpu_percentage(utime - e.last_snapshot.utime,
-                                        stime - e.last_snapshot.stime, elapsed);
+  // a new source starts a new baseline
+  if (r.new_process_pid == e.last_snapshot.process_pid) {
+    r.cpu_pct = calculate_cpu_percentage(utime - e.last_snapshot.utime,
+                                          stime - e.last_snapshot.stime, elapsed);
+  }
   r.new_utime = utime;
   r.new_stime = stime;
   dout(20) << "Module '" << e.name << "' (TID: " << e.tid << "): "
@@ -202,7 +224,10 @@ ThreadMonitor::ThreadResult ThreadMonitor::process_thread_stats(const ThreadEntr
 }
 
 bool ThreadMonitor::read_thread_stat(pid_t tid, long long& utime, long long& stime) {
-  std::string stat_path = "/proc/self/task/" + std::to_string(tid) + "/stat";
+  return read_stat("/proc/self/task/" + std::to_string(tid) + "/stat", utime, stime);
+}
+
+bool ThreadMonitor::read_stat(const std::string& stat_path, long long& utime, long long& stime) {
   std::ifstream stat_file(stat_path);
   if (!stat_file.is_open()) {
     dout(20) << __func__ << "Could not open " << stat_path << dendl;
@@ -213,7 +238,7 @@ bool ThreadMonitor::read_thread_stat(pid_t tid, long long& utime, long long& sti
   size_t start = line.find('(');
   size_t end = line.rfind(')');
   if (start == std::string::npos || end == std::string::npos) {
-    dout(20) << __func__ << "Malformed stat file for TID " << tid << dendl;
+    dout(20) << __func__ << "Malformed stat file " << stat_path << dendl;
     return false;
   }
 
@@ -230,8 +255,8 @@ bool ThreadMonitor::read_thread_stat(pid_t tid, long long& utime, long long& sti
   return true;
 }
 
-bool ThreadMonitor::read_process_statm(long long& rss_pages) {
-  std::string statm_path = "/proc/self/statm";
+bool ThreadMonitor::read_process_statm(long long& rss_pages,
+                                       const std::string& statm_path) {
   std::ifstream statm_file(statm_path);
 
   if (!statm_file.is_open()) {

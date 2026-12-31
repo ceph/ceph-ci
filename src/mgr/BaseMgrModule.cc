@@ -407,6 +407,18 @@ ceph_set_available(BaseMgrModule *self, PyObject *args)
   Py_RETURN_NONE;
 }
 
+// set by a module process proxy (mgr_process.py), for ThreadMonitor
+static PyObject*
+ceph_set_process_pid(BaseMgrModule *self, PyObject *args)
+{
+  int pid = 0;
+  if (!PyArg_ParseTuple(args, "i:ceph_set_process_pid", &pid)) {
+    return nullptr;
+  }
+  self->this_module->py_module->process_pid = pid;
+  Py_RETURN_NONE;
+}
+
 static PyObject*
 ceph_cache_map_erase(BaseMgrModule *self, PyObject *args)
 {
@@ -1775,6 +1787,9 @@ PyMethodDef BaseMgrModule_methods[] = {
 
   {"_ceph_set_available", (PyCFunction)ceph_set_available, METH_VARARGS,
    "Mark a module process as restarting or ready"},
+
+  {"_ceph_set_process_pid", (PyCFunction)ceph_set_process_pid, METH_VARARGS,
+   "Set the pid of a module process, or 0"},
 
   {"_ceph_add_osd_perf_query", (PyCFunction)ceph_add_osd_perf_query,
     METH_VARARGS, "Add an osd perf query"},

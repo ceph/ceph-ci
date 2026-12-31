@@ -283,7 +283,12 @@ def _proxy_base() -> type:
                 self._child_sock.close()
                 ep, child = self._ep, self._child
             self.log.info('module process %d started', child.pid)
+            # ThreadMonitor accounts CPU and RSS to this process, and kills
+            # it over mgr_process_module_rss_limit
+            self._ceph_set_process_pid(child.pid)
             ep.run()
+            # before the reap, so the pid cannot be reused meanwhile
+            self._ceph_set_process_pid(0)
             rc = child.wait()
             if self._stop.is_set():
                 return None
