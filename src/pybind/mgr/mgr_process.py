@@ -29,6 +29,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +42,20 @@ SHUTDOWN_TIMEOUT = 10
 
 # worker threads per side for requests from the other side
 WORKERS = 8
+
+# after the module process dies, restart it after RESTART_DELAY seconds,
+# doubling up to RESTART_DELAY_MAX, and back to RESTART_DELAY once a process
+# stayed up RESTART_RESET seconds; MGR_MODULE_RESTARTED clears then too
+RESTART_DELAY = 1.0
+RESTART_DELAY_MAX = 60.0
+RESTART_RESET = 300.0
+
+# give up, and fail the module, after this many deaths in CRASH_WINDOW
+MAX_CRASHES = 5
+CRASH_WINDOW = 600.0
+
+# the last notify of these is not replayed to a new module process
+_NO_REPLAY = ('clog', 'command')
 
 
 class ModuleProcessDied(RuntimeError):
@@ -205,19 +220,56 @@ def _proxy_base() -> type:
 
         def __init__(self, *args: Any) -> None:
             super().__init__(*args)
+            self._lock = threading.Lock()
+            self._new_endpoint()
+            self._child: Optional[subprocess.Popen] = None
+            self._stop = threading.Event()
+            self._failure = ''
+            # from a death until the next process is ready
+            self._restarting = False
+            self._last_notify: Dict[str, Any] = {}
+            self._child_health: Dict[str, Any] = {}
+            self._restarted: Dict[str, Any] = {}
+            self._restarted_timer: Optional[threading.Timer] = None
+
+        def _new_endpoint(self) -> None:
             sock, self._child_sock = socket.socketpair()
             # requests made before the child runs wait in the socket
             self._ep = _Endpoint(Connection(sock.detach()),
                                  self._on_call, self._on_post)
-            self._lock = threading.Lock()
-            self._child: Optional[subprocess.Popen] = None
-            self._stopping = False
-            self._failure = ''
 
         def serve(self) -> None:
-            with self._lock:
-                if self._stopping:
+            delay = RESTART_DELAY
+            deaths: List[float] = []
+            while True:
+                started = time.monotonic()
+                reason = self._run_child()
+                if reason is None:
                     return
+                now = time.monotonic()
+                deaths = [t for t in deaths if now - t < CRASH_WINDOW] + [now]
+                if len(deaths) >= MAX_CRASHES:
+                    # serve() raising marks the module failed: MGR_MODULE_ERROR
+                    raise ModuleProcessDied('{}; {} deaths in {}s, not restarting'.format(
+                        reason, len(deaths), int(CRASH_WINDOW)))
+                if now - started >= RESTART_RESET:
+                    delay = RESTART_DELAY
+                self._died(reason, len(deaths))
+                self.log.error('%s; restarting it in %ds', reason, delay)
+                if self._stop.wait(delay):
+                    return
+                delay = min(delay * 2, RESTART_DELAY_MAX)
+                with self._lock:
+                    self._new_endpoint()
+                    # the new process starts from the last state of each kind
+                    for notify_type, notify_id in self._last_notify.items():
+                        self._ep.post('notify', notify_type, notify_id)
+
+        def _run_child(self) -> Optional[str]:
+            """Run one module process; why it exited, or None on shutdown."""
+            with self._lock:
+                if self._stop.is_set():
+                    return None
                 fd = self._child_sock.fileno()
                 # cwd: `-m` puts it first on sys.path; the child returns to ours
                 self._child = subprocess.Popen(
@@ -229,18 +281,55 @@ def _proxy_base() -> type:
                     env=dict(os.environ,
                              PYTHONPATH=os.pathsep.join(p for p in sys.path if p)))
                 self._child_sock.close()
-            self.log.info('module process %d started', self._child.pid)
-            self._ep.run()
-            rc = self._child.wait()
-            if not self._stopping:
-                raise ModuleProcessDied('module process {} {}{}'.format(
-                    self._child.pid, _exit_reason(rc),
-                    ': ' + self._failure if self._failure else ''))
+                ep, child = self._ep, self._child
+            self.log.info('module process %d started', child.pid)
+            ep.run()
+            rc = child.wait()
+            if self._stop.is_set():
+                return None
+            reason = 'module process {} {}{}'.format(
+                child.pid, _exit_reason(rc), ': ' + self._failure if self._failure else '')
+            self._failure = ''
+            return reason
+
+        def _died(self, reason: str, deaths: int) -> None:
+            # until the next process is ready: commands get EAGAIN and
+            # remote() ImportError, as for a module that is not there
+            self._restarting = True
+            self._ceph_set_available(False)
+            self._ceph_set_uri('')
+            if self._restarted_timer:
+                self._restarted_timer.cancel()
+            self._restarted = {'MGR_MODULE_RESTARTED': {
+                'severity': 'warning',
+                'summary': "Module '{}' restarted after its process died".format(
+                    self.module_name),
+                'count': deaths,
+                'detail': [reason],
+            }}
+            self._publish_health()
+
+        def _ready(self) -> None:
+            self._restarting = False
+            self._ceph_set_available(True)
+            if self._restarted:
+                self._restarted_timer = threading.Timer(RESTART_RESET, self._clear_restarted)
+                self._restarted_timer.daemon = True
+                self._restarted_timer.start()
+
+        def _clear_restarted(self) -> None:
+            self._restarted = {}
+            self._publish_health()
+
+        def _publish_health(self) -> None:
+            self._ceph_set_health_checks(dict(self._child_health, **self._restarted))
 
         def shutdown(self) -> None:
             with self._lock:
-                self._stopping = True
+                self._stop.set()
                 child = self._child
+            if self._restarted_timer:
+                self._restarted_timer.cancel()
             if child is None:
                 self._child_sock.close()
                 self._ep.close()
@@ -256,6 +345,8 @@ def _proxy_base() -> type:
             super().shutdown()
 
         def notify(self, notify_type: str, notify_id: str) -> None:  # type: ignore[override]
+            if notify_type not in _NO_REPLAY:
+                self._last_notify[notify_type] = notify_id
             self._ep.post('notify', notify_type, notify_id)
 
         def _config_notify(self) -> None:
@@ -263,6 +354,8 @@ def _proxy_base() -> type:
             self._ep.post('config_notify')
 
         def _handle_command(self, inbuf: str, cmd: Dict[str, Any]) -> Any:
+            if self._restarting:
+                return -errno.EAGAIN, '', 'module process is restarting'
             try:
                 return self._ep.call('command', inbuf, cmd)
             except ModuleProcessDied:
@@ -283,6 +376,11 @@ def _proxy_base() -> type:
                 if name == '_ceph_get':
                     # cached results are mappingproxy, which does not pickle
                     a = (a[0], True)
+                elif name == '_ceph_set_health_checks':
+                    # merged with MGR_MODULE_RESTARTED
+                    self._child_health = a[0]
+                    self._publish_health()
+                    return None
                 return getattr(self, name)(*a, **kw)
             if kind == 'send_command':
                 rid, a, kw = args
@@ -295,6 +393,8 @@ def _proxy_base() -> type:
                 self._ceph_log(*args)
             elif kind == 'mgr_log':
                 ceph_module.mgr_log(*args)
+            elif kind == 'ready':
+                self._ready()
             elif kind == 'failed':
                 self._failure = args[0]
                 self._ceph_log('module process failed: {}'.format(args[0]))
@@ -468,6 +568,7 @@ class _Child:
         except BaseException:
             self.ep.post('failed', traceback.format_exc())
             os._exit(1)
+        self.ep.post('ready')
         self.serve_thread = threading.Thread(target=self._serve, daemon=True,
                                              name='serve')
         self.serve_thread.start()

@@ -395,6 +395,18 @@ ceph_state_get(BaseMgrModule *self, PyObject *args)
   return self->py_modules->cacheable_get_python(what, (bool)get_mutable).into_python();
 }
 
+// set by a module process proxy (mgr_process.py) while it restarts
+static PyObject*
+ceph_set_available(BaseMgrModule *self, PyObject *args)
+{
+  int available = 0;
+  if (!PyArg_ParseTuple(args, "p:ceph_set_available", &available)) {
+    return nullptr;
+  }
+  self->this_module->set_available(available);
+  Py_RETURN_NONE;
+}
+
 static PyObject*
 ceph_cache_map_erase(BaseMgrModule *self, PyObject *args)
 {
@@ -918,6 +930,10 @@ ceph_dispatch_remote(BaseMgrModule *self, PyObject *args)
     PyErr_SetString(PyExc_ImportError, "Module not found");
     return nullptr;
   }
+  if (!self->py_modules->module_available(other_module)) {
+    PyErr_SetString(PyExc_ImportError, "Module process restarting");
+    return nullptr;
+  }
 
   auto pmodule = self->this_module->py_module->pPickleModule;
   auto pickled_args = PyObject_CallMethod(pmodule, "dumps", "(O)", remote_args);
@@ -979,6 +995,10 @@ ceph_dispatch_remote_pickled(BaseMgrModule *self, PyObject *args)
   if (!self->py_modules->module_exists(other_module)) {
     derr << "no module '" << other_module << "'" << dendl;
     PyErr_SetString(PyExc_ImportError, "Module not found");
+    return nullptr;
+  }
+  if (!self->py_modules->module_available(other_module)) {
+    PyErr_SetString(PyExc_ImportError, "Module process restarting");
     return nullptr;
   }
   auto maybe_pickled_ret = dispatch_remote_pickled(
@@ -1752,6 +1772,9 @@ PyMethodDef BaseMgrModule_methods[] = {
 
   {"_ceph_dispatch_remote_pickled", (PyCFunction)ceph_dispatch_remote_pickled,
     METH_VARARGS, "Dispatch a call with pickled arguments to another module"},
+
+  {"_ceph_set_available", (PyCFunction)ceph_set_available, METH_VARARGS,
+   "Mark a module process as restarting or ready"},
 
   {"_ceph_add_osd_perf_query", (PyCFunction)ceph_add_osd_perf_query,
     METH_VARARGS, "Add an osd perf query"},

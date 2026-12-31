@@ -242,6 +242,12 @@ public:
     return modules.count(name) > 0;
   }
 
+  bool module_available(const std::string &name) const
+  {
+    auto i = modules.find(name);
+    return i != modules.end() && i->second->is_available();
+  }
+
   bool method_exists(
       const std::string &module_name,
       const std::string &method_name) const
