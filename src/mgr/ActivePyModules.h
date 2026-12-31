@@ -143,6 +143,9 @@ public:
   PyObject *get_unlabeled_perf_schema_python(
       const std::string &svc_type,
       const std::string &svc_id);
+  PyObject *get_unlabeled_perf_counters_python(
+      int64_t prio_limit,
+      const std::set<std::string, std::less<>> &services);
   PyObject *get_perf_schema_python(
       const std::string &svc_type,
       const std::string &svc_id);

@@ -1249,6 +1249,91 @@ PyObject* ActivePyModules::get_unlabeled_perf_schema_python(
   return f.get();
 }
 
+PyObject* ActivePyModules::get_unlabeled_perf_counters_python(
+    int64_t prio_limit,
+    const std::set<std::string, std::less<>> &services)
+{
+  // What a call per counter used to collect, in one call: the schema and
+  // latest value of each unlabeled counter of each daemon of these
+  // services.  The counters are copied without the GIL, each daemon's lock
+  // held only for its own copy, and formatted one daemon at a time with the
+  // GIL given up in between, so no one stretch holds it for every counter.
+  struct Counter {
+    std::string path;
+    PerfCounterType type;
+    uint64_t value = 0;
+    uint64_t count = 0;
+  };
+  std::vector<std::pair<std::string, std::vector<Counter>>> daemons;
+  {
+    without_gil_t no_gil;
+    // the daemons list_servers() reports, in its order
+    std::vector<std::pair<DaemonKey, DaemonStatePtr>> states;
+    daemon_state.with_daemons_by_server(
+      [&](const std::map<std::string, DaemonStateCollection> &all) {
+        for (const auto &[hostname, dmc] : all) {
+          for (const auto &[key, state] : dmc) {
+            if (services.contains(key.type)) {
+              states.emplace_back(key, state);
+            }
+          }
+        }
+      });
+    for (const auto &[key, state] : states) {
+      std::vector<Counter> counters;
+      std::lock_guard l(state->lock);
+      for (const auto &[path, instance] : state->perf_counters.instances) {
+        // as the unlabeled schema: it has no room for labels
+        auto labels = ceph::perf_counters::key_labels(path);
+        if (labels.begin() != labels.end()) {
+          continue;
+        }
+        auto type = state->perf_counters.types.find(path);
+        if (type == state->perf_counters.types.end() ||
+            type->second.priority < prio_limit) {
+          continue;
+        }
+        auto &c = counters.emplace_back(Counter{path, type->second});
+        if (c.type.type & PERFCOUNTER_LONGRUNAVG) {
+          if (!instance.get_data_avg().empty()) {
+            c.value = instance.get_latest_data_avg().s;
+            c.count = instance.get_latest_data_avg().c;
+          }
+        } else if (!instance.get_data().empty()) {
+          c.value = instance.get_latest_data().v;
+        }
+      }
+      if (!counters.empty()) {
+        daemons.emplace_back(ceph::to_string(key), std::move(counters));
+      }
+    }
+  }
+
+  PyFormatter f;
+  for (const auto &[name, counters] : daemons) {
+    {
+      Formatter::ObjectSection daemon_section{f, name};
+      for (const auto &c : counters) {
+        Formatter::ObjectSection counter_section{f, c.path};
+        f.dump_string("description", c.type.description);
+        if (!c.type.nick.empty()) {
+          f.dump_string("nick", c.type.nick);
+        }
+        f.dump_unsigned("type", c.type.type);
+        f.dump_unsigned("priority", c.type.priority);
+        f.dump_unsigned("units", c.type.unit);
+        f.dump_unsigned("value", c.value);
+        if (c.type.type & PERFCOUNTER_LONGRUNAVG) {
+          f.dump_unsigned("count", c.count);
+        }
+      }
+    }
+    // let a waiting thread run between daemons
+    without_gil_t yield;
+  }
+  return f.get();
+}
+
 PyObject* ActivePyModules::get_perf_schema_python(
     const std::string& svc_type,
     const std::string& svc_id)
