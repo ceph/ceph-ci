@@ -5,6 +5,11 @@ teuthology:
     # for the copy-from of sequence 15
     - client-ops
 overrides:
+  thrashosds:
+    # The number of I/Os is fixed, so a slow cluster needs more time for them. In
+    # that time some thrashers add PGs without end, until the OSDs do little else
+    # than peering.
+    max_pgs_per_pool_osd: 20
   ceph:
     log-ignorelist:
       - \(POOL_APP_NOT_ENABLED\)
@@ -17,6 +22,7 @@ tasks:
           sequence: "0,24"
           parallel: 4
           blocksize: 4096
+          objectsize: "1,20"
           balanced_read_percentage: 50
           allow_pool_autoscaling: true
           allow_pool_balancer: true
