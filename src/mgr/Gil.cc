@@ -109,6 +109,15 @@ without_gil_t::without_gil_t()
   release_gil();
 }
 
+without_gil_t::without_gil_t(bool has_gil)
+  : active{has_gil}
+{
+  if (active) {
+    assert_gil();
+    release_gil();
+  }
+}
+
 without_gil_t::~without_gil_t()
 {
   if (save) {
@@ -118,11 +127,16 @@ without_gil_t::~without_gil_t()
 
 void without_gil_t::release_gil()
 {
-  save = PyEval_SaveThread();
+  if (active) {
+    save = PyEval_SaveThread();
+  }
 }
 
 void without_gil_t::acquire_gil()
 {
+  if (!active) {
+    return;
+  }
   assert(save);
   PyEval_RestoreThread(save);
   save = nullptr;

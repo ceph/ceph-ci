@@ -242,17 +242,7 @@ PyObjectRef ActivePyModules::cacheable_get_python(std::string_view what, bool ge
 
 PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
 {
-  PyFormatter py_formatter;
-  PyFormatterRO py_formatter_ro;
-  PyFormatter &f = use_cache ? (PyFormatter&)py_formatter_ro :
-                               py_formatter;
-  if (what == "fs_map") {
-    without_gil_t no_gil;
-    cluster_state.with_fsmap([&](const FSMap &fsmap) {
-      no_gil.acquire_gil();
-      fsmap.dump(&f);
-    });
-  } else if (what == "osdmap_crush_map_text") {
+  if (what == "osdmap_crush_map_text") {
     without_gil_t no_gil;
     bufferlist rdata;
     cluster_state.with_osdmap([&](const OSDMap &osd_map){
@@ -273,8 +263,32 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     });
     return pools_f.get();
+  }
+
+  PyFormatter py_formatter;
+  PyFormatterRO py_formatter_ro;
+  PyFormatter &f = use_cache ? (PyFormatter&)py_formatter_ro :
+                               py_formatter;
+  if (!dump_data(what, f, true)) {
+    derr << "Python module requested unknown data '" << what << "'" << dendl;
+    Py_RETURN_NONE;
+  }
+  return f.get();
+}
+
+bool ActivePyModules::dump_data(std::string_view what, Formatter &f, bool python)
+{
+  if (what == "osdmap_crush_map_text" || what == "osd_map_pools") {
+    // only get_python() builds these
+    return false;
+  } else if (what == "fs_map") {
+    without_gil_t no_gil{python};
+    cluster_state.with_fsmap([&](const FSMap &fsmap) {
+      no_gil.acquire_gil();
+      fsmap.dump(&f);
+    });
   } else if (what.substr(0, 7) == "osd_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_osdmap([&](const OSDMap &osd_map){
       no_gil.acquire_gil();
       if (what == "osd_map") {
@@ -288,7 +302,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     });
   } else if (what == "modified_config_options") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     auto all_daemons = daemon_state.get_all();
     std::set<string> names;
     for (auto& [key, daemon] : all_daemons) {
@@ -316,19 +330,19 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       config.show_config(&f);
     }
   } else if (what == "mon_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_monmap([&](const MonMap &monmap) {
       no_gil.acquire_gil();
       monmap.dump(&f);
     });
   } else if (what == "service_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_servicemap([&](const ServiceMap &service_map) {
       no_gil.acquire_gil();
       service_map.dump(&f);
     });
   } else if (what == "osd_metadata") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     auto dmc = daemon_state.get_by_service("osd");
     for (const auto &[key, state] : dmc) {
       std::lock_guard l(state->lock);
@@ -342,7 +356,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       });
     }
   } else if (what == "mds_metadata") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     auto dmc = daemon_state.get_by_service("mds");
     for (const auto &[key, state] : dmc) {
       std::lock_guard l(state->lock);
@@ -356,7 +370,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       });
     }
   } else if (what == "pg_summary") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
         [&f, &no_gil](const PGMap &pg_map) {
           std::map<std::string, std::map<std::string, uint32_t> > osds;
@@ -402,7 +416,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
         }
     );
   } else if (what == "pg_status") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
         [&](const PGMap &pg_map) {
 	  no_gil.acquire_gil();
@@ -410,7 +424,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
         }
     );
   } else if (what == "pg_dump") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
       [&](const PGMap &pg_map) {
 	no_gil.acquire_gil();
@@ -418,7 +432,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     );
   } else if (what == "devices") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     daemon_state.with_devices2(
       [&] {
         with_gil(no_gil, [&] { f.open_array_section("devices"); });
@@ -431,7 +445,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
     });
   } else if (what.size() > 7 &&
 	     what.substr(0, 7) == "device ") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     string devid(what.substr(7));
     if (!daemon_state.with_device(devid,
       [&] (const DeviceState& dev) {
@@ -441,7 +455,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       // device not found
     }
   } else if (what == "io_rate") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
       [&](const PGMap &pg_map) {
         no_gil.acquire_gil();
@@ -449,7 +463,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       }
     );
   } else if (what == "df") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_osdmap_and_pgmap(
       [&](
 	const OSDMap& osd_map,
@@ -459,13 +473,13 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
         pg_map.dump_pool_stats_full(osd_map, nullptr, &f, true);
       });
   } else if (what == "pg_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_pg_stats(&f, false);
     });
   } else if (what == "pool_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_pool_stats(&f);
@@ -473,26 +487,26 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
   } else if (what == "pg_ready") {
     server.dump_pg_ready(&f);
   } else if (what == "pg_progress") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_pg_progress(&f);
       server.dump_pg_ready(&f);
     });
   } else if (what == "osd_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_osd_stats(&f, false);
     });
   } else if (what == "osd_ping_times") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
       no_gil.acquire_gil();
       pg_map.dump_osd_ping_times(&f);
     });
   } else if (what == "osd_pool_stats") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     int64_t poolid = -ENOENT;
     cluster_state.with_osdmap_and_pgmap([&](const OSDMap& osdmap,
 					    const PGMap& pg_map) {
@@ -505,20 +519,20 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       f.close_section();
     });
   } else if (what == "health") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_health([&](const ceph::bufferlist &health_json) {
       no_gil.acquire_gil();
       f.dump_string("json", health_json.to_str());
     });
   } else if (what == "mon_status") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_mon_status(
         [&](const ceph::bufferlist &mon_status_json) {
       no_gil.acquire_gil();
       f.dump_string("json", mon_status_json.to_str());
     });
   } else if (what == "mgr_map") {
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_mgrmap([&](const MgrMap &mgr_map) {
       no_gil.acquire_gil();
       mgr_map.dump(&f);
@@ -537,7 +551,7 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
   } else if (what == "have_local_config_map") {
     f.dump_bool("have_local_config_map", have_local_config_map);
   } else if (what == "active_clean_pgs"){
-    without_gil_t no_gil;
+    without_gil_t no_gil{python};
     cluster_state.with_pgmap(
         [&](const PGMap &pg_map) {
       no_gil.acquire_gil();
@@ -560,11 +574,9 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       f.dump_unsigned("total_num_pgs", num_pg);
     });
   } else {
-    derr << "Python module requested unknown data '" << what << "'" << dendl;
-    Py_RETURN_NONE;
+    return false;
   }
-
-  return f.get();
+  return true;
 }
 
 void ActivePyModules::start_one(PyModuleRef py_module)

@@ -69,6 +69,8 @@ class ActivePyModules
   Finisher &finisher;
   ThreadMonitor* m_thread_monitor = nullptr;
   MgrMapCache api_cache;
+  // Fill f with `what`; take the GIL to format only if `python`.
+  bool dump_data(std::string_view what, ceph::Formatter &f, bool python);
   // Internal C API producer; its new reference is immediately adopted by the
   // owning cacheable_get_python() interface.
   PyObject* get_python(std::string_view what, bool use_cache);
