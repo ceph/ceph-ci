@@ -315,10 +315,10 @@ class TestImportAbortCapsWanted(CephFSTestCase):
             self.mount_a.mount_wait()
             self.mount_a.run_shell(["stat", "c/l"])
             reader = self.mount_a._run_python(dedent(f"""
-                import fcntl, os, time
+                import fcntl, os, sys
                 fd = os.open("{self.mount_a.hostfs_mntpt}/c/l", os.O_RDONLY)
                 fcntl.ioctl(fd, 0x9704)  # CEPH_IOC_LAZYIO
-                time.sleep(600)
+                sys.stdin.read()  # until kill_background() closes it
                 """))
             self.mount_a.background_procs.append(reader)
 
