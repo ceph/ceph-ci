@@ -14,6 +14,7 @@
 #include <boost/smart_ptr/intrusive_ref_counter.hpp>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/semaphore.hh>
 #include <seastar/util/defer.hh>
 
 #include "include/ceph_assert.h"
@@ -61,6 +62,19 @@ auto repeat_eagain(F &&f) {
 }
 
 /**
+ * run_writer_once
+ *
+ * A writer holds the writer gate and can't be interrupted, so eagain
+ * reaching it is a bug, not a reason to retry.
+ */
+template <typename F>
+auto run_writer_once(F &&f) {
+  return std::invoke(std::forward<F>(f)).handle_error(
+    crimson::ct_error::eagain::assert_failure("eagain in a writer"),
+    crimson::ct_error::pass_further_all{});
+}
+
+/**
  * TransactionManager
  *
  * Abstraction hiding reading and writing to persistence.
@@ -98,11 +112,6 @@ public:
 
   cache_stats_t get_cache_stats(bool report_detail, double seconds) const {
     return cache->get_stats(report_detail, seconds);
-  }
-
-  /// Resets transaction
-  void reset_transaction_preserve_handle(Transaction &t) {
-    return cache->reset_transaction_preserve_handle(t);
   }
 
   /**
@@ -621,6 +630,25 @@ public:
     std::vector<laddr_t> offsets);
 
   /**
+   * wait_background_for_alloc
+   *
+   * A writer holding the writer gate can't wait for background work to free
+   * space, that work needs the gate: abort instead of hanging the shard.
+   * The usage reserved before taking the gate should make this unreachable.
+   * Transactions without the gate (tests, tools) keep waiting.
+   */
+  auto wait_background_for_alloc(Transaction &t) {
+    if (writer_gate.is_held_by(t)) {
+      LOG_PREFIX(TransactionManager::wait_background_for_alloc);
+      SUBERRORT(seastore_tm,
+                "allocation failed while holding the writer gate", t);
+      ceph_abort_msg("allocation failed while holding the writer gate");
+    }
+    epm->maybe_wake_background();
+    return trans_intr::make_interruptible(epm->wait_background());
+  }
+
+  /**
    * alloc_non_data_extent
    *
    * Allocates a new block of type T with the minimum lba range of size len
@@ -649,8 +677,7 @@ public:
           t, len, {placement_hint, INIT_GENERATION});
       } catch(crimson::ct_error::eagain&) {}
       if (!ext) {
-        epm->maybe_wake_background();
-        co_await trans_intr::make_interruptible(epm->wait_background());
+        co_await wait_background_for_alloc(t);
       }
     }
     // user must initialize the logical extent themselves.
@@ -697,8 +724,7 @@ public:
           });
       } catch (crimson::ct_error::eagain&) {}
       if (exts.empty()) {
-        epm->maybe_wake_background();
-        co_await trans_intr::make_interruptible(epm->wait_background());
+        co_await wait_background_for_alloc(t);
       }
     }
     // user must initialize the logical extent themselves
@@ -745,6 +771,109 @@ public:
       SUBDEBUGT(seastore_tm, "allocated {}", t, *ext);
     }
     co_return exts;
+  }
+
+  using replace_data_extent_iertr = base_iertr;
+  template <typename T>
+  using replace_data_extent_ret =
+    replace_data_extent_iertr::future<TCachedExtentRef<T>>;
+
+  /**
+   * replace_data_extent
+   *
+   * Atomically replaces an exact-match, direct, unshared, non-pending,
+   * non-shadowed data mapping in place in its LBA leaf node, avoiding
+   * separate LBA remove + insert operations and leaf memmoves.
+   */
+  template <typename T>
+  replace_data_extent_ret<T> replace_data_extent(
+    Transaction &t,
+    LBAMapping mapping,
+    const bufferlist &bl,
+    placement_hint_t placement_hint = placement_hint_t::HOT) {
+    static_assert(is_data_type(T::TYPE));
+    LOG_PREFIX(TransactionManager::replace_data_extent);
+    assert(mapping.is_real());
+    assert(!mapping.is_pending());
+    assert(!mapping.is_clone());
+    assert(!mapping.has_shadow_val());
+    assert(mapping.get_length() == bl.length());
+    const laddr_t laddr = mapping.get_key();
+    const extent_len_t len = mapping.get_length();
+    const paddr_t prev_addr = mapping.get_val();
+    SUBDEBUGT(seastore_tm, "{} {}~0x{:x} prev_paddr={} ...",
+              t, T::TYPE, laddr, len, prev_addr);
+
+    if (prev_addr.is_absolute()) {
+      update_hit_ratio(t, prev_addr.get_device_id());
+    }
+
+    auto maybe_mapped_extent = get_extent_if_linked(t, *(mapping.direct_cursor));
+    if (maybe_mapped_extent.has_child()) {
+      auto old_ext = co_await maybe_mapped_extent.get_child_fut_as<
+        LogicalChildNode>();
+      ceph_assert(old_ext);
+      cache->retire_extent(t, old_ext);
+    } else {
+      auto &child_pos = maybe_mapped_extent.get_child_pos();
+      std::ignore = cache->retire_absent_extent_addr_by_type(
+        t,
+        laddr,
+        prev_addr,
+        len,
+        mapping.get_extent_type(),
+        [&child_pos, laddr](auto &extent) mutable {
+          auto lextent = extent.template cast<LogicalChildNode>();
+          assert(extent.is_logical());
+          assert(!lextent->has_laddr());
+          assert(!extent.has_been_invalidated());
+          child_pos.link_child(lextent.get());
+          lextent->set_laddr(laddr);
+        });
+    }
+
+    std::vector<TCachedExtentRef<T>> exts;
+    while (exts.empty()) {
+      try {
+        ExtentPlacementManager::alloc_option_t opt{
+          placement_hint, INIT_GENERATION, false, P_ADDR_NULL,
+          epm->get_write_policy(T::TYPE, len)};
+        exts = cache->alloc_new_data_extents<T>(t, len, opt);
+      } catch (crimson::ct_error::eagain&) {}
+      if (exts.empty()) {
+        epm->maybe_wake_background();
+        co_await trans_intr::make_interruptible(epm->wait_background());
+      }
+    }
+    ceph_assert(exts.size() == 1);
+    auto new_ext = std::move(exts.front());
+    assert(is_user_transaction(t.get_src()));
+    new_ext->set_seen_by_users();
+    new_ext->set_laddr(laddr);
+    auto iter = bl.cbegin();
+    iter.copy(len, new_ext->get_bptr().c_str());
+
+    co_await mapping.direct_cursor->refresh();
+    assert(mapping.direct_cursor->get_paddr() == prev_addr);
+    co_await lba_manager->update_mapping(
+      t,
+      mapping.direct_cursor,
+      len,
+      prev_addr,
+      *new_ext);
+
+    if (new_ext->get_write_policy() != write_policy_t::WRITE_THROUGH &&
+        new_ext->get_rewrite_generation() <= epm->get_max_hot_gen()) {
+      auto prefix = new_ext->get_laddr().get_object_prefix();
+      t.touch_laddr_prefix(prefix);
+      if (auto pool = prefix.get_pool();
+          unlikely(hobject_t::is_temp_pool(pool))) {
+        prefix.set_pool(hobject_t::get_logical_pool(pool));
+        t.touch_laddr_prefix(prefix);
+      }
+    }
+    SUBDEBUGT(seastore_tm, "replaced with {}", t, *new_ext);
+    co_return new_ext;
   }
 
   template <typename T>
@@ -991,9 +1120,30 @@ public:
    * submit_transaction
    *
    * Atomically submits transaction to persistence
+   *
+   * reserved: usage already reserved through reserve_writer_usage(). The
+   * submit then never waits for space (see writer_gate_t).
    */
   using submit_transaction_iertr = base_iertr;
-  submit_transaction_iertr::future<> submit_transaction(Transaction &);
+  submit_transaction_iertr::future<> submit_transaction(
+    Transaction &,
+    const io_usage_t *reserved = nullptr);
+
+  /**
+   * reserve_writer_usage
+   *
+   * Reserves the space a writer will consume, before it takes the writer
+   * gate. May wait for background work, so it must not be called while
+   * holding the gate. Reservations are serialized.
+   */
+  seastar::future<> reserve_writer_usage(io_usage_t usage) {
+    auto units = co_await seastar::get_units(reserve_lock, 1);
+    co_await epm->reserve_projected_usage(usage);
+  }
+
+  void release_writer_usage(const io_usage_t &usage) {
+    epm->release_projected_usage(usage);
+  }
 
   /**
    * flush
@@ -1010,6 +1160,10 @@ public:
 
   shard_stats_t& get_shard_stats() {
     return shard_stats;
+  }
+
+  writer_gate_t& get_writer_gate() final {
+    return writer_gate;
   }
 
   /// weak transaction should be type READ
@@ -1474,6 +1628,11 @@ private:
 
   shard_stats_t& shard_stats;
 
+  writer_gate_t writer_gate;
+  seastar::semaphore reserve_lock{1};
+  bool warned_ungated_commit = false;
+  bool warned_overcommit = false;
+
   bool can_drop_backref() const {
     return cache->can_drop_backref();
   }
@@ -1488,41 +1647,6 @@ private:
     }
   };
 
-  using mutated_extents_set_t =
-    std::set<CachedExtentRef, mem_addr_cmp_t>;
-  struct mutated_extents_locker {
-    mutated_extents_set_t mutated_extents;
-    std::vector<std::unique_lock<seastar::shared_mutex>> unique_locks;
-    std::vector<std::shared_lock<seastar::shared_mutex>> shared_locks;
-
-    mutated_extents_locker(
-      mutated_extents_set_t &&mutated_extents,
-      std::vector<std::unique_lock<seastar::shared_mutex>> &&unique_locks,
-      std::vector<std::shared_lock<seastar::shared_mutex>> &&shared_locks)
-      : mutated_extents(mutated_extents),
-        unique_locks(std::move(unique_locks)),
-        shared_locks(std::move(shared_locks)) {}
-    mutated_extents_locker() = default;
-    mutated_extents_locker(mutated_extents_locker&&) = default;
-
-    void release_lock() {
-      unique_locks.clear();
-    }
-
-    void release_shared_lock() {
-      shared_locks.clear();
-    }
-
-    void release() {
-      unique_locks.clear();
-      shared_locks.clear();
-    }
-    ~mutated_extents_locker() {
-      release();
-    }
-  };
-  seastar::future<mutated_extents_locker> lock_mutated_nodes(
-    Transaction &t);
 
   using resolve_cursor_to_mapping_iertr = base_iertr;
   resolve_cursor_to_mapping_iertr::future<LBAMapping>

@@ -2,7 +2,6 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { TestBed } from '@angular/core/testing';
 import { configureTestBed, RgwHelper } from '~/testing/unit-test-helper';
 import { RgwMultisiteService } from './rgw-multisite.service';
-import { BlockUIModule } from 'ng-block-ui';
 
 import { SharedModule } from '../shared.module';
 
@@ -28,7 +27,7 @@ describe('RgwMultisiteService', () => {
 
   configureTestBed({
     providers: [RgwMultisiteService],
-    imports: [HttpClientTestingModule, BlockUIModule.forRoot(), SharedModule]
+    imports: [HttpClientTestingModule, SharedModule]
   });
 
   beforeEach(() => {
@@ -88,10 +87,10 @@ describe('RgwMultisiteService', () => {
   });
 
   it('should remove Sync Policy Group', () => {
-    const group_id = 'test';
+    const group_id = 'group/1';
     service.removeSyncPolicyGroup(group_id).subscribe();
     const req = httpTesting.expectOne(
-      `api/rgw/multisite/sync-policy-group/${group_id}?${RgwHelper.DAEMON_QUERY_PARAM}`
+      `api/rgw/multisite/sync-policy-group/group%2F1?${RgwHelper.DAEMON_QUERY_PARAM}`
     );
     expect(req.request.method).toBe('DELETE');
     req.flush(null);
@@ -177,9 +176,9 @@ describe('RgwMultisiteService', () => {
   });
 
   it('should remove Symmetrical Sync flow', () => {
-    service.removeSyncFlow('test', 'symmetrical', 'test', 'new-bucket').subscribe();
+    service.removeSyncFlow('test', 'symmetrical', 'test', 'tenant/new-bucket').subscribe();
     const req = httpTesting.expectOne(
-      `api/rgw/multisite/sync-flow/test/symmetrical/test?${RgwHelper.DAEMON_QUERY_PARAM}&bucket_name=new-bucket`
+      `api/rgw/multisite/sync-flow/test/symmetrical/test?${RgwHelper.DAEMON_QUERY_PARAM}&bucket_name=tenant/new-bucket`
     );
     expect(req.request.method).toBe('DELETE');
     req.flush(null);
@@ -229,9 +228,9 @@ describe('RgwMultisiteService', () => {
   });
 
   it('should remove Sync Pipe', () => {
-    service.removeSyncPipe('test', 'sync-grp', 'new-bucket').subscribe();
+    service.removeSyncPipe('test', 'sync-grp', 'tenant/new-bucket').subscribe();
     const req = httpTesting.expectOne(
-      `api/rgw/multisite/sync-pipe/sync-grp/test?${RgwHelper.DAEMON_QUERY_PARAM}&bucket_name=new-bucket`
+      `api/rgw/multisite/sync-pipe/sync-grp/test?${RgwHelper.DAEMON_QUERY_PARAM}&bucket_name=tenant/new-bucket`
     );
     expect(req.request.method).toBe('DELETE');
     req.flush(null);

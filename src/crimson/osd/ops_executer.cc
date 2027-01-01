@@ -515,6 +515,32 @@ OpsExecuter::call_errorator::future<> OpsExecuter::do_assert_ver(
   return seastar::now();
 }
 
+// as the classic PrimaryLogPG::get_internal_versions{,_v2}()
+OpsExecuter::call_errorator::future<> OpsExecuter::do_get_internal_versions(
+  OSDOp& osd_op,
+  const ObjectState& os,
+  bool v2)
+{
+  if (!os.exists) {
+    return crimson::ct_error::enoent::make();
+  }
+  const pg_pool_t& pool = pg->get_pool();
+  std::map<shard_id_t, eversion_t> versions;
+  if (pool.is_erasure() && (v2 || pg->is_primary())) {
+    versions = os.oi.get_shard_versions(pool);
+  } else if (v2) {
+    versions[shard_id_t::NO_SHARD] = os.oi.version;
+  } else {
+    versions[pg->get_pg_whoami().shard] = os.oi.version;
+  }
+  if (v2) {
+    encode(internal_versions_v2_response_t{versions}, osd_op.outdata);
+  } else {
+    encode(versions, osd_op.outdata);
+  }
+  return seastar::now();
+}
+
 OpsExecuter::list_snaps_iertr::future<> OpsExecuter::do_list_snaps(
   OSDOp& osd_op,
   const ObjectState& os,
@@ -708,10 +734,20 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
   case CEPH_OSD_OP_SYNC_READ:
     [[fallthrough]];
   case CEPH_OSD_OP_READ:
+    if (op_info.ec_direct_read()) {
+      return do_read_op([this, &osd_op](auto& backend, const auto& os) {
+        return backend.direct_read(os, osd_op, delta_stats);
+      });
+    }
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
       return backend.read(os, osd_op, delta_stats);
     });
   case CEPH_OSD_OP_SPARSE_READ:
+    if (op_info.ec_direct_read()) {
+      return do_read_op([this, &osd_op](auto& backend, const auto& os) {
+        return backend.direct_sparse_read(os, osd_op, delta_stats);
+      });
+    }
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
       return backend.sparse_read(os, osd_op, delta_stats);
     });
@@ -939,6 +975,14 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     return do_read_op([this, &osd_op](auto&, const auto& os) {
       return do_assert_ver(osd_op, os);
     });
+  case CEPH_OSD_OP_GET_INTERNAL_VERSIONS:
+    return do_read_op([this, &osd_op](auto&, const auto& os) {
+      return do_get_internal_versions(osd_op, os, false);
+    });
+  case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
+    return do_read_op([this, &osd_op](auto&, const auto& os) {
+      return do_get_internal_versions(osd_op, os, true);
+    });
   case CEPH_OSD_OP_LIST_SNAPS:
     return do_snapset_op([this, &osd_op](const auto &os, const auto &ss) {
       return do_list_snaps(osd_op, os, ss);
@@ -993,6 +1037,7 @@ OpsExecuter::flush_changes_and_submit(
       std::move(obc),
       cloning_ctx ? std::move(cloning_ctx->clone_obc) : nullptr,
       std::move(rollback_to),
+      nullptr,  // head_obc: only a snap trim gives one
       std::move(txn),
       std::move(*osd_op_params),
       std::move(log_entries)

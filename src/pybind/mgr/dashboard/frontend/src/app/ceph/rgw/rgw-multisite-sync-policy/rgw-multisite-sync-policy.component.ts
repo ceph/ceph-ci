@@ -1,5 +1,5 @@
 import { TitleCasePipe } from '@angular/common';
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, OnInit, TemplateRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { Router } from '@angular/router';
 import { forkJoin as observableForkJoin, Observable, Subscriber } from 'rxjs';
 import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
@@ -28,6 +28,7 @@ const BASE_URL = 'rgw/multisite/sync-policy';
   templateUrl: './rgw-multisite-sync-policy.component.html',
   styleUrls: ['./rgw-multisite-sync-policy.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements OnInit {
@@ -109,13 +110,9 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
       }
     ];
     this.rgwDaemonService.list().subscribe();
-    const getEditURL = () => {
-      if (this.selection.first().groupName && this.selection.first().bucket) {
-        return `${URLVerbs.EDIT}/${this.selection.first().groupName}/${
-          this.selection.first().bucket
-        }`;
-      }
-      return `${URLVerbs.EDIT}/${this.selection.first().groupName}`;
+    const getEditCommands = () => {
+      const { groupName, bucket } = this.selection.first();
+      return bucket ? [URLVerbs.EDIT, groupName, bucket] : [URLVerbs.EDIT, groupName];
     };
     const addAction: CdTableAction = {
       permission: 'create',
@@ -127,7 +124,7 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
     const editAction: CdTableAction = {
       permission: 'update',
       icon: Icons.edit,
-      click: () => this.router.navigate([BASE_URL, { outlets: { modal: getEditURL() } }]),
+      click: () => this.router.navigate([BASE_URL, { outlets: { modal: getEditCommands() } }]),
       name: this.actionLabels.EDIT
     };
     const deleteAction: CdTableAction = {
@@ -146,8 +143,6 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
       allSyncPolicyData.forEach((policy: any) => {
         const groupName = policy['id'];
         const bucketName = policy['bucketName'];
-        const encodedGroupName = encodeURIComponent(groupName);
-        const cdLink = `/rgw/multisite/sync-policy/${encodedGroupName}/overview`;
 
         this.syncPolicyData.push({
           uniqueId: groupName + (bucketName ? bucketName : ''),
@@ -155,7 +150,7 @@ export class RgwMultisiteSyncPolicyComponent extends ListWithDetails implements 
           status: policy['status'],
           bucket: bucketName,
           zonegroup: policy['zonegroup'],
-          cdLink: cdLink,
+          cdLink: [`/${BASE_URL}`, groupName, 'overview'],
           cdParams: bucketName ? { bucketName: bucketName } : undefined
         });
       });

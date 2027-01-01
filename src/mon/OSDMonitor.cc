@@ -2025,7 +2025,6 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 
       for (auto& [id, pool] : tmp.pools) {
         if ((pool.is_replicated() || pool.allows_ecoptimizations()) &&
-            !pool.has_flag(pg_pool_t::FLAG_CRIMSON) &&
             !pool.has_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS)) {
           if (pending_inc.new_pools.count(id) == 0) {
             pending_inc.new_pools[id] = pool;
@@ -10172,8 +10171,7 @@ void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
     }
   }
 
-  if (require_osd_release >= ceph_release_t::umbrella &&
-      !p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+  if (require_osd_release >= ceph_release_t::umbrella) {
     p.flags |= pg_pool_t::FLAG_CLIENT_SPLIT_READS;
   }
 }

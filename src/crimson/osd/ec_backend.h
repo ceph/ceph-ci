@@ -5,6 +5,7 @@
 
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/semaphore.hh>
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
 #include "include/buffer_fwd.h"
@@ -46,7 +47,10 @@ public:
     ec_omap_journal.clear_all();
   }
 
-  write_iertr::future<> handle_rep_write_op(
+  // the outer future resolves once the sub-write is in the log and
+  // submitted to the store, the inner one once it is committed
+  using rep_write_ret_t = std::tuple<interruptible_future<>>;
+  interruptible_future<rep_write_ret_t> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
     crimson::osd::PG& pg);
   write_iertr::future<> handle_rep_write_reply(ECSubWriteReply&& op);
@@ -55,10 +59,24 @@ public:
   ll_read_ierrorator::future<> handle_rep_read_reply(ECSubReadReply& mop);
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
   ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
+  // Resolves once every earlier local sub-write is in the log. Hold the
+  // units while adding log entries another way.
+  interruptible_future<seastar::semaphore_units<>> order_local_log();
+
+  IsPGRecoverablePredicate *get_is_recoverable_predicate() const final {
+    return new ECRecPred(&sinfo, ec_impl);
+  }
+  IsPGReadablePredicate *get_is_readable_predicate() const final {
+    return new ECReadPred(whoami, &sinfo, ec_impl);
+  }
 
   PGBackend::get_attr_ierrorator::future<ceph::bufferlist> getxattr(
     const hobject_t& soid,
     std::string&& key) const final;
+
+  bool has_snapsets() const final {
+    return !sinfo.is_nonprimary_shard(get_shard());
+  }
 
   // used by PG::PGLogEntryHandler, see osd/PGLogTrimmer.h
   const ECUtil::stripe_info_t &ec_get_sinfo() const {
@@ -115,11 +133,31 @@ private:
         uint64_t off,
         uint64_t len,
         uint32_t flags) final;
+  /// this shard's data within the extent
+  std::pair<uint64_t, uint64_t> extent_to_shard_extent(
+    uint64_t off, uint64_t len) const {
+    return sinfo.ro_range_to_shard_range(
+      off, len, sinfo.get_raw_shard(get_shard()));
+  }
+  bool is_direct_read_local(uint64_t off, uint64_t len) const final {
+    return extent_to_shard_extent(off, len).second != 0;
+  }
+  ll_read_ierrorator::future<ceph::bufferlist> _read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags) final;
+  ll_read_ierrorator::future<sparse_read_result_t> _sparse_read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags) final;
   rep_op_fut_t
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
        crimson::osd::ObjectContextRef&& rollback_to,
+       crimson::osd::ObjectContextRef&& head_obc,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& req,
        epoch_t min_epoch, epoch_t max_epoch,
@@ -130,10 +168,19 @@ private:
     return seastar::now();
   }
 
+  // snap_txn: the snap mapper keys to apply with the sub-write, if any
   write_iertr::future<> handle_sub_write(
     pg_shard_t from,
     ECSubWrite&& op,
-    ECListener& pg);
+    ECListener& pg,
+    std::optional<ceph::os::Transaction> &&snap_txn);
+  // the primary's own sub-write, and its reply to itself
+  write_iertr::future<> handle_local_sub_write(
+    pg_shard_t from,
+    ECSubWrite &op,
+    crimson::osd::PG& pg);
+  // keeps the primary's own sub-writes in order in the log
+  seastar::semaphore local_log_order{1};
 
   void handle_sub_write(
     pg_shard_t from,
@@ -163,6 +210,11 @@ private:
   void objects_read_and_reconstruct_for_rmw(
     std::map<hobject_t, read_request_t> &&to_read,
     GenContextURef<ec_extents_t&&> &&func) override;
+
+  // A crimson store shows a transaction only once it commits
+  bool reads_see_issued_writes() const final {
+    return false;
+  }
 
   ceph::ErasureCodeInterfaceRef ec_impl;
   const ECUtil::stripe_info_t sinfo;

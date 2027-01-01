@@ -82,6 +82,9 @@ public:
 					   const ec_profile_t& ec_profile,
 					   DoutPrefixProvider &dpp,
 					   ECListener &eclistener);
+  // MissingLoc's recoverable and readable predicates; the caller owns them.
+  virtual IsPGRecoverablePredicate *get_is_recoverable_predicate() const;
+  virtual IsPGReadablePredicate *get_is_readable_predicate() const;
   using attrs_t =
     std::map<std::string, ceph::bufferptr, std::less<>>;
   using read_errorator = ll_read_errorator::extend<
@@ -94,6 +97,27 @@ public:
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
+  using direct_read_errorator = read_errorator::extend<
+    crimson::ct_error::eagain>;
+  using direct_read_ierrorator =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      direct_read_errorator>;
+  /// an EC direct read: only the data of this shard within the extent
+  direct_read_ierrorator::future<> direct_read(
+    const ObjectState& os,
+    OSDOp& osd_op,
+    object_stat_sum_t& delta_stats);
+  using sparse_read_result_t =
+    std::pair<std::map<uint64_t, uint64_t>, ceph::bufferlist>;
+  /// an EC direct sparse read: this shard's data within the extent, read
+  /// dense, with its extents in the object
+  direct_read_ierrorator::future<> direct_sparse_read(
+    const ObjectState& os,
+    OSDOp& osd_op,
+    object_stat_sum_t& delta_stats);
+  /// -EINVAL if a read of a direct read op holds none of this shard's data
+  int check_direct_read(const std::vector<OSDOp>& ops) const;
   read_ierrorator::future<> sparse_read(
     const ObjectState& os,
     OSDOp& osd_op,
@@ -468,12 +492,15 @@ public:
     ceph::os::Transaction& trans);
 
   /// Also applies the xattr changes of txn to the attr_cache of obc,
-  /// new_clone and rollback_to, before the first suspension point.
+  /// new_clone, rollback_to and head_obc, before the first suspension
+  /// point.
+  /// head_obc: the head of clone obc, when txn also changes it (snap trim).
   virtual rep_op_fut_t
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
        crimson::osd::ObjectContextRef&& rollback_to,
+       crimson::osd::ObjectContextRef&& head_obc,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& osd_op_p,
        epoch_t min_epoch, epoch_t max_epoch,
@@ -484,6 +511,9 @@ public:
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
   virtual bool auto_repair_supported() const { return false; }
+  /// false on an EC shard that cannot be the primary: it keeps only the
+  /// object info, so its heads have no snapset
+  virtual bool has_snapsets() const { return true; }
 
   /// The allocation unit of the store. The store is asked only once.
   seastar::future<uint64_t> get_store_min_alloc_size();
@@ -560,6 +590,19 @@ private:
     size_t offset,
     size_t length,
     uint32_t flags) = 0;
+  virtual bool is_direct_read_local(uint64_t off, uint64_t len) const {
+    return true;
+  }
+  virtual ll_read_ierrorator::future<ceph::bufferlist> _read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags);
+  virtual ll_read_ierrorator::future<sparse_read_result_t> _sparse_read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags);
   write_iertr::future<> _writefull(
     ObjectState& os,
     const bufferlist& bl,

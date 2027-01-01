@@ -1,4 +1,11 @@
-import { Component, OnInit, TemplateRef, ViewChild, ViewEncapsulation } from '@angular/core';
+import {
+  Component,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ViewEncapsulation,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import _ from 'lodash';
 import { BehaviorSubject } from 'rxjs';
@@ -51,6 +58,7 @@ interface PoolTaskMetadata {
   ],
   styleUrls: ['./pool-list.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolListComponent extends ListWithDetails implements OnInit {
@@ -106,8 +114,7 @@ export class PoolListComponent extends ListWithDetails implements OnInit {
       {
         permission: 'update',
         icon: Icons.edit,
-        routerLink: () =>
-          this.urlBuilder.getEdit(encodeURIComponent(this.selection.first().pool_name)),
+        routerLink: () => [`/${BASE_URL}`, URLVerbs.EDIT, this.selection.first().pool_name],
         name: this.actionLabels.EDIT
       },
       {

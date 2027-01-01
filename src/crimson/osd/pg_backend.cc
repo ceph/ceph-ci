@@ -76,6 +76,38 @@ PGBackend::create(pg_t pgid,
   }
 }
 
+namespace {
+
+// The replicated rules: an object is recoverable if any shard has it and
+// readable if this OSD has it.
+class RecoverablePredicate : public IsPGRecoverablePredicate {
+public:
+  bool operator()(const std::set<pg_shard_t> &have) const override {
+    return !have.empty();
+  }
+};
+
+class ReadablePredicate : public IsPGReadablePredicate {
+  pg_shard_t whoami;
+public:
+  explicit ReadablePredicate(pg_shard_t whoami) : whoami(whoami) {}
+  bool operator()(const std::set<pg_shard_t> &have) const override {
+    return have.count(whoami);
+  }
+};
+
+}
+
+IsPGRecoverablePredicate *PGBackend::get_is_recoverable_predicate() const
+{
+  return new RecoverablePredicate();
+}
+
+IsPGReadablePredicate *PGBackend::get_is_readable_predicate() const
+{
+  return new ReadablePredicate(whoami);
+}
+
 PGBackend::PGBackend(pg_shard_t whoami,
                      CollectionRef coll,
                      crimson::osd::ShardServices &shard_services,
@@ -114,7 +146,10 @@ PGBackend::decode_metadata2(
         crimson::ct_error::enoent::make()));
   }
 
-  if (oid.is_head()) {
+  if (oid.is_head() && !has_snapsets()) {
+    // an empty snapset, as the classic get_snapset_context() makes
+    ret->ssc = new crimson::osd::SnapSetContext(oid.get_snapdir());
+  } else if (oid.is_head()) {
     // Returning object_corrupted when the object exsits and the
     // Snapset is either not found or empty.
     bool object_corrupted = true;
@@ -214,20 +249,13 @@ static inline bool _read_verify_data(
   return true;
 }
 
-PGBackend::read_ierrorator::future<>
-PGBackend::read(const ObjectState& os, OSDOp& osd_op,
-                object_stat_sum_t& delta_stats)
+/// the extent that a READ reads of the object, or nullopt for none
+static std::optional<std::pair<uint64_t, uint64_t>> get_read_extent(
+  const object_info_t& oi,
+  const ceph_osd_op& op)
 {
-  const auto& oi = os.oi;
-  const ceph_osd_op& op = osd_op.op;
   const uint64_t offset = op.extent.offset;
   uint64_t length = op.extent.length;
-  logger().trace("read: {} {}~{}", oi.soid, offset, length);
-
-  if (!os.exists || os.oi.is_whiteout()) {
-    logger().debug("{}: {} DNE", __func__, os.oi.soid);
-    return crimson::ct_error::enoent::make();
-  }
   // are we beyond truncate_size?
   size_t size = oi.size;
   if ((op.extent.truncate_seq > oi.truncate_seq) &&
@@ -241,14 +269,35 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
   }
   if (offset >= size) {
     // read size was trimmed to zero and it is expected to do nothing,
-    return read_errorator::now();
+    return std::nullopt;
   } else if (offset + length > size) {
-    length = size - op.extent.offset;
+    length = size - offset;
     if (!length) {
       // this is the second trimmed_read case
-      return read_errorator::now();
+      return std::nullopt;
     }
   }
+  return std::make_pair(offset, length);
+}
+
+PGBackend::read_ierrorator::future<>
+PGBackend::read(const ObjectState& os, OSDOp& osd_op,
+                object_stat_sum_t& delta_stats)
+{
+  const auto& oi = os.oi;
+  const ceph_osd_op& op = osd_op.op;
+  logger().trace("read: {} {}~{}", oi.soid,
+                 (uint64_t)op.extent.offset, (uint64_t)op.extent.length);
+
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
+  const auto extent = get_read_extent(oi, op);
+  if (!extent) {
+    return read_errorator::now();
+  }
+  const auto [offset, length] = *extent;
   return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible_tuple(
     [&delta_stats, &oi, &osd_op](auto&& bl) -> read_errorator::future<> {
     if (!_read_verify_data(oi, bl)) {
@@ -268,6 +317,109 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
   read_errorator::pass_further{});
 }
 
+int PGBackend::check_direct_read(const std::vector<OSDOp>& ops) const
+{
+  for (const auto& o : ops) {
+    if ((o.op.op == CEPH_OSD_OP_READ || o.op.op == CEPH_OSD_OP_SPARSE_READ) &&
+        !is_direct_read_local(o.op.extent.offset, o.op.extent.length)) {
+      return -EINVAL;
+    }
+  }
+  return 0;
+}
+
+PGBackend::ll_read_ierrorator::future<ceph::bufferlist>
+PGBackend::_read_local(const hobject_t&, uint64_t, uint64_t, uint32_t)
+{
+  ceph_abort_msg("only EC pools serve direct reads");
+}
+
+// as the classic PrimaryLogPG::do_read() with ec_direct_read()
+PGBackend::direct_read_ierrorator::future<>
+PGBackend::direct_read(const ObjectState& os, OSDOp& osd_op,
+                       object_stat_sum_t& delta_stats)
+{
+  if (!os.exists || os.oi.is_whiteout()) {
+    co_await direct_read_ierrorator::future<>(crimson::ct_error::enoent::make());
+  }
+  // op.extent.length stays as the client sent it, as in classic
+  if (const auto extent = get_read_extent(os.oi, osd_op.op); extent) {
+    auto bl = co_await _read_local(
+      os.oi.soid, extent->first, extent->second, osd_op.op.flags
+    ).handle_error_interruptible(
+      // the primary can rebuild the data from the other shards
+      crimson::ct_error::input_output_error::handle([] {
+        return direct_read_errorator::future<ceph::bufferlist>{
+          crimson::ct_error::eagain::make()};
+      }),
+      ll_read_errorator::pass_further{});
+    delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
+    osd_op.outdata = std::move(bl);
+  }
+  osd_op.rval = 0;
+  delta_stats.num_rd++;
+}
+
+/// the length that a SPARSE_READ reads of the object
+static uint64_t get_sparse_read_length(
+  const object_info_t& oi,
+  const ceph_osd_op& op)
+{
+  /* clients (particularly cephfs) may send truncate operations out of order
+   * w.r.t. reads.  op.extent.truncate_seq and op.extent.truncate_size allow
+   * the OSD to determine whether the client submitted read needs to be
+   * adjusted to compensate for a truncate the OSD hasn't seen yet.
+   */
+  uint64_t adjusted_size = oi.size;
+  const uint64_t offset = op.extent.offset;
+  uint64_t adjusted_length = op.extent.length;
+  if ((oi.truncate_seq < op.extent.truncate_seq) &&
+       (op.extent.offset + op.extent.length > op.extent.truncate_size) &&
+       (adjusted_size > op.extent.truncate_size)) {
+    adjusted_size = op.extent.truncate_size;
+  }
+  if (offset > adjusted_size) {
+    adjusted_length = 0;
+  } else if (offset + adjusted_length > adjusted_size) {
+    adjusted_length = adjusted_size - offset;
+  }
+  return adjusted_length;
+}
+
+PGBackend::ll_read_ierrorator::future<PGBackend::sparse_read_result_t>
+PGBackend::_sparse_read_local(const hobject_t&, uint64_t, uint64_t, uint32_t)
+{
+  ceph_abort_msg("only EC pools serve direct reads");
+}
+
+// as the classic PrimaryLogPG::do_sparse_read() with ec_direct_read()
+PGBackend::direct_read_ierrorator::future<>
+PGBackend::direct_sparse_read(const ObjectState& os, OSDOp& osd_op,
+                              object_stat_sum_t& delta_stats)
+{
+  if (!os.exists || os.oi.is_whiteout()) {
+    co_await direct_read_ierrorator::future<>(crimson::ct_error::enoent::make());
+  }
+  sparse_read_result_t result;
+  if (const uint64_t length = get_sparse_read_length(os.oi, osd_op.op);
+      length) {
+    result = co_await _sparse_read_local(
+      os.oi.soid, osd_op.op.extent.offset, length, osd_op.op.flags
+    ).handle_error_interruptible(
+      crimson::ct_error::input_output_error::handle([] {
+        return direct_read_errorator::future<sparse_read_result_t>{
+          crimson::ct_error::eagain::make()};
+      }),
+      ll_read_errorator::pass_further{});
+  }
+  auto& [extents, bl] = result;
+  delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
+  delta_stats.num_rd++;
+  ceph::encode(extents, osd_op.outdata);
+  encode_destructively(bl, osd_op.outdata);
+  osd_op.rval = 0;
+}
+
 PGBackend::read_ierrorator::future<>
 PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
@@ -278,29 +430,12 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
   }
 
   const auto& op = osd_op.op;
-  /* clients (particularly cephfs) may send truncate operations out of order
-   * w.r.t. reads.  op.extent.truncate_seq and op.extent.truncate_size allow
-   * the OSD to determine whether the client submitted read needs to be
-   * adjusted to compensate for a truncate the OSD hasn't seen yet.
-   */
-  uint64_t adjusted_size = os.oi.size;
   const uint64_t offset = op.extent.offset;
-  uint64_t adjusted_length = op.extent.length;
-  if ((os.oi.truncate_seq < op.extent.truncate_seq) &&
-       (op.extent.offset + op.extent.length > op.extent.truncate_size) &&
-       (adjusted_size > op.extent.truncate_size)) {
-    adjusted_size = op.extent.truncate_size;
-  }
-  if (offset > adjusted_size) {
-    adjusted_length = 0;
-  } else if (offset + adjusted_length > adjusted_size) {
-    adjusted_length = adjusted_size - offset;
-  }
+  const uint64_t adjusted_length = get_sparse_read_length(os.oi, op);
   logger().trace("sparse_read: {} {}~{}",
                  os.oi.soid, (uint64_t)op.extent.offset, (uint64_t)op.extent.length);
 
   if (is_erasure()) {
-    // TODO: implement sparse read properly for EC pools with direct reads.
     if (!adjusted_length) {
       std::map<uint64_t, uint64_t> extents;
       ceph::encode(extents, osd_op.outdata);

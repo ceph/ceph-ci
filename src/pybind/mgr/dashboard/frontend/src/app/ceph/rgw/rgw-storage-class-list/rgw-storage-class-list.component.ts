@@ -1,4 +1,4 @@
-import { Component, NgZone, OnInit, ViewChild } from '@angular/core';
+import { Component, NgZone, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { CdTableAction } from '~/app/shared/models/cd-table-action';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
@@ -12,7 +12,7 @@ import {
   TIER_TYPE_DISPLAY,
   ZoneGroupDetails
 } from '../models/rgw-storage-class.model';
-import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
+import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { FinishedTask } from '~/app/shared/models/finished-task';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { RgwZonegroupService } from '~/app/shared/api/rgw-zonegroup.service';
@@ -35,6 +35,7 @@ const BASE_URL = 'rgw/storage-class';
   templateUrl: './rgw-storage-class-list.component.html',
   styleUrls: ['./rgw-storage-class-list.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwStorageClassListComponent extends ListWithDetails implements OnInit {
@@ -97,16 +98,6 @@ export class RgwStorageClassListComponent extends ListWithDetails implements OnI
         flexGrow: 2
       }
     ];
-    const getStorageUri = () => {
-      const selection = this.selection.first();
-      if (!selection) return '';
-
-      let url = `${encodeURIComponent(selection.zonegroup_name)}/${encodeURIComponent(
-        selection.placement_target
-      )}/${encodeURIComponent(selection.storage_class)}`;
-
-      return url;
-    };
     this.tableActions = [
       {
         name: this.actionLabels.CREATE,
@@ -119,7 +110,10 @@ export class RgwStorageClassListComponent extends ListWithDetails implements OnI
         name: this.actionLabels.EDIT,
         permission: 'update',
         icon: Icons.edit,
-        routerLink: () => [`/${BASE_URL}/edit/${getStorageUri()}`]
+        routerLink: () => {
+          const item = this.selection.first();
+          return item && [`/${BASE_URL}`, URLVerbs.EDIT, ...this.storageClassSegments(item)];
+        }
       },
       {
         name: this.actionLabels.REMOVE,
@@ -158,15 +152,17 @@ export class RgwStorageClassListComponent extends ListWithDetails implements OnI
     });
   }
 
+  private storageClassSegments(item: StorageClass) {
+    return [item.zonegroup_name, item.placement_target, item.storage_class];
+  }
+
   transformTierData(tierConfig: any[]) {
     tierConfig.forEach((item, index) => {
       const zone_group = item?.zone_group;
       const storageClass = item?.storage_class;
       const uniqueId = `${zone_group}-${storageClass}-${index}`;
       item.uniqueId = uniqueId;
-      item.cdLink = `/${BASE_URL}/${encodeURIComponent(item.zonegroup_name)}/${encodeURIComponent(
-        item.placement_target
-      )}/${encodeURIComponent(item.storage_class)}/overview`;
+      item.cdLink = [`/${BASE_URL}`, ...this.storageClassSegments(item), 'overview'];
     });
     return tierConfig;
   }
