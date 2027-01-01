@@ -28,7 +28,8 @@ struct delta_t {
     ADD_PREV,
     ADD_DUP_ADDR,
     INIT,
-    OVERWRITE
+    OVERWRITE,
+    TRUNCATE
   } op;
   std::string key;
   ceph::bufferlist val;
@@ -41,6 +42,11 @@ struct delta_t {
     denc(v.val, p);
     denc(v.prev, p);
     DENC_FINISH(p);
+  }
+
+  uint32_t truncate_count() const {
+    return static_cast<uint32_t>(
+      prev.get_byte_distance<uint64_t>(L_ADDR_MIN) >> laddr_t::UNIT_SHIFT);
   }
 
   void replay(LogKVNodeLayout &l);
@@ -118,6 +124,16 @@ public:
         delta_t::op_t::OVERWRITE,
         key,
         val
+      });
+  }
+
+  void insert_truncate(uint32_t count) {
+    buffer.push_back(
+      delta_t{
+        delta_t::op_t::TRUNCATE,
+        std::string(),
+        bufferlist(),
+        laddr_t::from_raw_uint(count)
       });
   }
 
@@ -213,13 +229,19 @@ struct d_bitmap_t {
     assert(word < BITMAP_ARRAY_SIZE);
     bitmap[word] |= (1ULL << offset);
   }
+  void clear_bitmap(size_t bit) {
+    const size_t word = bit / BITS_PER_WORD;
+    const size_t offset = bit % BITS_PER_WORD;
+    assert(word < BITMAP_ARRAY_SIZE);
+    bitmap[word] &= ~(1ULL << offset);
+  }
   void set_bitmap_range(size_t begin, size_t end) {
     assert(begin <= end);
     for (size_t i = begin; i <= end; i++) {
       set_bitmap(i);
     }
   }
-  bool is_set(size_t bit) {
+  bool is_set(size_t bit) const {
     const size_t word = bit / BITS_PER_WORD;
     const size_t offset = bit % BITS_PER_WORD;
     assert(word < BITMAP_ARRAY_SIZE);
@@ -647,6 +669,33 @@ public:
     iter.set_node_val(key, val);
   }
 
+  void _truncate(uint32_t count) {
+    if (count == 0) {
+      return;
+    }
+    const uint32_t old_size = get_size();
+    assert(count <= old_size);
+    const uint32_t new_size = old_size - count;
+    d_bitmap_t bitmap = get_d_bitmap();
+    for (uint32_t i = new_size; i < old_size; ++i) {
+      bitmap.clear_bitmap(i);
+    }
+    _set_d_bitmap(bitmap);
+    if (new_size == 0) {
+      set_last_pos(0);
+      set_size(0);
+      return;
+    }
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i + 1 < new_size; ++i) {
+      const_iterator iter(this, pos);
+      auto k = iter->get_node_key();
+      pos += get_entry_size(k.key_len, k.val_len);
+    }
+    set_last_pos(pos);
+    set_size(new_size);
+  }
+
   void append(
     const std::string &key,
     const ceph::bufferlist &val) {
@@ -667,9 +716,13 @@ public:
     set_dup_head(L_ADDR_NULL);
   }
 
-  std::string get_last_key() const {
+  std::string_view get_last_key_view() const {
     const_iterator iter(this, get_last_pos());
-    return iter->get_key();
+    return iter->get_key_view();
+  }
+
+  std::string get_last_key() const {
+    return std::string(get_last_key_view());
   }
 
   int _ow_gap_from_last_entry(const size_t key, const size_t val);
@@ -767,6 +820,8 @@ struct LogNode
 
   void remove_last_entry();
 
+  void truncate_tail(uint32_t count);
+
   void set_cur_bitmap(uint32_t begin, uint32_t end);
   void set_bitmap(d_bitmap_t map);
 
@@ -774,9 +829,9 @@ struct LogNode
   std::optional<std::string> remove_entries(std::optional<std::string> start,
     std::optional<std::string> end)
   {
+    assert(start);
     std::string_view s(*start);
-    std::string_view e(*end);
-    if (s == e) {
+    if (end && s == *end) {
       if (remove_entry(*start)) {
 	return *start;
       }
@@ -787,22 +842,25 @@ struct LogNode
 
     uint32_t index = 0;
     bool remove = false;
-    std::string last;
+    std::string_view last;
     d_bitmap_t map = get_d_bitmap();
-    while(iter != iter_end()) {
-      auto key = iter->get_key();
-      if (s <= key && key <= e) {
-	map.set_bitmap(index);
-	remove = true;
-	last = key;
+    while (iter != iter_end()) {
+      if (!map.is_set(index)) {
+	auto key = iter->get_key_view();
+	if (s <= key && (!end || key <= std::string_view(*end))) {
+	  map.set_bitmap(index);
+	  remove = true;
+	  last = key;
+	}
       }
       index++;
       iter++;
-    };
+    }
     if (remove) {
       set_bitmap(map);
+      return std::string(last);
     }
-    return last;
+    return std::nullopt;
   }
 
   bool is_removable();

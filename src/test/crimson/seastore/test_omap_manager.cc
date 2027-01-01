@@ -2199,6 +2199,373 @@ TEST_P(log_manager_pg_log_test_t, single_writes_long_trims)
   });
 }
 
+// EC and batched replicated writes send 0..N log entries + 0..M dup keys +
+// 1..4 overwritable metadata keys (_fastinfo, _info, can_rollback_to,
+// rollback_info_trimmed_to). Verify tail truncation reclaims tail slots
+// without leaving dead entries, routes dup keys to the dup chain, handles
+// node splits, coalesces merged transaction batches, and survives replay.
+TEST_P(log_manager_fastinfo_test_t, ec_ow_tail_fast_path_and_replay)
+{
+  run_async([this] {
+    auto root = init_root();
+
+    auto make_val = [](const std::string &tag, size_t len) {
+      bufferlist bl;
+      bl.append(tag);
+      if (len > tag.size()) {
+        bl.append_zero(static_cast<unsigned>(len - tag.size()));
+      }
+      return bl;
+    };
+
+    auto ec_write = [&](Transaction &t, uint64_t ver, bool with_watermarks,
+                        bool with_dup = false, bool with_info = false) {
+      std::map<std::string, bufferlist> kvs;
+      kvs[log_key(ver)] = make_val("log_" + std::to_string(ver), LOG_VAL);
+      kvs[log_manager::get_ow_key()] =
+        make_val("fi_" + std::to_string(ver), FASTINFO_VAL);
+      if (with_watermarks) {
+        kvs["can_rollback_to"] = make_val("crt_" + std::to_string(ver), 24);
+        kvs["rollback_info_trimmed_to"] =
+          make_val("ritt_" + std::to_string(ver), 24);
+      }
+      if (with_dup) {
+        kvs["dup_" + log_key(ver)] = make_val("dup_" + std::to_string(ver), 48);
+      }
+      if (with_info) {
+        kvs[std::string(info_key)] = make_val("info_" + std::to_string(ver), 128);
+      }
+      with_trans_intr(t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, std::move(kvs));
+      }).unsafe_get();
+    };
+
+    auto ec_rollforward = [&](Transaction &t, uint64_t ver) {
+      std::map<std::string, bufferlist> kvs;
+      kvs["can_rollback_to"] = make_val("crt_" + std::to_string(ver), 24);
+      kvs["rollback_info_trimmed_to"] =
+        make_val("ritt_" + std::to_string(ver), 24);
+      with_trans_intr(t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, std::move(kvs));
+      }).unsafe_get();
+    };
+
+    // 1. Sequential 4-key EC writes leave zero removed entries in the head node.
+    for (int i = 0; i < 10; ++i) {
+      auto t = create_mutate_transaction();
+      ec_write(*t, ++head, true);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto tr = create_read_transaction();
+      auto node = read_node(*tr, root.addr);
+      // 10 log entries + 3 live tail metadata keys, zero dead slots
+      EXPECT_EQ(node->get_size(), 13u);
+      auto bm = node->get_d_bitmap();
+      for (uint32_t i = 0; i < node->get_size(); ++i) {
+        EXPECT_FALSE(bm.is_set(i)) << "unexpected dead slot at " << i;
+      }
+    }
+
+    // 2. Rollforward-only update (0 log keys, 2 watermark keys) truncates tail
+    //    watermarks cleanly without disturbing _fastinfo or leaving dead slots.
+    {
+      auto t = create_mutate_transaction();
+      ec_rollforward(*t, head);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto tr = create_read_transaction();
+      auto node = read_node(*tr, root.addr);
+      EXPECT_EQ(node->get_size(), 13u);
+      auto bm = node->get_d_bitmap();
+      for (uint32_t i = 0; i < node->get_size(); ++i) {
+        EXPECT_FALSE(bm.is_set(i)) << "unexpected dead slot at " << i;
+      }
+    }
+
+    // 3. Multi-op batched EC flush with multiple pg_log keys + dup keys +
+    //    all 4 ow_meta keys (_fastinfo, _info, can_rollback_to, rollback_info_trimmed_to).
+    {
+      auto t = create_mutate_transaction();
+      std::map<std::string, bufferlist> batch;
+      for (int b = 0; b < 5; ++b) {
+        uint64_t v = ++head;
+        batch[log_key(v)] = make_val("log_" + std::to_string(v), LOG_VAL);
+        batch["dup_" + log_key(v)] = make_val("dup_" + std::to_string(v), 48);
+      }
+      batch[log_manager::get_ow_key()] =
+        make_val("fi_" + std::to_string(head), FASTINFO_VAL);
+      batch[std::string(info_key)] =
+        make_val("info_" + std::to_string(head), 128);
+      batch["can_rollback_to"] = make_val("crt_" + std::to_string(head), 24);
+      batch["rollback_info_trimmed_to"] =
+        make_val("ritt_" + std::to_string(head), 24);
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, std::move(batch));
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+
+    // 4. Merged transaction batch + enough writes to force LogNode splits
+    //    (both main chain and dup chain).
+    const laddr_t first_head = root.addr;
+    uint64_t last_info_ver = head;
+    for (int round = 0; round < 35; ++round) {
+      auto t = create_mutate_transaction();
+      ec_write(*t, ++head, true, /*with_dup=*/true, /*with_info=*/(round % 7 == 0));
+      if (round % 7 == 0) {
+        last_info_ver = head;
+      }
+      ec_write(*t, ++head, true, /*with_dup=*/true);
+      ec_rollforward(*t, head);
+      submit_transaction(std::move(t));
+    }
+    EXPECT_NE(root.addr, first_head);
+
+    auto verify = [&]() {
+      auto tr = create_read_transaction();
+      auto get = [&](const std::string &k) {
+        return with_trans_intr(*tr, [&](auto &t) {
+          return get_lm().omap_get_value(root, t, k);
+        }).unsafe_get();
+      };
+      auto fi = get(log_manager::get_ow_key());
+      ASSERT_TRUE(fi.has_value());
+      EXPECT_EQ(fi->to_str().substr(0, 3 + std::to_string(head).size()),
+                "fi_" + std::to_string(head));
+      auto crt = get("can_rollback_to");
+      ASSERT_TRUE(crt.has_value());
+      EXPECT_EQ(crt->to_str().substr(0, 4 + std::to_string(head).size()),
+                "crt_" + std::to_string(head));
+      auto ritt = get("rollback_info_trimmed_to");
+      ASSERT_TRUE(ritt.has_value());
+      EXPECT_EQ(ritt->to_str().substr(0, 5 + std::to_string(head).size()),
+                "ritt_" + std::to_string(head));
+      auto info = get(std::string(info_key));
+      ASSERT_TRUE(info.has_value());
+      EXPECT_EQ(info->to_str().substr(0, 5 + std::to_string(last_info_ver).size()),
+                "info_" + std::to_string(last_info_ver));
+      for (uint64_t v = 1; v <= head; ++v) {
+        auto lv = get(log_key(v));
+        ASSERT_TRUE(lv.has_value()) << "missing log_key " << v;
+        EXPECT_EQ(lv->to_str().substr(0, 4 + std::to_string(v).size()),
+                  "log_" + std::to_string(v));
+      }
+      // Verify dup entries landed on the dup chain and are readable
+      auto dv = get("dup_" + log_key(head));
+      ASSERT_TRUE(dv.has_value());
+      EXPECT_EQ(dv->to_str().substr(0, 4 + std::to_string(head).size()),
+                "dup_" + std::to_string(head));
+      check_live_fastinfo_count(root);
+    };
+    verify();
+    replay_log();
+    verify();
+  });
+}
+
+// Verify coalesced multi-key removal in remove_kv_set() (single REMOVE delta
+// per node) handles non-contiguous keys and absent keys across journal replay.
+TEST_P(log_manager_fastinfo_test_t, coalesced_remove_kv_set)
+{
+  run_async([this] {
+    auto root = init_root();
+    {
+      auto t = create_mutate_transaction();
+      std::map<std::string, bufferlist> kvs;
+      kvs["missing/a"] = rand_buffer(64);
+      kvs["missing/b"] = rand_buffer(64);
+      kvs["missing/c"] = rand_buffer(64);
+      kvs["missing/d"] = rand_buffer(64);
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, std::move(kvs));
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      std::set<std::string> rm_keys{
+        "missing/a", "missing/c", "missing/d", "missing/absent"
+      };
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_rm_keys(root, t, std::move(rm_keys));
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    auto verify = [&]() {
+      auto tr = create_read_transaction();
+      auto check_exists = [&](const std::string &k, bool expected) {
+        auto res = with_trans_intr(*tr, [&](auto &t) {
+          return get_lm().omap_get_value(root, t, k);
+        }).unsafe_get();
+        EXPECT_EQ(res.has_value(), expected) << "key=" << k;
+      };
+      check_exists("missing/a", false);
+      check_exists("missing/b", true);
+      check_exists("missing/c", false);
+      check_exists("missing/d", false);
+    };
+    verify();
+    replay_log();
+    verify();
+  });
+}
+
+// Verify bitmap and can_ow() stay accurate when a transaction truncates a
+// deleted trailing slot and appends into the same slot, followed by a
+// remove_entry() / remove_last_entry() in the same transaction.
+TEST_P(log_manager_fastinfo_test_t, truncate_reuses_deleted_slot_live_bitmap)
+{
+  run_async([this] {
+    auto root = init_root();
+    const std::string k_log = log_key(++head);
+    const std::string k_rm = "temp_rm";
+    const std::string k_tail = "trailing_deleted";
+    const std::string k_fi = log_manager::get_ow_key();
+
+    {
+      auto t = create_mutate_transaction();
+      std::map<std::string, bufferlist> kvs;
+      kvs[k_log] = rand_buffer(64);
+      kvs[k_rm] = rand_buffer(64);
+      kvs[k_tail] = rand_buffer(64);
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, std::move(kvs));
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_rm_key(root, t, k_tail);
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      std::map<std::string, bufferlist> kvs;
+      kvs[k_fi] = rand_buffer(FASTINFO_VAL);
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, std::move(kvs));
+      }).unsafe_get();
+
+      auto node = read_node(*t, root.addr);
+      EXPECT_FALSE(node->get_d_bitmap().is_set(2));
+      EXPECT_TRUE(node->can_ow());
+
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_rm_key(root, t, k_rm);
+      }).unsafe_get();
+
+      node = read_node(*t, root.addr);
+      EXPECT_TRUE(node->get_d_bitmap().is_set(1));
+      EXPECT_FALSE(node->get_d_bitmap().is_set(2));
+      EXPECT_TRUE(node->can_ow());
+
+      submit_transaction(std::move(t));
+    }
+
+    auto verify = [&]() {
+      auto tr = create_read_transaction();
+      auto check_exists = [&](const std::string &k, bool expected) {
+        auto res = with_trans_intr(*tr, [&](auto &t) {
+          return get_lm().omap_get_value(root, t, k);
+        }).unsafe_get();
+        EXPECT_EQ(res.has_value(), expected) << "key=" << k;
+      };
+      check_exists(k_log, true);
+      check_exists(k_rm, false);
+      check_exists(k_tail, false);
+      check_exists(k_fi, true);
+    };
+    verify();
+    replay_log();
+    verify();
+
+    {
+      auto t = create_mutate_transaction();
+      write(*t, root, LOG_VAL);
+      auto node = read_node(*t, root.addr);
+      EXPECT_TRUE(node->can_ow());
+      node->remove_last_entry();
+      EXPECT_FALSE(node->can_ow());
+    }
+  });
+}
+
+// Regression test: within one transaction, APPEND an ow_meta key onto a nearly
+// full committed LogNode, then TRUNCATE that entry and overflow onto a new
+// LogNode. The prior node must still emit a non-empty delta matching the
+// in-memory buffer bit-for-bit across journal replay (including delta CRC).
+TEST_P(log_manager_fastinfo_test_t, in_tx_append_truncate_overflow_replay)
+{
+  run_async([this] {
+    auto root = init_root();
+    // Fill a committed node close to capacity with plain log entries (no tail ow_meta)
+    {
+      auto t = create_mutate_transaction();
+      auto node = read_node(*t, root.addr);
+      const uint32_t cap = node->get_capacity();
+      std::map<std::string, bufferlist> kvs;
+      uint32_t est = 0;
+      while (est + 600 < cap) {
+        kvs[log_key(++head)] = rand_buffer(300);
+        est += 340;
+      }
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, std::move(kvs));
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    const laddr_t orig_head = root.addr;
+
+    // Single transaction:
+    // 1) Append small watermarks (fits in orig_head, making it MUTATION_PENDING)
+    // 2) Truncate those watermarks + append a larger log entry that overflows orig_head
+    {
+      auto t = create_mutate_transaction();
+      {
+        std::map<std::string, bufferlist> kvs;
+        kvs["can_rollback_to"] = rand_buffer(24);
+        kvs["rollback_info_trimmed_to"] = rand_buffer(24);
+        with_trans_intr(*t, [&](auto &t) {
+          return get_lm().omap_set_keys(root, t, std::move(kvs));
+        }).unsafe_get();
+      }
+      {
+        std::map<std::string, bufferlist> kvs;
+        kvs[log_key(++head)] = rand_buffer(1024);
+        kvs["can_rollback_to"] = rand_buffer(24);
+        kvs["rollback_info_trimmed_to"] = rand_buffer(24);
+        kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+        with_trans_intr(*t, [&](auto &t) {
+          return get_lm().omap_set_keys(root, t, std::move(kvs));
+        }).unsafe_get();
+      }
+      submit_transaction(std::move(t));
+    }
+    EXPECT_NE(root.addr, orig_head);
+
+    auto verify = [&]() {
+      auto tr = create_read_transaction();
+      auto get = [&](const std::string &k) {
+        return with_trans_intr(*tr, [&](auto &t) {
+          return get_lm().omap_get_value(root, t, k);
+        }).unsafe_get();
+      };
+      EXPECT_TRUE(get(log_key(head)).has_value());
+      EXPECT_TRUE(get("can_rollback_to").has_value());
+      EXPECT_TRUE(get("rollback_info_trimmed_to").has_value());
+      EXPECT_TRUE(get(log_manager::get_ow_key()).has_value());
+      check_live_fastinfo_count(root);
+    };
+    verify();
+    replay_log();
+    verify();
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,

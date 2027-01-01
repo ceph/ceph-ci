@@ -28,6 +28,8 @@ void delta_t::replay(LogKVNodeLayout &l) {
     l._set_d_bitmap(bitmap);
   } else if (op == op_t::OVERWRITE) {
     l._overwrite(key, val);
+  } else if (op == op_t::TRUNCATE) {
+    l._truncate(truncate_count());
   }
 }
 
@@ -165,18 +167,22 @@ LogNode::get_value_ret LogNode::get_value(const std::string &key, copy_t c)
 
 bool LogNode::remove_entry(std::string_view key)
 {
+  d_bitmap_t map = get_d_bitmap();
   auto iter = iter_begin();
   uint32_t index = 0;
   bool removed = false;
-  while(iter != iter_end()) {
-    if (iter->get_key_view() == key) {
-      set_cur_bitmap(index, index);
+  while (iter != iter_end()) {
+    if (!map.is_set(index) && iter->get_key_view() == key) {
+      map.set_bitmap(index);
       // Duplicate keys may exist if the old entry was removed.
       removed = true;
     }
     index++;
     iter++;
-  };
+  }
+  if (removed) {
+    set_bitmap(map);
+  }
   return removed;
 }
 
@@ -185,6 +191,17 @@ void LogNode::remove_last_entry()
   const uint32_t size = get_size();
   assert(size > 0);
   set_cur_bitmap(size - 1, size - 1);
+}
+
+void LogNode::truncate_tail(uint32_t count)
+{
+  if (count == 0) {
+    return;
+  }
+  _truncate(count);
+  if (auto p = maybe_get_delta_buffer()) {
+    p->insert_truncate(count);
+  }
 }
 
 bool LogNode::log_less_than(std::string_view str) const
@@ -233,15 +250,15 @@ bool LogNode::can_ow()
   if (size == 0 || get_d_bitmap().is_set(size - 1)) {
     return false;
   }
-  return is_ow_key(get_last_key());
+  return is_ow_key(get_last_key_view());
 }
 
 int LogKVNodeLayout::_ow_gap_from_last_entry(const size_t key, const size_t val)
 {
   iterator iter(this, get_last_pos());
   auto last = iter->get_node_key();
-  assert(iter->get_key() == get_ow_key());
-  return get_entry_size(key, val) 
+  assert(is_ow_key(iter->get_key_view()));
+  return get_entry_size(key, val)
     - get_entry_size(last.key_len, last.val_len);
 }
 
@@ -282,14 +299,16 @@ LogNode::range_t LogNode::has_between(const std::optional<std::string>& start,
     return k >= s && (!end || k <= std::string_view(*end));
   };
   
+  const d_bitmap_t bitmap = get_d_bitmap();
   // The newest entry is the one the loop below reaches last, so test it up
   // front: trimming the most recent keys is the common case and this answers
   // it without a scan.
-  if (in_range(get_last_key())) {
+  if (!bitmap.is_set(get_size() - 1) && in_range(get_last_key_view())) {
     return range_t::HAS_BETWEEN;
   }
-  for (auto iter = iter_begin(); iter != iter_end(); ++iter) {
-    if (in_range(iter->get_key())) {
+  uint32_t index = 0;
+  for (auto iter = iter_begin(); iter != iter_end(); ++iter, ++index) {
+    if (!bitmap.is_set(index) && in_range(iter->get_key_view())) {
       return range_t::HAS_BETWEEN;
     }
   }

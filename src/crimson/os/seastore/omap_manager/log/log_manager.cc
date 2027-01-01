@@ -1,9 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
+#include <algorithm>
 #include <ranges>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "crimson/common/log.h"
 #include "crimson/os/seastore/seastore_types.h"
@@ -132,6 +135,7 @@ LogManager::merge_deltas(
       }
     }
 
+    std::map<std::string, ceph::bufferlist> pending_inserts;
     std::set<std::string> point_keys;
     std::set<std::string> dup_point_keys;
 
@@ -151,11 +155,21 @@ LogManager::merge_deltas(
         }
         std::map<std::string, ceph::bufferlist> kvs;
         decode(kvs, iter);
-        co_await _omap_set_keys(
-          log_root, t, std::move(kvs));
+        if (pending_inserts.empty()) {
+          pending_inserts = std::move(kvs);
+        } else {
+          for (auto &[k, v] : kvs) {
+            pending_inserts.insert_or_assign(k, std::move(v));
+          }
+        }
       } else {
         ceph_assert(
           delta.op == lognode_delta_t::op_t::DELETE);
+        if (!pending_inserts.empty()) {
+          co_await _omap_set_keys(
+            log_root, t, std::move(pending_inserts));
+          pending_inserts.clear();
+        }
         std::vector<std::pair<std::string, std::string>> ranges;
         decode(ranges, iter);
         for (auto& [first, last] : ranges) {
@@ -173,6 +187,10 @@ LogManager::merge_deltas(
       }
     }
 
+    if (!pending_inserts.empty()) {
+      co_await _omap_set_keys(
+        log_root, t, std::move(pending_inserts));
+    }
     co_await remove_points(point_keys, log_root.addr);
     if (!dup_point_keys.empty()) {
       co_await remove_points(
@@ -406,15 +424,27 @@ LogManager::_omap_set_keys(
    * before the entry goes to a new LogNode. Otherwise the old LogNode keeps a
    * live entry and is never freed.
    */
+  auto is_ow_batch = [&]() -> bool {
+    if (kvs.empty()) {
+      return false;
+    }
+    size_t num_ow_meta = 0;
+    for (const auto &[k, v] : kvs) {
+      if (is_pg_log_key(k) || is_dup_log_key(k)) {
+        continue;
+      } else if (is_ow_meta_key(k)) {
+        ++num_ow_meta;
+      } else {
+        return false;
+      }
+    }
+    return num_ow_meta >= 1;
+  };
   if (kvs.size() == OW_SIZE &&
       is_pg_log_key(kvs.begin()->first) &&
-      is_ow_key(kvs.rbegin()->first)) {
+      is_ow_key(kvs.rbegin()->first) &&
+      ext->can_ow()) {
     LogNodeRef cur = ext;
-    if (!cur->can_ow()) {
-      co_await remove_kv(t, log_root.addr, get_ow_key(), nullptr);
-      CachedExtentRef node = co_await resync_log_node(cur);
-      cur = node->template cast<LogNode>();
-    }
     for (auto &[key, val] : kvs) {
       const bool ends_with_ow_key = is_log_key(key) &&
 	cur->get_size() > 0 && cur->can_ow();
@@ -451,6 +481,10 @@ LogManager::_omap_set_keys(
 	cur->append_kv(t, key, val);
       }
     }
+    co_return;
+  }
+  if (is_ow_batch() && !ext->has_multi_block_kv()) {
+    co_await omap_set_keys_ow_tail(log_root, t, ext, kvs);
     co_return;
   }
 
@@ -578,6 +612,219 @@ LogManager::_omap_set_keys(
   co_return;
 }
 
+LogManager::omap_set_keys_ret
+LogManager::omap_set_keys_ow_tail(
+  omap_root_t &log_root,
+  Transaction &t,
+  LogNodeRef ext,
+  std::map<std::string, ceph::bufferlist> &kvs)
+{
+  LOG_PREFIX(LogManager::omap_set_keys_ow_tail);
+  boost::container::small_vector<std::string_view, 4> ow_keys;
+  for (const auto &[k, v] : kvs) {
+    if (is_ow_meta_key(k)) {
+      ow_keys.push_back(k);
+    }
+  }
+  assert(!ow_keys.empty());
+  assert(ow_keys.size() <= 8);
+
+  struct EntryInfo {
+    std::string_view key;
+    bool live;
+  };
+  boost::container::small_vector<EntryInfo, d_bitmap_t::MAX_ENTRY> entries;
+  {
+    const d_bitmap_t bm = ext->get_d_bitmap();
+    uint32_t idx = 0;
+    for (auto it = ext->iter_begin(); it != ext->iter_end(); ++it, ++idx) {
+      entries.push_back({it->get_key_view(), !bm.is_set(idx)});
+    }
+  }
+
+  uint8_t handled_mask = 0;
+  uint32_t tail_truncate = 0;
+  while (!entries.empty()) {
+    const auto &back = entries.back();
+    if (!back.live) {
+      ++tail_truncate;
+      entries.pop_back();
+      continue;
+    }
+    auto it = std::find(ow_keys.begin(), ow_keys.end(), back.key);
+    if (it != ow_keys.end()) {
+      const size_t idx = static_cast<size_t>(it - ow_keys.begin());
+      handled_mask |= static_cast<uint8_t>(1u << idx);
+      ++tail_truncate;
+      entries.pop_back();
+      continue;
+    }
+    break;
+  }
+
+  bool need_bitmap_update = false;
+  for (uint32_t i = 0; i < entries.size(); ++i) {
+    if (!entries[i].live) {
+      continue;
+    }
+    auto it = std::find(ow_keys.begin(), ow_keys.end(), entries[i].key);
+    if (it != ow_keys.end()) {
+      const size_t idx = static_cast<size_t>(it - ow_keys.begin());
+      handled_mask |= static_cast<uint8_t>(1u << idx);
+      entries[i].live = false;
+      need_bitmap_update = true;
+    }
+  }
+
+  d_bitmap_t map;
+  if (need_bitmap_update) {
+    for (uint32_t i = 0; i < entries.size(); ++i) {
+      if (!entries[i].live) {
+        map.set_bitmap(i);
+      }
+    }
+  }
+
+  std::vector<std::string_view> missing_in_cur;
+  for (size_t idx = 0; idx < ow_keys.size(); ++idx) {
+    if (!(handled_mask & static_cast<uint8_t>(1u << idx))) {
+      missing_in_cur.push_back(ow_keys[idx]);
+    }
+  }
+  if (!missing_in_cur.empty() && ext->get_prev_addr() != L_ADDR_NULL) {
+    pending_keys_t pending(std::move(missing_in_cur));
+    std::vector<std::string> multi_block_keys;
+    co_await remove_kv_set(
+      t, ext->get_prev_addr(), pending, multi_block_keys, ext);
+    auto reload_head = [&]() -> log_load_extent_iertr::future<LogNodeRef> {
+      CachedExtentRef node;
+      auto ret = t.get_extent(ext->get_paddr(), &node);
+      ceph_assert(ret != Transaction::get_extent_ret::RETIRED);
+      if (!node) {
+        node = co_await log_load_extent<LogNode>(
+          t, ext->get_laddr(), BEGIN_KEY, END_KEY);
+      }
+      ceph_assert(node);
+      co_return node->template cast<LogNode>();
+    };
+    ext = co_await reload_head();
+    for (const auto &key : multi_block_keys) {
+      if (ext->get_prev_addr() != L_ADDR_NULL) {
+        co_await remove_kv(t, ext->get_prev_addr(), key, ext);
+        ext = co_await reload_head();
+      }
+    }
+  }
+
+  LogNodeRef cur = ext;
+  if (tail_truncate > 0 || need_bitmap_update) {
+    if (!cur->is_initial_pending()) {
+      cur = tm.get_mutable_extent(t, cur)->template cast<LogNode>();
+    }
+    if (tail_truncate > 0) {
+      cur->truncate_tail(tail_truncate);
+    }
+    if (need_bitmap_update) {
+      cur->set_bitmap(map);
+      if (cur->get_size() > 0 && cur->is_removable()) {
+        co_await remove_node(t, cur, nullptr);
+      }
+    }
+  }
+
+  DEBUGT("ow_tail: kvs={}, tail_truncate={}, need_bitmap_update={}",
+         t, kvs.size(), tail_truncate, need_bitmap_update);
+
+  boost::container::small_vector<
+    std::pair<const std::string*, const ceph::bufferlist*>, 8> dup_kvs;
+
+  // In std::map order, pg_log keys ('0'..'9') sort before ow_meta keys
+  // ('_fastinfo', '_info', 'can_rollback_to', 'rollback_info_trimmed_to'),
+  // and 'dup_' keys are routed to the separate dup chain below. Thus all
+  // ow_meta keys naturally land at the tail of the head LogNode.
+  for (auto &[key, val] : kvs) {
+    if (is_dup_log_key(key)) {
+      dup_kvs.emplace_back(&key, &val);
+      continue;
+    }
+    if (cur->get_max_val_length(key.size()) < val.length()) {
+      co_await _log_set_multi_block_key(log_root, t, cur, key, val);
+      cur = co_await log_load_extent<LogNode>(
+        t, log_root.addr, BEGIN_KEY, END_KEY);
+      continue;
+    }
+    if (cur->expect_overflow(key.size(), val.length())) {
+      const laddr_t dup_addr = cur->get_dup_head_addr();
+      const laddr_t prev_laddr = co_await link_new_node_to(t, cur);
+      cur = co_await tm.alloc_non_data_extent<LogNode>(
+        t, log_root.hint, LOG_NODE_BLOCK_SIZE
+      ).handle_error_interruptible(
+        crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+        omap_set_key_iertr::pass_further{}
+      );
+      assert(cur);
+      cur->set_prev_addr(prev_laddr);
+      cur->set_dup_head_addr(dup_addr);
+      log_root.update(cur->get_laddr(), log_root.depth,
+        log_root.hint, log_root.type);
+    }
+    if (!cur->is_initial_pending()) {
+      cur = tm.get_mutable_extent(t, cur)->template cast<LogNode>();
+    }
+    cur->append_kv(t, key, val);
+  }
+
+  if (!dup_kvs.empty()) {
+    laddr_t orig_dup_head = cur->get_dup_head_addr();
+    laddr_t cur_dup_head = orig_dup_head;
+    auto dup_cur = co_await log_load_extent<LogNode>(
+      t, cur_dup_head, BEGIN_KEY, END_KEY);
+    for (auto &[key_ptr, val_ptr] : dup_kvs) {
+      const auto &key = *key_ptr;
+      const auto &val = *val_ptr;
+      if (dup_cur->get_max_val_length(key.size()) < val.length()) {
+        if (cur_dup_head != orig_dup_head) {
+          if (!cur->is_initial_pending()) {
+            cur = tm.get_mutable_extent(t, cur)->template cast<LogNode>();
+          }
+          cur->set_dup_head_addr(cur_dup_head);
+        }
+        co_await _log_set_multi_block_key(log_root, t, dup_cur, key, val);
+        cur = co_await log_load_extent<LogNode>(
+          t, log_root.addr, BEGIN_KEY, END_KEY);
+        orig_dup_head = cur->get_dup_head_addr();
+        cur_dup_head = orig_dup_head;
+        dup_cur = co_await log_load_extent<LogNode>(
+          t, cur_dup_head, BEGIN_KEY, END_KEY);
+        continue;
+      }
+      if (dup_cur->expect_overflow(key.size(), val.length())) {
+        const laddr_t prev_dup = co_await link_new_node_to(t, dup_cur);
+        dup_cur = co_await tm.alloc_non_data_extent<LogNode>(
+          t, log_root.hint, LOG_NODE_BLOCK_SIZE
+        ).handle_error_interruptible(
+          crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+          omap_set_key_iertr::pass_further{}
+        );
+        assert(dup_cur);
+        dup_cur->set_prev_addr(prev_dup);
+        cur_dup_head = dup_cur->get_laddr();
+      }
+      if (!dup_cur->is_initial_pending()) {
+        dup_cur = tm.get_mutable_extent(t, dup_cur)->template cast<LogNode>();
+      }
+      dup_cur->append_kv(t, key, val);
+    }
+    if (cur_dup_head != orig_dup_head) {
+      if (!cur->is_initial_pending()) {
+        cur = tm.get_mutable_extent(t, cur)->template cast<LogNode>();
+      }
+      cur->set_dup_head_addr(cur_dup_head);
+    }
+  }
+  co_return;
+}
+
 LogManager::omap_set_key_ret 
 LogManager::omap_set_key(
   omap_root_t &log_root,
@@ -692,8 +939,8 @@ std::ostream &LogNode::print_detail_l(std::ostream &out) const
       << ", used_space=" << this->use_space()
       << ", capacity=" << this->get_capacity()
       << ", last_pos=" << this->get_last_pos()
-      << ", first_key=" << this->iter_cbegin().get_key()
-      << ", last_key=" << this->get_last_key();
+      << ", first_key=" << (this->get_size() > 0 ? this->iter_cbegin().get_key_view() : std::string_view{})
+      << ", last_key=" << (this->get_size() > 0 ? this->get_last_key_view() : std::string_view{});
   if (has_laddr()) {
     out << ", begin=" << get_begin()
 	<< ", end=" << get_end();
@@ -953,7 +1200,6 @@ LogManager::remove_kv_set(
 
   // Iterative rather than recursive: the chain can hold a hundred nodes or
   // more, and there is nothing to do on the way back up.
-  std::vector<std::string_view> found;
   while (dst != L_ADDR_NULL && !keys.empty()) {
     auto extent = co_await log_load_extent<LogNode>(
       t, dst, BEGIN_KEY, END_KEY);
@@ -962,36 +1208,31 @@ LogManager::remove_kv_set(
     }
     laddr_t prev_addr = extent->get_prev_addr();
 
-    // One pass over the node answers the lookup for every key still pending.
-    // found holds views into the node's buffer, which extent keeps alive;
-    // removing an entry only flips bits in the deletion bitmap, so they stay
-    // valid while we act on them below.
+    // One pass over the node answers the lookup for every key still pending,
+    // and coalesces all plain removals on this node into a single bitmap delta.
     //
     // The node of a value's last chunk can also hold plain entries, such as
     // _fastinfo: a chunk key goes to remove_kv(), a plain key is removed here.
-    found.clear();
+    d_bitmap_t map = extent->get_d_bitmap();
+    uint32_t removed_count = 0;
     extent->for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
       auto key = ent.get_key_view();
       if (keys.take(key)) {
 	if (ent.get_chunk_idx() >= 1) {
 	  multi_block_keys.emplace_back(key);
 	} else {
-	  found.push_back(key);
+	  map.set_bitmap(index);
+	  ++removed_count;
 	}
       }
       return keys.empty();
     });
     LogNodeRef p = extent;
-    if (!found.empty()) {
+    if (removed_count > 0) {
       auto mut = tm.get_mutable_extent(t, extent)->template cast<LogNode>();
-      for (const auto &key : found) {
-	// Non-log keys are never duplicated across the chain, so the entry
-	// removed here is the only one - which is why take() above could
-	// strike the key off before we got here.
-	mut->remove_entry(key);
-      }
+      mut->set_bitmap(map);
       DEBUGT("removed {} keys from {}, {} remaining",
-	t, found.size(), *mut, keys.size());
+	t, removed_count, *mut, keys.size());
       p = mut;
       if (mut->is_removable()) {
 	co_await remove_node(t, mut, next);

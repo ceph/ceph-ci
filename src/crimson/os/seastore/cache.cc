@@ -2615,6 +2615,7 @@ Cache::get_next_dirty_log_node_by_oid(
 {
   LOG_PREFIX(Cache::get_next_dirty_log_node_by_oid);
   std::vector<ghobject_t> cand;
+  std::set<ghobject_t> seen;
   for (auto& [entry_seq, oids] : pending_lognode_deltas_by_seq) {
     if (entry_seq > seq) {
       break;
@@ -2627,9 +2628,11 @@ Cache::get_next_dirty_log_node_by_oid(
       *oids.begin()
     );
     // Skip PGs reserved by transactions that may be blocked
-    // waiting for journal space.
+    // waiting for journal space, and deduplicate candidates so each
+    // OID is flushed at most once per round.
     for (const auto& oid : oids) {
-      if (!pending_lognode_deltas_by_oid_reserved.contains(oid)) {
+      if (!pending_lognode_deltas_by_oid_reserved.contains(oid) &&
+          seen.insert(oid).second) {
         cand.push_back(oid);
       }
     }
