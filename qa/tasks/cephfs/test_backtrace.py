@@ -256,17 +256,21 @@ class TestBacktrace(CephFSTestCase):
         def get_perf(subsys, name):
             return self.fs.rank_asok(['perf', 'dump', subsys, name])[subsys][name]
 
+        # Leave the split to the command below.  The suite may set this in
+        # ceph.conf, which overrides "config set".
+        self.fs.rank_asok(['config', 'set', 'mds_bal_split_size', '100000'])
         # Leave all the backtraces to the flush below.
         set_config('mds', 'mds_log_max_segments', 100000)
         set_config('mds', 'mds_log_expire_backtrace_max_inflight', 1)
         self.mount_a.create_n_files("splitdir/file", nfiles)
 
-        # One write at a time, and each takes 10 ms or more.
-        set_config('osd', 'osd_debug_inject_dispatch_delay_duration', 0.01)
-        set_config('osd', 'osd_debug_inject_dispatch_delay_probability', 1)
+        # One write at a time, and one in 50 takes a second or more, so that
+        # all of them take about 20 s.  The crimson OSD cuts the delay down to
+        # whole seconds, so it can not be a shorter one for every write.
+        set_config('osd', 'osd_debug_inject_dispatch_delay_duration', 1)
+        set_config('osd', 'osd_debug_inject_dispatch_delay_probability', 0.02)
 
         writes = get_perf('objecter', 'op_w')
-        splits = get_perf('mds', 'dir_split')
         flush = self.run_ceph_cmd(args=['tell', f'mds.{self.fs.id}:0',
                                         'flush', 'journal'], wait=False)
         self.wait_until_true(
@@ -274,10 +278,14 @@ class TestBacktrace(CephFSTestCase):
             timeout=60, period=1)
 
         self.fs.rank_asok(['dirfrag', 'split', '/splitdir', '0/0', '1'])
-        # Waits for the split, which waits for the inodes with an auth pin.
+        # The split waits for the inodes with an auth pin, and the create for
+        # the split.  Do not look at the dir_split counter, it only goes up
+        # once the old dirfrag is purged, long after the creates go on.
         self.mount_a.run_shell(['touch', 'splitdir/during'])
+        self.wait_until_equal(
+            lambda: len(self.fs.rank_asok(['dirfrag', 'ls', '/splitdir'])), 2,
+            timeout=60, period=1)
         written = get_perf('objecter', 'op_w') - writes
-        self.assertEqual(get_perf('mds', 'dir_split') - splits, 1)
         self.assertLess(written, nfiles)
 
         self.config_set('osd', 'osd_debug_inject_dispatch_delay_probability', 0)
