@@ -1444,6 +1444,48 @@ function TEST_backfill_too_full_for_scan() {
     backfill_too_full $1 'canceling backfill: too full'
 }
 
+# An OSD gives a PG away and gets it back while the old PG object is still
+# there: the primary of a backfill that was turned down keeps it until it is
+# time to try again.
+function TEST_pg_returns_before_the_retry_of_a_backfill() {
+    local dir=$1
+
+    local OSD_ARGS="$SHORT_PG_LOG --osd-backfill-retry-interval=600"
+    setup_cluster $dir || return 1
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
+
+    ceph osd set-nearfull-ratio 0.0000001 || return 1
+    ceph osd set-backfillfull-ratio 0.0000002 || return 1
+    wait_for_backfillfull 1 || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]}
+    ceph osd out ${acting[1]} || return 1
+    wait_for_pg_state backfill_toofull || return 1
+    ceph osd set-backfillfull-ratio 0.98 || return 1
+    ceph osd set-nearfull-ratio 0.97 || return 1
+    wait_for_backfillfull 0 || return 1
+
+    echo "moving the PG away from osd.$primary, and back"
+    ceph osd in ${acting[1]} || return 1
+    ceph osd out $primary || return 1
+    wait_for_log $dir $primary "removing coll for $PG" || return 1
+    ceph osd in $primary || return 1
+    # not only wait_for_clean: it can see the state from before the PG came back
+    if ! put_objects $dir obj21; then
+        echo "WRONG no write gets through after the PG came back to osd.$primary"
+        return 1
+    fi
+    wait_for_clean || return 1
+    local -a now=($(get_osds $POOL obj))
+    echo "now acting ${now[*]}"
+    if [[ " ${now[*]} " != *" $primary "* ]]; then
+        echo "the PG did not come back: this test says nothing"
+        return 1
+    fi
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_log <dir> <osd> <pattern>
 function wait_for_log() {
     local i
