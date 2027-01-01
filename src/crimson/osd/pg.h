@@ -59,6 +59,7 @@
 #include "crimson/osd/pg_recovery.h"
 #include "crimson/osd/pg_recovery_listener.h"
 #include "crimson/osd/recovery_backend.h"
+#include "crimson/osd/reservation_events.h"
 #include "crimson/osd/object_context_loader.h"
 #include "crimson/osd/scrub/pg_scrubber.h"
 #include "crimson/osd/send_in_order.h"
@@ -420,14 +421,41 @@ public:
 
   template <typename T>
   void start_peering_event_operation(T &&evt, float delay = 0) {
+    std::ignore = handle_peering_event(std::forward<T>(evt), delay);
+  }
+
+  /// Starts an operation for evt; the future resolves when it was handled
+  template <typename T>
+  seastar::future<> handle_peering_event(T &&evt, float delay = 0) {
     LOG_PREFIX(PG::start_peering_event_operations);
     SUBDEBUGDPP(osd, "event {} delay {}", *this, evt.get_desc(), delay);
-    (void) shard_services.start_operation<LocalPeeringEvent>(
+    return shard_services.start_operation<LocalPeeringEvent>(
       this,
       pg_whoami,
       pgid,
       delay,
-      std::forward<T>(evt));
+      std::forward<T>(evt)).second;
+  }
+
+  /// The contexts of a reservation: one for its grant, one for its preemption
+  std::pair<Context*, Context*> make_reservation_contexts(
+    PGPeeringEventURef on_grant,
+    PGPeeringEventURef on_preempt) {
+    auto events = seastar::make_lw_shared<reservation_events_t>();
+    return {
+      on_grant ? make_lambda_context(
+	[this, events, evt=std::move(on_grant)] (int) mutable {
+	  std::ignore = events->grant([this, &evt] {
+	    return handle_peering_event(std::move(*evt));
+	  });
+	}) : nullptr,
+      on_preempt ? make_lambda_context(
+	[this, events, evt=std::move(on_preempt)] (int) mutable {
+	  std::ignore = events->preempt(
+	    [pg=Ref<PG>{this}, evt=std::move(evt)] {
+	      return pg->handle_peering_event(std::move(*evt));
+	    });
+	}) : nullptr};
   }
 
   void schedule_event_after(
@@ -446,18 +474,10 @@ public:
     SUBDEBUGDPP(
       osd, "priority {} on_grant {} on_preempt {}",
       *this, priority, on_grant->get_desc(), on_preempt->get_desc());
+    auto [grant, preempt] = make_reservation_contexts(
+      std::move(on_grant), std::move(on_preempt));
     shard_services.local_request_reservation(
-      orderer,
-      pgid,
-      on_grant ? make_lambda_context([this, on_grant=std::move(on_grant)] (int) {
-	start_peering_event_operation(std::move(*on_grant));
-      }) : nullptr,
-      priority,
-      on_preempt ? make_lambda_context(
-	[this, on_preempt=std::move(on_preempt)] (int) {
-	  start_peering_event_operation(std::move(*on_preempt));
-	}) : nullptr
-    );
+      orderer, pgid, grant, priority, preempt);
   }
 
   void update_local_background_io_priority(
@@ -486,18 +506,10 @@ public:
     SUBDEBUGDPP(
       osd, "priority {} on_grant {} on_preempt {}",
       *this, priority, on_grant->get_desc(), on_preempt->get_desc());
+    auto [grant, preempt] = make_reservation_contexts(
+      std::move(on_grant), std::move(on_preempt));
     shard_services.remote_request_reservation(
-      orderer,
-      pgid,
-      on_grant ? make_lambda_context([this, on_grant=std::move(on_grant)] (int) {
-	start_peering_event_operation(std::move(*on_grant));
-      }) : nullptr,
-      priority,
-      on_preempt ? make_lambda_context(
-	[this, on_preempt=std::move(on_preempt)] (int) {
-	  start_peering_event_operation(std::move(*on_preempt));
-      }) : nullptr
-    );
+      orderer, pgid, grant, priority, preempt);
   }
 
   void cancel_remote_recovery_reservation() final {
