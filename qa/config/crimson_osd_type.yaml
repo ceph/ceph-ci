@@ -70,10 +70,6 @@ teuthology:
     - injectfull
     # PG::mark_unfound_lost is a stub
     - mark-unfound-lost
-    - ec-rollback
-    # partial_writes_last_complete (ec_optimizations)
-    - ec-pwlc
-    - ec-interval-change
     - ec-recovery
     - ec-backfill
     - ec-scrub-repair
