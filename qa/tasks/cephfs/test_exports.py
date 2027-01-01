@@ -2089,6 +2089,11 @@ class TestExportCancelFlushingSessions(CephFSTestCase):
         if self.mount_a.nsid == -1:
             self.skipTest("the client must be in a netns to cut its network")
 
+        # Or the balancer merges the few files again 5 s after the split.  The
+        # suite may set this in ceph.conf, which overrides "config set".
+        self.fs.rank_asok(['config', 'set', 'mds_bal_merge_size', '0'], rank=0,
+                          status=self.status)
+
         self.mount_a.run_shell_payload(
             'mkdir -p test/export && for i in $(seq 1 10); do echo x > test/export/f$i; done')
         # the early replied mkdir links the dentry only once it is journaled
