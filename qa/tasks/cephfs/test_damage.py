@@ -903,7 +903,12 @@ class TestDamageRejoin(CephFSTestCase):
 
         d0_ino, f_ino = self._setup_replica()
         self.mount_a.umount_wait()
+        # To expire its journal, rank 1 needs rank 0 to take the dirty stats
+        # of d1.  Rank 0 does not do that before it is active again, and the
+        # cache drop below would wait for it until after the rejoin ack.
+        self.fs.flush(rank=1)
         self._flush_rank0()
+        self.fs.flush(rank=1)
         gid = self.fs.get_rank(rank=1)['gid']
         self.config_set('mds', 'mds_debug_rejoin_ack_delay', 45)
         self._fail_rank0_missing_dirfrag(d0_ino)
