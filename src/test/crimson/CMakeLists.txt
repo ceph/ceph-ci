@@ -150,6 +150,14 @@ target_link_libraries(
 add_ceph_unittest(unittest-crimson-send-in-order
   --memory 256M --smp 1)
 
+add_executable(unittest-crimson-reservation-events
+  test_reservation_events.cc)
+target_link_libraries(
+  unittest-crimson-reservation-events
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-reservation-events
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-cyan-store
   test_cyan_store.cc)
 target_link_libraries(
