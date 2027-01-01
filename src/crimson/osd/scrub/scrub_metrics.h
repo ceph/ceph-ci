@@ -55,6 +55,12 @@ public:
     const std::string& pool_type,
     const std::string& scrub_level,
     const std::string& pg_id);
+  /// The PG leaves this shard: free the names of its metrics. The PG object
+  /// can live on for a while, and the PG be created again before it is gone.
+  void unregister_metrics() {
+    metrics.clear();
+    metrics_registered = false;
+  }
 
   bool is_registered() const { return metrics_registered; }
 
