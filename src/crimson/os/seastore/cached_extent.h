@@ -1115,7 +1115,9 @@ protected:
     }
   }
 
-  /// Returns the ranges to load, convert to fully loaded is possible
+  /// Returns the ranges to load, convert to fully loaded is possible.
+  /// If there is no memory for them, this throws and changes nothing: a range
+  /// that nobody reads must not look loaded.
   load_ranges_t load_ranges(extent_len_t offset, extent_len_t _length) {
     assert(is_aligned(offset, CEPH_PAGE_SIZE));
     assert(is_aligned(_length, CEPH_PAGE_SIZE));
@@ -1136,12 +1138,21 @@ protected:
       return ret;
     }
 
-    load_ranges_t ret = buffer_space->load_ranges(offset, _length);
+    load_ranges_t ret;
+    auto prev_space = *buffer_space;
+    try {
+      ret = buffer_space->load_ranges(offset, _length);
+      assert(length >= loaded_length + ret.length);
+      if (length == loaded_length + ret.length) {
+        // convert to fully loaded
+        ptr = buffer_space->to_full_ptr(length);
+      }
+    } catch (...) {
+      *buffer_space = std::move(prev_space);
+      throw;
+    }
     loaded_length += ret.length;
-    assert(length >= loaded_length);
     if (length == loaded_length) {
-      // convert to fully loaded
-      ptr = buffer_space->to_full_ptr(length);
       buffer_space.reset();
       assert(is_fully_loaded());
       on_fully_loaded();

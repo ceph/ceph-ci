@@ -2308,9 +2308,10 @@ private:
     assert(is_aligned(offset, get_block_size()));
     assert(is_aligned(length, get_block_size()));
     assert(extent->get_paddr().is_absolute());
-    extent->set_io_wait(extent->state);
     auto old_length = extent->get_loaded_length();
+    // throws if there is no memory, so don't let others wait for it before
     load_ranges_t to_read = extent->load_ranges(offset, length);
+    extent->set_io_wait(extent->state);
     auto new_length = extent->get_loaded_length();
     assert(new_length > old_length);
     pinboard->increase_cached_size(*extent, new_length - old_length, p_src);
@@ -2400,6 +2401,7 @@ private:
     std::vector<range_to_read_t> ranges_to_read;
     std::vector<extent_read_t> extents_read;
     std::vector<get_extent_iertr::future<>> read_extent_futs;
+    std::exception_ptr failure;
     const auto t_src = t.get_src();
     // get all the ranges of extents that are to be loaded
     for (auto &ext : extents) {
@@ -2411,13 +2413,20 @@ private:
       if (extent->is_range_loaded(ext.offset, ext.length)) {
         continue;
       }
+      auto old_length = extent->get_loaded_length();
+      load_ranges_t to_read;
+      try {
+        to_read = extent->load_ranges(ext.offset, ext.length);
+      } catch (...) {
+        // no memory: read what has its buffers, others may wait for it
+        failure = std::current_exception();
+        break;
+      }
       if (!extent->is_pending_io()) {
         extent->set_io_wait(extent->state);
         // once for each extent, even if more than one part of it is wanted
         extents_read.emplace_back(extent, ext.pin_crc);
       }
-      auto old_length = extent->get_loaded_length();
-      load_ranges_t to_read = extent->load_ranges(ext.offset, ext.length);
       auto new_length = extent->get_loaded_length();
       ceph_assert(new_length >= old_length);
       if (new_length > old_length) {
@@ -2488,6 +2497,9 @@ private:
       co_await finish_load(
 	extent, !unreadable.contains(extent.get()), pin_crc);
       extent->complete_io();
+    }
+    if (failure) {
+      std::rethrow_exception(failure);
     }
   }
 
