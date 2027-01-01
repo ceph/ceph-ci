@@ -157,6 +157,9 @@ class TestClientRecovery(CephFSTestCase):
                                  os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
                 with open(os.path.join(d, "data%d" % i), "wb") as f:
                     f.write(bytes(3901))
+                    # the client is killed before it would write this back
+                    f.flush()
+                    os.fsync(f.fileno())
             """))
 
         # Wait for the client to give up its write caps on the empty files,
