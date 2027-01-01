@@ -7,6 +7,7 @@
 
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
+#include "crimson/osd/scrub/scrub_metrics.h"
 #include "common/Formatter.h"
 #include "osd/OSDMap.h"
 
@@ -456,7 +457,10 @@ PGMap::wait_for_pg(PGCreationBlockingEvent::TriggerI&& trigger, spg_t pgid)
 }
 
 void PGMap::remove_pg(spg_t pgid) {
-  ceph_assert(pgs.erase(pgid) == 1);
+  auto pg = pgs.find(pgid);
+  ceph_assert(pg != pgs.end());
+  pg->second->get_scrubber()->get_scrub_metrics()->unregister_metrics();
+  pgs.erase(pg);
 }
 
 Ref<PG> PGMap::get_pg(spg_t pgid)
