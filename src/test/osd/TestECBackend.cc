@@ -21,6 +21,7 @@
 #include "osd/ECBackend.h"
 #include "osd/ECMsgTypes.h"
 #include "osd/osd_perf_counters.h"
+#include "messages/MOSDECSubOpReadReply.h"
 #include "messages/MOSDECSubOpWrite.h"
 #include "gtest/gtest.h"
 #include "osd/osd_types.h"
@@ -2896,4 +2897,39 @@ TEST(ECCommon, read_pipeline_on_change_clears_inflight_reads_and_cancels_rmw) {
   EXPECT_EQ(read_pipeline.in_progress_client_reads.size(), 1u);
   read_pipeline.on_change();
   EXPECT_TRUE(destroyed2);
+}
+
+// What a messenger does with the messages that the peer has not acknowledged
+// when it connects again: ProtocolV2::requeue_sent() and, in crimson,
+// IOHandler::do_requeue_out_sent().
+static void expect_same_data_if_resent(Message &m, unsigned object_data)
+{
+  m.encode(CEPH_FEATURES_ALL, 0);
+  const bufferlist first = m.get_data();
+  ASSERT_GE(first.length(), object_data);
+  for (int i = 0; i < 3; i++) {
+    m.clear_payload();
+    m.encode(CEPH_FEATURES_ALL, 0);
+    ASSERT_EQ(first.length(), m.get_data().length()) << "resend " << i;
+    ASSERT_TRUE(m.get_data().contents_equal(first));
+  }
+}
+
+TEST(ECCommon, resent_messages_do_not_grow)
+{
+  const hobject_t hoid(object_t("foo"), "", CEPH_NOSNAP, 0x1234, 1, "");
+  bufferlist data;
+  data.append(std::string(16 * CEPH_PAGE_SIZE, 'x'));
+  data.rebuild_page_aligned();
+
+  auto reply = ceph::make_message<MOSDECSubOpReadReply>();
+  reply->op.buffers_read[hoid].emplace_back(0, data);
+  expect_same_data_if_resent(*reply, data.length());
+
+  ECSubWrite sub_write;
+  sub_write.t.write(coll_t(spg_t(pg_t(0, 1), shard_id_t(0))),
+                    ghobject_t(hoid, ghobject_t::NO_GEN, shard_id_t(0)),
+                    0, data.length(), data);
+  auto write = ceph::make_message<MOSDECSubOpWrite>(sub_write);
+  expect_same_data_if_resent(*write, data.length());
 }
