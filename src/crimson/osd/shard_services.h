@@ -394,6 +394,27 @@ private:
   AsyncReserver<spg_t, DirectFinisher> snap_reserver;
   AsyncReserver<spg_t, DirectFinisher> scrub_reserver;
 
+  /// The OSDs that a PG needs an answer from. They must stay heartbeat peers
+  /// even if they are not in the up and acting set any more. If such an OSD
+  /// dies and nobody reports it, the PG waits for it forever.
+  struct pg_heartbeat_peers_t {
+    std::set<int> peers;         ///< of a primary, with the strays
+    std::set<int> probe_targets; ///< asked for their info during peering
+  };
+  std::map<spg_t, pg_heartbeat_peers_t> pg_heartbeat_peers;
+  void update_heartbeat_peers(spg_t pgid, std::set<int> peers) {
+    pg_heartbeat_peers[pgid].peers = std::move(peers);
+  }
+  void set_probe_targets(spg_t pgid, std::set<int> targets) {
+    pg_heartbeat_peers[pgid].probe_targets = std::move(targets);
+  }
+  void clear_probe_targets(spg_t pgid) {
+    if (auto i = pg_heartbeat_peers.find(pgid);
+	i != pg_heartbeat_peers.end()) {
+      i->second.probe_targets.clear();
+    }
+  }
+
   epoch_t up_thru_wanted = 0;
   seastar::future<> send_alive(epoch_t want);
   /// send again the reports to the mon that are sent only once
@@ -928,6 +949,9 @@ public:
   FORWARD_TO_OSD_SINGLETON(osdmap_subscribe)
   QUEUE_FOR_OSD_SINGLETON(queue_want_pg_temp)
   QUEUE_FOR_OSD_SINGLETON(remove_want_pg_temp)
+  QUEUE_FOR_OSD_SINGLETON(update_heartbeat_peers)
+  QUEUE_FOR_OSD_SINGLETON(set_probe_targets)
+  QUEUE_FOR_OSD_SINGLETON(clear_probe_targets)
   FORWARD_TO_OSD_SINGLETON(requeue_pg_temp)
   QUEUE_FOR_OSD_SINGLETON(send_pg_created)
   QUEUE_FOR_OSD_SINGLETON(send_alive)

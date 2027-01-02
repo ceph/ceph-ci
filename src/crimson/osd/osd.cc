@@ -12,7 +12,6 @@
 #include <ranges>
 
 #include <boost/iterator/counting_iterator.hpp>
-#include <boost/range/join.hpp>
 #include <fmt/format.h>
 #include <fmt/os.h>
 #include <fmt/ostream.h>
@@ -2477,19 +2476,31 @@ seastar::future<> OSD::update_heartbeat_peers()
     co_return;
   }
 
-  pg_shard_manager.for_each_pgid([this](auto &pgid) {
+  auto add_peer = [this](int osd) {
+    if (osd != CRUSH_ITEM_NONE && osd != whoami && osdmap->is_up(osd)) {
+      heartbeat->add_peer(osd, osdmap->get_epoch());
+    }
+  };
+  pg_shard_manager.for_each_pgid([this, &add_peer](auto &pgid) {
     vector<int> up, acting;
     osdmap->pg_to_up_acting_osds(pgid.pgid,
                                  &up, nullptr,
                                  &acting, nullptr);
-    for (int osd : boost::join(up, acting)) {
-      if (osd == CRUSH_ITEM_NONE || osd == whoami) {
-        continue;
-      } else {
-        heartbeat->add_peer(osd, osdmap->get_epoch());
-      }
-    }
+    std::ranges::for_each(up, add_peer);
+    std::ranges::for_each(acting, add_peer);
   });
+  auto &pg_peers =
+    pg_shard_manager.get_osd_singleton_state().pg_heartbeat_peers;
+  const auto &mapping = pg_shard_manager.get_pg_to_shard_mapping();
+  for (auto i = pg_peers.begin(); i != pg_peers.end(); ) {
+    if (!mapping.find_pg_mapping(i->first)) {
+      i = pg_peers.erase(i);
+      continue;
+    }
+    std::ranges::for_each(i->second.peers, add_peer);
+    std::ranges::for_each(i->second.probe_targets, add_peer);
+    ++i;
+  }
   heartbeat->update_peers(whoami);
 }
 

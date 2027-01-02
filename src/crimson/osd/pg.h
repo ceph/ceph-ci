@@ -523,13 +523,17 @@ public:
   }
 
   void update_heartbeat_peers(std::set<int> peers) final {
-    // Not needed yet
+    shard_services.update_heartbeat_peers(orderer, pgid, std::move(peers));
   }
   void set_probe_targets(const std::set<pg_shard_t> &probe_set) final {
-    // Not needed yet
+    std::set<int> targets;
+    for (const auto &shard : probe_set) {
+      targets.insert(shard.osd);
+    }
+    shard_services.set_probe_targets(orderer, pgid, std::move(targets));
   }
   void clear_probe_targets() final {
-    // Not needed yet
+    shard_services.clear_probe_targets(orderer, pgid);
   }
   void queue_want_pg_temp(const std::vector<int> &wanted) final {
     LOG_PREFIX(PG::queue_want_pg_temp);
