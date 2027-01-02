@@ -260,6 +260,23 @@ class TestQuarantineBasic(QuarantineTestBase):
         self.mount_a.write_file(fp, new)
         self.assertEqual(self.mount_a.read_file(fp), new)
 
+    def test_unmount_after_quarantine_disable(self):
+        """
+        That a client which was told that the quarantine is over can still
+        close its session: the MDS drops a close request whose sequence
+        number is behind the number of messages it has pushed.
+        """
+        fp = self._get_test_file_path()
+        self.assertEqual(self.mount_a.read_file(fp), self.TEST_DATA)
+        self.enable_and_wait()
+        self.disable_and_wait()
+        self.assertEqual(self.mount_a.read_file(fp), self.TEST_DATA)
+
+        client_id = self.mount_a.get_global_id()
+        self.assertIn(client_id, [s['id'] for s in self.fs.rank_tell(['session', 'ls'])])
+        self.mount_a.umount_wait()
+        self.assertNotIn(client_id, [s['id'] for s in self.fs.rank_tell(['session', 'ls'])])
+
 
 # ---------------------------------------------------------------------------
 # Snapshot protection
