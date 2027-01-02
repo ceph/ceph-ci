@@ -242,6 +242,20 @@ class PerShardState {
   HeartbeatStampsRef get_hb_stamps(int peer);
   std::map<int, HeartbeatStampsRef> heartbeat_stamps;
 
+  // osd_recovery_delay_start
+  seastar::lowres_clock::time_point recovery_deferred_until;
+  seastar::timer<seastar::lowres_clock> recovery_delay_timer{[this] {
+    suspend_or_resume_recovery();
+  }};
+  /// No recovery or backfill for so many seconds, from now on. What clients
+  /// wait for is recovered nevertheless.
+  void defer_recovery(double seconds);
+  void suspend_or_resume_recovery();
+  bool is_recovery_deferred() const {
+    assert_core();
+    return seastar::lowres_clock::now() < recovery_deferred_until;
+  }
+
   seastar::future<> update_shard_superblock(OSDSuperblock superblock);
 
   // Time state: the same on every core, see share_hb_stamps()
@@ -949,6 +963,8 @@ public:
   FORWARD_TO_OSD_SINGLETON(inc_osd_stat_repaired)
   FORWARD_TO_LOCAL_CONST(get_mnow)
   FORWARD_TO_LOCAL(get_hb_stamps)
+  FORWARD_TO_LOCAL(defer_recovery)
+  FORWARD_TO_LOCAL_CONST(is_recovery_deferred)
   /// Tell the other cores what this one knows about the clock of the peer
   seastar::future<> share_hb_stamps(int peer);
   FORWARD_TO_LOCAL(update_shard_superblock)

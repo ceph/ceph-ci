@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # What an operator can do about the recovery of crimson OSDs: stop it with the
-# osdmap flags norecover, nobackfill and norebalance, let it go on, and choose
-# the PGs that come first with force-recovery and force-backfill.
+# osdmap flags norecover, nobackfill and norebalance, let it go on, put it off
+# with osd_recovery_delay_start, and choose the PGs that come first with
+# force-recovery and force-backfill.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/recovery-flags.sh
@@ -291,6 +292,63 @@ function TEST_norebalance() {
 
 function TEST_norecover_stops_backfill() {
     backfill_test $1 erasure norecover
+}
+
+# An OSD that starts with osd_recovery_delay_start puts recovery off. A client
+# does not have to wait for it, and 'debug kick_recovery_wq' ends the delay.
+function TEST_recovery_delay() {
+    local dir=$1
+
+    # as in norecover_test
+    local OSD_ARGS="--osd-async-recovery-min-cost=100000000"
+    OSD_ARGS+=" --osd-force-auth-primary-missing-objects=100000"
+    OSD_ARGS+=" --osd-recovery-delay-start=1000"
+    setup_cluster $dir erasure || return 1
+    put_objects $dir kept || return 1
+    local -a acting=($(get_osds $POOL kept))
+    echo "acting ${acting[*]}: osd.${acting[1]} misses writes"
+    stop_osd $dir ${acting[1]} || return 1
+    write_many 4000 || return 1
+    put_objects $dir missed1 missed2 || return 1
+    start_osd ${acting[1]} || return 1
+    stays_on_hold $dir recovering || return 1
+    check_objects $dir || return 1
+    put_objects $dir missed1 || return 1
+
+    if ! ceph tell osd.${acting[0]} debug kick_recovery_wq 0; then
+        echo "WRONG: osd.${acting[0]} does not know kick_recovery_wq"
+        return 1
+    fi
+    wait_for_clean || return 1
+    without_each_osd $dir "${acting[*]}" check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# A delay that is set while backfill runs stops it, until the time is over.
+function TEST_recovery_delay_backfill() {
+    local dir=$1
+
+    # as in backfill_test
+    local OSD_ARGS="$SHORT_PG_LOG --osd-backfill-scan-min=4 --osd-backfill-scan-max=8"
+    setup_cluster $dir erasure || return 1
+    write_many 8000 || return 1
+    put_objects $dir kept $(seq -f obj%g 1 10) || return 1
+    local -a acting=($(get_osds $POOL kept))
+    echo "acting ${acting[*]}: moving a copy away from osd.${acting[1]}"
+    ceph osd set nobackfill || return 1
+    ceph osd out ${acting[1]} || return 1
+    stays_on_hold $dir backfilling || return 1
+    osd_flag unset nobackfill || return 1
+    if ! ceph tell osd.${acting[0]} set_recovery_delay 1000; then
+        echo "WRONG: osd.${acting[0]} does not know set_recovery_delay"
+        return 1
+    fi
+    stays_on_hold $dir backfilling || return 1
+
+    ceph tell osd.${acting[0]} config set osd_recovery_delay_start 3 || return 1
+    wait_until_moved $POOL ${acting[1]} || return 1
+    without_each_osd $dir "$(get_osds $POOL kept)" check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
 }
 
 # norebalance is only for copies that move. One that is lost is replaced.

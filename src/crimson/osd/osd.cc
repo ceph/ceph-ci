@@ -961,6 +961,8 @@ seastar::future<> OSD::start_asok_admin()
     asok->register_admin_commands();
     asok->register_command(make_asok_hook<OsdStatusHook>(std::as_const(*this)));
     asok->register_command(make_asok_hook<SendBeaconHook>(*this));
+    asok->register_command(make_asok_hook<KickRecoveryHook>());
+    asok->register_command(make_asok_hook<SetRecoveryDelayHook>());
     asok->register_command(make_asok_hook<ScrubPurgedSnapsHook>(*this));
     asok->register_command(make_asok_hook<ResetPurgedSnapsLastHook>(*this));
     asok->register_command(make_asok_hook<RunOSDBenchHook>(*this));
@@ -1395,6 +1397,7 @@ std::vector<std::string> OSD::get_tracked_keys() const noexcept
 {
   return {
     "osd_beacon_report_interval"s,
+    "osd_recovery_delay_start"s,
     "osd_scrub_min_interval"s,
     "osd_scrub_max_interval"s,
     "osd_scrub_interval_randomize_ratio"s,
@@ -1416,6 +1419,13 @@ void OSD::handle_conf_change(
   if (changed.contains("osd_beacon_report_interval")) {
     beacon_timer.rearm_periodic(
       std::chrono::seconds(conf->osd_beacon_report_interval));
+  }
+  if (changed.contains("osd_recovery_delay_start") &&
+      shard_services.local_is_initialized()) {
+    (void)shard_services.invoke_on_all(
+      [delay=conf->osd_recovery_delay_start](auto &local_service) {
+      local_service.defer_recovery(delay);
+    });
   }
 
   // Check if any scrub-related config changed

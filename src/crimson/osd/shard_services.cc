@@ -61,7 +61,32 @@ PerShardState::PerShardState(
       static_cast<ceph_tid_t>(seastar::this_shard_id()) <<
       (std::numeric_limits<ceph_tid_t>::digits - 8)),
     startup_time(startup_time)
-{}
+{
+  if (const double delay =
+        crimson::common::local_conf()->osd_recovery_delay_start;
+      delay > 0) {
+    defer_recovery(delay);
+  }
+}
+
+void PerShardState::defer_recovery(double seconds)
+{
+  LOG_PREFIX(PerShardState::defer_recovery);
+  assert_core();
+  INFO("{}s", seconds);
+  recovery_deferred_until = seastar::lowres_clock::now() +
+    std::chrono::duration_cast<seastar::lowres_clock::duration>(
+      std::chrono::duration<double>(seconds));
+  recovery_delay_timer.rearm(recovery_deferred_until);
+  suspend_or_resume_recovery();
+}
+
+void PerShardState::suspend_or_resume_recovery()
+{
+  for_each_pg([](const auto&, const auto& pg) {
+    pg->get_recovery_handler()->suspend_or_resume();
+  });
+}
 
 seastar::future<> PerShardState::dump_ops_in_flight(Formatter *f) const
 {

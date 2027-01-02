@@ -38,8 +38,9 @@ public:
     crimson::osd::PglogBasedRecovery &recover_op,
     size_t max_to_start);
   void on_activate_complete();
-  /// The flags of a new osdmap may stop or resume recovery and backfill
-  void on_active_actmap();
+  /// Call this after a change of what is_recovery_on_hold() and
+  /// is_backfill_on_hold() depend on: the osdmap, or the recovery delay
+  void suspend_or_resume();
   /// Call this before the log of the primary is trimmed
   void on_log_trim(const eversion_t& trim_to) {
     if (backfill_state) {
