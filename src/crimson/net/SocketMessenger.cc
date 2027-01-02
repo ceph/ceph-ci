@@ -300,13 +300,23 @@ seastar::future<> SocketMessenger::renew_nonce(uint32_t new_nonce)
   return mark_down_conns(std::move(all));
 }
 
+static seastar::future<> mark_down_on_its_core(SocketConnection& conn)
+{
+  return seastar::smp::submit_to(conn.get_shard_id(), [&conn] {
+    if (seastar::this_shard_id() == conn.get_shard_id()) {
+      conn.mark_down();
+      return seastar::now();
+    }
+    // it has moved to another core in the meantime
+    return mark_down_on_its_core(conn);
+  });
+}
+
 seastar::future<> SocketMessenger::mark_down_conns(
   std::vector<SocketConnectionRef> conns)
 {
   return seastar::parallel_for_each(std::move(conns), [](auto conn) {
-    return seastar::smp::submit_to(conn->get_shard_id(), [c=conn.get()] {
-      c->mark_down();
-    }).then([conn] {});
+    return mark_down_on_its_core(*conn).then([conn] {});
   });
 }
 

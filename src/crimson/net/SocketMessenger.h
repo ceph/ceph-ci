@@ -166,15 +166,7 @@ public:
 
   seastar::future<> mark_down(const entity_addr_t& a) final {
     auto conn = lookup_conn(a);
-    if (conn) {
-      return seastar::smp::submit_to(
-	conn->get_shard_id(),
-	[conn=conn.get()] {
-	conn->mark_down();
-	return seastar::now();
-      }).then([conn] { return seastar::now(); });
-    }
-    return seastar::now();
+    return conn ? mark_down_conns({conn}) : seastar::now();
   }
 
   seastar::future<> mark_down_all_ports(const entity_addr_t& a) final;

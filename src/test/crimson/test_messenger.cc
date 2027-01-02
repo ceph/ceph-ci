@@ -15,6 +15,8 @@
 #include "crimson/net/Messenger.h"
 #include "crimson/net/Interceptor.h"
 
+#include <atomic>
+#include <functional>
 #include <map>
 #include <random>
 #include <boost/program_options.hpp>
@@ -625,6 +627,136 @@ seastar::future<> test_renew_nonce() {
   co_await osd->shutdown();
   co_await peer->shutdown();
   logger().info("test_renew_nonce() done!\n");
+}
+
+// A peer that connects again can move our connection to another core. At the
+// same time the connection can be closed, here either on the core that it
+// leaves, or through the messenger, which has another core.
+seastar::future<> test_mark_down_while_moving(bool through_messenger) {
+  class Peer final : public crimson::net::Dispatcher {
+    crimson::auth::DummyAuthClientServer dummy_auth;
+    // the dispatcher runs on all cores
+    std::atomic<unsigned> received = 0;
+    std::atomic<unsigned> last_core = 0;
+
+    std::optional<seastar::future<>> ms_dispatch(
+        crimson::net::ConnectionRef, MessageRef) override {
+      last_core = seastar::this_shard_id();
+      ++received;
+      return {seastar::now()};
+    }
+
+    void ms_handle_shard_change(
+        crimson::net::ConnectionRef conn,
+        seastar::shard_id new_core,
+        bool) override {
+      logger().info("{} moves from core {} to {}",
+                    *conn, seastar::this_shard_id(), new_core);
+      if (on_move) {
+        on_move(*conn);
+      }
+      ++moved;
+    }
+
+   public:
+    crimson::net::MessengerRef msgr;
+    std::function<void(crimson::net::Connection&)> on_move;
+    std::atomic<unsigned> moved = 0;
+
+    seastar::future<> init(entity_name_t name, std::string lname,
+                           uint32_t nonce) {
+      auto addr = get_server_addr();
+      addr.set_type(entity_addr_t::TYPE_MSGR2);
+      addr.set_family(AF_INET);
+      msgr = crimson::net::Messenger::create(name, lname, nonce, false);
+      msgr->set_default_policy(crimson::net::SocketPolicy::lossless_peer(0));
+      msgr->set_auth_client(&dummy_auth);
+      msgr->set_auth_server(&dummy_auth);
+      co_await msgr->bind(entity_addrvec_t{addr}).handle_error(
+        crimson::net::Messenger::bind_ertr::assert_all_func(
+          [addr](const std::error_code& e) {
+        logger().error("test_mark_down_while_moving(): cannot bind to {}: {}",
+                       addr, e.message());
+      }));
+      co_await msgr->start({this});
+    }
+    // returns the core that got the message
+    seastar::future<unsigned> ping(Peer& to) {
+      const unsigned before = to.received;
+      for (unsigned i = 0; i < 100; ++i) {
+        // the connection can be closed or replaced, and the message lost
+        if (i % 10 == 0) {
+          auto conn = msgr->connect(
+            to.msgr->get_myaddr(), entity_name_t::TYPE_OSD);
+          co_await conn->send(crimson::make_message<MPing>());
+        }
+        co_await seastar::sleep(100ms);
+        if (to.received > before) {
+          co_return to.last_core;
+        }
+      }
+      ceph_abort_msg("no message arrived");
+    }
+    seastar::future<> shutdown() {
+      msgr->stop();
+      co_await msgr->shutdown();
+    }
+  };
+
+  logger().info("test_mark_down_while_moving(through_messenger={}):",
+                through_messenger);
+  if (seastar::this_smp_shard_count() < 2) {
+    logger().info("test_mark_down_while_moving() needs two cores, skipped\n");
+    co_return;
+  }
+  auto osd = seastar::make_shared<Peer>();
+  auto other = seastar::make_shared<Peer>();
+  auto peer = seastar::make_shared<Peer>();
+  co_await osd->init(entity_name_t::OSD(10), "osd", 11);
+  co_await other->init(entity_name_t::OSD(11), "other", 12);
+  co_await peer->init(entity_name_t::OSD(12), "peer", 13);
+  const auto osd_addr = osd->msgr->get_myaddr();
+  const auto peer_addr = peer->msgr->get_myaddr();
+
+  // A new connection goes to the first core with the fewest connections: other
+  // gets core 0, peer core 1. Once other is gone, peer gets core 0.
+  const unsigned other_core = co_await other->ping(*osd);
+  ceph_assert(other_core == 0);
+  const unsigned peer_core = co_await peer->ping(*osd);
+  ceph_assert(peer_core == 1);
+  co_await osd->msgr->mark_down(other->msgr->get_myaddr());
+  co_await seastar::sleep(200ms);
+
+  enum { NOT_MOVING, MOVING, MARKED_DOWN };
+  std::atomic<int> state = NOT_MOVING;
+  osd->on_move = [&state, through_messenger](crimson::net::Connection& conn) {
+    if (through_messenger) {
+      // do not go on before the request to close is on its way to this core
+      state = MOVING;
+      while (state != MARKED_DOWN);
+    } else {
+      conn.mark_down();
+    }
+  };
+  co_await peer->msgr->mark_down(osd_addr);
+  auto pinged = peer->ping(*osd);
+  if (through_messenger) {
+    for (unsigned i = 0; state != MOVING; ++i) {
+      ceph_assert(i < 10000);
+      co_await seastar::sleep(1ms);
+    }
+    auto marked_down = osd->msgr->mark_down(peer_addr);
+    state = MARKED_DOWN;
+    co_await std::move(marked_down);
+  }
+  // it connects once more
+  co_await std::move(pinged);
+  ceph_assert(osd->moved == 1);
+
+  co_await osd->shutdown();
+  co_await other->shutdown();
+  co_await peer->shutdown();
+  logger().info("test_mark_down_while_moving() done!\n");
 }
 
 using ceph::msgr::v2::Tag;
@@ -4114,6 +4246,10 @@ seastar::future<int> do_test(seastar::app_template& app)
       return test_preemptive_shutdown();
     }).then([] {
       return test_renew_nonce();
+    }).then([] {
+      return test_mark_down_while_moving(false);
+    }).then([] {
+      return test_mark_down_while_moving(true);
     }).then([test_addr, cmd_peer_addr, test_peer_addr, testpeer_islocal, peer_wins] {
       return test_v2_protocol(
           test_addr,

@@ -776,6 +776,9 @@ IOHandler::to_new_sid(
 
     if (is_dropped) {
       ceph_assert_always(get_io_state() == io_state_t::drop);
+      // The new gate is never used. Only its own core can close it.
+      auto fut = shard_states->close();
+      ceph_assert_always(fut.available());
       ceph_assert_always(shard_states->assert_closed_and_exit());
       maybe_dropped_sid = prv_sid;
       // cleanup_prv_shard() will be done in a follow-up close_io()
@@ -1430,11 +1433,6 @@ IOHandler::shard_states_t::create_from_previous(
   auto io_state = prv_states.io_state;
   assert(io_state != io_state_t::open);
   auto ret = shard_states_t::create(new_sid, io_state);
-  if (io_state == io_state_t::drop) {
-    // the new gate should not never be used
-    auto fut = ret->gate.close();
-    ceph_assert_always(fut.available());
-  }
   prv_states.set_io_state(io_state_t::switched);
   return ret;
 }
