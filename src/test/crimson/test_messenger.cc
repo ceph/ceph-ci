@@ -3695,6 +3695,27 @@ test_v2_stateful_server(FailoverTest& test) {
       policy_t::stateful_server,
       policy_t::lossless_client,
       [&test] (FailoverSuite& suite) {
+    // after the server has marked the connection down
+    auto check = [] (ConnResults& results) {
+      results[0].assert_state_at(conn_state_t::closed);
+      results[0].assert_connect(0, 0, 0, 0);
+      results[0].assert_accept(1, 1, 0, 2);
+      results[0].assert_reset(0, 1);
+      results[1].assert_state_at(conn_state_t::replaced);
+      results[1].assert_connect(0, 0, 0, 0);
+      results[1].assert_accept(1, 1, 0, 0);
+      results[1].assert_reset(0, 0);
+      if (results.size() > 3) {
+        results[2].assert_state_at(conn_state_t::replaced);
+        results[2].assert_connect(0, 0, 0, 0);
+        results[2].assert_accept(1, 0, 1, 0);
+        results[2].assert_reset(0, 0);
+      }
+      results.back().assert_state_at(conn_state_t::established);
+      results.back().assert_connect(0, 0, 0, 0);
+      results.back().assert_accept(1, 1, 1, 1);
+      results.back().assert_reset(0, 0);
+    };
     return seastar::futurize_invoke([&test] {
       logger().info("-- 0 --");
       logger().info("[Test] setup connection...");
@@ -3733,40 +3754,26 @@ test_v2_stateful_server(FailoverTest& test) {
       return suite.markdown();
     }).then([&suite] {
       return suite.wait_results(3);
-    }).then([] (ConnResults& results) {
-      results[0].assert_state_at(conn_state_t::closed);
-      results[0].assert_connect(0, 0, 0, 0);
-      results[0].assert_accept(1, 1, 0, 2);
-      results[0].assert_reset(0, 1);
-      results[1].assert_state_at(conn_state_t::replaced);
-      results[1].assert_connect(0, 0, 0, 0);
-      results[1].assert_accept(1, 1, 0, 0);
-      results[1].assert_reset(0, 0);
-      results[2].assert_state_at(conn_state_t::established);
-      results[2].assert_connect(0, 0, 0, 0);
-      results[2].assert_accept(1, 1, 1, 1);
-      results[2].assert_reset(0, 0);
-    }).then([&test] {
+    }).then([&suite] (ConnResults& results) {
+      // The peer reconnects at once. If the messages of the connection are
+      // handled on another core, that can be before this core knows that the
+      // connection was marked down. Then the new connection replaces the old
+      // one and is closed with it, and the peer connects again.
+      bool again = results[2].state == conn_state_t::replaced;
+      return suite.wait_results(again ? 4 : 3);
+    }).then([check] (ConnResults& results) {
+      check(results);
+      return results.size();
+    }).then([&test, &suite, check] (size_t num_conns) {
       logger().info("-- 3 --");
       logger().info("[Test] client reconnect...");
-      return test.peer_connect_me();
-    }).then([&test] {
-      return test.peer_send_me();
-    }).then([&suite] {
-      return suite.wait_results(3);
-    }).then([] (ConnResults& results) {
-      results[0].assert_state_at(conn_state_t::closed);
-      results[0].assert_connect(0, 0, 0, 0);
-      results[0].assert_accept(1, 1, 0, 2);
-      results[0].assert_reset(0, 1);
-      results[1].assert_state_at(conn_state_t::replaced);
-      results[1].assert_connect(0, 0, 0, 0);
-      results[1].assert_accept(1, 1, 0, 0);
-      results[1].assert_reset(0, 0);
-      results[2].assert_state_at(conn_state_t::established);
-      results[2].assert_connect(0, 0, 0, 0);
-      results[2].assert_accept(1, 1, 1, 1);
-      results[2].assert_reset(0, 0);
+      return test.peer_connect_me().then([&test] {
+        return test.peer_send_me();
+      }).then([&suite, num_conns] {
+        return suite.wait_results(num_conns);
+      }).then([check] (ConnResults& results) {
+        check(results);
+      });
     });
   });
 }
