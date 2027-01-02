@@ -14,6 +14,7 @@
 #include "crimson/net/Dispatcher.h"
 #include "crimson/net/Messenger.h"
 #include "crimson/net/Interceptor.h"
+#include "crimson/net/Socket.h"
 
 #include <atomic>
 #include <functional>
@@ -540,6 +541,62 @@ seastar::future<> test_preemptive_shutdown() {
 
 // An OSD is marked down and comes up again without a restart: its peers have
 // closed their connections to it, it has not. What it sends next must arrive.
+// connections that arrive while the messenger shuts down
+seastar::future<> test_accept_at_shutdown() {
+  class Server final : public crimson::net::Dispatcher {
+    crimson::auth::DummyAuthClientServer dummy_auth;
+
+    std::optional<seastar::future<>> ms_dispatch(
+        crimson::net::ConnectionRef, MessageRef) override {
+      return {seastar::now()};
+    }
+
+   public:
+    crimson::net::MessengerRef msgr;
+
+    seastar::future<> init(entity_addr_t addr) {
+      msgr = crimson::net::Messenger::create(
+        entity_name_t::OSD(13), "server", 14, false);
+      msgr->set_default_policy(crimson::net::SocketPolicy::lossless_peer(0));
+      msgr->set_auth_client(&dummy_auth);
+      msgr->set_auth_server(&dummy_auth);
+      co_await msgr->bind(entity_addrvec_t{addr}).handle_error(
+        crimson::net::Messenger::bind_ertr::assert_all_func(
+          [addr](const std::error_code& e) {
+        logger().error("test_accept_at_shutdown(): cannot bind to {}: {}",
+                       addr, e.message());
+      }));
+      co_await msgr->start({this});
+    }
+    seastar::future<> shutdown() {
+      msgr->stop();
+      co_await msgr->shutdown();
+    }
+  };
+
+  logger().info("test_accept_at_shutdown():");
+  auto addr = get_server_addr();
+  addr.set_type(entity_addr_t::TYPE_MSGR2);
+  addr.set_family(AF_INET);
+  for (unsigned round = 0; round < 200; ++round) {
+    Server server;
+    co_await server.init(addr);
+    std::vector<seastar::future<>> clients;
+    for (unsigned i = 0; i < 16; ++i) {
+      clients.push_back(crimson::net::Socket::connect(addr
+      ).then([](auto socket) {
+        return socket->close().finally([cleanup = std::move(socket)] {});
+      }).handle_exception_type([](const std::system_error&) {
+        // refused: the server is gone
+      }));
+    }
+    co_await seastar::sleep(std::chrono::microseconds(round % 100 * 5));
+    co_await server.shutdown();
+    co_await seastar::when_all_succeed(clients.begin(), clients.end());
+  }
+  logger().info("test_accept_at_shutdown() done!\n");
+}
+
 seastar::future<> test_renew_nonce() {
   class Peer final : public crimson::net::Dispatcher {
     crimson::auth::DummyAuthClientServer dummy_auth;
@@ -4251,6 +4308,8 @@ seastar::future<int> do_test(seastar::app_template& app)
     return test_echo(rounds, keepalive_ratio
     ).then([] {
       return test_preemptive_shutdown();
+    }).then([] {
+      return test_accept_at_shutdown();
     }).then([] {
       return test_renew_nonce();
     }).then([] {

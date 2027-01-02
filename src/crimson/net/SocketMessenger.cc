@@ -235,10 +235,13 @@ seastar::future<> SocketMessenger::start(
     ceph_assert(get_myaddr().is_msgr2());
     ceph_assert(get_myaddr().get_port() > 0);
 
-    return listener->accept([this](SocketRef _socket, entity_addr_t peer_addr) {
+    // this runs on all cores, also after shutdown() has reset the listener
+    const bool is_fixed_shard = listener->is_fixed_shard_dispatching();
+    return listener->accept(
+      [this, is_fixed_shard](SocketRef _socket, entity_addr_t peer_addr) {
       assert(get_myaddr().is_msgr2());
       SocketFRef socket = seastar::make_foreign(std::move(_socket));
-      if (listener->is_fixed_shard_dispatching()) {
+      if (is_fixed_shard) {
         return accept(std::move(socket), peer_addr);
       } else {
         return seastar::smp::submit_to(sid,

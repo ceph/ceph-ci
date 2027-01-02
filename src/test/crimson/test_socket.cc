@@ -11,6 +11,7 @@
 #include <seastar/core/sharded.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/core/smp.hh>
+#include <seastar/core/thread.hh>
 #include <seastar/core/when_all.hh>
 #include <seastar/util/later.hh>
 
@@ -157,6 +158,51 @@ future<> test_accept(bool is_fixed_cpu) {
       logger().error("test_accept() got unexpeted exception {}", eptr);
       ceph_abort();
     });
+  });
+}
+
+// connections that arrive while the listener goes away
+future<> test_accept_at_shutdown(bool is_fixed_cpu) {
+  logger().info("test_accept_at_shutdown()...");
+  return seastar::async([is_fixed_cpu] {
+    // Not the port of the other tests: seastar keeps a connection that reaches
+    // another core too late, for the next listener at the same address.
+    auto saddr = get_server_addr();
+    saddr.set_port(9021);
+    std::atomic<unsigned> accepted = 0;
+    unsigned refused = 0;
+    for (unsigned round = 0; round < 200; ++round) {
+      auto pss = ShardedServerSocket::create(is_fixed_cpu).get();
+      pss->listen(saddr).safe_then([pss, &accepted] {
+        return pss->accept([&accepted](auto socket, auto paddr) {
+          ++accepted;
+          return socket->close(
+          ).finally([cleanup = std::move(socket)] {});
+        });
+      }, listen_ertr::assert_all_func(
+          [saddr](const std::error_code& e) {
+        logger().error("test_accept_at_shutdown(): there is another instance "
+                       "running at {}", saddr);
+      })).get();
+      std::vector<future<>> clients;
+      for (unsigned i = 0; i < 16; ++i) {
+        clients.push_back(socket_connect(saddr).then([](auto socket) {
+          return socket->close(
+          ).finally([cleanup = std::move(socket)] {});
+        }).handle_exception_type([&refused](const std::system_error&) {
+          ++refused;
+        }));
+      }
+      seastar::sleep(std::chrono::microseconds(round % 100 * 5)).get();
+      pss->shutdown_destroy().get();
+      seastar::when_all_succeed(clients.begin(), clients.end()).get();
+    }
+    logger().info("test_accept_at_shutdown(): {} connections accepted, "
+                  "{} refused", accepted.load(), refused);
+    // it was shut down between them
+    ceph_assert(accepted > 0);
+    ceph_assert(accepted < 200 * 16);
+    logger().info("test_accept_at_shutdown() ok\n");
   });
 }
 
@@ -609,6 +655,8 @@ future<> do_test_with_type(bool is_fixed_cpu) {
   return test_bind_same(is_fixed_cpu
   ).then([is_fixed_cpu] {
     return test_accept(is_fixed_cpu);
+  }).then([is_fixed_cpu] {
+    return test_accept_at_shutdown(is_fixed_cpu);
   }).then([is_fixed_cpu] {
     return test_read_write(is_fixed_cpu);
   }).then([is_fixed_cpu] {

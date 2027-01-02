@@ -472,6 +472,14 @@ ShardedServerSocket::accept(accept_func_t &&_fn_accept)
                          "socket {}, dispatch_only_on_primary_sid = {}",
                          ss.listen_addr, peer_addr, fmt::ptr(_socket.get()),
                          ss.dispatch_only_on_primary_sid);
+          if (ss.shutdown_gate.is_closed()) {
+            // accepted just before shutdown_destroy() aborted the listener,
+            // which only affects an accept() that is still waiting
+            return _socket->close().then([cleanup = std::move(_socket)] {
+              throw std::system_error(
+                std::make_error_code(std::errc::connection_aborted));
+            });
+          }
           std::ignore = seastar::with_gate(
               ss.shutdown_gate,
               [socket=std::move(_socket), peer_addr, &ss]() mutable {
@@ -489,6 +497,7 @@ ShardedServerSocket::accept(accept_func_t &&_fn_accept)
               ceph_abort();
             });
           });
+          return seastar::now();
         });
       }).handle_exception_type([&ss](const std::system_error& e) {
         if (e.code() == std::errc::connection_aborted ||
