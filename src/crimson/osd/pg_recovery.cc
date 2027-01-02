@@ -48,29 +48,29 @@ void PGRecovery::start_pglogbased_recovery()
 
 bool PGRecovery::is_recovery_on_hold() const
 {
-  return pg->get_peering_state().get_osdmap()->test_flag(
-    CEPH_OSDMAP_NORECOVER);
+  return pg->get_shard_services().is_recovery_deferred() ||
+    pg->get_peering_state().get_osdmap()->test_flag(CEPH_OSDMAP_NORECOVER);
 }
 
 bool PGRecovery::is_backfill_on_hold() const
 {
   const auto& peering_state = pg->get_peering_state();
   const auto& osdmap = peering_state.get_osdmap();
-  return osdmap->test_flag(CEPH_OSDMAP_NORECOVER) ||
+  return is_recovery_on_hold() ||
     osdmap->test_flag(CEPH_OSDMAP_NOBACKFILL) ||
     (osdmap->test_flag(CEPH_OSDMAP_NOREBALANCE) &&
      !peering_state.is_degraded());
 }
 
-void PGRecovery::on_active_actmap()
+void PGRecovery::suspend_or_resume()
 {
-  LOG_PREFIX(PGRecovery::on_active_actmap);
+  LOG_PREFIX(PGRecovery::suspend_or_resume);
   if (pg->get_shard_services().is_stopping()) {
     return;
   }
   if (!is_recovery_on_hold() &&
       pg->is_recovering() && !pg->has_pglog_based_recovery_op()) {
-    DEBUGDPP("norecover is not set any more, resuming", *pg->get_dpp());
+    DEBUGDPP("recovery is not on hold any more, resuming", *pg->get_dpp());
     start_pglogbased_recovery();
   }
   // If nothing needs backfill, it only waits for the targets to confirm that.
@@ -112,9 +112,9 @@ PGRecovery::start_recovery_ops(
   ceph_assert(pg->is_recovering());
 
   if (is_recovery_on_hold()) {
-    DEBUGDPP("norecover is set, pausing", *pg->get_dpp());
+    DEBUGDPP("recovery is on hold, pausing", *pg->get_dpp());
     // The PG stays recovering and keeps its reservations, and UrgentRecovery
-    // still recovers what clients wait for. See on_active_actmap().
+    // still recovers what clients wait for. See suspend_or_resume().
     pg->reset_pglog_based_recovery_op();
     co_return seastar::stop_iteration::yes;
   }
@@ -1177,8 +1177,8 @@ void PGRecovery::on_backfill_reserved()
   LOG_PREFIX(PGRecovery::on_backfill_reserved);
   ceph_assert(pg->get_peering_state().is_backfilling());
   if (is_backfill_on_hold() && pg->get_peering_state().needs_backfill()) {
-    // The PG stays backfilling with its reservations, see on_active_actmap().
-    DEBUGDPP("on hold because of an osdmap flag", *pg->get_dpp());
+    // The PG stays backfilling with its reservations, see suspend_or_resume().
+    DEBUGDPP("on hold because of an osdmap flag or a delay", *pg->get_dpp());
     return;
   }
   DEBUGDPP("", *pg->get_dpp());

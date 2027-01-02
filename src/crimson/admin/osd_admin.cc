@@ -102,6 +102,56 @@ private:
 template std::unique_ptr<AdminSocketHook>
 make_asok_hook<SendBeaconHook>(crimson::osd::OSD& osd);
 
+static seastar::future<tell_result_t> set_recovery_delay(int64_t delay)
+{
+  try {
+    // see OSD::handle_conf_change()
+    co_await local_conf().set_val(
+      "osd_recovery_delay_start", std::to_string(delay));
+  } catch (const std::invalid_argument& e) {
+    co_return tell_result_t{-EINVAL, e.what()};
+  }
+  co_return tell_result_t{
+    0, fmt::format("set osd_recovery_delay_start to {}", delay)};
+}
+
+/**
+ * OSD admin hooks: set osd_recovery_delay_start. Two commands for the same, as
+ * in the classic OSD.
+ */
+class KickRecoveryHook : public AdminSocketHook {
+public:
+  KickRecoveryHook() :
+    AdminSocketHook{"debug kick_recovery_wq",
+		    "name=delay,type=CephInt,range=0",
+		    "set osd_recovery_delay_start to <val>"}
+  {}
+  seastar::future<tell_result_t> call(const cmdmap_t& cmdmap,
+				      std::string_view format,
+				      ceph::bufferlist&& input) const final
+  {
+    return set_recovery_delay(cmd_getval_or<int64_t>(cmdmap, "delay", 0));
+  }
+};
+template std::unique_ptr<AdminSocketHook> make_asok_hook<KickRecoveryHook>();
+
+class SetRecoveryDelayHook : public AdminSocketHook {
+public:
+  SetRecoveryDelayHook() :
+    AdminSocketHook{"set_recovery_delay",
+		    "name=utime,type=CephInt,req=false",
+		    "Delay osd recovery by specified seconds"}
+  {}
+  seastar::future<tell_result_t> call(const cmdmap_t& cmdmap,
+				      std::string_view format,
+				      ceph::bufferlist&& input) const final
+  {
+    return set_recovery_delay(cmd_getval_or<int64_t>(cmdmap, "utime", 0));
+  }
+};
+template std::unique_ptr<AdminSocketHook>
+make_asok_hook<SetRecoveryDelayHook>();
+
 /**
  * An OSD admin hook: scrub the purged snaps
  */

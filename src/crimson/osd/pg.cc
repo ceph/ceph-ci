@@ -843,7 +843,7 @@ PG::interruptible_future<> PG::mark_snap_purged(snapid_t snap)
 void PG::on_active_actmap()
 {
   logger().debug("{}: {}", *this, __func__);
-  recovery_handler->on_active_actmap();
+  recovery_handler->suspend_or_resume();
   initiate_snap_trim();
 }
 
