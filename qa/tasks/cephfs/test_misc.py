@@ -1303,6 +1303,9 @@ class TestSkipLookup(CephFSTestCase):
         """
         self.mount_a.run_shell(["mkdir", "-m", "755", "ro"])
         self.mount_a.run_shell(["touch", "ro/file"])
+        # neither root nor the owner of the directory
+        uid = int(self.mount_a.get_shell_stdout(
+            ["stat", "-c", "%u", "ro"]).strip()) + 1
         path = os.path.join(self.mount_a.cephfs_mntpt or "/", "ro")
         out = json.loads(self.mount_a.run_python(dedent(f"""
             import cephfs, json
@@ -1310,8 +1313,8 @@ class TestSkipLookup(CephFSTestCase):
             for skip in ("false", "true"):
                 fs = cephfs.LibCephFS(conffile='')
                 fs.conf_set('client_unlink_skip_lookup', skip)
-                fs.conf_set('client_mount_uid', '1000')
-                fs.conf_set('client_mount_gid', '1000')
+                fs.conf_set('client_mount_uid', '{uid}')
+                fs.conf_set('client_mount_gid', '{uid}')
                 fs.mount(filesystem_name='{self.fs.name}'.encode())
                 for name in ("missing", "file"):
                     try:
