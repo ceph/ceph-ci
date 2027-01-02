@@ -2398,6 +2398,7 @@ void ProtocolV2::do_close(
     // cannot happen
     ceph_assert(false);
   }
+  pr_closing.set_value();
   if (f_accept_new) {
     // the replacing connection must be registerred after the replaced
     // connection is unreigsterred.

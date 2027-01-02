@@ -52,6 +52,12 @@ public:
 
   seastar::future<> close_clean_yielded();
 
+  /// wait until the messenger does not know the connection any more
+  seastar::future<> wait_closing() {
+    return state == state_t::CLOSING ?
+      seastar::now() : pr_closing.get_shared_future();
+  }
+
 #ifdef UNIT_TESTS_BUILT
   bool is_ready() const {
     return state == state_t::READY;
@@ -280,6 +286,8 @@ private:
   seastar::foreign_ptr<std::unique_ptr<AuthConnectionMeta>> remote_auth_meta;
 
   crimson::common::Gated gate;
+
+  seastar::shared_promise<> pr_closing;
 
   seastar::shared_promise<> pr_closed_clean;
 

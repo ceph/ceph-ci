@@ -149,6 +149,9 @@ class SocketConnection : public Connection {
 
   seastar::future<> close_clean_yielded();
 
+  /// wait until the messenger does not know the connection any more
+  seastar::future<> wait_closing();
+
   seastar::socket_address get_local_address() const;
 
   seastar::shard_id get_messenger_shard_id() const;

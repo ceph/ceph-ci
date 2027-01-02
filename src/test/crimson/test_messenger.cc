@@ -743,14 +743,14 @@ seastar::future<> test_mark_down_while_moving(
     // returns the core that got the message
     seastar::future<unsigned> ping(Peer& to) {
       const unsigned before = to.received;
-      for (unsigned i = 0; i < 100; ++i) {
+      for (unsigned i = 0; i < 5000; ++i) {
         // the connection can be closed or replaced, and the message lost
-        if (i % 10 == 0) {
+        if (i % 500 == 0) {
           auto conn = msgr->connect(
             to.msgr->get_myaddr(), entity_name_t::TYPE_OSD);
           co_await conn->send(crimson::make_message<MPing>());
         }
-        co_await seastar::sleep(100ms);
+        co_await seastar::sleep(2ms);
         if (to.received > before) {
           co_return to.last_core;
         }
@@ -820,6 +820,27 @@ seastar::future<> test_mark_down_while_moving(
   co_await std::move(pinged);
   ceph_assert(osd->moved == 1);
   ceph_assert(osd->moved_to == (to_messenger_core ? 0 : 2));
+
+  // A messenger that has marked a connection down makes a new one, also if
+  // another core handled the connection. Only accepted ones are handled on
+  // other cores.
+  osd->on_move = nullptr;
+  const auto other_addr = other->msgr->get_myaddr();
+  unsigned on_another_core = 0;
+  for (unsigned i = 0; i < 200; ++i) {
+    co_await other->ping(*osd);
+    auto conn = osd->msgr->connect(other_addr, entity_name_t::TYPE_OSD);
+    on_another_core += conn->get_shard_id() != seastar::this_shard_id();
+    co_await osd->msgr->mark_down(other_addr);
+    auto next = osd->msgr->connect(other_addr, entity_name_t::TYPE_OSD);
+    ceph_assert(&*next != &*conn);
+    // the next one starts afresh
+    co_await osd->msgr->mark_down(other_addr);
+    co_await other->msgr->mark_down(osd_addr);
+  }
+  logger().info("{} of 200 connections were handled on another core",
+                on_another_core);
+  ceph_assert(on_another_core > 50);
 
   co_await osd->shutdown();
   co_await other->shutdown();

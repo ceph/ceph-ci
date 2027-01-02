@@ -319,7 +319,11 @@ seastar::future<> SocketMessenger::mark_down_conns(
   std::vector<SocketConnectionRef> conns)
 {
   return seastar::parallel_for_each(std::move(conns), [](auto conn) {
-    return mark_down_on_its_core(*conn).then([conn] {});
+    return mark_down_on_its_core(*conn).then([conn] {
+      // That core tells this one later. Until then connect() would still
+      // return the connection, and a message sent to it would be lost.
+      return conn->wait_closing();
+    }).then([conn] {});
   });
 }
 

@@ -135,6 +135,13 @@ SocketConnection::close_clean_yielded()
   return protocol->close_clean_yielded();
 }
 
+seastar::future<>
+SocketConnection::wait_closing()
+{
+  assert(seastar::this_shard_id() == msgr_sid);
+  return protocol->wait_closing();
+}
+
 seastar::socket_address SocketConnection::get_local_address() const {
   assert(seastar::this_shard_id() == msgr_sid);
   return socket->get_local_address();
