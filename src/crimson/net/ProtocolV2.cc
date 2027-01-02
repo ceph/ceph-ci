@@ -2095,6 +2095,7 @@ void ProtocolV2::trigger_replacing(bool reconnect,
         // user can make changes
       });
     }).then([this,
+             new_io_shard,
              reconnect,
              do_reset,
              mover = std::move(mover),
@@ -2112,8 +2113,13 @@ void ProtocolV2::trigger_replacing(bool reconnect,
         logger().debug("{} triggered {} in the middle of trigger_replacing(), abort",
                        conn, get_state_name(state));
         ceph_assert_always(state == state_t::CLOSING);
-        return mover.socket->close(
-        ).then([sock = std::move(mover.socket)] {
+        // the socket belongs to the core that was to handle the connection
+        return seastar::smp::submit_to(
+            new_io_shard,
+            [sock = std::move(mover.socket)]() mutable {
+          return sock->close(
+          ).then([sock = std::move(sock)] {});
+        }).then([] {
           abort_protocol();
         });
       }

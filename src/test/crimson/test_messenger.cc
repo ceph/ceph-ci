@@ -689,7 +689,8 @@ seastar::future<> test_renew_nonce() {
 // A peer that connects again can move our connection to another core. At the
 // same time the connection can be closed, here either on the core that it
 // leaves, or through the messenger, which has another core.
-seastar::future<> test_mark_down_while_moving(bool through_messenger) {
+seastar::future<> test_mark_down_while_moving(
+    bool through_messenger, bool to_messenger_core) {
   class Peer final : public crimson::net::Dispatcher {
     crimson::auth::DummyAuthClientServer dummy_auth;
     // the dispatcher runs on all cores
@@ -712,6 +713,7 @@ seastar::future<> test_mark_down_while_moving(bool through_messenger) {
       if (on_move) {
         on_move(*conn);
       }
+      moved_to = new_core;
       ++moved;
     }
 
@@ -719,6 +721,7 @@ seastar::future<> test_mark_down_while_moving(bool through_messenger) {
     crimson::net::MessengerRef msgr;
     std::function<void(crimson::net::Connection&)> on_move;
     std::atomic<unsigned> moved = 0;
+    std::atomic<unsigned> moved_to = 0;
 
     seastar::future<> init(entity_name_t name, std::string lname,
                            uint32_t nonce) {
@@ -760,10 +763,12 @@ seastar::future<> test_mark_down_while_moving(bool through_messenger) {
     }
   };
 
-  logger().info("test_mark_down_while_moving(through_messenger={}):",
-                through_messenger);
-  if (seastar::this_smp_shard_count() < 2) {
-    logger().info("test_mark_down_while_moving() needs two cores, skipped\n");
+  logger().info("test_mark_down_while_moving(through_messenger={}, "
+                "to_messenger_core={}):", through_messenger, to_messenger_core);
+  const unsigned need_cores = to_messenger_core ? 2 : 3;
+  if (seastar::this_smp_shard_count() < need_cores) {
+    logger().info("test_mark_down_while_moving() needs {} cores, skipped\n",
+                  need_cores);
     co_return;
   }
   auto osd = seastar::make_shared<Peer>();
@@ -776,13 +781,18 @@ seastar::future<> test_mark_down_while_moving(bool through_messenger) {
   const auto peer_addr = peer->msgr->get_myaddr();
 
   // A new connection goes to the first core with the fewest connections: other
-  // gets core 0, peer core 1. Once other is gone, peer gets core 0.
+  // gets core 0, peer core 1. When peer connects again it gets core 2, or core
+  // 0 once other is gone.
   const unsigned other_core = co_await other->ping(*osd);
   ceph_assert(other_core == 0);
   const unsigned peer_core = co_await peer->ping(*osd);
   ceph_assert(peer_core == 1);
-  co_await osd->msgr->mark_down(other->msgr->get_myaddr());
-  co_await seastar::sleep(200ms);
+  if (to_messenger_core) {
+    // first where it was opened, or other can connect again
+    co_await other->msgr->mark_down(osd_addr);
+    co_await osd->msgr->mark_down(other->msgr->get_myaddr());
+    co_await seastar::sleep(200ms);
+  }
 
   enum { NOT_MOVING, MOVING, MARKED_DOWN };
   std::atomic<int> state = NOT_MOVING;
@@ -809,6 +819,7 @@ seastar::future<> test_mark_down_while_moving(bool through_messenger) {
   // it connects once more
   co_await std::move(pinged);
   ceph_assert(osd->moved == 1);
+  ceph_assert(osd->moved_to == (to_messenger_core ? 0 : 2));
 
   co_await osd->shutdown();
   co_await other->shutdown();
@@ -4313,9 +4324,13 @@ seastar::future<int> do_test(seastar::app_template& app)
     }).then([] {
       return test_renew_nonce();
     }).then([] {
-      return test_mark_down_while_moving(false);
+      return test_mark_down_while_moving(false, true);
     }).then([] {
-      return test_mark_down_while_moving(true);
+      return test_mark_down_while_moving(true, true);
+    }).then([] {
+      return test_mark_down_while_moving(false, false);
+    }).then([] {
+      return test_mark_down_while_moving(true, false);
     }).then([test_addr, cmd_peer_addr, test_peer_addr, testpeer_islocal, peer_wins] {
       return test_v2_protocol(
           test_addr,
