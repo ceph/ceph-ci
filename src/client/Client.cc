@@ -6494,7 +6494,16 @@ void Client::handle_quota(const MConstRef<MClientQuota>& m)
 
 void Client::handle_quarantine_disable(const MConstRef<MQuarantineDisable>& m)
 {
+  mds_rank_t mds = mds_rank_t(m->get_source().num());
+
   std::scoped_lock cl(client_lock);
+  auto session = _get_mds_session(mds, m->get_connection().get());
+  if (!session) {
+    return;
+  }
+
+  got_mds_push(session.get());
+
   vinodeno_t vino(m->ino, CEPH_NOSNAP);
   if (auto it = inode_map.find(vino); it != inode_map.end()) {
     ldout(cct, 20) << __func__ << " disabling quarantine for inode " << m->ino << dendl;
