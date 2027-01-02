@@ -4,6 +4,9 @@ teuthology:
     - ec-recovery
     - mark-unfound-lost
     - ec-scrub-repair
+    # With the EC optimizations a PG stays incomplete if only shard 1 is left that
+    # has the last writes. With 16 PGs the test nearly always has such a PG.
+    - ec-without-optimizations
 roles:
 - - mon.a
   - mon.b
